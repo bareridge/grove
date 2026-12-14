@@ -80,6 +80,8 @@ def drive(g, steps, start="board", size=(140, 50)):
         app.run_blocking = ran
         async with app.run_test(size=size) as pilot:
             await until(pilot, lambda: "remote" in app.board.when, "the first read", seconds=120)
+            if start == "board":
+                await until(pilot, lambda: bool(app.shown), "the board's rows")
             await pilot.pause(0.1)
             for step in steps:
                 await step(app, pilot)
