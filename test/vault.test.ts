@@ -184,7 +184,7 @@ describe("installing the binary", () => {
   test.skipIf(!FAKE_RUNS)("a checked package is unpacked, the binary hashed, and nothing is left over", async () => {
     const urls: string[] = [];
     const sum = await installBao({ dir, tag: "v9.9.9-grove.1", sha256, platform: "linux", arch: "arm64", fetch: async (u) => (urls.push(u), archive), extract });
-    expect(urls).toEqual([`https://github.com/JJRPF/openbao/releases/download/v9.9.9-grove.1/${pkg}`]);
+    expect(urls).toEqual([`https://github.com/bareridge/openbao/releases/download/v9.9.9-grove.1/${pkg}`]);
     expect(sum).toBe(sha(paths(dir).bin));
     checkBinary(dir);
     expect(statSync(paths(dir).bin).mode & 0o111).not.toBe(0);

@@ -1,4 +1,4 @@
-// Installing the vault's binary: the fork's release for this machine (JJRPF/openbao,
+// Installing the vault's binary: the fork's release for this machine (bareridge/openbao,
 // built and smoke-tested in its own CI), checked against a SHA-256 that is written down
 // in this file, not read from the release it checks. Run by the machine's owner on
 // purpose (`bun run vault:install`); the bridge never downloads anything by itself.
@@ -11,7 +11,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { join } from "node:path";
 import { defaultVaultDir, ensureDir, paths, VaultError } from "./bao";
 
-export const REPO = "JJRPF/openbao";
+export const REPO = "bareridge/openbao";
 export const DEFAULT_TAG = "v2.7.3-grove.2";
 
 /** The SHA-256 of each package of a release, as that release's SHA256SUMS lists them. */

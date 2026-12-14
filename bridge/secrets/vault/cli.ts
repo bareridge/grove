@@ -1,4 +1,4 @@
-// `bun run vault:install`: downloads the vault's binary (JJRPF/openbao's release for this
+// `bun run vault:install`: downloads the vault's binary (bareridge/openbao's release for this
 // machine), checks it against the checksum pinned in install.ts, and installs it into the
 // vault folder (GM_VAULT_DIR). The machine's owner runs it; the bridge never downloads by itself.
 //   bun run vault:install                      the release this bridge knows

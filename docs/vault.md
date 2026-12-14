@@ -33,9 +33,9 @@ stays open. Infisical and Conjur keep their master key on the server and need a
 database service; SOPS has no seal, no audit and no policy; Vault itself is no longer
 open source. (Checked against OpenBao v2.7.3, December 2026.)
 
-## The fork: JJRPF/openbao
+## The fork: bareridge/openbao
 
-[JJRPF/openbao](https://github.com/JJRPF/openbao), branch `grove` (its default branch),
+[bareridge/openbao](https://github.com/bareridge/openbao), branch `grove` (its default branch),
 is an upstream release tag plus one folder, `grove/`, and two workflows. **No change to
 OpenBao's code**: crypto, storage, seal and audit are upstream's as released. A code
 change Grove needs goes upstream as a PR first.

@@ -48,7 +48,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/uploads.ts`, `attachments.ts` | Files from the phone: `POST /upload`'s folder, and `files.upload`'s, in the agent's worktree |
 | `bridge/usage.ts`, `usage-prices.ts` | Usage: tokens, cache hits and estimated cost read from those transcripts |
 | `docs/bridge-protocol.md` | The protocol, the contract every client is built against |
-| `docs/vault.md` | The Grove vault: why OpenBao, the JJRPF/openbao fork, how the bridge runs it sealed |
+| `docs/vault.md` | The Grove vault: why OpenBao, the bareridge/openbao fork, how the bridge runs it sealed |
 | `protocol/v1/` | Its JSON Schema and fixtures |
 | `python/` | `grove_bridge_client`, the Python client |
 | `scripts/` | The Windows logon task, the Claude Code status line, a latency probe |
