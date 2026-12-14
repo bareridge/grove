@@ -164,7 +164,11 @@ new-ticket --epic <epic> (or grove epic <epic> --link) records that branch as
 branch.<name>.grove-epic; a ticket started without --base in a repo that
 records an epic has its Jira parent read (a GitHub epic's steps, gh), and a step of a recorded epic is
 cut from its integration branch as --base would. grove epic shows the epic's
-children with status, worktree, agent and PR, and the integration PR.
+children with status, worktree, agent and PR, and the integration PR. A GitHub
+epic's task list may name issues of other repos grove knows (owner/name#12):
+those steps are worked in their own repo, cut from its integration branch (the
+one it records for the epic's ref, else one of the same name), and --sync-pr
+writes the Plan into every repo's integration PR, each linking the others.
 
 Removing: what remove does follows from the folder. A ticket's or quick
 change's must be merged (or --force) and clean (or --force); its branch is
@@ -1192,12 +1196,14 @@ def epic_base(base: Path, key: str, tracker: dict | None = None) -> tuple[str | 
         if not gh_exe():
             dim(f"  {key}'s epic not read (gh not on PATH). If it is a step of {epics}, give --base <its integration branch>.")
             return None, ""
+        mine = full_ref(tracker["repo"], issue_number(key)).lower()
         for epic in sorted(set(links.values())):
-            info, why = github_epic(tracker["repo"], epic)
+            where, local = epic_slug_key(epic, tracker["repo"])
+            info, why = github_epic(where, local)
             if info is None:
-                raise Fail(f"Cannot read {epic} in {tracker['repo']} ({why}), to tell whether {key} is one of its steps, whose "
+                raise Fail(f"Cannot read {epic} in {where} ({why}), to tell whether {key} is one of its steps, whose "
                            f"integration branch is here. Give --base <branch> (--base main for none).")
-            if key in [c["key"] for c in info["children"]]:
+            if mine in [c.get("ref", "").lower() for c in info["children"]]:
                 branch = epic_branch(base, epic)
                 if not branch or branch.startswith(f"{key}-") or branch.startswith(f"{key}_"):
                     return None, ""
@@ -1219,9 +1225,13 @@ def epic_base(base: Path, key: str, tracker: dict | None = None) -> tuple[str | 
 
 def epic_key(tracker: dict | None, raw: str) -> str:
     """An epic's key, checked: epics are Jira's or GitHub's (an issue, GH-33;
-    #33 and 33 mean the same), so a repo with no tracker has none."""
+    #33 and 33 mean the same), so a repo with no tracker has none. A GitHub
+    issue of any repo is also owner/name#33 (or its URL), kept as that ref."""
     if tracker is not None and tracker.get("type") not in ("jira", "github"):
         raise Fail(f"Epics are Jira's or GitHub's: this repo's tickets are {tracker_label(tracker)}.")
+    if (ref := split_ref(raw)):  # owner/name#12 (or its URL): an epic of that repo, steps maybe in this one (GH-40)
+        slug, number = ref
+        return full_ref(canonical_slug(slug), number)
     m = re.match(rf"^(?:{GH_PREFIX}-|#)?([1-9][0-9]*)$", raw, re.I)
     if m and (tracker is None or tracker.get("type") == "github"):
         return f"{GH_PREFIX}-{m.group(1)}"
@@ -1230,6 +1240,42 @@ def epic_key(tracker: dict | None, raw: str) -> str:
     if not KEY_RE.match(raw):
         raise Fail(f"Invalid epic key '{raw}' (expected e.g. PROJ-10138, or {GH_PREFIX}-33 for a GitHub issue).")
     return raw
+
+
+def canonical_slug(slug: str) -> str:
+    """slug as grove's repo entry spells it, when grove knows the repo."""
+    name = slug_repo(slug)
+    t = entry_tracker(find_repo(name)) if name else None
+    return t["repo"] if t else slug
+
+
+def epic_slug_key(epic: str, slug: str) -> tuple[str, str]:
+    """(the repo whose issue the epic is, its key there): a full ref names its
+    repo; GH-12 is an issue of slug, the repo it is recorded in."""
+    ref = split_ref(epic)
+    return (ref[0], f"{GH_PREFIX}-{ref[1]}") if ref else (slug, epic)
+
+
+def link_value(epic: str, repo: str) -> str:
+    """What branch.<name>.grove-epic records in repo for epic: a full ref of the
+    repo's own issue as its key there (GH-12, as ever), any other as given."""
+    ref = split_ref(epic)
+    slug = github_slug(repo)
+    return f"{GH_PREFIX}-{ref[1]}" if ref and slug and ref[0].lower() == slug.lower() else epic
+
+
+def resolve_epic(epic: str, repo: str | None) -> tuple[str, str | None]:
+    """(epic, repo) as the epic verbs take them: a full ref (owner/name#12) of
+    a repo grove knows becomes that repo's GH-12, the repo its home; any other
+    key is left as it is. A full ref of a repo grove does not know is refused."""
+    ref = split_ref(epic)
+    if not ref:
+        return epic, repo
+    home = slug_repo(ref[0])
+    if not home:
+        raise Fail(f"{epic}: {ref[0]} is no repo grove knows (a GitHub-tracked one in repos.json or repos.local.json): "
+                   f"add it (grove add-repo), or give the epic as its repo's GH-{ref[1]} with --repo.")
+    return f"{GH_PREFIX}-{ref[1]}", home
 
 
 def link_epic(base: Path, branch: str, epic: str) -> None:
@@ -1870,37 +1916,126 @@ def task_list_numbers(body: str, slug: str) -> list[int]:
     return out
 
 
+# Epics across repos (GH-40): a GitHub epic's task list (and its sub-issues) may
+# name issues of other repos, by full ref (owner/name#12) or URL. Those are steps
+# too, but only of repos grove knows (a GitHub-tracked entry in repos.json or
+# repos.local.json): a ref to any other repo is no step, as before. A step of
+# another repo has the key owner/name#12 (its ref); in its own repo it is GH-12,
+# its worktree GH-12-ShortName, cut from that repo's integration branch: the one
+# recorded there for the epic's ref (branch.<name>.grove-epic owner/name#N), else
+# a branch of the same name as the epic's own integration branch.
+
+FULL_REF_RE = re.compile(r"^(?:https?://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/issues/)([1-9][0-9]*)/?$", re.I)
+TASK_REF_RE = re.compile(r"(?:https?://github\.com/([\w.-]+/[\w.-]+)/issues/|(?<![\w/&])([\w.-]+/[\w.-]+)?#)([1-9][0-9]*)\b")
+
+
+def github_repos() -> dict[str, str]:
+    """Every GitHub-tracked repo grove knows: its slug, lowercased -> its name."""
+    out = {}
+    for r in load_repos():
+        t = entry_tracker(r)
+        if t and t["type"] == "github" and t.get("repo"):
+            out.setdefault(t["repo"].lower(), r["name"])
+    return out
+
+
+def slug_repo(slug: str) -> str | None:
+    """The repo grove knows whose GitHub Issues are slug's, or None."""
+    return github_repos().get((slug or "").lower())
+
+
+def full_ref(slug: str, number: int | str) -> str:
+    return f"{slug}#{number}"
+
+
+def split_ref(ref: str) -> tuple[str, str] | None:
+    """(slug, number) of a full ref (owner/name#12, or an issue URL), or None."""
+    m = FULL_REF_RE.match((ref or "").strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def task_list_refs(body: str, slug: str, known: set[str] | None = None) -> list[tuple[str, int]]:
+    """The issues a body lists as task-list items, in order, as (slug, number):
+    the first issue each item names that is repo slug's (#12, a URL of it, or
+    slug#12) or, with known (lowercased slugs), another known repo's
+    (owner/name#12 or its URL). The repo's own come back with slug as given."""
+    out: list[tuple[str, int]] = []
+    for line in (body or "").splitlines():
+        item = TASK_ITEM_RE.match(line)
+        if not item:
+            continue
+        for ref in TASK_REF_RE.finditer(item.group(2)):
+            other = ref.group(1) or ref.group(2)
+            if other is None or other.lower() == slug.lower():
+                hit = (slug, int(ref.group(3)))
+            elif known and other.lower() in known:
+                hit = (other, int(ref.group(3)))
+            elif ref.group(1):  # another repo's URL, not known here: the item is no step, as before
+                break
+            else:  # owner/name#12 of a repo not known here: passed over, as before (the old pattern never saw it)
+                continue
+            if hit not in out:
+                out.append(hit)
+            break
+    return out
+
+
 def github_epic(slug: str, key: str) -> tuple[dict | None, str]:
     """An epic and its steps as epic_plan reads them, the same shape as
     jira_epic's: ({key, summary, status, type, labels, children: [{key,
-    summary, status, type, labels, blocked_by: []}], body, sub_issues}, "") or
-    (None, why). The children: the epic's sub-issues in their order, then
-    the issues its task list names that are not sub-issues. GitHub has no
-    "blocked by" link grove reads, so blocked_by is empty."""
+    summary, status, type, labels, blocked_by: [], slug, number, ref}], body,
+    sub_issues}, "") or (None, why). The children: the epic's sub-issues in
+    their order, then the issues its task list names that are not sub-issues.
+    A child of the epic's own repo has the key GH-<number>; one of another repo
+    grove knows (GH-40), its full ref, owner/name#<number>, read with one gh
+    issue list per such repo. GitHub has no "blocked by" link grove reads, so
+    blocked_by is empty."""
     n = issue_number(key)
     d, why = gh_json(["issue", "view", n, "-R", slug, "--json", "number,title,state,body,labels"])
     if d is None:
         return None, why
+    known = set(github_repos())
     subs, _ = gh_json(["api", f"repos/{slug}/issues/{n}/sub_issues?per_page=100"])
-    sub_numbers = [int(i["number"]) for i in subs if isinstance(i, dict) and i.get("number")] if isinstance(subs, list) else []
-    numbers = [x for x in dict.fromkeys([*sub_numbers, *task_list_numbers(d.get("body") or "", slug)]) if x != int(n)]
+    sub_refs = []
+    for i in subs if isinstance(subs, list) else []:
+        if not (isinstance(i, dict) and i.get("number")):
+            continue
+        m = re.search(r"/repos/([\w.-]+/[\w.-]+)$", i.get("repository_url") or "")
+        other = m.group(1) if m else slug
+        if other.lower() == slug.lower():
+            sub_refs.append((slug, int(i["number"])))
+        elif other.lower() in known:
+            sub_refs.append((other, int(i["number"])))
+    refs = [r for r in dict.fromkeys([*sub_refs, *task_list_refs(d.get("body") or "", slug, known)]) if r != (slug, int(n))]
+    listed, why = issue_list(slug)
+    if listed is None:
+        return None, f"children: {why}"
+    by_ref = {(slug.lower(), int(i["number"])): i for i in listed}
+    for other in dict.fromkeys(s_ for s_, _ in refs if s_.lower() != slug.lower()):
+        theirs, _ = issue_list(other)  # another repo's issues, unread: its steps show "?" (gh says why on --start)
+        by_ref.update({(other.lower(), int(i["number"])): i for i in theirs or []})
+
+    def row(i: dict | None, s_: str, number: int) -> dict:
+        i = i or {}
+        state = (i.get("state") or "").upper()
+        status = "?" if not state else "Open" if state == "OPEN" else (STATUS["declined"] if (i.get("stateReason") or "").upper() == "NOT_PLANNED" else STATUS["done"])
+        own = s_.lower() == slug.lower()
+        return {"key": f"{GH_PREFIX}-{number}" if own else full_ref(s_, number), "summary": i.get("title") or "", "status": status,
+                "type": "Issue", "labels": [l.get("name", "") for l in i.get("labels") or [] if isinstance(l, dict)], "blocked_by": [],
+                "slug": slug if own else s_, "number": number, "ref": full_ref(slug if own else s_, number)}
+    me = row(d, slug, int(n))
+    return {**me, "type": "Epic", "children": [row(by_ref.get((s_.lower(), x)), s_, x) for s_, x in refs],
+            "body": d.get("body") or "", "sub_issues": bool(sub_refs)}, ""
+
+
+def issue_list(slug: str) -> tuple[list | None, str]:
+    """Every issue of a repo, open and closed, as github_epic reads them (with
+    stateReason, or without it on an old gh)."""
     listed, why = gh_json(["issue", "list", "-R", slug, "--state", "all", "--limit", "500",
                            "--json", "number,title,state,stateReason,labels"])
     if listed is None:
         listed, why = gh_json(["issue", "list", "-R", slug, "--state", "all", "--limit", "500", "--json", "number,title,state,labels"])
-    if listed is None:
-        return None, f"children: {why}"
-    by_number = {int(i["number"]): i for i in listed}
-
-    def row(i: dict | None, number: int) -> dict:
-        i = i or {}
-        state = (i.get("state") or "").upper()
-        status = "?" if not state else "Open" if state == "OPEN" else (STATUS["declined"] if (i.get("stateReason") or "").upper() == "NOT_PLANNED" else STATUS["done"])
-        return {"key": f"{GH_PREFIX}-{number}", "summary": i.get("title") or "", "status": status, "type": "Issue",
-                "labels": [l.get("name", "") for l in i.get("labels") or [] if isinstance(l, dict)], "blocked_by": []}
-    me = row(d, int(n))
-    return {**me, "type": "Epic", "children": [row(by_number.get(x), x) for x in numbers],
-            "body": d.get("body") or "", "sub_issues": bool(sub_numbers)}, ""
+    return listed, why
 
 
 def github_slug(repo: str | None) -> str | None:
@@ -3364,7 +3499,7 @@ def no_code_brief(repo: str, key: str, folder: str, notes_rel: str, tracker: dic
 
 
 def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps: list[tuple[str, int]], epic_label: str,
-               moved: bool = True, folder: str = "", tracker: dict | None = None) -> str:
+               moved: bool = True, folder: str = "", tracker: dict | None = None, epic_slug: str = "") -> str:
     """What a step's claude is told first (grove epic --start): which epic it
     belongs to, its base and where its PR goes, what is merged there already,
     where the rules are. Nothing about the step's own content: that is the
@@ -3374,14 +3509,19 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
     folder = folder or key
     if tracker and tracker["type"] == "github":
         slug, n, en = tracker["repo"], issue_number(key), issue_number(epic)
+        eslug = epic_slug or slug
+        if eslug.lower() != slug.lower():  # an epic of another repo (GH-40): named by its full ref
+            epic = full_ref(eslug, en)
+        across = (f" The epic spans repos: this repo's steps land in its {branch}, the other repos' in theirs, "
+                  "and each repo's integration PR links the others.") if eslug.lower() != slug.lower() else ""
         merged = ("\n".join(f"   - {k}: PR #{n_}" for k, n_ in merged_steps) if merged_steps
                   else "   - none yet: this is the first step to land there.")
         return f"""# {folder} ({repo}): step {key} of epic {epic}
 
-{key} is a step of epic {epic} ({epic_info.get('summary') or 'its summary not read'}). The integration branch is {branch}: your base (this worktree was cut from it) and where your PR goes, never main. /finish-ticket does that from the recorded base. The PR says "Closes #{n}", which closes the issue only on the default branch: grove closes it when the PR is merged into {branch}.
+{key} is a step of epic {epic} ({epic_info.get('summary') or 'its summary not read'}). The integration branch is {branch}: your base (this worktree was cut from it) and where your PR goes, never main. /finish-ticket does that from the recorded base. The PR says "Closes #{n}", which closes the issue only on the default branch: grove closes it when the PR is merged into {branch}.{across}
 
 1. Read {key} (gh issue view {n} -R {slug} --comments): the issue is the step. What the step is comes from it, not from this brief.
-2. Read the epic, {epic} (gh issue view {en} -R {slug} --comments): its description holds the rules every step follows.
+2. Read the epic, {epic} (gh issue view {en} -R {eslug} --comments): its description holds the rules every step follows.
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
@@ -3483,7 +3623,7 @@ def cmd_new_ticket(a) -> None:
     folder = f"{key}-{a.shortname}"
     epic, from_epic = getattr(a, "epic", None), getattr(a, "from_epic", "")
     if epic:
-        epic = epic_key(tracker, epic)
+        epic = link_value(epic_key(tracker, epic), a.repo)
         if (have := epic_branch(base, epic)) and have != folder:
             raise Fail(f"{epic}'s integration branch in {a.repo} is already {have}. An epic has one; "
                        f"to move it: grove epic {epic} --unlink, then --link the new one.")
@@ -7490,12 +7630,42 @@ def epic_home(epic: str, repo: str | None) -> tuple[str | None, str | None]:
             here = here_checkout()[0]
         except Fail:
             here = None
-        if here and (b := epic_branch(ticket_base(here), epic)):
+        if here and (b := own_epic_branch(here, epic)):
             return here, b
     for r in ([repo] if repo else board_repos()):
-        if (b := epic_branch(ticket_base(r), epic)):
+        if (b := own_epic_branch(r, epic)):
             return r, b
     return repo, None
+
+
+def own_epic_branch(repo: str, epic: str) -> str | None:
+    """The integration branch repo records for epic: as the key itself, or (a
+    GitHub issue of the repo's own) as its full ref, owner/name#12."""
+    base = ticket_base(repo)
+    if (b := epic_branch(base, epic)):
+        return b
+    slug = github_slug(repo)
+    if slug and epic.upper().startswith(f"{GH_PREFIX}-"):
+        want = full_ref(slug, issue_number(epic)).lower()
+        return next((b for b, e in sorted(epic_links(base).items()) if e.lower() == want), None)
+    return None
+
+
+def repo_epic_branch(repo: str, ref: str, home_branch: str | None) -> tuple[str | None, str]:
+    """(integration branch, how it was found) of another repo's steps of the
+    epic whose full ref is ref: the branch that repo records for it (grove
+    epic <ref> --link <branch> --repo <repo>), else a branch there of the same
+    name as the epic's own integration branch, local or on origin as last
+    fetched; (None, "") for neither."""
+    if not (repo_root(repo) / "main" / ".git").exists():
+        return None, ""
+    base = ticket_base(repo)
+    if (b := next((b for b, e in sorted(epic_links(base).items()) if e.lower() == ref.lower()), None)):
+        return b, "recorded"
+    if home_branch and any(git_ok("rev-parse", "--verify", "--quiet", r_, cwd=base)
+                           for r_ in (f"refs/heads/{home_branch}", f"refs/remotes/origin/{home_branch}")):
+        return home_branch, "same name"
+    return None, ""
 
 
 def epic_here() -> str:
@@ -7546,6 +7716,7 @@ def cmd_epic(a) -> None:
         repo, branch = epic_target(a.repo, a.link)
         base = ticket_base(repo)
         epic_key(entry_tracker(find_repo(repo)) if find_repo(repo) else None, epic)
+        epic = link_value(epic, repo)
         if (have := epic_branch(base, epic)) and have != branch:
             raise Fail(f"{epic}'s integration branch in {repo} is already {have}: --unlink it first.")
         if (was := epic_links(base).get(branch)) and was != epic:
@@ -7555,13 +7726,17 @@ def cmd_epic(a) -> None:
     if a.unlink:
         if not epic:
             raise Fail("--unlink takes the epic: grove epic PROJ-10138 --unlink.")
-        repo, branch = epic_home(epic, a.repo)
+        if split_ref(epic) and a.repo:  # another repo's epic, recorded in this one by its full ref
+            repo, branch = a.repo, epic_branch(ticket_base(a.repo), link_value(epic, a.repo))
+        else:
+            epic, a.repo = resolve_epic(epic, a.repo)
+            repo, branch = epic_home(epic, a.repo)
         if not branch:
             raise Fail(f"No integration branch is recorded for {epic}{f' in {repo}' if repo else ''}.")
         git("config", "--unset", f"branch.{branch}.{EPIC_KEY}", cwd=ticket_base(repo), check=True)
         print(f"  {branch} ({repo}) is no longer {epic}'s integration branch.")
         return
-    epic = epic or epic_here()
+    epic, a.repo = resolve_epic(epic or epic_here(), a.repo)
     if start:
         epic_start(epic, a)
     elif getattr(a, "add", None) is not None:
@@ -7629,11 +7804,18 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     child in the epic's order (key, is_branch_ticket, status, summary,
     worktrees: [{repo, path, folder, branch, elsewhere, agent, pending}], pr,
     waits_on: [[key, status]] of the sibling steps it "is blocked by", stray:
-    False), then the strays (stray: True), worktrees cut from the branch that
-    are no child. steps, done and open count the steps (the branch ticket is no
-    step); warnings; herdr_why and pr_why when those could not be read. Reads
-    only: one Jira search (GitHub: the epic, its sub-issues, the repo's
-    issues), one GitHub request for the heads and one gh pr list --base <branch>."""
+    False, repo: the repo the step is worked in, ref: owner/name#12 for a
+    GitHub issue, else its key), then the strays (stray: True), worktrees cut
+    from an integration branch that are no child. steps, done and open count
+    the steps (the branch ticket is no step); warnings; herdr_why and pr_why
+    when those could not be read. repos: each repo the epic's steps are worked
+    in, its own first ({repo, slug, branch, how: "home", "recorded", "same
+    name" or "", branch_folder, ahead, behind, pr, pr_why, cloned}): a GitHub
+    epic's steps may be issues of other repos grove knows (GH-40), each repo
+    with its own integration branch. Reads only: one Jira search (GitHub: the
+    epic, its sub-issues, each repo's issues), one GitHub request for the heads
+    and one gh pr list --base <branch> per repo."""
+    epic, repo_opt = resolve_epic(epic, repo_opt)
     repo, branch = epic_home(epic, repo_opt)
     base = ticket_base(repo) if repo else None
     read_repo = repo
@@ -7644,70 +7826,146 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
             pass
     info, jira_why, kind = read_epic(epic, read_repo)
     children = info["children"] if info else []
-    child_keys = [c["key"] for c in children]
     status_of = {c["key"]: c["status"] for c in children}
     branch_key = m.group(1) if branch and (m := TREE_KEY_RE.match(branch)) else None
+    home_slug = (github_slug(read_repo) or "") if kind == "github" else ""
+    epic_ref = full_ref(home_slug, issue_number(epic)) if home_slug else epic
+
+    def row_repo(c: dict) -> str | None:
+        """The repo a child is worked in: the epic's own, or (a GitHub issue of another repo) the repo grove knows for it."""
+        if kind != "github" or (c.get("slug") or home_slug).lower() == home_slug.lower():
+            return repo or read_repo
+        return slug_repo(c["slug"])
+
+    def local_key(c: dict) -> str:
+        return f"{GH_PREFIX}-{c['number']}" if kind == "github" and c.get("number") else c["key"]
+
+    homes = {c["key"]: row_repo(c) for c in children}
+    home = repo or read_repo
+    branches: dict[str, str | None] = {home: branch} if home else {}
+    how: dict[str, str] = {home: "home"} if home else {}
+    slugs: dict[str, str] = {home: home_slug} if home else {}
+    for c in children:
+        r = homes[c["key"]]
+        if r and r not in branches:
+            branches[r], how[r] = repo_epic_branch(r, epic_ref, branch)
+            slugs[r] = c.get("slug") or ""
+    child_local = {r: {local_key(c) for c in children if homes[c["key"]] == r} for r in branches}
 
     trees = board_trees(board_repos())
     by_key: dict[str, list[tuple[str, Path, str]]] = {}
     for t in trees:
         if (m := TREE_KEY_RE.match(t[1].name)):
             by_key.setdefault(m.group(1), []).append(t)
-    strays = [t for t in trees if branch and t[0] == repo and t[2] != branch and base_branch(base, t[2]) == branch
-              and not ((m := TREE_KEY_RE.match(t[1].name)) and m.group(1) in child_keys)]
+
+    def trees_of(c: dict) -> list[tuple[str, Path, str]]:
+        """A child's worktrees: a Jira key's in any repo; a GitHub issue's in its own repo only (GH-12 is a number per repo)."""
+        ts = by_key.get(local_key(c), [])
+        return [t for t in ts if t[0] == homes[c["key"]]] if kind == "github" else ts
+
+    strays = []
+    for r, b in branches.items():
+        if not b:
+            continue
+        rbase = ticket_base(r)
+        strays += [t for t in trees if t[0] == r and t[2] != b and base_branch(rbase, t[2]) == b
+                   and not ((m := TREE_KEY_RE.match(t[1].name)) and m.group(1) in child_local[r])]
     if not info:  # without Jira, what is known here: the branch ticket and the worktrees cut from the branch
         strays = ([t for t in by_key.get(branch_key, []) if t[0] == repo] if branch_key else []) + strays
 
     spaces, panes, no_herdr = herdr_state()
-    prs, into, pr_why = {}, [], ""
-    if repo and (heads := sorted({t[2] for k in child_keys for t in by_key.get(k, []) if t[0] == repo and t[2] != "(detached)"}
-                                 | {t[2] for t in strays} | ({branch} if branch else set()))):
-        prs, pr_why = repo_prs(repo, heads)
-    if branch:
-        listed, why_into = gh_json(["pr", "list", "--base", branch, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS], cwd=base)
-        into = [pr for pr in listed or [] if pr.get("baseRefName") == branch]
-        pr_why = pr_why or why_into
+    prs: dict[str, dict] = {}
+    into: dict[str, list] = {}
+    why_of: dict[str, str] = {}
+    for r, b in branches.items():
+        if r == home and not repo:  # no integration branch recorded: nothing read from GitHub for the epic's own repo, as before
+            prs[r], into[r], why_of[r] = {}, [], ""
+            continue
+        heads = sorted({t[2] for c in children if homes[c["key"]] == r for t in trees_of(c) if t[0] == r and t[2] != "(detached)"}
+                       | {t[2] for t in strays if t[0] == r} | ({b} if b else set()))
+        got, why_of[r] = ({}, "") if not heads else repo_prs(r, heads)
+        prs[r] = got
+        into[r] = []
+        if b:
+            listed, why_into = gh_json(["pr", "list", "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
+                                       cwd=ticket_base(r))
+            into[r] = [pr for pr in listed or [] if pr.get("baseRefName") == b]
+            why_of[r] = why_of[r] or why_into
+    pr_why = why_of.get(repo, "") if repo else ""
 
-    def find_pr(key: str | None, heads: list[str]) -> dict | None:
+    def find_pr(r: str | None, key: str | None, heads: list[str]) -> dict | None:
         """The PR of one row: its worktree's branch's, else (a step whose branch
-        is gone) the newest PR into the integration branch from a branch of its key."""
-        want = "main" if branch and key == branch_key else branch or "main"
-        pr = next((prs[h] for h in heads if h in prs), None)
+        is gone) the newest PR into its integration branch from a branch of its key."""
+        b = branches.get(r) if r else None
+        want = "main" if r == repo and branch and key == branch_key else b or "main"
+        pr = next((prs.get(r, {})[h] for h in heads if h in prs.get(r, {})), None)
         if pr is None and key:
-            pr = next((p for p in into if (m := TREE_KEY_RE.match(p["headRefName"])) and m.group(1) == key), None)
+            pr = next((p for p in into.get(r, []) if (m := TREE_KEY_RE.match(p["headRefName"])) and m.group(1) == key), None)
         return epic_pr(pr, want)
 
-    def worktrees(ts: list[tuple[str, Path, str]]) -> list[dict]:
-        return [{"repo": r, "path": str(p), "folder": p.name, "branch": b, "elsewhere": bool(repo) and r != repo,
+    def worktrees(ts: list[tuple[str, Path, str]], home: str | None) -> list[dict]:
+        return [{"repo": r, "path": str(p), "folder": p.name, "branch": b, "elsewhere": bool(home) and r != home,
                  "agent": tree_herdr(r, p, spaces, panes)[1], "pending": bool(pending_job(r, p))} for r, p, b in ts]
 
     rows, warnings = [], []
     for c in children:
-        ts = by_key.get(c["key"], [])
+        r = homes[c["key"]]
+        ts = trees_of(c)
         waits = [[k, status_of[k]] for k, _ in c.get("blocked_by") or [] if k in status_of and k != c["key"]]
-        rows.append({"key": c["key"], "is_branch_ticket": c["key"] == branch_key, "status": c["status"], "summary": c["summary"],
-                     "worktrees": worktrees(ts), "pr": find_pr(c["key"], [b for r, p, b in ts if r == repo]),
-                     "waits_on": waits, "stray": False})
-        if branch and c["key"] != branch_key:
-            warnings += [f"{p.name} is not cut from {branch}: its PR would not go to the integration branch."
-                         for r, p, b in ts if r == repo and base_branch(base, b) != branch]
+        own = r == (repo or read_repo)
+        rows.append({"key": c["key"], "is_branch_ticket": own and c["key"] == branch_key, "status": c["status"], "summary": c["summary"],
+                     "worktrees": worktrees(ts, repo if own else r), "pr": find_pr(r, local_key(c), [b for r_, p, b in ts if r_ == r]),
+                     "waits_on": waits, "stray": False, "repo": r, "ref": c.get("ref") or c["key"]})
+        rb = branches.get(r) if r else None
+        if rb and not (own and c["key"] == branch_key):
+            warnings += [f"{p.name} is not cut from {rb}: its PR would not go to the integration branch."
+                         + ("" if own else f" ({r})")
+                         for r_, p, b in ts if r_ == r and base_branch(ticket_base(r), b) != rb]
     for r, p, b in strays:
         key = m.group(1) if (m := TREE_KEY_RE.match(p.name)) else None
-        rows.append({"key": key, "is_branch_ticket": bool(key) and key == branch_key, "status": "(not a child)" if info else "?",
-                     "summary": "", "worktrees": worktrees([(r, p, b)]), "pr": find_pr(key, [b]), "waits_on": [], "stray": True})
+        own = r == repo
+        ref = full_ref(slugs[r], issue_number(key)) if kind == "github" and key and slugs.get(r) else key
+        rows.append({"key": key if own else ref, "is_branch_ticket": own and bool(key) and key == branch_key,
+                     "status": "(not a child)" if info else "?", "summary": "", "worktrees": worktrees([(r, p, b)], r),
+                     "pr": find_pr(r, key, [b]), "waits_on": [], "stray": True, "repo": r, "ref": ref})
 
+    repos_out = []
+    for r, b in branches.items():
+        cloned = r == home or (repo_root(r) / "main" / ".git").exists()
+        ra, rbh = branch_counts(ticket_base(r), b) if b and cloned else (None, None)
+        repos_out.append({"repo": r, "slug": slugs.get(r, ""), "branch": b, "how": how.get(r, ""),
+                          "branch_folder": next((p.name for r_, p, b_ in trees if r_ == r and b_ == b), b or ""),
+                          "ahead": ra, "behind": rbh, "pr": epic_pr(prs[r].get(b), "main") if b else None,
+                          "pr_why": why_of.get(r, ""), "cloned": cloned})
+        if r == home or b:
+            continue
+        if not cloned:
+            warnings.append(f"{r} has steps of {epic_ref} but no base clone here: grove setup install (or grove add-repo {r}) clones it.")
+        else:
+            warnings.append(f"{r} has steps of {epic_ref} but no integration branch: "
+                            + (f"push one named {branch} there (git push origin origin/main:refs/heads/{branch}, in {ticket_base(r)}), or "
+                               if branch else "")
+                            + f"record one: grove epic {epic_ref} --link <branch> --repo {r}.")
+
+    if kind != "github":  # a Jira epic's plan is what it always was, field for field (GH-40 is GitHub's)
+        repos_out = None
+        for r in rows:
+            r.pop("repo"), r.pop("ref")
     ahead, behind = branch_counts(base, branch) if branch else (None, None)
     steps = [c for c in children if c["key"] != branch_key]
-    return {"epic": epic, "summary": info["summary"] if info else "", "status": info["status"] if info else "",
+    plan = {"epic": epic, "summary": info["summary"] if info else "", "status": info["status"] if info else "",
             "jira": bool(info), "jira_why": "" if info else jira_why,
             "tracker": kind, "tracker_repo": (github_slug(read_repo) or "") if kind == "github" else "",
             "repo": repo, "branch": branch, "branch_key": branch_key,
             "branch_folder": next((p.name for r, p, b in trees if r == repo and b == branch), branch or ""),
-            "ahead": ahead, "behind": behind, "pr": epic_pr(prs.get(branch), "main") if branch else None, "pr_why": pr_why,
+            "ahead": ahead, "behind": behind, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
             "rows": rows, "steps": len(steps), "done": sum(c["status"].lower() in CLOSED_STATUSES for c in steps),
             "open": [c["key"] for c in steps if c["status"].lower() not in CLOSED_STATUSES],
             "branch_open": any(c["key"] == branch_key and c["status"].lower() not in CLOSED_STATUSES for c in children),
             "warnings": warnings, "herdr_why": "" if panes is not None else no_herdr}
+    if repos_out is not None:
+        plan["repos"] = repos_out
+    return plan
 
 
 def branch_counts(base: Path, branch: str) -> tuple[int | None, int | None]:
@@ -7736,14 +7994,17 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
     epic. Reads only (epic_plan)."""
     plan = epic_plan(epic, repo_opt)
     repo, branch, branch_key = plan["repo"], plan["branch"], plan["branch_key"]
+    across = cross_repo(plan)
     rows = []
     for r in plan["rows"]:
         ws = r["worktrees"]
         where = ", ".join(w["folder"] + (f" ({w['repo']})" if w["elsewhere"] else "") + (" (removal pending)" if w["pending"] else "")
                           for w in ws) or "-"
         summary = r["summary"] if len(r["summary"]) <= 50 else r["summary"][:47] + "..."
-        rows.append([(r["key"] or "-") + (" *" if r["is_branch_ticket"] else ""), r["status"], where,
-                     ", ".join(w["agent"] for w in ws) or "-", epic_pr_text(r["pr"]), waits_text(r), summary])
+        key = (r["key"] or "-") if not across or not r["key"] or not split_ref(r["key"]) else f"{GH_PREFIX}-{split_ref(r['key'])[1]}"
+        rows.append(([r["repo"] or "?"] if across else [])
+                    + [key + (" *" if r["is_branch_ticket"] else ""), r["status"], where,
+                       ", ".join(w["agent"] for w in ws) or "-", epic_pr_text(r["pr"]), waits_text(r), summary])
 
     print(f"{epic}  {plan['summary']}  ({plan['status']})" if plan["jira"] else epic)
     tname = TRACKER_NAMES[plan["tracker"]]
@@ -7760,9 +8021,19 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
     else:
         print(f"integration branch  none recorded{f' in {repo}' if repo else ''}: grove epic {epic} --link <branch>, "
               f"or new-ticket --epic {epic} for the branch ticket")
+    for o in plan["repos"][1:] if across else []:
+        if not o["branch"]:
+            print(f"  {o['repo']:<18}no integration branch" + ("" if o["cloned"] else " (no base clone here)"))
+            continue
+        line = f"  {o['repo']:<18}{o['branch']}" + (" (same name)" if o["how"] == "same name" else "")
+        if o["ahead"] is not None:
+            line += f": {o['ahead']} ahead of main, {o['behind']} behind"
+        opr, why_o = o["pr"], o["pr_why"]
+        line += "; PR " + (f"#{opr['number']} {opr['state']}  {opr['url']}" if opr else "none yet" + (f" ({why_o})" if why_o else ""))
+        print(line)
     print()
     if rows:
-        table(["KEY", "STATUS", "WORKTREE", "AGENT", "PR", "WAITS ON", "SUMMARY"], rows)
+        table((["REPO"] if across else []) + ["KEY", "STATUS", "WORKTREE", "AGENT", "PR", "WAITS ON", "SUMMARY"], rows)
     elif plan["jira"]:
         print(NO_STEPS[plan["tracker"]])
     if branch_key:
@@ -7779,6 +8050,11 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
         dim(f"No agent state ({plan['herdr_why']}).")
 
 
+def cross_repo(plan: dict) -> bool:
+    """Does the epic have steps in more than its own repo (GH-40)?"""
+    return len(plan.get("repos") or []) > 1
+
+
 def epic_start(epic: str, a) -> None:
     """grove epic <EPIC> --start <step> [ShortName]: the step cut from the
     integration branch (new-ticket with the recorded branch as its base), Jira
@@ -7791,7 +8067,7 @@ def epic_start(epic: str, a) -> None:
     repo, branch = epic_home(epic, a.repo)
     kind = epic_kind(epic, repo)
     tname = TRACKER_NAMES[kind]
-    key = step_key(kind, a.start[0])
+    key = step_key(kind, a.start[0], github_slug(repo) or "")
     if not branch:
         raise Fail(f"No integration branch is recorded for {epic}{f' in {repo}' if repo else ''}: a step is cut from it. "
                    f"Record it first: grove epic {epic} --link <branch>.")
@@ -7807,7 +8083,7 @@ def epic_start(epic: str, a) -> None:
     if not plan["jira"]:
         raise Fail(f"Cannot read {epic} in {tname} ({plan['jira_why']}).")
     steps = [r for r in plan["rows"] if not r["stray"]]
-    row = next((r for r in steps if r["key"] == key), None)
+    row = next((r for r in steps if r["key"].lower() == key.lower()), None)
     if row is None:
         raise Fail(f"{key} is not a child of {epic} in {tname} (its children: {', '.join(r['key'] for r in steps) or 'none'}). "
                    + ("Every step is one: add it to the epic's task list (or as a sub-issue), then start it." if kind == "github"
@@ -7824,6 +8100,16 @@ def epic_start(epic: str, a) -> None:
         else:
             print("  Its agent tab is there: open one in that folder if none is.")
         return
+    step_repo, step_branch = repo, branch
+    if row.get("repo") and row["repo"] != repo:  # a step of another repo (GH-40): cut from that repo's integration branch
+        step_repo = row["repo"]
+        theirs = next((o for o in plan.get("repos") or [] if o["repo"] == step_repo), None)
+        step_branch = theirs["branch"] if theirs else None
+        if not step_branch:
+            raise Fail(next((w for w in plan["warnings"] if w.startswith(f"{step_repo} has steps")),
+                            f"{step_repo} has no integration branch for {epic}.") + f" Then: grove epic {epic} --start {key}.")
+    elif kind == "github" and row.get("repo") is None and split_ref(row["key"]):
+        raise Fail(f"{key} is an issue of {split_ref(row['key'])[0]}, a repo grove does not know here: grove add-repo it first.")
     if row["status"].lower() in CLOSED_STATUSES and not a.anyway:
         raise Fail(f"{key} is {row['status']} already. To start it all the same: --anyway.")
     if (blockers := open_waits(row)):
@@ -7839,14 +8125,19 @@ def epic_start(epic: str, a) -> None:
             raise Fail(f"No ShortName could be made from \"{row['summary']}\"; give one: --start {key} <ShortName>.")
         note(f"ShortName {short} (from \"{row['summary']}\")")
     merged = [(r["key"], r["pr"]["number"]) for r in steps if not r["is_branch_ticket"] and r["pr"]
-              and r["pr"]["gh_state"] == "MERGED" and r["pr"]["base"] == branch]
+              and r["pr"]["gh_state"] == "MERGED" and r["pr"]["base"] == step_branch and r.get("repo", step_repo) == step_repo]
     label = herdr_label(repo, plan["branch_folder"])
     info = {"key": epic, "summary": plan["summary"]}
-    tracker = entry_tracker(find_repo(repo)) if kind == "github" and find_repo(repo) else None
+    tracker = entry_tracker(find_repo(step_repo)) if kind == "github" and find_repo(step_repo) else None
+    home_slug = plan.get("tracker_repo") or ""
+    ticket = f"{GH_PREFIX}-{split_ref(key)[1]}" if split_ref(key) else key  # GH-12 in its own repo
+    local_row = {**row, "key": ticket}
+    from_epic = epic if step_repo == repo else full_ref(home_slug, issue_number(epic)) if home_slug else epic
     cmd_new_ticket(argparse.Namespace(
-        repo=repo, ticket=key, shortname=short, base=branch, from_epic=epic, epic=None, no_jira=a.no_jira,
+        repo=step_repo, ticket=ticket, shortname=short, base=step_branch, from_epic=from_epic, epic=None, no_jira=a.no_jira,
         model=getattr(a, "model", None), mode=getattr(a, "mode", None), agent=getattr(a, "agent", None), no_code=False, note=None,
-        step_brief=lambda folder, moved: step_brief(repo, info, row, branch, merged, label, moved, folder, tracker)))
+        step_brief=lambda folder, moved: step_brief(step_repo, info, local_row, step_branch, merged, label, moved, folder, tracker,
+                                                    home_slug)))
 
 
 # --- epics: the verbs that change the plan -----------------------------------------
@@ -8106,9 +8397,18 @@ def link_after(key: str, after: str, hdr: dict) -> None:
     print(f"  {key} is blocked by {after} (a Blocks link): it waits on it")
 
 
-def step_key(kind: str, raw: str) -> str:
-    """A step's key as typed, checked: GH-12 (#12 and 12 too) for a GitHub-tracked epic, else a Jira key."""
+def step_key(kind: str, raw: str, home_slug: str = "") -> str:
+    """A step's key as typed, checked: GH-12 (#12 and 12 too) for a GitHub-tracked epic, else a Jira key.
+    A GitHub epic's step in another repo (GH-40) is owner/name#12 (or its URL, or <repo>#12 for a repo
+    grove knows); one of home_slug, the epic's own repo, is GH-12 however it is typed."""
     if kind == "github":
+        ref = split_ref(raw)
+        if not ref and (m := re.match(rf"^([\w.-]+)[#:](?:{GH_PREFIX}-)?([1-9][0-9]*)$", raw, re.I)) and (slug := github_slug(m.group(1))):
+            ref = (slug, m.group(2))
+        if ref:
+            if home_slug and ref[0].lower() == home_slug.lower():
+                return f"{GH_PREFIX}-{ref[1]}"
+            return full_ref(canonical_slug(ref[0]), ref[1])
         m = re.match(rf"^(?:{GH_PREFIX}-|#)?([1-9][0-9]*)$", raw, re.I)
         if not m:
             raise Fail(f"Invalid step '{raw}' (expected e.g. {GH_PREFIX}-12, #12 or 12).")
@@ -8136,7 +8436,7 @@ def close_step(plan: dict, key: str) -> bool:
     issue: only the default branch's merges do). True when it is."""
     if plan["tracker"] != "github":
         return jira_transition(key, STATUS["done"])
-    slug, n = plan["tracker_repo"], issue_number(key)
+    slug, n = split_ref(key) or (plan["tracker_repo"], issue_number(key))  # a step of another repo: owner/name#12
     code, out = gh_run(["issue", "close", n, "-R", slug, "--reason", "completed"])
     if code:
         warn(f"gh issue close failed for #{n} of {slug}: {last_line(out) or f'gh exit {code}'}")
@@ -8146,6 +8446,8 @@ def close_step(plan: dict, key: str) -> bool:
 
 
 def step_url(plan: dict, key: str) -> str:
+    if plan["tracker"] == "github" and (ref := split_ref(key)):  # a step of another repo: owner/name#12
+        return f"https://github.com/{ref[0]}/issues/{ref[1]}"
     return (f"https://github.com/{plan['tracker_repo']}/issues/{issue_number(key)}" if plan["tracker"] == "github"
             else jira_browse(key))
 
@@ -8155,20 +8457,29 @@ def plan_step(epic: str, key: str, a, verb: str) -> tuple[dict, dict]:
     child, and for the branch ticket."""
     repo = epic_home(epic, a.repo)[0]
     kind = epic_kind(epic, repo)
-    key = step_key(kind, key)
+    key = step_key(kind, key, github_slug(repo) or "")
     need_tracker(epic, verb, repo)
     tname = TRACKER_NAMES[kind]
     plan = epic_plan(epic, a.repo)
     if not plan["jira"]:
         raise Fail(f"Cannot read {epic} in {tname} ({plan['jira_why']}).")
     steps = [r for r in plan["rows"] if not r["stray"]]
-    row = next((r for r in steps if r["key"] == key), None)
+    row = next((r for r in steps if r["key"].lower() == key.lower()), None)
     if row is None:
         raise Fail(f"{key} is not a child of {epic} in {tname} (its children: {', '.join(r['key'] for r in steps) or 'none'}).")
     if row["is_branch_ticket"]:
         raise Fail(f"{key} is the integration branch's own ticket: it goes Done when the branch merges to main "
                    "(/epic finish, then /remove in the epic tab), not as a step.")
     return plan, row
+
+
+def step_home(plan: dict, row: dict) -> tuple[str | None, str | None]:
+    """(repo, integration branch) a step's PR merges in: the epic's own, or
+    (a step of another repo, GH-40) that repo's."""
+    if row.get("repo") and row["repo"] != plan["repo"]:
+        o = next((o for o in plan.get("repos") or [] if o["repo"] == row["repo"]), None)
+        return row["repo"], o["branch"] if o else None
+    return plan["repo"], plan["branch"]
 
 
 def epic_done(epic: str, a) -> None:
@@ -8182,7 +8493,7 @@ def epic_done(epic: str, a) -> None:
         return
     pr = row["pr"]
     if pr and pr["gh_state"] == "OPEN" and not a.anyway:
-        raise Fail(f"{key}'s PR #{pr['number']} is open: --merge merges it into {plan['branch'] or 'the branch'} and moves {key} "
+        raise Fail(f"{key}'s PR #{pr['number']} is open: --merge merges it into {step_home(plan, row)[1] or 'the branch'} and moves {key} "
                    "to Done. --done is for a step with no PR of its own; --anyway moves it all the same.")
     step(f"{key} -> {STATUS['done']} ({TRACKER_NAMES[plan['tracker']]} only)")
     if not close_step(plan, key):
@@ -8235,7 +8546,7 @@ def epic_merge(epic: str, a) -> None:
     GitHub, by hand) gets the rest."""
     plan, row = plan_step(epic, a.merge, a, "--merge")
     key = row["key"]
-    repo, branch = plan["repo"], plan["branch"]
+    repo, branch = step_home(plan, row)
     if not branch:
         raise Fail(f"No integration branch is recorded for {epic}: grove epic {epic} --link <branch>.")
     pr = row["pr"]
@@ -8265,7 +8576,7 @@ def epic_merge(epic: str, a) -> None:
     elif not close_step(plan, key):
         warn(f"{key} did not move to {STATUS['done']}: move it by hand, {step_url(plan, key)}")
     step("4/4 the integration PR's Plan")
-    sync_after(epic, repo)
+    sync_after(epic, plan["repo"])
     for w in row["worktrees"]:
         dim(f"{key}'s worktree {w['folder']} can go now that #{n} is merged: grove remove {w['repo']} {w['folder']}")
 
@@ -8297,6 +8608,9 @@ def sync_after(epic: str, repo: str | None) -> None:
     an open one; said, never fatal, when it cannot be."""
     try:
         plan = epic_plan(epic, repo)
+        if cross_repo(plan) and any(o["pr"] and o["pr"]["gh_state"] == "OPEN" for o in plan["repos"]):
+            epic_sync_pr(epic, repo, plan)
+            return
         if not plan["pr"] or plan["pr"]["gh_state"] != "OPEN":
             dim(f"No open integration PR{' for ' + plan['branch'] if plan['branch'] else ''} yet: its Plan is written once there is one "
                 f"(grove epic {epic} --sync-pr).")
@@ -8316,7 +8630,8 @@ def plan_step_line(r: dict, plan: dict | None = None) -> str:
     link, summary, status, PR and what it waits on."""
     done = r["status"].lower() in CLOSED_STATUSES
     url = step_url(plan, r["key"]) if plan else jira_browse(r['key'])
-    text = f"- [{'x' if done else ' '}] [{r['key']}]({url}) {r['summary']}: {r['status']}"
+    name = (r.get("ref") or r["key"]) if plan and cross_repo(plan) and plan["tracker"] == "github" else r["key"]  # GH-3 is ambiguous across repos
+    text = f"- [{'x' if done else ' '}] [{name}]({url}) {r['summary']}: {r['status']}"
     if r["pr"]:
         text += f", #{r['pr']['number']} {r['pr']['state']}" + (f" (goes to {r['pr']['base']})" if r["pr"]["elsewhere"] else "")
     if (waits := open_waits(r)) and not done:
@@ -8324,15 +8639,30 @@ def plan_step_line(r: dict, plan: dict | None = None) -> str:
     return text
 
 
-def plan_section(plan: dict) -> str:
+def plan_section(plan: dict, here: str | None = None) -> str:
     """The integration PR's ## Plan, from epic_plan: the epic, how the branches
-    merge, one line per step in the epic's order, the branch ticket, follow-ups."""
+    merge, one line per step in the epic's order, the branch ticket, follow-ups.
+    An epic across repos (GH-40): each repo's integration PR, linked, and the
+    one this body is (here, a repo) marked."""
     epic, branch = plan["epic"], plan["branch"]
     rows = [r for r in plan["rows"] if not r["stray"]]
     steps = [r for r in rows if not r["is_branch_ticket"]]
-    lines = [PLAN_START, "## Plan", "",
-             f"The integration branch of epic [{epic}]({step_url(plan, epic)})" + (f": {plan['summary']}." if plan["summary"] else ".")
-             + f" Each step merges into `{branch}` by its own PR; `{branch}` merges to `main` when the epic is ready.", ""]
+    if cross_repo(plan):
+        name = full_ref(plan["tracker_repo"], issue_number(epic)) if plan["tracker"] == "github" and plan["tracker_repo"] else epic
+        lines = [PLAN_START, "## Plan", "",
+                 f"An integration branch of epic [{name}]({step_url(plan, epic)})" + (f": {plan['summary']}." if plan["summary"] else ".")
+                 + " The epic's steps are in several repos: each step merges into its own repo's integration branch by its own PR; "
+                 "each integration branch merges to `main` when the epic is ready.", "", "Integration PRs:", ""]
+        for o in plan["repos"]:
+            what = (f"[#{o['pr']['number']}]({o['pr']['url']}) {o['pr']['state']}" if o["pr"]
+                    else "no PR yet" if o["branch"] else "no integration branch yet")
+            lines.append(f"- {o['repo']}" + (f" ({o['slug']})" if o["slug"] else "") + (f", `{o['branch']}`" if o["branch"] else "")
+                         + f": {what}" + (" (this PR)" if o["repo"] == here else ""))
+        lines += ["", "Steps:", ""]
+    else:
+        lines = [PLAN_START, "## Plan", "",
+                 f"The integration branch of epic [{epic}]({step_url(plan, epic)})" + (f": {plan['summary']}." if plan["summary"] else ".")
+                 + f" Each step merges into `{branch}` by its own PR; `{branch}` merges to `main` when the epic is ready.", ""]
     lines += [plan_step_line(r, plan) for r in steps] or [NO_STEPS[plan["tracker"]]]
     lines += ["", f"{plan['done']} of {plan['steps']} steps done."]
     for r in rows:
@@ -8368,6 +8698,8 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
         raise Fail(f"No integration branch is recorded for {epic}: grove epic {epic} --link <branch>.")
     if not plan["jira"]:
         raise Fail(f"the Plan is {epic}'s children, and {TRACKER_NAMES[plan['tracker']]} was not read ({plan['jira_why']}).")
+    if cross_repo(plan):
+        return sync_prs_across(epic, plan)
     pr = plan["pr"]
     if not pr:
         why = f" ({plan['pr_why']})" if plan["pr_why"] else ""
@@ -8388,6 +8720,45 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if code:
         raise Fail(f"gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
     print(f"  #{n}'s Plan updated: {plan['done']} of {plan['steps']} steps done, {pr['url']}")
+
+
+def sync_prs_across(epic: str, plan: dict) -> None:
+    """--sync-pr for an epic across repos (GH-40): every repo's open
+    integration PR gets the Plan, each marked as itself; a repo with no PR, or
+    one merged or closed, is said and left. Refused when no repo has an open one."""
+    done_any = False
+    for o in plan["repos"]:
+        pr = o["pr"]
+        if not o["branch"]:
+            dim(f"  {o['repo']}: no integration branch for {epic}, so no PR to write the Plan in.")
+            continue
+        if not pr:
+            dim(f"  {o['repo']}: {o['branch']} has no PR yet" + (f" ({o['pr_why']})" if o["pr_why"] else "")
+                + ": its Plan is written once there is one.")
+            continue
+        n = pr["number"]
+        if pr["gh_state"] != "OPEN":
+            dim(f"  {o['repo']}: #{n} is {pr['state']}: its body is left as it is.")
+            continue
+        base = ticket_base(o["repo"])
+        d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+        if d is None:
+            warn(f"{o['repo']}: cannot read #{n}'s body ({why}).")
+            continue
+        done_any = True
+        body = d.get("body") or ""
+        new = with_plan(body, plan_section(plan, o["repo"]))
+        if new.strip() == body.strip():
+            print(f"  {o['repo']}: #{n}'s Plan is current")
+            continue
+        code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+        if code:
+            warn(f"{o['repo']}: gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
+            continue
+        print(f"  {o['repo']}: #{n}'s Plan updated: {plan['done']} of {plan['steps']} steps done, {pr['url']}")
+    if not done_any:
+        raise Fail(f"No repo of {epic} has an open integration PR whose body grove could read: "
+                   "the Plan lives in those PRs' bodies (each epic tab opens its PR, as a draft).")
 
 
 def tui_module(cmd: str):
@@ -10429,7 +10800,8 @@ def parser() -> argparse.ArgumentParser:
                                "--link records that branch, --start / --add / --merge / --done work its steps, --sync-pr mirrors "
                                "the plan in the integration PR")
     sp.add_argument("epic", nargs="?",
-                    help="the epic's key, PROJ-10138, or GH-33 for a GitHub-tracked repo's issue; left out, the epic of the checkout it runs in (its integration branch or a step)")
+                    help="the epic's key, PROJ-10138, or GH-33 for a GitHub-tracked repo's issue (owner/name#33 for one of any repo grove "
+                         "knows: its steps may be issues of other repos); left out, the epic of the checkout it runs in (its integration branch or a step)")
     sp.add_argument("--link", nargs="?", const="", metavar="<branch>",
                     help="record <branch> (a worktree's folder, branch or ticket key; default: the checkout it runs in) as the epic's "
                          "integration branch: new-ticket then cuts the epic's other children from it")

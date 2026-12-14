@@ -80,6 +80,8 @@ def drive(g, steps, start="board", size=(140, 50)):
         app.run_blocking = ran
         async with app.run_test(size=size) as pilot:
             await until(pilot, lambda: "remote" in app.board.when, "the first read", seconds=120)
+            if start == "board":
+                await until(pilot, lambda: bool(app.shown), "the board's rows")
             await pilot.pause(0.1)
             for step in steps:
                 await step(app, pilot)
@@ -333,9 +335,11 @@ def test_enter_switches_to_the_workspace_or_opens_one(sb, grove_mod, fakes, herd
     fake_board_world(sb, grove_mod, fakes, monkeypatch)
 
     async def go(app, pilot):
+        await until(pilot, lambda: any(k.endswith("PROJ-9-Feature") for k, _ in app.shown), "the PROJ-9 row")
         select(app, "PROJ-9-Feature")
         await pilot.press("enter")
         await until(pilot, lambda: ("herdr", "workspace", "focus", "w1") in fakes.calls, "the switch")
+        await until(pilot, lambda: any(k.endswith("quick-Integration") for k, _ in app.shown), "the quick row")
         select(app, "quick-Integration")
         await pilot.press("enter")
         await confirm(app, pilot)

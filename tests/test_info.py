@@ -66,7 +66,8 @@ def test_tickets_lists_worktrees(sb, repo):
     sb.add_repo("other")
     out = sb.grove("new-quick", "demo", "One").out
     # The path on a line of its own, then what to do there: no shell-specific cd line.
-    assert f"  {sb.dev / 'demo' / 'quick-One'}\n" in out and "run claude there" in out and "cd " not in out
+    assert f"  {sb.dev / 'demo' / 'quick-One'}\n" in out and "run claude there" in out
+    assert not any(line.strip().startswith("cd ") or "&& claude" in line for line in out.splitlines())
     sb.grove("new-ticket", "other", "PROJ-5", "Two", "--no-jira")
     out = sb.grove("tickets").out
     assert "== demo" in out and "== other" in out
