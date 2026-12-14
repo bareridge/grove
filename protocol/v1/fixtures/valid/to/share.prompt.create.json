@@ -1,0 +1,8 @@
+{
+  "t": "share.prompt.create",
+  "id": 30,
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "text": "Rebase on main and run the tests.",
+  "days": 30
+}

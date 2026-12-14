@@ -1,0 +1,18 @@
+{
+  "t": "status",
+  "pane": "w1:p1",
+  "status": {
+    "at": 1764322200000,
+    "model": "made-up-model",
+    "limits": {
+      "fiveHour": {
+        "pct": 12,
+        "resetsAt": 1764330000
+      }
+    },
+    "context": {
+      "size": 200000,
+      "pct": null
+    }
+  }
+}

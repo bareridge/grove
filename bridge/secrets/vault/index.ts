@@ -1,0 +1,249 @@
+// The vault part of the secrets extension: a secret a phone typed can be remembered in a
+// sealed OpenBao vault on this machine, and read back for an agent, each time only by a
+// phone's approval. See docs/vault.md for why and how, and docs/bridge-protocol.md
+// ("The vault") for the messages.
+//
+// How an operation goes: a request is opened (an agent's `vault-read` on the secrets
+// socket, or a phone's `vault.request`), the bridge makes a one-time X25519 key for it and
+// phones are told (the request is in `secrets.pending`, with the key's public half). The
+// phone, after its user's fingerprint, seals the unseal key (and, to remember a secret, the
+// value) to that key and sends `vault.unseal`, signed with its device key. Only then is
+// `bao` started, unsealed, asked to do the one thing, sealed and stopped (bao.ts).
+//
+// Never: the unseal key or a value in a log, the audit trail, a notification or a message
+// to a client other than the asking process; the unseal key on disk; the vault touched by
+// anything but an approved request. Off unless GM_VAULT=on, and then still inert until set up.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { Handler } from "../../extension";
+import type { Broker, Outcome } from "../broker";
+import { NAME } from "../input";
+import { verifySignature } from "../keys";
+import { Bao, defaultVaultDir, VaultError } from "./bao";
+import { fingerprintOf, hashOf, newVaultKey, openSealed, rawKey, sealedBytes, sealTo, vaultText, type VaultKey, type VaultOp } from "./seal";
+
+export interface VaultConfig {
+  /** The vault folder (GM_VAULT_DIR). */
+  dir?: string;
+  /** Tests give their own runner. */
+  bao?: Bao;
+  /** A request waits this long for the phone (default 5 minutes). */
+  ttlMs?: number;
+  /** One operation, start to stop, may take this long (default 30 s). */
+  timeoutMs?: number;
+  platform?: string;
+  env?: Record<string, string | undefined>;
+}
+
+const on = (v: string | undefined) => /^(1|on|true|yes)$/i.test(v ?? "");
+
+/** Whether this machine turned the vault on: GM_VAULT=on. Off by default. */
+export const vaultEnabled = (env: Record<string, string | undefined>) => on(env.GM_VAULT);
+
+export function vaultConfigFromEnv(env: Record<string, string | undefined> = process.env): VaultConfig {
+  const secs = Number(env.GM_VAULT_TIMEOUT_SECONDS);
+  return { dir: defaultVaultDir(env), timeoutMs: Number.isFinite(secs) && secs >= 5 && secs <= 300 ? secs * 1000 : undefined };
+}
+
+/** Who asked, when it is a process on this machine. */
+export interface Who {
+  worktree: string;
+  agent: string;
+  command: string;
+  reason: string;
+}
+
+export interface VaultPart {
+  /** Messages the secrets extension adds to its own. */
+  messages: Record<string, Handler>;
+  /** Ops of the secrets socket, beside `read`, `ask` and `pair`. */
+  socketOps: Record<string, (m: any, who: Who, cancelOn: (fn: () => void) => void) => Promise<unknown>>;
+  stop(): void;
+}
+
+export type VaultFactory = (ctx: { broker: Broker; log: (line: string) => void }) => VaultPart;
+
+const OPS: readonly VaultOp[] = ["setup", "store", "read", "list", "forget"];
+/** What a phone may start by itself. A read is an agent's: the value goes to the asking process, not to a phone. */
+const CLIENT_OPS: readonly VaultOp[] = ["setup", "store", "list", "forget"];
+const UNSEAL_KEY = /^[A-Za-z0-9+/]{20,200}={0,2}$/;
+
+const oneLine = (s: unknown, n: number) => String(s ?? "").replace(/[\r\n]+/g, " ").slice(0, n);
+
+export function vault(cfg: VaultConfig = {}): VaultFactory {
+  return ({ broker, log }): VaultPart => {
+    const dir = cfg.dir ?? defaultVaultDir(cfg.env ?? process.env);
+    const bao = cfg.bao ?? new Bao({ dir, timeoutMs: cfg.timeoutMs, platform: cfg.platform, env: cfg.env });
+    const ttl = cfg.ttlMs ?? 300000;
+    /** The one-time key of each waiting request: in memory only, gone when the request ends. */
+    const oneTime = new Map<string, VaultKey>();
+
+    // The names this bridge has stored, so a process can ask "is X remembered?" without
+    // bothering the phone. Names only, never a value; a list from the phone refreshes it.
+    const indexFile = join(dir, "names.json");
+    const names = (): string[] => {
+      try {
+        const v = JSON.parse(readFileSync(indexFile, "utf8"));
+        return Array.isArray(v) ? v.filter((n): n is string => typeof n === "string" && NAME.test(n)) : [];
+      } catch {
+        return [];
+      }
+    };
+    const saveNames = (list: string[]) => {
+      try {
+        mkdirSync(dirname(indexFile), { recursive: true, mode: 0o700 });
+        const tmp = `${indexFile}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify([...new Set(list)].sort()), { mode: 0o600 });
+        renameSync(tmp, indexFile);
+      } catch (e: any) {
+        log(`vault: couldn't write the names index: ${oneLine(e?.message, 100)}`);
+      }
+    };
+
+    /** Why an operation can't even be asked for, or null. */
+    const precheck = (op: string, name: unknown): string | null => {
+      if (!OPS.includes(op as VaultOp)) return `op is one of ${OPS.join(", ")}.`;
+      if ((op === "store" || op === "read" || op === "forget") && (typeof name !== "string" || !NAME.test(name))) return "A secret's name is an environment variable's: letters, digits and _, not starting with a digit.";
+      if (!bao.isInstalled) return "The vault isn't installed on this machine (run: bun run vault:install).";
+      if (op === "setup" && bao.isSetUp) return "The vault is already set up.";
+      if (op !== "setup" && !bao.isSetUp) return "The vault isn't set up yet: set it up from the phone first.";
+      return null;
+    };
+
+    /** Opens a request; returns what the broker gives, or the refusal. */
+    const begin = (op: string, name: string | undefined, who: Who, tell: boolean) => {
+      const bad = precheck(op, name);
+      if (bad) return { error: bad };
+      const key = newVaultKey();
+      const r = broker.openVault(
+        { op, name, vaultKey: key.publicKey, fingerprint: fingerprintOf(Buffer.from(key.publicKey, "base64")), reason: oneLine(who.reason, 300), worktree: who.worktree, agent: who.agent, command: who.command },
+        ttl,
+        tell,
+      );
+      if (!r.id) return { error: "refused", refused: r.done };
+      oneTime.set(r.id, key);
+      void r.done.finally(() => oneTime.delete(r.id));
+      return { ...r, key };
+    };
+
+    const refuse = (conn: { send(m: unknown): void }, m: any, why: string, device?: string) => {
+      broker.record({ event: "refused", request: typeof m?.request === "string" ? m.request : undefined, device, note: why });
+      conn.send({ t: "error", id: m?.id, message: why });
+    };
+
+    const socketOps: VaultPart["socketOps"] = {
+      // An agent asks for a remembered secret: the phone is asked to unseal, and the value comes back to this process only.
+      "vault-read": async (m, who, cancelOn) => {
+        const r = begin("read", typeof m.name === "string" ? m.name : undefined, { ...who, reason: oneLine(m.reason, 300) }, true);
+        if ("error" in r) return { ok: false, error: r.error === "refused" ? ((await r.refused) as { error?: string }).error ?? "Refused." : r.error };
+        cancelOn(r.cancel);
+        return await r.done;
+      },
+      // Whether a name is remembered, from the bridge's own index: no approval, no value, nothing unsealed.
+      "vault-has": async (m) => {
+        const name = typeof m.name === "string" ? m.name : "";
+        if (!NAME.test(name)) return { ok: false, error: "A secret's name is an environment variable's: letters, digits and _, not starting with a digit." };
+        return { ok: true, setup: bao.isSetUp, remembered: bao.isSetUp && names().includes(name) };
+      },
+    };
+
+    const part: VaultPart = {
+      messages: {
+        "vault.status": (conn, m) => {
+          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp });
+        },
+
+        "vault.request": async (conn, m) => {
+          try {
+            if (!CLIENT_OPS.includes(m.op)) return void conn.send({ t: "error", id: m.id, message: `op is one of ${CLIENT_OPS.join(", ")} (a read is an agent's).` });
+            const r = begin(m.op, typeof m.name === "string" ? m.name : undefined, { worktree: "", agent: "", command: "", reason: "" }, false);
+            if ("error" in r) return void conn.send({ t: "error", id: m.id, message: r.error === "refused" ? ((await r.refused) as { error?: string }).error ?? "Refused." : r.error });
+            const req = broker.pending().find((p) => p.id === r.id);
+            conn.send({ t: "vault.requested", id: m.id, request: req });
+          } catch (e: any) {
+            log(`vault: request failed: ${oneLine(e?.message, 100)}`);
+            conn.send({ t: "error", id: m.id, message: "The vault request failed." });
+          }
+        },
+
+        "vault.unseal": async (conn, m) => {
+          const req = broker.waitingVault(m.request);
+          if (!req) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.");
+          const key = oneTime.get(req.id);
+          const device = broker.keys.get(m.device);
+          if (!key) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.");
+          if (!device) return refuse(conn, m, "That device isn't registered.");
+          const op = req.op as VaultOp;
+          const name = req.name ?? "";
+          // What each operation takes: setup a key to seal the new unseal key to; store the unseal key and the value; the rest the unseal key.
+          const wantKey = op !== "setup";
+          const wantValue = op === "store";
+          const wantRecipient = op === "setup";
+          const keyBytes = sealedBytes(m.key);
+          const valueBytes = sealedBytes(m.value);
+          const recipient = rawKey(m.recipient);
+          if (wantKey !== (m.key !== undefined) || wantValue !== (m.value !== undefined) || wantRecipient !== (m.recipient !== undefined)) return refuse(conn, m, `A ${op} takes ${[wantKey && "key", wantValue && "value", wantRecipient && "recipient"].filter(Boolean).join(", ")}, and nothing else.`, device.id);
+          if ((wantKey && !keyBytes) || (wantValue && !valueBytes) || (wantRecipient && !recipient)) return refuse(conn, m, "The key, value or recipient isn't what it should be (sealed bytes, or a raw X25519 public key, base64).", device.id);
+          const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "" });
+          if (!verifySignature(device, text, m.signature)) return refuse(conn, m, "The signature doesn't match this request.", device.id);
+
+          // Opened before the request is taken: a key that isn't this request's wastes nothing.
+          let unsealKey = "";
+          let value = "";
+          if (wantKey) {
+            const k = openSealed(m.key, key, req.id, req.nonce)?.toString("utf8") ?? "";
+            if (!UNSEAL_KEY.test(k)) return refuse(conn, m, "The key couldn't be opened: it wasn't sealed to this request.", device.id);
+            unsealKey = k;
+          }
+          if (wantValue) {
+            const v = openSealed(m.value, key, req.id, req.nonce)?.toString("utf8") ?? "";
+            if (!v) return refuse(conn, m, "The value couldn't be opened: it wasn't sealed to this request.", device.id);
+            value = v;
+          }
+          const settle = broker.takeVault(req.id);
+          if (!settle) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
+          oneTime.delete(req.id);
+          broker.record({ event: "unsealed", request: req.id, op, name: name || undefined, worktree: req.worktree || undefined, device: device.id });
+
+          try {
+            const out: Record<string, unknown> = {};
+            let outcome: Outcome = { ok: true, value: "" };
+            if (op === "setup") {
+              const k = await bao.setup();
+              out.key = sealTo(Buffer.from(k, "utf8"), recipient!, req.id, req.nonce);
+              saveNames([]);
+            } else if (op === "store") {
+              await bao.with(unsealKey, (a) => a.put(name, value));
+              saveNames([...names(), name]);
+            } else if (op === "read") {
+              const v = await bao.with(unsealKey, (a) => a.get(name));
+              outcome = { ok: true, value: v };
+            } else if (op === "list") {
+              const list = await bao.with(unsealKey, (a) => a.list());
+              out.names = list;
+              saveNames(list);
+            } else if (op === "forget") {
+              await bao.with(unsealKey, (a) => a.forget(name));
+              saveNames(names().filter((n) => n !== name));
+            }
+            settle(outcome);
+            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: true, ...(name && op !== "setup" && op !== "list" ? { name } : {}), ...out });
+          } catch (e: any) {
+            // A VaultError's message is fixed text; anything else may carry a path or a value's neighbour: say nothing of it.
+            const error = e instanceof VaultError ? e.message : "The vault failed.";
+            broker.record({ event: "vault-failed", request: req.id, op, name: name || undefined, note: error });
+            log(`vault: ${op} failed: ${e instanceof VaultError ? e.code : "unexpected"}`);
+            settle({ ok: false, error });
+            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: false, error });
+          }
+        },
+      },
+      socketOps,
+      stop: () => oneTime.clear(),
+    };
+    return part;
+  };
+}
+
+export { Bao, VaultError } from "./bao";
+export { installBao } from "./install";

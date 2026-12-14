@@ -1,0 +1,20 @@
+{
+  "t": "usage",
+  "id": "u1",
+  "machine": "workshop",
+  "at": "2026-12-13T12:00:00.000Z",
+  "days": 7,
+  "since": "2026-12-07",
+  "today": { "input": 1200, "output": 340, "cacheRead": 98000, "cacheCreate": 4100, "responses": 12, "costUsd": 0.31 },
+  "total": { "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 },
+  "byDay": [
+    { "day": "2026-12-12", "input": 7800, "output": 2160, "cacheRead": 542000, "cacheCreate": 25900, "responses": 68, "costUsd": 1.79 },
+    { "day": "2026-12-13", "input": 1200, "output": 340, "cacheRead": 98000, "cacheCreate": 4100, "responses": 12, "costUsd": 0.31 }
+  ],
+  "byAgent": [{ "agent": "claude", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
+  "byModel": [{ "agent": "claude", "model": "claude-sonnet-5-5", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
+  "byRepo": [{ "repo": "app", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
+  "byWorktree": [{ "repo": "app", "worktree": "app/GH-12-Widget", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
+  "unpriced": [],
+  "limits": { "fiveHour": { "pct": 42, "resetsAt": 1796000000 }, "sevenDay": { "pct": 18 }, "at": 1795990000000 }
+}

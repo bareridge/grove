@@ -1,0 +1,9 @@
+{
+  "t": "send",
+  "id": 7,
+  "pane": "w1:p1",
+  "text": "Run the tests",
+  "submit": true,
+  "clear": true,
+  "once": "k-1"
+}

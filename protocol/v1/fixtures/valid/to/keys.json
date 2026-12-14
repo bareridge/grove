@@ -1,0 +1,10 @@
+{
+  "t": "keys",
+  "id": 8,
+  "pane": "w1:p1",
+  "keys": [
+    "shift+tab",
+    "ctrl+c",
+    "f12"
+  ]
+}

@@ -17,3 +17,7 @@ build/
 .venv/
 __pycache__/
 .pytest_cache/
+
+# The bridge (bridge/, README there): its dependencies and the Python client's build.
+node_modules/
+dist/

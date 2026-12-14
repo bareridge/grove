@@ -1,0 +1,11 @@
+{
+  "t": "commands",
+  "pane": "w1:p1",
+  "commands": [
+    {
+      "name": "clear",
+      "description": "Clear the conversation",
+      "kind": "builtin"
+    }
+  ]
+}

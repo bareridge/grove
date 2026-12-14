@@ -1,0 +1,23 @@
+{
+  "name": "grove-bridge",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Grove Bridge: one daemon per machine serving its groves and herdr over Bridge Protocol v1.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "bun bridge/main.ts",
+    "pair": "bun bridge/mobile/pair.ts",
+    "secrets:pair": "bun bridge/secrets/pair.ts",
+    "share:prompt": "bun bridge/share/cli.ts",
+    "vault:install": "bun bridge/secrets/vault/cli.ts install",
+    "dev": "GM_ALLOW_LOCAL=1 bun --watch bridge/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.2.17",
+    "ajv": "8.17.1",
+    "typescript": "5.8.3"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "t": "plugin.result",
+  "id": "p1",
+  "grove": "local",
+  "plugin": "rooms",
+  "action": "post",
+  "ok": true,
+  "message": "Posted.",
+  "url": ""
+}

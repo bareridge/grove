@@ -1,0 +1,26 @@
+{
+  "t": "grove.result",
+  "id": "7",
+  "action": "handoff",
+  "grove": "desk",
+  "ok": true,
+  "out": "GH-12-Widget is on origin and its worktree is clean.",
+  "handoff": {
+    "repo": "app",
+    "folder": "GH-12-Widget",
+    "branch": "GH-12-Widget",
+    "base": "main",
+    "head": "0123456789abcdef0123456789abcdef01234567",
+    "subject": "Draw the widget's first frame",
+    "behind": 0,
+    "note": "",
+    "command": [
+      "grove",
+      "new-ticket",
+      "app",
+      "GH-12",
+      "Widget",
+      "--from-branch"
+    ]
+  }
+}

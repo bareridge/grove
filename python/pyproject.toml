@@ -1,0 +1,29 @@
+[project]
+name = "grove-bridge-client"
+version = "1.1.0"
+description = "A thin client for Grove Bridge: Bridge Protocol v1 over wss://<machine>/ws."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+# The client's one dependency; grove (the TUI's Linked Machines) already has it.
+dependencies = ["websockets>=13"]
+
+[project.optional-dependencies]
+# grove_bridge_client.schema: validating messages against protocol/v1's JSON Schema.
+schema = ["jsonschema>=4.18"]
+
+[dependency-groups]
+dev = ["pytest>=8", "jsonschema>=4.18"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["grove_bridge_client"]
+
+[tool.setuptools.package-data]
+grove_bridge_client = ["bridge-protocol.schema.json", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

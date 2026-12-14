@@ -1,0 +1,29 @@
+{
+  "t": "session",
+  "view": {
+    "connected": true,
+    "panes": [
+      {
+        "pane_id": "w1:p1",
+        "workspace_id": "w1",
+        "tab_id": "w1:t1",
+        "workspace": "quick-Example",
+        "tab": "1",
+        "name": "Claude",
+        "agent": "Claude",
+        "agent_id": "claude",
+        "status": "asleep",
+        "cwd": "/home/me/dev/app/quick-Example",
+        "cols": 120,
+        "rows": 40,
+        "session": {
+          "source": "herdr",
+          "agent": "claude",
+          "kind": "id",
+          "value": "00000000-0000-4000-8000-000000000000"
+        },
+        "chat": true
+      }
+    ]
+  }
+}

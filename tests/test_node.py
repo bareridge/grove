@@ -51,3 +51,15 @@ def test_explicit_node_setting_overrides_auto(sb, mode, lock, expected):
     assert sb.calls("npm") == expected
     if mode == "ci":
         assert "no package-lock.json" in r.text
+
+
+def test_groves_own_checkout_gets_no_npm(sb):
+    """grove's own repo carries the bridge's package.json (Bun) at its root: a
+    worktree of it gets no npm step, as before the bridge moved in. An explicit
+    node setting still applies."""
+    sb.add_repo("grove", files={**PACKAGE, "grove.py": "# engine\n", "bridge/main.ts": "// bridge\n"})
+    sb.grove("new-quick", "grove", "Own")
+    assert sb.calls("npm") == []
+    (sb.tool / "config.json").write_text(json.dumps({"worktree": {"grove": {"node": "install"}}}), encoding="utf-8")
+    sb.grove("new-quick", "grove", "Own2")
+    assert sb.calls("npm") == [NPM_INSTALL]

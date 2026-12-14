@@ -1,0 +1,128 @@
+{
+  "t": "grove",
+  "groves": [
+    {
+      "id": "local",
+      "name": "Box",
+      "color": "",
+      "herdr": true,
+      "herdrError": "",
+      "error": "",
+      "read": true,
+      "unsupported": false,
+      "features": {
+        "trackers": [
+          "github"
+        ],
+        "epics": {
+          "available": false,
+          "why": "no tracker with epics"
+        },
+        "herdr": {
+          "available": true,
+          "why": ""
+        },
+        "tasks": {
+          "available": true,
+          "why": ""
+        },
+        "serve": {
+          "available": false,
+          "why": "no repo has a serve task"
+        },
+        "handoff": {
+          "available": true,
+          "why": ""
+        }
+      },
+      "version": "1.0.0",
+      "contracts": {
+        "board": 1,
+        "epic": 1,
+        "info": 1
+      }
+    }
+  ],
+  "board": {
+    "groveName": "Box",
+    "at": 1764322200000,
+    "remote": true,
+    "herdr": true,
+    "rows": [
+      {
+        "id": "local\u0000app/quick-Example",
+        "grove": "local",
+        "repo": "app",
+        "folder": "quick-Example",
+        "path": "/home/me/dev/app/quick-Example",
+        "branch": "quick-Example",
+        "kind": "quick",
+        "state": "in review",
+        "agent": "blocked",
+        "agentTop": "blocked",
+        "workspace": "w1",
+        "ticket": "",
+        "ticketStatus": "",
+        "ticketUrl": "",
+        "summary": "",
+        "pr": {
+          "number": 7,
+          "state": "OPEN",
+          "draft": false,
+          "decision": "REVIEW_REQUIRED",
+          "url": "https://github.com/someone/app/pull/7",
+          "title": "Example",
+          "checks": {
+            "passed": 3,
+            "failed": 0,
+            "pending": 1
+          }
+        },
+        "ahead": 2,
+        "behind": 0,
+        "dirty": 0,
+        "base": "main",
+        "epic": "",
+        "epicBranch": false,
+        "needsYou": true,
+        "removing": false,
+        "model": "sonnet-5.5",
+        "urls": [],
+        "running": false,
+        "nudge": null,
+        "modes": [
+          {
+            "agent": "claude",
+            "mode": "auto",
+            "native": "auto",
+            "from": "grove"
+          }
+        ]
+      }
+    ],
+    "reviews": [
+      {
+        "grove": "local",
+        "repo": "app",
+        "number": 3,
+        "title": "Review me",
+        "url": "https://github.com/someone/app/pull/3",
+        "author": "someone",
+        "draft": false
+      }
+    ],
+    "mine": [
+      {
+        "grove": "local",
+        "repo": "app",
+        "number": 7,
+        "title": "Example",
+        "url": "https://github.com/someone/app/pull/7",
+        "review": "REVIEW_REQUIRED",
+        "draft": false,
+        "failing": false
+      }
+    ],
+    "notes": []
+  }
+}

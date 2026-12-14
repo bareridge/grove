@@ -1,0 +1,11 @@
+{
+  "t": "files.uploaded",
+  "id": "a1",
+  "grove": "local",
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "name": "a.png",
+  "bytes": 70,
+  "type": "image/png",
+  "image": true
+}

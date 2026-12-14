@@ -1,0 +1,43 @@
+{
+  "t": "schedules",
+  "id": 20,
+  "groves": [
+    {
+      "grove": "local",
+      "name": "Build Box",
+      "supported": true,
+      "error": "",
+      "runner": false,
+      "schedules": [
+        {
+          "name": "nightly",
+          "repo": "acme-web",
+          "trigger": "cron 0 2 * * *",
+          "steps": [
+            "quick=Update the dependencies",
+            "ask=Open a PR?"
+          ],
+          "defined": "schedules.local.json",
+          "paused": false,
+          "lastRun": {
+            "id": 7,
+            "schedule": "nightly",
+            "status": "waiting"
+          },
+          "error": "",
+          "running": 1
+        }
+      ],
+      "approvals": [
+        {
+          "run": 7,
+          "schedule": "nightly",
+          "question": "Open a PR?",
+          "since": 1790000000,
+          "repo": "acme-web",
+          "url": ""
+        }
+      ]
+    }
+  ]
+}

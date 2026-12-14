@@ -1,0 +1,47 @@
+name: bridge release
+
+# Pushing a tag bridge-vX.Y.Z (grove's own vX.Y.Z tags are not the bridge's) makes a GitHub release of that commit, once its tests pass, so
+# downstream repos can pin grove-bridge by tag: the daemon (a checkout at the tag), the
+# protocol (protocol/v1/ at the tag) and the Python client
+# (git+https://github.com/bareridge/grove@bridge-vX.Y.Z#subdirectory=python).
+# The tag must match the version in package.json, python/pyproject.toml and
+# grove_bridge_client.__version__ (test/release.test.ts keeps those three equal).
+on:
+  push:
+    tags: ["bridge-v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+jobs:
+  tests:
+    uses: ./.github/workflows/bridge-test.yml
+
+  release:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The tag matches the version
+        run: |
+          want="${GITHUB_REF_NAME#bridge-v}"
+          have="$(jq -r .version package.json)"
+          if [ "$want" != "$have" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but package.json says $have. Bump the version (README: Releases) and tag again."
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the Python client
+        working-directory: python
+        run: uv build --out-dir ../dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "grove-bridge ${GITHUB_REF_NAME#bridge-}" \
+            --generate-notes ${prev:+--notes-start-tag "$prev"} \
+            --verify-tag
