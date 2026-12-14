@@ -232,6 +232,27 @@ Each repo's own README or AGENTS.md covers its local environment (its venv, `con
 
 Optional: set the user environment variables `JIRA_EMAIL` and `JIRA_API_TOKEN` if you want `grove board` and `grove tui` to show ticket statuses and `grove new-ticket` and `grove remove` to move tickets from a plain shell. On Windows, set them once (`setx`, or the Environment Variables dialog) and no restart is needed: grove reads them from the user environment at each use, ahead of the copy a process inherited when it started. The Claude Code skills use the Jira MCP instead and do not need them.
 
+### Commit identity
+
+Git has one global `user.email`, so a commit made in a public repo can carry a work address into history that cannot be taken back. grove already knows each repo's `scope` (`work` or `personal`), so `config.json` (local, per machine) can give a name and email for each scope, and for one repo, which wins over its scope's:
+
+```json
+"identities": {
+  "work":     { "name": "A Developer", "email": "dev@example.com" },
+  "personal": { "name": "A Developer", "email": "12345+dev@users.noreply.github.com" },
+  "repos":    { "some-repo": { "name": "A Developer", "email": "other@example.com" } }
+}
+```
+
+- **Applied to the base clone**: `grove setup install` and `grove add-repo` set `user.name` and `user.email` in the clone's own git config, which every worktree of it shares, so each ticket and quick change commits with the right address with no step by hand. A pack's submodules get the identity of the repo they come from, when that repo is listed.
+- **`grove setup status`** lists a clone whose identity is not the wanted one (`unset` or `differs`) and writes nothing; `grove policy` shows the identity each repo resolves to and where it comes from (`scope work`, `repo <name>`).
+- **Checked before pushing**: [`grove check-identity`](#grove-check-identity) (run by `/finish-ticket`, and by `grove publish`) refuses a branch holding a commit whose author or committer email is another one, and names the commits. It catches commits made before the setting was right.
+- With no `identities`, nothing changes: git's own config is used and no check runs. The engine holds only the mechanism; names and addresses stay in this machine's `config.json`.
+
+Merges made with GitHub's button use the account's own email setting, which grove cannot set: turn on "Keep my email addresses private" in GitHub's email settings so a merge commit carries the noreply address too.
+
+An alternative without grove is a global git `includeIf "hasconfig:remote.*.url:..."` rule per owner. It works, but needs a line per owner on every machine and nothing reports when it is missing.
+
 ### Worktree setup
 
 What a new worktree gets beyond git's checkout comes from three layers, each overriding the one before key by key, as `repos.local.json` overrides `repos.json`. The repos never learn grove exists, and grove's code names no repo.
@@ -460,10 +481,13 @@ The note has the ticket and how to read it (a quick change: none), what was done
 - `--note-only`: write the note and print its prompt, stopping and starting nothing; works outside herdr.
 
 ### `grove publish`
-`grove publish <repo> <folder>`: skip the PR. `<folder>` is a quick change's (`quick-<Name>`) or a no-code ticket's (`PROJ-123-Name`, or just its key when one worktree matches). Rebases it on `origin/main` (or its recorded `--base` branch), pushes it straight there, and pulls `main`; the worktree is then removed as usual (`grove remove` sees the branch in main, so merged). Only for repos with `"directPush": true` and not `"protected": true` (`grove policy` shows both); any other repo is refused, a protected one whatever its `directPush` says. A ticket must be a no-code one (its `<ticketsFolder>/<folder>/` exists): a code ticket always goes through a PR. It moves no ticket: `/finish-ticket` moves a no-code ticket as its state says. It refuses uncommitted changes, and pushes nothing when the rebase conflicts.
+`grove publish <repo> <folder>`: skip the PR. `<folder>` is a quick change's (`quick-<Name>`) or a no-code ticket's (`PROJ-123-Name`, or just its key when one worktree matches). Rebases it on `origin/main` (or its recorded `--base` branch), pushes it straight there, and pulls `main`; the worktree is then removed as usual (`grove remove` sees the branch in main, so merged). Only for repos with `"directPush": true` and not `"protected": true` (`grove policy` shows both); any other repo is refused, a protected one whatever its `directPush` says. A ticket must be a no-code one (its `<ticketsFolder>/<folder>/` exists): a code ticket always goes through a PR. It moves no ticket: `/finish-ticket` moves a no-code ticket as its state says. It refuses uncommitted changes, and pushes nothing when the rebase conflicts. It also refuses a commit whose author or committer email is not the repo's [commit identity](#commit-identity) (naming them), unless `--anyway`, which the user says.
+
+### `grove check-identity`
+`grove check-identity [<repo> <folder>] [--anyway]`: from inside a worktree (or named), refuse a branch with a commit whose author or committer email is not its repo's [commit identity](#commit-identity), listing each such commit. Looks at the commits `origin/<base>` lacks (`main`, or the recorded `--base`). `--anyway` reports them and goes on, only when the user says so. With no identity configured for the repo it checks nothing. `/finish-ticket` runs it before pushing; `grove publish` and `grove publish-quick` do the same themselves and take `--anyway`.
 
 ### `grove publish-quick`
-`grove publish-quick <repo> <shortname>`: the same as `grove publish <repo> quick-<shortname>`, by its older name.
+`grove publish-quick <repo> <shortname>`: the same as `grove publish <repo> quick-<shortname>` (`--anyway` included), by its older name.
 
 ### `grove new-review`
 `grove new-review <repo> <pr> [--model <model>] [--agent <agent>]`: check out someone else's PR to review it. What `/start-review` runs.
@@ -670,8 +694,8 @@ Actions: `run`, `get`, `list`, `forget`, `backup`.
 
 ### `grove setup`
 `grove setup [status|install|capture]`:
-- `status` (the default): which managed files (`<dev>/CLAUDE.md`, `<desk>/CLAUDE.md`, `.gitignore_global`, the skills) differ between the engine and pack and the machine (`outdated` or `edited`), the pack's submodules that are not as the pack pins them (moved, not initialised, dirty, unpushed), which repos have no base clone yet, and any old shim or profile. Writes nothing.
-- `install`: copy the managed files into place (backing up live edits first), set the global git config (`submodule.recurse` among it), clone missing base clones.
+- `status` (the default): which commit identities differ from [`identities`](#commit-identity) (a table of repo, wanted, current, where it comes from, only when `identities` is set), which managed files (`<dev>/CLAUDE.md`, `<desk>/CLAUDE.md`, `.gitignore_global`, the skills) differ between the engine and pack and the machine (`outdated` or `edited`), the pack's submodules that are not as the pack pins them (moved, not initialised, dirty, unpushed), which repos have no base clone yet, and any old shim or profile. Writes nothing.
+- `install`: copy the managed files into place (backing up live edits first), set the global git config (`submodule.recurse` among it), clone missing base clones, and set each base clone's [commit identity](#commit-identity).
 - `capture`: copy live edits back: the managed files into the engine, a part such as the conventions into the pack. Refused into a base clone, and into the engine inside a pack (its `grove/` submodule): run `GROVE_PACK=<pack> uv run grove setup capture` from a worktree of the engine, and a conventions edit from a worktree of the pack.
 
 See [Changing the setup](#changing-the-setup) for both directions.

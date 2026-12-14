@@ -1068,6 +1068,170 @@ def skips_review(p: dict) -> bool:
     return p["directPush"] and not p["protected"]
 
 
+# --- commit identity ------------------------------------------------------------
+# config.json's "identities" gives a name and email per scope ("work",
+# "personal"), and optionally per repo under "repos"; a repo's own wins over its
+# scope's. grove sets them in each base clone's own git config (worktrees share
+# it), reports drift in setup status, and refuses to push commits made with
+# another email. Without "identities" nothing here does anything.
+
+def identities_config() -> dict:
+    """config.json's "identities", checked: {} when there is none."""
+    raw = config_data().get("identities")
+    if raw is None:
+        return {}
+    where = f'{CONFIG_PATH}: "identities"'
+
+    def one(v, label: str) -> dict:
+        if (not isinstance(v, dict) or not all(isinstance(v.get(k), str) and v[k].strip() for k in ("name", "email"))
+                or "@" not in v["email"]):
+            raise Fail(f'{where}, {label}: give {{"name": "...", "email": "..."}}.')
+        return {"name": v["name"].strip(), "email": v["email"].strip()}
+
+    if not isinstance(raw, dict):
+        raise Fail(f'{where} is an object: {{"work": {{...}}, "personal": {{...}}, "repos": {{"<repo>": {{...}}}}}}.')
+    out: dict = {}
+    for k, v in raw.items():
+        if k == "repos":
+            if not isinstance(v, dict):
+                raise Fail(f'{where}, "repos" is an object of repo name to {{"name", "email"}}.')
+            out["repos"] = {n.lower(): one(i, f'repo "{n}"') for n, i in v.items()}
+        elif k in ("work", "personal"):
+            out[k] = one(v, f'scope "{k}"')
+        else:
+            raise Fail(f'{where}: "{k}" is neither a scope (work, personal) nor "repos".')
+    return out
+
+
+def identity_for(entry: dict, cfg: dict | None = None) -> dict | None:
+    """The identity a repo's commits carry: {"name", "email", "from"} (from:
+    "repo <name>" or "scope <scope>"), the repo's own over its scope's, or None."""
+    cfg = identities_config() if cfg is None else cfg
+    mine = (cfg.get("repos") or {}).get(entry["name"].lower())
+    if mine:
+        return {**mine, "from": f"repo {entry['name']}"}
+    scope = policy(entry)["scope"]
+    if scope in cfg:
+        return {**cfg[scope], "from": f"scope {scope}"}
+    return None
+
+
+def norm_url(url: str) -> str:
+    """A clone URL to compare by: host/owner/name, lower case, without scheme, .git or a trailing slash."""
+    u = url.strip().lower().rstrip("/")
+    if "://" in u:
+        u = re.sub(r"^[^@/]*@", "", u.split("://", 1)[1])
+    else:  # scp-like: git@host:owner/name
+        u = re.sub(r"^[^@]*@", "", u).replace(":", "/", 1)
+    return u[:-4] if u.endswith(".git") else u
+
+
+def identity_targets(entry: dict, base: Path, cfg: dict) -> list[tuple[str, Path, dict]]:
+    """[(label, folder, identity)] for a base clone and each of its checked-out
+    submodules whose URL is a listed repo's (its own identity); a submodule of
+    no listed repo is left alone."""
+    out = []
+    ident = identity_for(entry, cfg)
+    if ident:
+        out.append((entry["name"], base, ident))
+    gm = base / ".gitmodules"
+    if gm.is_file():
+        by_url = {norm_url(r["url"]): r for r in load_repos() if r.get("url")}
+        for key, url in re.findall(r"^submodule\.(.+)\.url (.*)$", git_out("config", "-f", str(gm), "--get-regexp", r"^submodule\..*\.url$"), re.M):
+            path = git_out("config", "-f", str(gm), "--get", f"submodule.{key}.path")
+            sub = by_url.get(norm_url(url))
+            if path and sub and (base / path / ".git").exists() and (sid := identity_for(sub, cfg)):
+                out.append((f"{entry['name']}/{path}", base / path, sid))
+    return out
+
+
+def identity_state(folder: Path, ident: dict) -> tuple[str, str]:
+    """("same" | "unset" | "differs", the clone's own "name <email>")."""
+    name = git_out("config", "--local", "--get", "user.name", cwd=folder)
+    email = git_out("config", "--local", "--get", "user.email", cwd=folder)
+    cur = f"{name} <{email}>" if (name or email) else ""
+    if not cur:
+        return "unset", ""
+    return ("same" if (name, email) == (ident["name"], ident["email"]) else "differs"), cur
+
+
+def identity_rows(cfg: dict) -> list[list[str]]:
+    """[state, repo, wanted, current, from] per cloned repo (and submodule) this machine works with."""
+    rows = []
+    for r in repo_rows():
+        entry = find_repo(r["repo"])
+        if not r["on"] or r["state"] != "cloned" or not entry:
+            continue
+        for label, folder, ident in identity_targets(entry, r["base"], cfg):
+            state, cur = identity_state(folder, ident)
+            rows.append([state, label, f"{ident['name']} <{ident['email']}>", cur or "-", ident["from"]])
+    return rows
+
+
+def apply_identity(entry: dict, base: Path) -> None:
+    """Set user.name and user.email in the base clone's own config (and its
+    listed submodules'), where they differ. Nothing without identities."""
+    cfg = identities_config()
+    for label, folder, ident in identity_targets(entry, base, cfg):
+        state, _ = identity_state(folder, ident)
+        if state == "same":
+            print(f"  unchanged  identity of {label}: {ident['email']}")
+            continue
+        git("config", "--local", "user.name", ident["name"], cwd=folder, check=True)
+        git("config", "--local", "user.email", ident["email"], cwd=folder, check=True)
+        ok(f"  set        identity of {label}: {ident['name']} <{ident['email']}> ({ident['from']})")
+
+
+def identity_refusal(path: Path, repo: str, rng: list[str]) -> str:
+    """Why the commits in rng (git log's revision arguments, in the worktree at path) may not be pushed: each
+    whose author or committer email is not the repo's identity. "" when they
+    all are, or no identity is configured for the repo."""
+    entry = find_repo(repo)
+    ident = identity_for(entry) if entry else None
+    if not ident:
+        return ""
+    want = ident["email"].lower()
+    bad = []
+    for line in git_out("log", "--format=%h%x09%ae%x09%ce%x09%s", *rng, cwd=path).splitlines():
+        sha, ae, ce, subject = (line.split("\t", 3) + ["", "", "", ""])[:4]
+        wrong = sorted({e for e in (ae, ce) if e.lower() != want})
+        if wrong:
+            bad.append(f"  {sha} {subject}  ({', '.join(wrong)})")
+    if not bad:
+        return ""
+    return (f"{len(bad)} commit(s) are not by {ident['email']}, the identity of {repo} ({ident['from']}):\n" + "\n".join(bad)
+            + f"\nNothing was pushed. Fix them (git rebase -r --exec 'git commit --amend --no-edit --reset-author' origin/main, after "
+              f"grove setup install sets the identity) or, when the user says so, push with --anyway.")
+
+
+def cmd_check_identity(a) -> None:
+    """Refuse a branch with a commit of another email than its repo's identity."""
+    if a.repo and a.folder:
+        repo, path = a.repo, repo_root(a.repo) / a.folder
+        if not path.is_dir():
+            raise Fail(f"No worktree at {path}.")
+    else:
+        repo, path = here_checkout()
+    branch = git_out("branch", "--show-current", cwd=path)
+    if not branch:
+        raise Fail(f"{path} is not on a branch.")
+    entry = find_repo(repo)
+    if not entry or not identity_for(entry):
+        print(f"No identity is configured for {repo} (config.json \"identities\"): nothing to check.")
+        return
+    target = base_branch(ticket_base(repo), branch)
+    git("fetch", "origin", "--quiet", cwd=path)
+    rng = ([f"origin/{target}..HEAD"] if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}", cwd=path)
+           else ["HEAD", "--not", "--remotes"])
+    why = identity_refusal(path, repo, rng)
+    if why and not a.anyway:
+        raise Fail(why)
+    if why:
+        warn(why.split("\nNothing was pushed")[0] + "\n  Going on: --anyway.")
+    else:
+        ok(f"Every commit of {branch} is by {identity_for(entry)['email']}.")
+
+
 def repo_line(r: dict | str) -> str:
     """One entry as save_repo_list writes it (without the indent and comma)."""
     if isinstance(r, str):
@@ -5369,6 +5533,8 @@ def cmd_publish(a) -> None:
         git("rebase", "--abort", cwd=path)
         raise Fail(f"Rebase on origin/{target} hit conflicts and was aborted; nothing was pushed. Resolve with 'git rebase origin/{target}' in {path}.")
     count = git_count(f"origin/{target}..HEAD", path)
+    if count and not getattr(a, "anyway", False) and (why := identity_refusal(path, a.repo, [f"origin/{target}..HEAD"])):
+        raise Fail(why)
     if count == 0:
         step(f"2/3 nothing to push: {branch} has no commits that {target} lacks")
     else:
@@ -5654,6 +5820,8 @@ def cmd_add_repo(a) -> None:
         if branch != "main":
             warn(f"{base} is on '{branch}'. The workflow assumes the default branch is main.")
 
+    if (e := find_repo(name) or entry):
+        apply_identity(e, base)  # its own git config; nothing without "identities"
     pending = None
     if entry is None:
         step("2/3 repos.local.json")
@@ -9183,10 +9351,19 @@ def cmd_policy(a) -> None:
             raise Fail(f"{a.repo} is in neither {REPOS_LOCAL_PATH} nor {REPOS_PATH}. grove add-repo {a.repo} adds it.")
     rows = [policy(r) for r in repos]
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
-    table(["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER", *(["AGENTMODE"] if modes else [])],
-          [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
-            str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-", *([p["agentMode"] or "-"] if modes else [])]
-           for p in rows])
+    cfg = identities_config()
+    idents = {r["name"]: identity_for(r, cfg) for r in repos}
+    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
+            *(["AGENTMODE"] if modes else [])]
+    body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
+             str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
+             *([p["agentMode"] or "-"] if modes else [])] for p in rows]
+    if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
+        head.append("IDENTITY")
+        for p, row in zip(rows, body):
+            i = idents[p["repo"]]
+            row.append(f"{i['email']} ({i['from']})" if i else "-")
+    table(head, body)
     over = [r for r in repos if r.get("_overrides")]
     if over:
         print()
@@ -9849,7 +10026,21 @@ def setup_status() -> None:
     if any(r["on"] and r["state"] == "missing" for r in repos):
         note("  install clones the missing base clone(s) this machine works with.")
     print()
+    cfg = identities_config()
+    if cfg:
+        step(f"Commit identities  ({CONFIG_PATH}, \"identities\")")
+        irows = identity_rows(cfg)
+        table(["STATE", "REPO", "WANTED", "CURRENT", "FROM"], irows, "  ")
+        if any(r[0] != "same" for r in irows):
+            note("  install sets them in each base clone's own git config (worktrees share it).")
+        print()
     check_personal()
+
+
+def apply_identity_to(row: dict) -> None:
+    entry = find_repo(row["repo"])
+    if entry:
+        apply_identity(entry, row["base"])
 
 
 def install_repos() -> None:
@@ -9861,6 +10052,7 @@ def install_repos() -> None:
             continue
         if r["state"] == "cloned":
             print(f"  unchanged  {r['base']}")
+            apply_identity_to(r)
         elif r["state"] == "missing":
             print(f"  cloning    {r['url']} -> {r['base']}")
             r["base"].parent.mkdir(parents=True, exist_ok=True)
@@ -9869,6 +10061,7 @@ def install_repos() -> None:
             else:
                 r["state"] = "cloned"
                 ok(f"  cloned     {r['base']}")
+                apply_identity_to(r)
         else:
             warn(f"  {r['base']} exists but is not a git clone - left alone")
 
@@ -10765,11 +10958,18 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
         if name == "remove-ticket":
             sp.add_argument("--no-jira", action="store_true", help=jira_help)
+    anyway_help = "push although a commit is not by the repo's identity (only when the user says so)"
     sp = add("publish", cmd_publish, "push a quick change or a no-code ticket straight to main (or its recorded base), no PR: directPush repos only")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("folder", help="quick-<Name>, or a no-code ticket's PROJ-XXXX[-Name] / GH-12[-Name]")
+    sp.add_argument("--anyway", action="store_true", help=anyway_help)
     sp = add("publish-quick", cmd_publish_quick, "the same as publish, for a quick change by its ShortName")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the quick change's ShortName")
+    sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\")")
+    sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
+    sp.add_argument("folder", nargs="?", help="the worktree's folder")
+    sp.add_argument("--anyway", action="store_true", help=anyway_help)
     sp = add("new-review", cmd_new_review, "check out someone else's PR to review it (again: move it to the PR's new head)")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--model", metavar="<model>", help=model_help)
