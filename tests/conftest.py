@@ -107,6 +107,7 @@ class Sandbox:
                                   "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
         shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
+        shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
@@ -164,10 +165,11 @@ class Sandbox:
 
     # --- running things -------------------------------------------------------
 
-    def grove(self, *args: str, ok: bool | None = True, cwd: Path | None = None) -> Run:
+    def grove(self, *args: str, ok: bool | None = True, cwd: Path | None = None, input: str | None = None) -> Run:
         """grove <args> from the sandbox root (or cwd). ok=True asserts exit 0, False exit 1."""
         r = Run(subprocess.run([sys.executable, str(self.tool / "grove.py"), *args], cwd=cwd or self.root, env=self.env,
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               stdin=subprocess.DEVNULL if input is None else None, input=input,
+                               capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=180))
         if ok is not None:
             assert r.code == (0 if ok else 1), r

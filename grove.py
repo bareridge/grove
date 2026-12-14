@@ -3536,7 +3536,7 @@ def cmd_new_ticket(a) -> None:
         prompt = (f"Start work on {key} ({folder}): read the {'issue' if tracker['type'] == 'github' else 'ticket'} "
                   "and its comments first, and follow a plan in a comment if there is one."
                   + (f" Also: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "")
-                  + secrets_hint())
+                  + secrets_hint() + notify_hint())
     opened = herdr_on and herdr_open(a.repo, path, f"{n}/{steps}", model=getattr(a, "model", None), prompt=prompt,
                                      mode=getattr(a, "mode", None),
                                      agent=asked_agent(a))
@@ -3557,7 +3557,7 @@ def cmd_new_quick(a) -> None:
     herdr_on = bool(herdr_bin())
     steps = 4 + herdr_on + from_branch
     path = add_change_worktree(a.repo, branch, steps, a.base, from_branch=from_branch)
-    prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user." + (f" Its task: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "") + secrets_hint()
+    prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user." + (f" Its task: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "") + secrets_hint() + notify_hint()
     if from_branch:
         step(f"4/{steps} its claude's brief: the hand-over")
         brief = write_grove_brief(f"{a.repo}-{branch}", handover_brief(a.repo, branch, path, a.base, a.note))
@@ -10244,6 +10244,32 @@ def secrets_hint() -> str:
 SECRETS_HINT = "Never ask for a secret in chat or echo one: use `grove secret run --env NAME -- <command>` (the user types it on their phone; it is encrypted to that command)."
 
 
+def notify_module():
+    return sibling_module("grove_notify")
+
+
+def notify_hint() -> str:
+    """The start prompt's line about grove notify, only where the bridge's notify socket is here
+    (it exists): elsewhere the prompt is as it was."""
+    try:
+        if not notify_module().socket_path().exists():
+            return ""
+    except Exception:
+        return ""
+    return " " + NOTIFY_HINT
+
+
+NOTIFY_HINT = ("To reach the user's phone (a long task finished, you need their input, a result): "
+               "`grove notify \"<title>\" \"<body>\"`; it never blocks you.")
+
+
+def cmd_notify(a) -> None:
+    """grove notify: a push notification to the user's phone through the bridge (grove_notify.py)."""
+    code = notify_module().main(a)
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
@@ -10530,6 +10556,14 @@ def parser() -> argparse.ArgumentParser:
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
     ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
     ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
+    sp = add("notify", cmd_notify, "tell the user on their phone (a push through the grove bridge): a task finished, you need their input, a result; never blocks")
+    sp.add_argument("title", nargs="?", help="the notification's title (one line, up to 120 characters)")
+    sp.add_argument("body", nargs="?", help="more text (up to 1000 characters)")
+    sp.add_argument("--priority", choices=["low", "default", "high", "urgent"], help="how loud it is on the phone (default: default)")
+    sp.add_argument("--link", metavar="<url>", help="an http(s) address a tap opens, instead of the worktree's chat")
+    sp.add_argument("--tag", metavar="<tag>", help="a newer message with the same tag from this worktree replaces the older one")
+    sp.add_argument("--hook", nargs="?", const="", metavar="Notification|Stop", help="as an agent hook: read the event's JSON on stdin (never fails the agent)")
+    sp.add_argument("--strict", action="store_true", help="exit 22 when the bridge is unreachable and 24 when it refuses, instead of 0 with a warning")
     sp = add("schedule", cmd_schedule, "work on a timer or an event: a nightly prompt, a review when one is requested; each run recorded, steps may wait for your approval")
     sp.add_argument("action", nargs="?", choices=["list", "add", "run", "pause", "resume", "remove", "runs", "approve", "deny", "tick"],
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")

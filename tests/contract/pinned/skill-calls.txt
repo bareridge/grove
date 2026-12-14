@@ -16,6 +16,7 @@ new-ticket
 new-ticket --base --no-code
 new-ticket --base --no-code --no-jira
 new-ticket --epic
+notify
 policy
 publish
 publish-quick
