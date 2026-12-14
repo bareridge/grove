@@ -3829,6 +3829,14 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             self.notify(f"{epic} has no integration branch recorded: a step is cut from it. grove epic {epic} --link <branch> records one.",
                         severity="warning", timeout=10)
             return
+        home_repo, step_arg = repo, key
+        if r.get("repo") and r["repo"] != repo:  # a step of another repo (GH-40): its own GH-n, cut from that repo's branch
+            theirs = next((o for o in plan.get("repos") or [] if o["repo"] == r["repo"]), None)
+            if not theirs or not theirs["branch"]:
+                self.notify(f"{r['repo']} has no integration branch for {epic}: see the notes below the plan.", severity="warning", timeout=10)
+                return
+            repo, branch = r["repo"], theirs["branch"]
+            key = f"{g.GH_PREFIX}-{g.split_ref(key)[1]}" if g.split_ref(key) else key
         short = await self.ask(Ask(f"{key} · ShortName", f"{key}: {r['status']} · “{r['summary']}”\n"
                                    f"2-4 PascalCase words: the folder is {key}-<ShortName>.",
                                    default=g.shortname_from_title(r["summary"]),
@@ -3845,7 +3853,7 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             lines.insert(0, f"! {key} waits on {', '.join(f'{k} ({s})' for k, s in waits)}: not Done yet. Start it anyway?")
         if not await self.ask(Confirm(f"Start {key}, a step of {epic}", lines, yes="Start it anyway" if waits else "Start it")):
             return
-        args = ["epic", epic, "--start", key, short, "--repo", repo] + (["--anyway"] if waits else [])
+        args = ["epic", epic, "--start", step_arg, short, "--repo", home_repo] + (["--anyway"] if waits else [])
         code, out = await self.grove(args, "grove " + " ".join(args))
         self.after(code, out, f"{folder} started: its claude has the step's brief.", f"Starting {key} failed")
         screen.reload()

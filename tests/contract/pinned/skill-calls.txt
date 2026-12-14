@@ -4,6 +4,7 @@ epic --add --after --done-when --label --what --why
 epic --done
 epic --json
 epic --link
+epic --link --repo
 epic --merge
 epic --start
 epic --sync-pr
