@@ -1,6 +1,6 @@
 # grove-bridge
 
-> **Where this lives.** The bridge is part of [grove](../README.md) now (`bridge/`, with `docs/bridge-protocol.md`, `protocol/`, `python/`, `scripts/` and `test/` at the repo's root, `package.json` and `bun.lock` too, so a git URL for this repo still installs it as `grove-bridge`: `node_modules/grove-bridge/bridge/main.ts`). It used to be its own repo, bareridge/grove, whose history is part of this one's. Paths below are from the repo's root unless they say otherwise.
+> **Where this lives.** The bridge is part of [grove](../README.md) now (`bridge/`, with `docs/bridge-protocol.md`, `protocol/`, `python/`, `scripts/` and `test/` at the repo's root, `package.json` and `bun.lock` too, so a git URL for this repo still installs it as `grove-bridge`: `node_modules/grove-bridge/bridge/main.ts`). It used to be a repository of its own (grove-bridge, still private; its history did not come over). Paths below are from the repo's root unless they say otherwise.
 
 The Grove Bridge: one small daemon per machine that serves that machine's groves and herdr over one WebSocket, [Bridge Protocol v1](../docs/bridge-protocol.md). It is the remote host API every Grove client speaks:
 
@@ -8,7 +8,7 @@ The Grove Bridge: one small daemon per machine that serves that machine's groves
 - **The Grove TUI's linked machines** ([bareridge/grove](https://github.com/bareridge/grove)): other machines' groves on one board, through the Python client in [`python/`](../python/README.md).
 - Anything else that speaks the protocol: [`protocol/v1/`](../protocol/v1/README.md) has its JSON Schema and fixtures.
 
-It used to live in grove-mobile's `bridge/`; it was moved here, history and all, so the bridge, the protocol and its clients are versioned on their own ([Coming from grove-mobile](#coming-from-grove-mobile)).
+It used to live in grove-mobile's `bridge/` and then in a repository of its own, so that the bridge, the protocol and its clients are versioned on their own; it is grove's now ([Coming from grove-mobile](#coming-from-grove-mobile), [Coming from the grove-bridge repository](#coming-from-the-grove-bridge-repository)).
 
 ## How it fits
 
@@ -368,9 +368,18 @@ Downstream repos pin a tag, and move it in a PR of their own.
 
 ## Coming from grove-mobile
 
-The bridge was grove-mobile's `bridge/` until this repository; its history came with it (`git log --follow bridge/server.ts`), with issue and PR references pointing back at bareridge/grove-mobile.
+The bridge was grove-mobile's `bridge/` until it moved out; issue and PR references in older notes point back at grove-mobile.
 
 - **Run it from here:** `bun start` is now `bun bridge/main.ts` (it was `bun bridge/server.ts`, which is now the core only and starts nothing by itself).
 - **The web app is served only with `GM_WEB_ROOT`** pointing at grove-mobile's `web/`.
 - **Settings and data stay where they were:** every `GM_` variable, `~/.cache/grove-mobile/` (uploads, notify, status). The self-update's rollback key is now `grove-bridge.previous`, and the Windows task is `grove-bridge`.
 - **The protocol is the same v1,** plus `bridge.extensions`. A client that doesn't know the field keeps working.
+
+## Coming from the grove-bridge repository
+
+The bridge now lives in this repository, and the old grove-bridge repository (private) is no longer where it is updated. Its history did not come over, so a checkout of it cannot move to this one with `git pull`: the self-update stops at "not a fast-forward" and the bridge keeps running what it has.
+
+1. Clone this repository next to the old checkout: `git clone https://github.com/bareridge/grove`, then `bun install` in it.
+2. Stop the old bridge, and start this one the way you started that one (`bun start`, your service or the Windows task: re-run `scripts/windows/install-bridge-task.ps1` from the new clone, which replaces the `grove-bridge` task).
+3. Nothing else changes: the command is still `bun bridge/main.ts`, every `GM_` variable, the folders (`~/.cache/grove-mobile/`, `~/.config/grove-bridge/`, the vault folder), your paired devices, push subscriptions and secrets all stay where they are, and the protocol is the same, so phones and linked machines reconnect on their own.
+4. The Python client installs from here now: `grove-bridge-client @ git+https://github.com/bareridge/grove@bridge-vX.Y.Z#subdirectory=python`.

@@ -40,7 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          prev="$(git describe --tags --abbrev=0 --match 'bridge-v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "grove-bridge ${GITHUB_REF_NAME#bridge-}" \
             --generate-notes ${prev:+--notes-start-tag "$prev"} \
