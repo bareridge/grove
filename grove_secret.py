@@ -1,0 +1,339 @@
+"""grove secret: an agent asks for a secret the user types on their phone, through the local bridge.
+
+The agent's output is its transcript, so a secret must never pass through it. The user
+types or pastes the secret on the paired phone; it is encrypted there to a key made for
+this one request, so only this process can read it. The bridge relays the ciphertext and
+cannot open it; nothing stores the value. grove's side is this module:
+
+    grove secret run --env TOKEN[=label] [--env ...] [--reason TEXT] -- <command>
+    grove secret get NAME[=label] --to-file <path>
+
+`run` asks for each secret, waits for the phone, and runs the command with the values in its
+environment only. `get` writes one value to a new file (mode 0600) for a tool that needs a
+file, and refuses stdout. The value is never printed, logged or put in a message of grove's,
+an error included. The older 1Password form stays: `--env TOKEN=op://vault/item/field` (and
+`get op://...`) asks the bridge to read it with `op`, which the bridge only does when its op
+setting is on.
+
+The local request API is grove-bridge's secrets socket: a Unix socket, one JSON line in and
+one out, the answer held until the phone has decided:
+
+    grove  -> {"op": "ask", "name": "TOKEN", "label": "...", "reason": "...", "pid": 123, "cwd": "/path",
+               "pubkey": "<base64 of the 32-byte X25519 public key made for this request>"}
+    bridge -> {"ok": true, "ciphertext": "<base64>", "fingerprint": "A1B2-...", "device": "pixel",
+               "request": "<id>", "nonce": "<nonce>"}   granted: sealed to that key, see seal()/unseal()
+           or {"ok": false, "error": "..."}            refused; told denied, expired and off by its words
+    grove  -> {"op": "read", "ref": "op://Grove/item/field", ...}   the 1Password form, answered {"ok": true, "value"}
+
+grove prints the key's fingerprint (4 groups of 4 hex) in the agent's terminal; the phone shows
+the same one, so the user sees the request on the phone is this process's. The sealed value is
+an ephemeral-static X25519 box ("grove-input-v1"): ciphertext = ephemeral public key (32) || iv (12) ||
+AES-256-GCM(value, tag), the key being HKDF-SHA256 of the shared secret, salted with ephemeral ||
+recipient public keys, info "grove-input-v1\n<request id>", the associated data "<request id>\n<nonce>".
+docs/bridge-protocol.md in grove-bridge carries the same text.
+
+The socket is GROVE_SECRETS_SOCKET or GM_SECRETS_SOCKET (the bridge's own name for it), else
+$XDG_RUNTIME_DIR/grove-bridge/secrets.sock, else <GM_SECRETS_DIR, default
+~/.config/grove-bridge/secrets>/secrets.sock: the bridge's own defaults.
+
+Exit codes (a program, an agent, tells them apart): 0 done (run: the command's own
+code), 1 any other failure, 20 denied, 21 expired (no answer), 22 the bridge is
+unreachable, 23 secrets are off on the bridge.
+
+Not protected against: a process of the same user on this machine, which can read the
+running command's environment.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+EXIT_FAIL, EXIT_DENIED, EXIT_EXPIRED, EXIT_UNREACHABLE, EXIT_OFF = 1, 20, 21, 22, 23
+# The bridge expires a request after 2 minutes (the op form) or 5 (typed input); these only keep a bridge that never answers from hanging us.
+WAIT_LIMIT = 150.0
+ASK_WAIT_LIMIT = 330.0
+SEAL_VERSION = "grove-input-v1"
+
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+LABEL_MAX = 100
+REF_RE = re.compile(r"^op://[^/\s]{1,100}/[^/\s]{1,100}(/[^/\s]{1,100}){1,2}$")  # the broker's own check
+
+
+class SecretError(Exception):
+    """Why a secret was not given. Its text is safe to print: it never holds a value."""
+
+    def __init__(self, message: str, code: int = EXIT_FAIL):
+        super().__init__(message)
+        self.code = code
+
+
+def socket_path() -> Path:
+    """Where the bridge listens: its own rules (bridge/secrets/index.ts), plus GROVE_SECRETS_SOCKET."""
+    env = os.environ
+    named = env.get("GROVE_SECRETS_SOCKET") or env.get("GM_SECRETS_SOCKET")
+    if named:
+        return Path(named)
+    if env.get("XDG_RUNTIME_DIR"):
+        return Path(env["XDG_RUNTIME_DIR"]) / "grove-bridge" / "secrets.sock"
+    home = env.get("HOME") or str(Path.home())
+    return Path(env.get("GM_SECRETS_DIR") or Path(home) / ".config" / "grove-bridge" / "secrets") / "secrets.sock"
+
+
+def refusal(error: str, what: str) -> SecretError:
+    """The broker's refusal as an exit: its sentences (broker.ts) say denied, lapsed or off."""
+    low = error.lower()
+    if low.startswith("denied"):
+        return SecretError(f"Denied: the request for {what} was not approved.", EXIT_DENIED)
+    if "in time" in low:
+        return SecretError(f"Expired: nobody approved the request for {what}.", EXIT_EXPIRED)
+    if "switched off" in low:
+        return SecretError("Secrets are off on this bridge (GM_SECRETS=off).", EXIT_OFF)
+    return SecretError(f"The bridge refused: {error[:300] or 'no reason given'}")
+
+
+def check_ref(ref: str) -> str:
+    if not REF_RE.match(ref):
+        raise SecretError(f"Not a 1Password reference: {ref!r}. Use op://<vault>/<item>/<field>.")
+    return ref
+
+
+Source = tuple  # ("op", ref) or ("ask", label)
+
+
+def parse_source(text: str) -> Source:
+    """What an --env value or a get argument names: an op:// reference, or a label the phone shows."""
+    if text.startswith("op:") or "://" in text:  # anything that looks like a reference is checked as one, as before
+        return ("op", check_ref(text))
+    label = text.strip()
+    if len(label) > LABEL_MAX or any(ord(c) < 32 for c in label):
+        raise SecretError(f"A label is plain text up to {LABEL_MAX} characters, got {text[:40]!r}.")
+    return ("ask", label)
+
+
+def parse_env(items: list[str]) -> list[tuple[str, Source]]:
+    """--env NAME[=label] and NAME=op://... items, checked; a name twice is refused."""
+    out: list[tuple[str, Source]] = []
+    for item in items:
+        name, _, rest = item.partition("=")
+        if not NAME_RE.match(name):
+            raise SecretError(f"--env wants NAME, NAME=label or NAME=op://<vault>/<item>/<field>, got {item!r}.")
+        if any(name == n for n, _ in out):
+            raise SecretError(f"--env names {name} twice.")
+        out.append((name, parse_source(rest) if rest else ("ask", "")))
+    return out
+
+
+def fingerprint(pubkey: bytes) -> str:
+    """Four groups of four hex (A1B2-C3D4-E5F6-0789), from the public key: the bridge and the phone show the same."""
+    h = hashlib.sha256(pubkey).hexdigest()[:16].upper()
+    return "-".join(h[i:i + 4] for i in range(0, 16, 4))
+
+
+def _crypto():
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization  # noqa: PLC0415
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey  # noqa: PLC0415
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: PLC0415
+    except ImportError:
+        raise SecretError("The cryptography package is missing: reinstall grove (uv tool install --editable ...).") from None
+    return hashes, serialization, X25519PrivateKey, X25519PublicKey, AESGCM, HKDF
+
+
+def _box_key(shared: bytes, eph: bytes, recipient: bytes, request: str) -> bytes:
+    hashes, _, _, _, _, HKDF = _crypto()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + recipient, info=f"{SEAL_VERSION}\n{request}".encode()).derive(shared)
+
+
+def seal(value: str, recipient: bytes, request: str, nonce: str) -> bytes:
+    """What the phone does: encrypts a value to a request's public key. Here for tests and the docs."""
+    _, serialization, X25519PrivateKey, X25519PublicKey, AESGCM, _ = _crypto()
+    eph = X25519PrivateKey.generate()
+    eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    key = _box_key(eph.exchange(X25519PublicKey.from_public_bytes(recipient)), eph_pub, recipient, request)
+    iv = os.urandom(12)
+    return eph_pub + iv + AESGCM(key).encrypt(iv, value.encode("utf-8"), f"{request}\n{nonce}".encode())
+
+
+def unseal(blob: bytes, private, recipient: bytes, request: str, nonce: str) -> str:
+    """Decrypts what the phone sealed to this request's key; a SecretError, with no detail, when it does not open."""
+    _, _, _, X25519PublicKey, AESGCM, _ = _crypto()
+    try:
+        eph_pub, iv, body = blob[:32], blob[32:44], blob[44:]
+        if len(blob) < 44 + 16:
+            raise ValueError
+        key = _box_key(private.exchange(X25519PublicKey.from_public_bytes(eph_pub)), eph_pub, recipient, request)
+        return AESGCM(key).decrypt(iv, body, f"{request}\n{nonce}".encode()).decode("utf-8")
+    except Exception:  # noqa: BLE001 - whatever the failure, say nothing of the bytes
+        raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
+
+
+def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say) -> dict:
+    """Sends one request line, waits for the answer line: the reply, or a SecretError."""
+    path = sock or socket_path()
+    if not hasattr(socket, "AF_UNIX"):
+        raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here).", EXIT_UNREACHABLE)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(10)
+        try:
+            s.connect(str(path))
+        except OSError as e:
+            if e.errno is None and "too long" in str(e):  # AF_UNIX paths hold ~104 bytes (macOS) to 108 (Linux)
+                raise SecretError(f"The socket path is too long for a Unix socket ({len(os.fsencode(path))} bytes): {path}. "
+                                  "Set GROVE_SECRETS_SOCKET (and the bridge's GM_SECRETS_SOCKET) to a shorter one.", EXIT_UNREACHABLE) from None
+            raise SecretError(f"The grove bridge is not reachable ({path}: {e.strerror or type(e).__name__}). "
+                              "Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
+        s.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        if say:
+            say("Waiting for the phone...")
+        deadline = time.monotonic() + wait
+        buf = b""
+        while b"\n" not in buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED)
+            s.settimeout(left)
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED) from None
+            except OSError as e:
+                raise SecretError(f"The bridge's connection failed: {e.strerror or type(e).__name__}.", EXIT_UNREACHABLE) from None
+            if not chunk:
+                break
+            buf += chunk
+        try:
+            reply = json.loads(buf.split(b"\n", 1)[0])
+        except ValueError:
+            raise SecretError("The bridge closed the connection without an answer it could give." if not buf.strip()
+                              else "The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE if not buf.strip() else EXIT_FAIL) from None
+        if not isinstance(reply, dict):
+            raise SecretError("The bridge sent an answer grove cannot read.")
+        if reply.get("ok") is not True:
+            raise refusal(str(reply.get("error") or ""), what)
+        return reply
+    finally:
+        s.close()
+
+
+def request(ref: str, reason: str = "", sock: Path | None = None, wait: float = WAIT_LIMIT, say=None) -> str:
+    """The 1Password form: asks the bridge to read one reference, waits for the decision: its value, or a SecretError."""
+    reply = _exchange({"op": "read", "ref": ref, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd()}, ref, sock, wait, say)
+    value = reply.get("value")
+    if not isinstance(value, str):
+        raise SecretError("The bridge's answer had no value.")
+    return value
+
+
+def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
+    """Asks for a secret typed on the phone: a key pair for this request alone, the public half sent, the answer
+    decrypted in memory. Its value, or a SecretError."""
+    _, serialization, X25519PrivateKey, _, _, _ = _crypto()
+    private = X25519PrivateKey.generate()
+    pub = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if say:
+        say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {fingerprint(pub)}; "
+            "check the phone shows the same before sending.")
+    msg = {"op": "ask", "name": name, "label": label, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd(),
+           "pubkey": base64.b64encode(pub).decode("ascii")}
+    reply = _exchange(msg, name, sock, wait, say)
+    try:
+        blob = base64.b64decode(reply.get("ciphertext") or "", validate=True)
+    except (ValueError, TypeError):
+        raise SecretError("The bridge's answer had no sealed value.") from None
+    request, nonce = reply.get("request"), reply.get("nonce")
+    if not isinstance(request, str) or not isinstance(nonce, str) or not request or not nonce:
+        raise SecretError("The bridge's answer had no request id and nonce, which the sealed value is bound to.")
+    if reply.get("fingerprint") not in (None, fingerprint(pub)):
+        raise SecretError("The bridge answered for another key than this request's; nothing was released.")
+    return unseal(blob, private, pub, request, nonce)
+
+
+def obtain(name: str, source: Source, reason: str, sock: Path | None, say) -> str:
+    return request(source[1], reason, sock, say=say) if source[0] == "op" else ask(name, source[1], reason, sock, say=say)
+
+
+def run(env_items: list[str], command: list[str], reason: str = "", sock: Path | None = None, say=None) -> int:
+    """Runs the command with the secrets in its environment only; its exit code."""
+    pairs = parse_env(env_items)
+    if not pairs:
+        raise SecretError("Give at least one --env NAME[=label].")
+    if not command:
+        raise SecretError("Give the command to run after --, e.g. grove secret run --env TOKEN -- some-cli")
+    env = dict(os.environ)
+    for name, source in pairs:
+        env[name] = obtain(name, source, reason, sock, say)
+    try:
+        return subprocess.run(command, env=env).returncode
+    except FileNotFoundError:
+        raise SecretError(f"Command not found: {command[0]}") from None
+    except OSError as e:
+        raise SecretError(f"Could not run {command[0]}: {e.strerror or type(e).__name__}") from None
+
+
+def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False, sock: Path | None = None, say=None) -> Path:
+    """One secret (NAME[=label], or an op:// reference) into a new file, mode 0600. Never stdout: that is the agent's transcript."""
+    if target.startswith("op:") or "://" in target:
+        name, source = "", parse_source(target)
+    else:
+        name, _, rest = target.partition("=")
+        if not NAME_RE.match(name):
+            raise SecretError(f"grove secret get wants NAME, NAME=label or op://<vault>/<item>/<field>, got {target!r}.")
+        source = parse_source(rest) if rest else ("ask", "")
+    if to_file in ("", "-"):
+        raise SecretError("grove secret get never prints a secret: give --to-file <path>.")
+    path = Path(to_file)
+    try:
+        existing = os.stat(path)
+    except OSError:
+        existing = None
+    if existing is not None and (stat.S_ISCHR(existing.st_mode) or stat.S_ISFIFO(existing.st_mode) or stat.S_ISSOCK(existing.st_mode)):
+        raise SecretError(f"{path} is a terminal, pipe or socket, where the value would be printed: give a file.")
+    if existing is not None and not force:
+        raise SecretError(f"{path} exists; --force replaces it.")
+    if not path.parent.is_dir():
+        raise SecretError(f"{path.parent} is not a folder.")
+    value = obtain(name, source, reason, sock, say)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | (os.O_TRUNC if force else os.O_EXCL)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        raise SecretError(f"Could not write {path}: {e.strerror or type(e).__name__}") from None
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        if force and hasattr(os, "fchmod"):
+            os.fchmod(f.fileno(), 0o600)  # --force reuses a file that may have had a wider mode
+        f.write(value)
+    return path
+
+
+def main_run(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        command = list(a.command)
+        if command[:1] == ["--"]:
+            command = command[1:]
+        return run(a.env or [], command, a.reason or "", say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+
+
+def main_get(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        path = get_to_file(a.target, a.to_file or "", a.reason or "", a.force, say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"Wrote {path} (0600).")
+    return 0

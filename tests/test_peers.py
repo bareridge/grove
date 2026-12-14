@@ -112,7 +112,8 @@ class FakeBridge:
     """A grove bridge on 127.0.0.1, from data: bridge first, then session; grove
     on grove.watch; frame on watch; ok / grove.result for requests, recorded."""
 
-    def __init__(self, rows=None, panes=None, protocol=1, results=None):
+    def __init__(self, rows=None, panes=None, protocol=1, results=None, load=None):
+        self.load = load  # the machine's load, in its board (grove load --json)
         self.rows = rows if rows is not None else [bridge_row()]
         self.panes = panes if panes is not None else [
             {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "workspace": "GH-12-Widget (app)", "tab": "1",
@@ -175,7 +176,8 @@ class FakeBridge:
     async def push_board(self, ws=None):
         msg = json.dumps({"t": "grove", "groves": self.groves(),
                           "board": {"groveName": "Lab box", "at": 1, "remote": True, "herdr": True, "rows": self.rows,
-                                    "reviews": [], "mine": [], "notes": []}})
+                                    "reviews": [], "mine": [], "notes": [],
+                                    **({"load": self.load} if self.load is not None else {})}})
         for c in ([ws] if ws else list(self.conns)):
             await c.send(msg)
 

@@ -1,0 +1,688 @@
+"""grove schedule: grove runs work on a timer or an event.
+
+A schedule is a trigger and what to do when it fires:
+
+    trigger   (none: by hand, grove schedule run)
+              --cron '0 2 * * *'               a 5-field cron line (local time)
+              --on review-requested            a PR asks the gh user's review (any repo cloned here, or --repo)
+              --on issue-labeled:<label>       an open issue of --repo gets the label
+              --on pr-checks-failed            one of the gh user's open PRs in --repo has failing checks
+    steps     --action quick|ticket|review|nudge    one step, or a recipe: --step quick --step wait-pr --step review ...
+
+A step is `do` or `do=text`:
+
+    quick[=prompt]    new-quick <repo> with the prompt (the task its agent is told)
+    ticket[=prompt]   new-ticket <repo> <GH-n> (an issue-labeled run's issue, or --ticket KEY)
+    review            new-review <repo> <pr> (the PR that fired it, or the one wait-pr found)
+    nudge[=message]   a reminder comment on the PR (grove nudge)
+    wait-pr           wait until the change the run started has a PR
+    ask=question      wait for the user's answer: grove schedule approve|deny <run>
+
+Text may use {repo} {number} {title} {url} {author} {label} {key} {branch} {pr} {schedule} {run}.
+
+Definitions live in the pack (schedules.json, shared by PR; --share) or locally
+(schedules.local.json, which wins by name); pausing is local. A run is recorded in
+~/.grove/schedule/runs.json (its start, each step and its result), so a restart
+carries on where it stopped; `grove schedule tick --watch` (started by `add`) fires
+what is due and advances the runs. A step that starts an agent waits for room on
+this machine (grove load: maxAgents, minFreeMemory) instead of piling on.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+START_STEPS = ("quick", "ticket", "review", "nudge")
+STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
+ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed")
+FINAL = ("done", "failed", "declined")
+KEEP_RUNS = 200
+POLL = float(os.environ.get("GROVE_SCHEDULE_POLL") or 30.0)         # seconds between the watcher's looks
+EVENT_POLL = float(os.environ.get("GROVE_SCHEDULE_EVENT_POLL") or 120.0)  # seconds between asking GitHub
+WAIT_PR_LIMIT = 7 * 86400                                          # a wait-pr that long fails the run
+
+
+class ScheduleError(Exception):
+    """A message for the user; grove prints it and exits 1."""
+
+
+# --- where things live ----------------------------------------------------------
+
+def state_dir(g) -> Path:
+    return g.STATE_DIR / "schedule"
+
+
+def shared_path(g) -> Path:
+    return g.PACK_DIR / "schedules.json"
+
+
+def local_path(g) -> Path:
+    return g.PACK_HOME / "schedules.local.json"
+
+
+def _read(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as e:
+        raise ScheduleError(f"{path} is unreadable: {e}")
+
+
+def _write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_defs(path: Path) -> list[dict]:
+    data = _read(path, {"schedules": []})
+    items = data.get("schedules") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ScheduleError(f'{path}: expected {{"schedules": [...]}}.')
+    for s in items:
+        validate(s, str(path))
+    return items
+
+
+def all_defs(g) -> list[tuple[dict, str]]:
+    """(schedule, "shared"|"local"): the pack's, then the local ones; a local one replaces a shared one of its name."""
+    local = read_defs(local_path(g))
+    names = {s["name"] for s in local}
+    return [(s, "shared") for s in read_defs(shared_path(g)) if s["name"] not in names] + [(s, "local") for s in local]
+
+
+def validate(s, where: str) -> None:
+    def bad(why):
+        raise ScheduleError(f"{where}: schedule {s.get('name', '?') if isinstance(s, dict) else s!r}: {why}")
+    if not isinstance(s, dict) or not isinstance(s.get("name"), str) or not NAME_RE.match(s["name"]):
+        bad("a name of letters, digits, '.', '_' and '-' is needed")
+    if s.get("cron") and s.get("on"):
+        bad('"cron" and "on" together: choose one (neither: it runs by hand, grove schedule run)')
+    if s.get("cron"):
+        parse_cron(s["cron"])
+    elif s.get("on"):
+        kind, _, arg = str(s["on"]).partition(":")
+        if kind not in ON_KINDS:
+            bad(f'"on" is one of {", ".join(ON_KINDS)} (issue-labeled:<label>), not {s["on"]!r}')
+        if kind == "issue-labeled" and not arg:
+            bad('issue-labeled needs a label: "issue-labeled:<label>"')
+        if kind != "review-requested" and not s.get("repo"):
+            bad(f"{kind} needs a repo")
+    steps = s.get("steps")
+    if not isinstance(steps, list) or not steps:
+        bad('"steps" is a list of steps')
+    for st in steps:
+        if not isinstance(st, dict) or st.get("do") not in STEP_KINDS:
+            bad(f'a step is {{"do": one of {", ".join(STEP_KINDS)}}}, not {st!r}')
+        if st["do"] == "ask" and not st.get("text"):
+            bad("an ask step needs its question: ask=<question>")
+    if any(st["do"] in ("quick", "ticket", "nudge") for st in steps) and not s.get("repo") and not (s.get("on") or "").startswith("review-requested"):
+        bad("a step that starts work needs a repo")
+
+
+# --- cron -------------------------------------------------------------------------
+
+FIELDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+
+
+def parse_cron(text: str) -> list[tuple[set[int], bool]]:
+    """Five fields (minute hour day-of-month month day-of-week): * , - / ; each (values, was "*")."""
+    parts = str(text).split()
+    if len(parts) != 5:
+        raise ScheduleError(f"cron {text!r}: five fields (minute hour day month weekday).")
+    out = []
+    for part, (lo, hi) in zip(parts, FIELDS):
+        vals: set[int] = set()
+        for piece in part.split(","):
+            m = re.fullmatch(r"(\*|\d+(?:-\d+)?)(?:/(\d+))?", piece)
+            if not m:
+                raise ScheduleError(f"cron {text!r}: cannot read {piece!r}.")
+            rng, step = m.group(1), int(m.group(2) or 1)
+            if step < 1:
+                raise ScheduleError(f"cron {text!r}: a step of 0.")
+            if rng == "*":
+                a, b = lo, hi
+            elif "-" in rng:
+                a, b = (int(x) for x in rng.split("-"))
+            else:
+                a = int(rng)
+                b = hi if m.group(2) else a
+            if not (lo <= a <= b <= hi):
+                raise ScheduleError(f"cron {text!r}: {piece!r} is out of range {lo}-{hi}.")
+            vals.update(range(a, b + 1, step))
+        out.append(({v % 7 for v in vals} if hi == 7 else vals, part.startswith("*")))
+    return out
+
+
+def cron_matches(fields, t: time.struct_time) -> bool:
+    (mi, _), (h, _), (dom, dom_any), (mo, _), (dow, dow_any) = fields
+    if t.tm_min not in mi or t.tm_hour not in h or t.tm_mon not in mo:
+        return False
+    d_ok, w_ok = t.tm_mday in dom, (t.tm_wday + 1) % 7 in dow  # tm_wday: Monday 0; cron: Sunday 0
+    return (d_ok or w_ok) if not dom_any and not dow_any else (d_ok and w_ok)
+
+
+def cron_due(text: str, since: float, now: float) -> bool:
+    """Whether the cron line fired at some minute in (since, now]: the last 8 days at most, so a long-stopped
+    watcher fires once when it is back, not once per missed night."""
+    fields = parse_cron(text)
+    first = int(since // 60 + 1) * 60
+    first = max(first, int(now // 60 - 8 * 24 * 60) * 60)
+    for ts in range(first, int(now // 60) * 60 + 1, 60):
+        if cron_matches(fields, time.localtime(ts)):
+            return True
+    return False
+
+
+# --- state: runs, what was seen, who is paused ----------------------------------------
+
+def runs_read(g) -> dict:
+    data = _read(state_dir(g) / "runs.json", {})
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        return {"next": 1, "runs": []}
+    return data
+
+
+def runs_write(g, data: dict) -> None:
+    finished = [r for r in data["runs"] if r["status"] in FINAL]
+    for r in finished[:-KEEP_RUNS]:
+        data["runs"].remove(r)
+    _write(state_dir(g) / "runs.json", data)
+
+
+def state_read(g) -> dict:
+    data = _read(state_dir(g) / "state.json", {})
+    for k, v in (("fired", {}), ("seen", {}), ("polled", {}), ("paused", []), ("errors", {})):
+        if not isinstance(data.get(k), type(v)):
+            data[k] = v
+    return data
+
+
+def state_write(g, data: dict) -> None:
+    _write(state_dir(g) / "state.json", data)
+
+
+class _Ctx(dict):
+    def __missing__(self, key):
+        return ""
+
+
+def fill(text: str, ctx: dict) -> str:
+    try:
+        return str(text).format_map(_Ctx(ctx))
+    except (ValueError, IndexError, AttributeError):
+        return str(text)  # a stray brace in a prompt is the prompt's own
+
+
+def pascal(name: str) -> str:
+    return "".join(w[:1].upper() + w[1:] for w in re.split(r"[^A-Za-z0-9]+", name) if w) or "Run"
+
+
+# --- firing -----------------------------------------------------------------------------
+
+def start_run(g, s: dict, trigger: str, ctx: dict) -> dict:
+    data = runs_read(g)
+    run = {"id": data["next"], "schedule": s["name"], "at": int(time.time()), "trigger": trigger, "status": "running",
+           "ctx": {**{k: v for k, v in ctx.items() if v not in (None, "")}, "repo": ctx.get("repo") or s.get("repo") or ""},
+           "steps": [{**st, "status": "pending"} for st in s["steps"]], "result": ""}
+    run["ctx"].update({"schedule": s["name"], "run": run["id"]})
+    data["next"] += 1
+    data["runs"].append(run)
+    runs_write(g, data)
+    return run
+
+
+def room(g) -> tuple[bool, str]:
+    """(room, why not) for a step that starts an agent. As grove's own start
+    gate: with neither maxAgents nor minFreeMemory set there is room, measured
+    or not; a load that cannot be measured (no psutil) is room too, and a
+    malformed limit is a warning, ignored. A schedule never stalls on them."""
+    try:
+        if all(v is None for v in g.machine_limits(lenient=True).values()):
+            return True, ""
+        load = g.machine_load(lenient=True)
+    except Exception:  # not measured: start, as grove does
+        return True, ""
+    return load["room"], load["why"]
+
+
+def cli(g, argv: list[str]) -> tuple[int, str]:
+    """grove <argv>, as its own process (what a start prints is its result)."""
+    r = subprocess.run([sys.executable, g.__file__, *argv], stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", env=os.environ.copy())
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def last_line(text: str) -> str:
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in text.splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def step_argv(run: dict, st: dict) -> list[str]:
+    ctx, do = run["ctx"], st["do"]
+    text = fill(st.get("text") or "", ctx)
+    repo = st.get("repo") or ctx.get("repo")
+    if not repo:
+        raise ScheduleError("the step has no repo")
+    if do == "quick":
+        short = f"{pascal(run['schedule'])}-{run['id']}"
+        ctx["branch"] = f"quick-{short}"
+        return ["new-quick", repo, short, *(["--prompt", text] if text else [])]
+    if do == "ticket":
+        key = st.get("key") or ctx.get("key") or (f"GH-{ctx['number']}" if ctx.get("number") else "")
+        if not key:
+            raise ScheduleError("a ticket step needs an issue: issue-labeled runs have it; otherwise --ticket KEY")
+        ctx["key"] = key
+        return ["new-ticket", repo, key, *(["--prompt", text] if text else [])]
+    number = ctx.get("pr") or ctx.get("number")
+    if not number:
+        raise ScheduleError(f"a {do} step needs a PR: a review-requested run has it, or wait-pr finds the run's own")
+    if do == "review":
+        return ["new-review", repo, str(number)]
+    return ["nudge", repo, str(number), "--message", text or "Friendly reminder: this PR is waiting for a review."]
+
+
+def advance(g, run: dict, now: float) -> bool:
+    """Take a run as far as it goes now: True when anything changed."""
+    changed = False
+    for st in run["steps"]:
+        if st["status"] in ("done", "skipped"):
+            continue
+        do = st["do"]
+        if st["status"] == "running":  # a restart in the middle of a start: it may or may not have happened
+            st.update(status="failed", result="interrupted by a restart: look, then run the schedule again if it did not start")
+            run.update(status="failed", result=f"{do}: {st['result']}")
+            return True
+        if do in START_STEPS:
+            if do != "nudge":
+                ok_, why = room(g)
+                if not ok_:
+                    if run.get("note") != f"waiting for room: {why}":
+                        run["note"], changed = f"waiting for room: {why}", True
+                    return changed
+            try:
+                argv = step_argv(run, st)
+            except ScheduleError as e:
+                st.update(status="failed", result=str(e))
+                run.update(status="failed", result=f"{do}: {e}")
+                return True
+            st.update(status="running", at=int(now))
+            persist(g, run)
+            code, out = cli(g, argv)
+            queued = "queued as #" in out
+            st.update(status="done" if code == 0 else "failed", result=("queued: " if queued else "") + last_line(out)[:300])
+            run.pop("note", None)
+            if code:
+                run.update(status="failed", result=f"{do}: {st['result']}")
+                return True
+            changed = True
+            continue
+        if do == "wait-pr":
+            if "at" not in st:
+                st["at"], changed = int(now), True
+            found = find_pr(g, run["ctx"])
+            if found:
+                run["ctx"].update(pr=found["number"], url=found["url"])
+                st.update(status="done", result=f"PR #{found['number']}")
+                changed = True
+                continue
+            if now - st["at"] > WAIT_PR_LIMIT:
+                st.update(status="failed", result="no PR after 7 days")
+                run.update(status="failed", result="wait-pr: no PR after 7 days")
+                return True
+            st["status"], run["note"] = "waiting", "waiting for the change's PR"
+            return True if changed else False
+        if do == "ask":
+            if st["status"] != "waiting":
+                st.update(status="waiting", at=int(now), question=fill(st["text"], run["ctx"]))
+                run.update(status="waiting", note=f"asks: {st['question']}")
+                return True
+            return changed  # waits for approve / deny
+    if all(st["status"] in ("done", "skipped") for st in run["steps"]):
+        run.update(status="done", result=next((st["result"] for st in reversed(run["steps"]) if st.get("result")), "done"))
+        run.pop("note", None)
+        return True
+    return changed
+
+
+def persist(g, run: dict) -> None:
+    data = runs_read(g)
+    data["runs"] = [run if r["id"] == run["id"] else r for r in data["runs"]]
+    runs_write(g, data)
+
+
+def find_pr(g, ctx: dict) -> dict | None:
+    slug = g.repo_slug(ctx.get("repo") or "")
+    if not slug:
+        return None
+    args = ["pr", "list", "-R", slug, "--state", "all", "--limit", "5", "--json", "number,url,state"]
+    args += ["--head", ctx["branch"]] if ctx.get("branch") else ["--search", f"{ctx.get('key', '')} in:title"] if ctx.get("key") else []
+    if len(args) == 10:
+        return None
+    found, _ = g.gh_json(args)
+    return found[0] if isinstance(found, list) and found else None
+
+
+# --- events ------------------------------------------------------------------------------
+
+def local_repos(g) -> dict[str, str]:
+    """<owner>/<name> (lower case) -> the repo's folder name, for each repo cloned here."""
+    out = {}
+    for name in g.board_repos(None):
+        slug = g.repo_slug(name)
+        if slug:
+            out[slug.lower()] = name
+    return out
+
+
+def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
+    """(trigger text, ctx) for each event of an "on" schedule that is new since the last look. The first look
+    only records what is there: turning a schedule on acts on what arrives from then on."""
+    kind, _, arg = s["on"].partition(":")
+    name = s["name"]
+    if kind == "review-requested":
+        if "review" not in shared:
+            shared["review"] = g.review_requests()
+        found, why = shared["review"]
+        if why and not found:
+            state["errors"][name] = why
+            return []
+        cloned = local_repos(g)
+        cur = {p["url"]: p for p in found if not p.get("isDraft") and p["repo"].lower() in cloned
+               and (not s.get("repo") or cloned[p["repo"].lower()] == s["repo"])}
+        items = {u: ({"repo": cloned[p["repo"].lower()], "number": p["number"], "title": p["title"], "url": u,
+                      "author": p["author"]}, f"review of {p['repo']}#{p['number']} requested") for u, p in cur.items()}
+    else:
+        slug = g.repo_slug(s["repo"])
+        if not slug:
+            state["errors"][name] = f"{s['repo']} is not a GitHub repo known here"
+            return []
+        if kind == "issue-labeled":
+            found, why = g.gh_json(["issue", "list", "-R", slug, "--label", arg, "--state", "open", "--limit", "100",
+                                    "--json", "number,title,url"])
+            rows = {str(i["number"]): ({"repo": s["repo"], "number": i["number"], "title": i["title"], "url": i["url"],
+                                        "label": arg, "key": f"GH-{i['number']}"}, f"issue #{i['number']} labeled {arg}")
+                    for i in found or []}
+        else:
+            found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
+                                    "number,title,url,headRefOid,statusCheckRollup"])
+            rows = {f"{p['number']}@{p['headRefOid']}": ({"repo": s["repo"], "number": p["number"], "title": p["title"],
+                                                         "url": p["url"]}, f"checks failing on PR #{p['number']}")
+                    for p in found or [] if g.pr_checks(p)[1] > 0}
+        if found is None:
+            state["errors"][name] = why
+            return []
+        items = rows
+    state["errors"].pop(name, None)
+    seen = state["seen"].get(name)
+    state["seen"][name] = sorted(items)
+    if seen is None:
+        return []
+    return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]
+
+
+def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
+    """One look: fire what is due, advance the runs. The lines that say what happened."""
+    now = time.time() if now is None else now
+    out: list[str] = []
+    state = state_read(g)
+    shared: dict = {}
+    for s, _ in all_defs(g):
+        name = s["name"]
+        if name in state["paused"]:
+            continue
+        if s.get("cron"):
+            last = state["fired"].setdefault(name, now)  # armed now: no catch-up for the time before
+            if cron_due(s["cron"], last, now):
+                state["fired"][name] = now
+                state_write(g, state)
+                run = start_run(g, s, f"cron {s['cron']}", {})
+                out.append(f"{name}: fired (run #{run['id']})")
+        elif s.get("on") and (force_events or now - state["polled"].get(name, 0) >= EVENT_POLL):
+            state["polled"][name] = now
+            for trigger, ctx in events(g, s, state, shared):
+                run = start_run(g, s, trigger, ctx)
+                out.append(f"{name}: {trigger} (run #{run['id']})")
+            state_write(g, state)
+    state_write(g, state)
+    data = runs_read(g)
+    for run in data["runs"]:
+        if run["status"] in ("running", "waiting") and advance(g, run, now):
+            persist(g, run)
+            out.append(f"run #{run['id']} ({run['schedule']}): {run['status']}" + (f", {run['result']}" if run.get("result") else ""))
+    return out
+
+
+# --- the watcher ----------------------------------------------------------------------------
+
+def pid_alive(g, path: Path) -> bool:
+    if g.psutil is None:  # no psutil: not known to run (the except below would need g.psutil.Error)
+        return False
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+        return g.psutil.pid_exists(pid) and g.psutil.Process(pid).status() != g.psutil.STATUS_ZOMBIE
+    except (OSError, ValueError, AttributeError, g.psutil.Error):
+        return False
+
+
+def ensure_runner(g) -> None:
+    """Start `grove schedule tick --watch` in the background unless one runs."""
+    pidfile = state_dir(g) / "runner.pid"
+    if os.environ.get("GROVE_SCHEDULE_NO_RUNNER") or pid_alive(g, pidfile):
+        return
+    log = g.STATE_DIR / "logs" / "schedule.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a", encoding="utf-8") as out:
+        kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
+        try:
+            p = subprocess.Popen([sys.executable, g.__file__, "schedule", "tick", "--watch"], creationflags=g.DETACH | g.BREAKAWAY, **kw)
+        except OSError:
+            p = subprocess.Popen([sys.executable, g.__file__, "schedule", "tick", "--watch"], creationflags=g.DETACH, **kw)
+    pidfile.parent.mkdir(parents=True, exist_ok=True)
+    pidfile.write_text(str(p.pid), encoding="utf-8")
+    g.dim(f"  schedule runner pid {p.pid}, log {log}")
+
+
+def watch(g) -> None:
+    pidfile = state_dir(g) / "runner.pid"
+    pidfile.parent.mkdir(parents=True, exist_ok=True)
+    pidfile.write_text(str(os.getpid()), encoding="utf-8")
+    while True:
+        try:
+            for line in tick(g):
+                print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
+        except ScheduleError as e:
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), f"error: {e}", flush=True)
+        if not all_defs(g):
+            return
+        time.sleep(POLL)
+
+
+# --- the command ----------------------------------------------------------------------------
+
+def parse_step(text: str) -> dict:
+    do, eq, body = text.partition("=")
+    do = do.strip()
+    if do not in STEP_KINDS:
+        raise ScheduleError(f"a step is one of {', '.join(STEP_KINDS)} (or do=text), not {text!r}")
+    return {"do": do, **({"text": body.strip()} if eq and body.strip() else {})}
+
+
+def last_run(runs: list[dict], name: str) -> dict | None:
+    return next((r for r in reversed(runs) if r["schedule"] == name), None)
+
+
+def ago(ts: float) -> str:
+    d = max(0, int(time.time() - ts))
+    return f"{d}s ago" if d < 120 else f"{d // 60} min ago" if d < 7200 else f"{d // 3600} h ago" if d < 172800 else f"{d // 86400} d ago"
+
+
+def describe(run: dict | None) -> str:
+    if not run:
+        return "never"
+    tail = run.get("result") or run.get("note") or ""
+    return f"#{run['id']} {run['status']} {ago(run['at'])}" + (f": {tail}" if tail else "")
+
+
+def approvals(runs: list[dict]) -> list[dict]:
+    return [{"run": r["id"], "schedule": r["schedule"], "question": st.get("question") or st.get("text", ""), "since": st.get("at", r["at"]),
+             "repo": r["ctx"].get("repo", ""), "url": r["ctx"].get("url", "")}
+            for r in runs if r["status"] == "waiting" for st in r["steps"] if st["do"] == "ask" and st["status"] == "waiting"]
+
+
+def main(g, a) -> None:
+    try:
+        run_action(g, a)
+    except ScheduleError as e:
+        raise g.Fail(str(e))
+
+
+def find_def(g, name: str) -> tuple[dict, str]:
+    for s, where in all_defs(g):
+        if s["name"] == name:
+            return s, where
+    raise ScheduleError(f'No schedule is called "{name}" (grove schedule list).')
+
+
+def run_action(g, a) -> None:
+    action = a.action or "list"
+    if action == "add":
+        if not a.name:
+            raise ScheduleError("grove schedule add <name> --cron '...' | --on <event> --action <what> [--repo R] [--prompt T]")
+        steps = [parse_step(x) for x in (a.step or [])]
+        if a.action_kind:
+            steps.insert(0, {"do": a.action_kind, **({"text": a.prompt} if a.prompt else {})})
+        elif a.prompt and steps and "text" not in steps[0]:
+            steps[0]["text"] = a.prompt
+        if a.ticket:
+            for st in steps:
+                if st["do"] == "ticket":
+                    st["key"] = a.ticket
+        s = {"name": a.name, **({"repo": a.repo} if a.repo else {}), **({"cron": a.cron} if a.cron else {}),
+             **({"on": a.on} if a.on else {}), "steps": steps}
+        validate(s, "new schedule")
+        if a.repo and not g.find_repo(a.repo):
+            raise ScheduleError(f"{a.repo} is not a repo here (grove add-repo).")
+        path = shared_path(g) if a.share else local_path(g)
+        items = read_defs(path)
+        if any(x["name"] == a.name for x in items) or any(x["name"] == a.name for x, _ in all_defs(g)):
+            raise ScheduleError(f'A schedule called "{a.name}" exists: grove schedule remove {a.name} first.')
+        items.append(s)
+        _write(path, {"schedules": items})
+        state = state_read(g)
+        state["fired"][a.name] = time.time()  # a cron counts from now
+        state_write(g, state)
+        g.ok(f'Schedule "{a.name}" added to {path.name}' + (" (commit it by PR: it is the pack's)" if a.share else "") + ".")
+        ensure_runner(g)
+    elif action == "list":
+        state, data = state_read(g), runs_read(g)
+        rows = []
+        for s, where in all_defs(g):
+            run = last_run(data["runs"], s["name"])
+            rows.append({"name": s["name"], "repo": s.get("repo", ""), "trigger": f"cron {s['cron']}" if s.get("cron") else f"on {s['on']}" if s.get("on") else "by hand",
+                         "steps": [st["do"] + (f"={st['text']}" if st.get("text") else "") for st in s["steps"]], "defined": where,
+                         "paused": s["name"] in state["paused"], "lastRun": run, "error": state["errors"].get(s["name"], ""),
+                         "running": sum(1 for r in data["runs"] if r["schedule"] == s["name"] and r["status"] not in FINAL)})
+        if a.json:
+            print(json.dumps({"version": 1, "schedules": rows, "approvals": approvals(data["runs"]),
+                              "runner": pid_alive(g, state_dir(g) / "runner.pid")}))
+            return
+        if not rows:
+            print("No schedules (grove schedule add).")
+            return
+        g.table(["NAME", "TRIGGER", "DOES", "STATE", "LAST RUN"],
+                [[r["name"], r["trigger"], " > ".join(r["steps"])[:50], "paused" if r["paused"] else r["defined"],
+                  describe(r["lastRun"]) + (f"   (looking failed: {r['error']})" if r["error"] else "")] for r in rows])
+        for ap in approvals(data["runs"]):
+            g.note(f"Waiting for you: run #{ap['run']} ({ap['schedule']}) asks: {ap['question']}  (grove schedule approve|deny {ap['run']})")
+        if not pid_alive(g, state_dir(g) / "runner.pid"):
+            g.dim("No runner: grove schedule tick --watch fires them on their own.")
+    elif action in ("pause", "resume"):
+        s, _ = find_def(g, a.name or "")
+        state = state_read(g)
+        state["paused"] = sorted({*state["paused"], s["name"]} if action == "pause" else set(state["paused"]) - {s["name"]})
+        if action == "resume" and s.get("cron"):
+            state["fired"][s["name"]] = time.time()  # no catch-up for the pause
+        state_write(g, state)
+        g.ok(f'"{s["name"]}" is {"paused" if action == "pause" else "on again"}.')
+        if action == "resume":
+            ensure_runner(g)
+    elif action == "remove":
+        s, where = find_def(g, a.name or "")
+        for path in (local_path(g), shared_path(g)):
+            items = read_defs(path)
+            if any(x["name"] == s["name"] for x in items):
+                if path == shared_path(g) and not a.share:
+                    raise ScheduleError(f'"{s["name"]}" is the pack\'s (schedules.json): remove it with --share, and commit that by PR.')
+                _write(path, {"schedules": [x for x in items if x["name"] != s["name"]]})
+        state = state_read(g)
+        for k in ("fired", "seen", "polled", "errors"):
+            state[k].pop(s["name"], None)
+        state["paused"] = [x for x in state["paused"] if x != s["name"]]
+        state_write(g, state)
+        g.ok(f'Schedule "{s["name"]}" removed.')
+    elif action == "run":
+        s, _ = find_def(g, a.name or "")
+        ctx = {k: v for k, v in (("repo", a.repo), ("number", a.number), ("key", a.ticket)) if v}
+        if s.get("on") and not ctx.get("number") and s["on"].startswith("review"):
+            raise ScheduleError("a review-requested schedule run by hand needs the PR: --repo R --number N")
+        run = start_run(g, s, "by hand", ctx)
+        g.ok(f'"{s["name"]}" fired by hand: run #{run["id"]}.')
+        for line in tick(g):
+            print(f"  {line}")
+        ensure_runner(g)
+    elif action == "runs":
+        data = runs_read(g)
+        runs = [r for r in data["runs"] if not a.name or r["schedule"] == a.name]
+        if a.json:
+            print(json.dumps({"version": 1, "runs": runs, "approvals": approvals(runs)}))
+            return
+        if not runs:
+            print("No runs yet.")
+            return
+        g.table(["RUN", "SCHEDULE", "WHEN", "STATUS", "STEPS"],
+                [[f"#{r['id']}", r["schedule"], ago(r["at"]), r["status"] + (f" ({r['note']})" if r.get("note") else ""),
+                  "; ".join(f"{st['do']}: {st['status']}" + (f" ({st['result']})" if st.get("result") else "") for st in r["steps"])]
+                 for r in runs[-30:]])
+    elif action in ("approve", "deny"):
+        try:
+            rid = int(str(a.name or "").lstrip("#"))
+        except ValueError:
+            raise ScheduleError(f"grove schedule {action} <run>: the run's number (grove schedule runs).")
+        data = runs_read(g)
+        run = next((r for r in data["runs"] if r["id"] == rid), None)
+        st = next((x for x in (run or {"steps": []})["steps"] if x["do"] == "ask" and x["status"] == "waiting"), None)
+        if not run or not st:
+            raise ScheduleError(f"Run #{rid} is not waiting for an answer.")
+        if action == "approve":
+            st.update(status="done", result="approved")
+            run.update(status="running")
+            run.pop("note", None)
+        else:
+            st.update(status="failed", result="declined")
+            run.update(status="declined", result=f"declined: {st.get('question', '')}")
+            run.pop("note", None)
+        persist(g, run)
+        g.ok(f"Run #{rid} {'approved' if action == 'approve' else 'declined'}.")
+        if action == "approve":
+            for line in tick(g):
+                print(f"  {line}")
+    elif action == "tick":
+        if a.watch:
+            watch(g)
+        else:
+            lines = tick(g, force_events=True)
+            for line in lines:
+                print(line)
+            if not lines:
+                g.dim("Nothing due.")
+    else:
+        raise ScheduleError("grove schedule [list | add | run | pause | resume | remove | runs | approve | deny | tick]")

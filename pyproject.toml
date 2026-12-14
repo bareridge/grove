@@ -9,7 +9,8 @@ requires-python = ">=3.9"
 # textual draws grove tui (grove_tui.py), and is imported by that command only;
 # websockets links it to other machines' grove bridges and pyte draws their
 # panes (grove_peers.py), imported only once a peer is linked.
-dependencies = ["psutil>=6", "colorama>=0.4.6", "textual>=1", "websockets>=13", "pyte>=0.8"]
+# cryptography seals a secret typed on the phone to the process that asked (grove_secret.py).
+dependencies = ["psutil>=6", "colorama>=0.4.6", "textual>=1", "websockets>=13", "pyte>=0.8", "cryptography>=42"]
 
 [dependency-groups]
 # uv run pytest installs them; the tests are in tests/ (README: Tests).
@@ -30,7 +31,7 @@ build-backend = "setuptools.build_meta"
 # the command runs that checkout's grove.py and reads the pack around it:
 # pulling the pack (with submodule.recurse) updates both. A pack's logo is a
 # file of the pack's, loaded by path (pack.json's "logo"), not a module here.
-py-modules = ["grove", "grove_tui", "grove_peers"]
+py-modules = ["grove", "grove_tui", "grove_peers", "grove_secret", "grove_schedule"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

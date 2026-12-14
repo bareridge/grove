@@ -13,7 +13,8 @@ typically; GROVE_DEV_ROOT overrides it):
 
   grove new-ticket    <repo> <PROJ-XXXX|GH-12> [<ShortName>] [--base <branch>] [--no-jira] [--no-code [--note <text>]]
                       start a ticket; --no-code: work that is not code (its notes in <ticketsFolder>/<folder>/)
-  grove new-quick     <repo> <ShortName> [--base <branch>]       start a quick change
+  grove new-quick     <repo> <ShortName> [--base <branch>] [--prompt <text>]   start a quick change
+  grove schedule      [list|add|run|pause|resume|remove|runs|approve|deny|tick] [<name>]   work on a timer or an event
                       new-ticket / new-quick --from-branch [--note <text>]: continue the branch pushed from another machine
   grove handoff       [[<repo>] <folder>] [--note <text>] [--json]
                       check a change is clean and pushed, and print the command that continues it on another machine
@@ -35,11 +36,14 @@ typically; GROVE_DEV_ROOT overrides it):
                       (--init-local: write repos.local.json from repos.example.json, or bring it up to date)
                       <repo> --set key=value [--share] | --reset | --here on|off   change it (repos.local.json, config.json, or a PR)
   grove info          [--json] [--name <text>|none]   who this grove is: name, environment, machine, pack, version, features
+  grove triage        [<text>] [--no-agent] [--json]   grove misbehaves: snapshot its state and logs, and start an
+                      agent that finds the cause and drafts an issue (it asks before posting or changing anything)
   grove setup         [status|install|capture]   lay down / inspect / capture this machine's setup
   grove ui                                    interactive: repos, up to date?, settings (grove tui's repos screen at a terminal)
   grove tui           [<repo>]                live board: worktrees, agents, tickets, PRs; start, open, finish and remove work
   grove open          [[<repo>] <folder>] [--no-focus]   switch to a worktree's herdr workspace, or open one with claude (inside herdr)
   grove model         [<model> [[<repo>] <folder>]] [--default <model>|none]   the model each claude runs; switch one; the default
+  grove mode          [[<repo>] <folder>] [ask|edits|auto|full]   each agent's permission mode; switch one
   grove deps          [[<repo>] <folder>]     apply the worktree setup again: finish a .venv, copies, npm install
   grove task          [<name> [args...]]      run one of this repo's tasks in the checkout it runs in; no name: list them
   grove serve         [args...]               start the checkout's app: its serve task, or the repo's own way to run
@@ -51,7 +55,9 @@ for that repo's GitHub Issues, or null for none: no tickets), defaultChange
 (ticket|quick), directPush (a quick change or a no-code ticket may skip the
 PR), protected (review is never skipped, whatever directPush says), autoReview (grove tui checks out each PR asking your review there, and
 its claude takes a second look) and ticketsFolder (the folder no-code tickets
-keep their notes in, e.g. "tickets"; null: the repo has none). A missing key
+keep their notes in, e.g. "tickets"; null: the repo has none) and agentMode
+(the permission mode its agents start in, ask|edits|auto|full; null: each
+agent's own default). A missing key
 means scope work and the pack's default policy (pack.json's "defaultPolicy";
 built in: no tracker). grove policy and --tracker write a tracker as
 jira:<PROJECT>, github:<owner>/<name> or none.
@@ -91,6 +97,20 @@ that model; a grove default keeps a switch to the session it was made in. grove
 model shows the default and what each open worktree's claude runs (from its
 session's transcript, as grove tui's MODEL column), switches one (/model typed
 into it, idle only) and sets the default (--default).
+
+Permission modes: one set for every agent, safest first: ask (asks before
+edits and commands), edits (edits without asking), auto (acts without asking,
+holding back what looks risky) and full (asks nothing). Each is mapped to the
+agent's own settings: Claude Code's permission modes (manual, acceptEdits,
+auto, bypassPermissions); OpenCode's TUI auto-accept and its permission rules
+(its auto denies a few destructive commands, having no judge of risk);
+Antigravity's --mode and --dangerously-skip-permissions. An agent with no
+setting for a mode gets the nearest safer one. A repo's policy "agentMode" is
+what its agents start in, --mode on new-ticket, new-quick, new-review and open
+overrides it, and grove mode <mode> switches a running one: a claude by
+Shift+Tab (read back from its footer), any other agent (and a claude into full,
+which needs a start flag) by /exit and a start again in its pane, continuing
+its session, idle only. board --json reports each agent's mode.
 
 Worktree setup: what a new worktree gets beyond git's checkout, in three
 layers, each overriding the one before key by key. Built in: a .venv by uv for
@@ -424,7 +444,7 @@ STATUS = JIRA["statuses"]
 # The GitHub owner a new repo's URL defaults to (grove add-repo <name>); without one, add-repo asks for the URL.
 GITHUB_ORG = pack_str("githubOrg")
 # The holders --close-holders may stop: process names without .exe, any case.
-HOLDER_ALLOWLIST = ["claude", "agy", "opencode", "opencode.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
+HOLDER_ALLOWLIST = ["claude", "agy", "opencode", "opencode.exe", "codex", "codex.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-[0-9]+$")
 GH_PREFIX = "GH"  # a GitHub issue's key: GH-12, branch GH-12-ShortName
 SHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -548,7 +568,7 @@ def git_count(rng: str, cwd: Path) -> int:
 # --- repo policy: repos.local.json, repos.json and config.json ---------------
 # repos.local.json (local, never committed) is this developer's list of repos:
 # one full entry per repo, {"name", "url", "scope", "tracker", "defaultChange",
-# "directPush", "autoReview", "ticketsFolder"}. repos.json (committed, empty unless the team shares an entry)
+# "directPush", "autoReview", "ticketsFolder", "agentMode"}. repos.json (committed, empty unless the team shares an entry)
 # holds entries the same for everyone, changed by PR; a repos.local.json entry
 # of a repos.json repo's name overrides it key by key, in this environment
 # only. A repo in either one is known here. repos.example.json (committed)
@@ -559,11 +579,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode")
 BOOL_KEYS = ("directPush", "protected", "autoReview")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder")
+OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -706,19 +726,22 @@ def config_data() -> dict:
 
 def offered_agents() -> list[str]:
     """The agent kinds this grove starts, the default first: pack.json's
-    "agents" (a list of kinds from AGENTS), else every kind grove knows,
-    Claude Code first."""
+    "agents" (a list of kinds from AGENTS or customAgents), else every kind
+    grove knows, Claude Code first; then the custom agents ("customAgents")
+    the list does not name."""
+    specs = agent_specs()
+    custom = [k for k in specs if k not in AGENTS]
     kinds = PACK.get("agents")
     if kinds is None:
-        return list(AGENTS)
+        return list(AGENTS) + custom
     where = f'{PACK_DIR / PACK_JSON}: "agents"'
     if not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) and k.strip() for k in kinds):
         raise Fail(f"{where} is a list of agent kinds ({', '.join(AGENTS)}), the default first, not {json.dumps(kinds)}.")
     kinds = list(dict.fromkeys(k.strip() for k in kinds))
-    unknown = [k for k in kinds if k not in AGENTS]
+    unknown = [k for k in kinds if k not in specs]
     if unknown:
-        raise Fail(f"{where} names {', '.join(unknown)}, which grove cannot start (it knows {', '.join(AGENTS)}).")
-    return kinds
+        raise Fail(f"{where} names {', '.join(unknown)}, which grove cannot start (it knows {', '.join(specs)}).")
+    return kinds + [k for k in custom if k not in kinds]
 
 
 def pack_plugins() -> list[dict]:
@@ -782,7 +805,10 @@ def check_agent(kind: str, where: str) -> str:
     kind = kind.strip()
     offered = offered_agents()
     if kind not in offered:
-        known = "" if kind in AGENTS else f" grove knows no agent \"{kind}\";"
+        broken = custom_agent_problems().get(kind)
+        if broken:
+            raise Fail(f"{where} is \"{kind}\", a custom agent grove cannot start: {broken}")
+        known = "" if kind in agent_specs() else f" grove knows no agent \"{kind}\";"
         raise Fail(f"{where} is \"{kind}\":{known} this grove starts {', '.join(offered)}"
                    + (f" (pack.json's \"agents\")." if "agents" in PACK else "."))
     return kind
@@ -802,12 +828,12 @@ def default_agent() -> str:
 
 def models_accepted(kind: str | None = None) -> str:
     """What the agent grove starts takes as --model, for messages."""
-    return AGENTS.get(kind or default_agent(), AGENTS["claude"])["models"]
+    return agent_specs().get(kind or default_agent(), AGENTS["claude"])["models"]
 
 
 def own_default_model(kind: str | None = None) -> str:
     """Where the agent's own default model lives, when config.json has none."""
-    return AGENTS.get(kind or default_agent(), AGENTS["claude"])["own_model"]
+    return agent_specs().get(kind or default_agent(), AGENTS["claude"])["own_model"]
 
 
 def default_model() -> str | None:
@@ -1015,6 +1041,8 @@ def policy(entry: dict) -> dict:
         "protected": bool(entry.get("protected")),
         "autoReview": bool(entry.get("autoReview")),
         "ticketsFolder": entry.get("ticketsFolder") or None,
+        # The permission mode its agents start in (MODES); None: each agent's own default.
+        "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
     }
 
 
@@ -2442,6 +2470,7 @@ AGY_CONFIG = AGY_HOME / "config"
 #              takes no --model: OPENCODE_CONFIG_CONTENT, read by a private
 #              server, --standalone, since the shared background one has its own)
 #   switch:    what typed into an idle session switches its model, None when it cannot
+#   picker:    with no switch, where the session picks a model itself, for messages
 #   processes: its process names, for the holders allowlist
 AGENTS = {
     "claude": {"name": "Claude Code", "prompt": [], "model": ("args", ["--model"]), "switch": "/model {model}",
@@ -2449,43 +2478,523 @@ AGENTS = {
                "models": "a model Claude Code accepts (opus, sonnet, haiku, fable, or a full id)",
                "own_model": "Claude Code's own default (~/.claude/settings.json's \"model\", which a /model switch in any session rewrites)"},
     "opencode": {"name": "OpenCode", "prompt": ["--prompt"], "model": ("env", "OPENCODE_CONFIG_CONTENT", ["--standalone"]),
-                 "switch": None, "resume": "opencode --continue", "processes": ["opencode", "opencode.exe"],
+                 "switch": None, "picker": "/models", "resume": "opencode --continue", "processes": ["opencode", "opencode.exe"],
                  "models": "a model OpenCode accepts, provider/model (opencode models lists them, e.g. opencode/big-pickle)",
                  "own_model": "OpenCode's own default (~/.config/opencode/opencode.json's \"model\", else its last used)"},
     "agy": {"name": "Antigravity", "prompt": ["-i"], "model": ("args", ["--model"]), "switch": "/model {model}",
             "resume": "agy --continue", "processes": ["agy"],
             "models": "a model id Antigravity accepts (agy models lists them, e.g. gemini-4-neon-high)",
             "own_model": f"Antigravity's own default ({AGY_SETTINGS}'s \"model\", which /model rewrites)"},
+    # Codex's /model opens a picker, so there is no switch by name.
+    "codex": {"name": "Codex", "prompt": [], "model": ("args", ["--model"]), "switch": None, "picker": "/model",
+              "resume": "codex resume --last", "processes": ["codex", "codex.exe"],
+              "models": "a model Codex accepts (codex --model, e.g. gpt-5-codex)",
+              "own_model": "Codex's own default (config.toml's \"model\" in CODEX_HOME, else ~/.codex)"},
 }
+
+
+# --- custom agents ----------------------------------------------------------------
+# Any other agent, defined by its command line: "customAgents" in pack.json
+# (shared) or config.json (this machine's own, which wins for the same kind),
+# {"<kind>": {"command": [program, args...], ...}}. grove starts it in the
+# worktree's herdr workspace like a built-in one. With "herdrKind" (one of
+# herdr agent start's kinds, such as cursor, kiro or grok) herdr starts it and
+# reports its state; without one grove runs the command in the pane, and the
+# board shows no state for it. "acp" is the agent's Agent Client Protocol
+# command, published in grove info for a client (the chat view) to drive it;
+# grove itself never runs it. A broken entry is left out (grove info says why,
+# and --agent naming it is refused with the reason); nothing else changes.
+CUSTOM_AGENT_KEYS = {"name", "command", "prompt", "model", "herdrKind", "acp", "resume"}
+CUSTOM_AGENT_SHAPE = ('{"command": [program, args...], "name", "prompt": [flags] or null, "model": [flags] or null, '
+                      '"herdrKind", "acp": [program, args...], "resume"}')
+
+
+def _argv(v) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.strip() for x in v)
+
+
+def _flags(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
+
+
+def custom_agent(kind: str, d) -> dict:
+    """A "customAgents" entry as an AGENTS spec, or ValueError saying what is wrong."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", kind):
+        raise ValueError(f'its kind is lowercase letters, digits, - and _, starting with a letter (such as "kiro"), not {json.dumps(kind)}')
+    if kind in AGENTS:
+        raise ValueError(f"{kind} is an agent grove knows already; a custom one needs a name of its own")
+    if not isinstance(d, dict):
+        raise ValueError(f"it is {CUSTOM_AGENT_SHAPE}, not {json.dumps(d)}")
+    extra = sorted(set(d) - CUSTOM_AGENT_KEYS)
+    if extra:
+        raise ValueError(f"it has {', '.join(extra)}, which grove does not know (it takes {', '.join(sorted(CUSTOM_AGENT_KEYS))})")
+    command = d.get("command")
+    if not _argv(command):
+        raise ValueError(f'"command" is its program and arguments, a non-empty list of strings (such as ["{kind}"]), not {json.dumps(command)}')
+    name = d.get("name", kind)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f'"name" is its display name, a non-empty string, not {json.dumps(name)}')
+    prompt = d.get("prompt", [])
+    if prompt is not None and not _flags(prompt):
+        raise ValueError(f'"prompt" is the flags before the start message ([] : the message is the last argument), or null for none, not {json.dumps(prompt)}')
+    model = d.get("model")
+    if model is not None and not _flags(model):
+        raise ValueError(f'"model" is the flags before a model (such as ["--model"]), or null when it takes none, not {json.dumps(model)}')
+    hk = d.get("herdrKind")
+    if hk is not None and (not isinstance(hk, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", hk)):
+        raise ValueError(f'"herdrKind" is one of herdr agent start\'s kinds (herdr agent start --help lists them), not {json.dumps(hk)}')
+    acp = d.get("acp")
+    if acp is not None and not _argv(acp):
+        raise ValueError(f'"acp" is its Agent Client Protocol command, a non-empty list of strings, not {json.dumps(acp)}')
+    resume = d.get("resume")
+    if resume is not None and (not isinstance(resume, str) or not resume.strip()):
+        raise ValueError(f'"resume" is the command that brings back a closed session, not {json.dumps(resume)}')
+    name = name.strip()
+    program = Path(command[0]).name
+    return {"name": name, "prompt": prompt, "model": ("args", model) if model is not None else None,
+            "switch": None, "picker": None, "resume": resume.strip() if resume else " ".join(command),
+            "processes": list(dict.fromkeys([program, Path(program).stem])),
+            "models": f"a model {name} accepts (passed as {' '.join(model)} <model>)" if model is not None else f"nothing: {name} takes no model from grove",
+            "own_model": f"{name}'s own default",
+            "custom": {"command": list(command), "herdrKind": hk, "acp": list(acp) if acp else None}}
+
+
+def _custom_agents() -> tuple[dict, dict]:
+    """({kind: spec}, {kind: what is wrong}) from pack.json's and config.json's
+    "customAgents"; config.json's entry wins for a kind both define. Never
+    raises: a broken entry, or a whole "customAgents" that is not an object,
+    is a problem, and a config.json that cannot be read adds nothing here (the
+    commands that read it say so, as before)."""
+    specs, problems = {}, {}
+    try:
+        local = config_data().get("customAgents")
+    except Fail:
+        local = None
+    for where, block in ((f"{PACK_DIR / PACK_JSON}", PACK.get("customAgents")), (str(CONFIG_PATH), local)):
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            problems["customAgents"] = f'{where}: "customAgents" is {{"<kind>": {CUSTOM_AGENT_SHAPE}}}, not {json.dumps(block)}.'
+            continue
+        for kind, d in block.items():
+            try:
+                specs[kind] = custom_agent(kind, d)
+                problems.pop(kind, None)
+            except ValueError as e:
+                specs.pop(kind, None)
+                problems[kind] = f'{where}: "customAgents"."{kind}": {e}.'
+    return specs, problems
+
+
+def agent_specs() -> dict:
+    """Every agent grove can start: AGENTS, then the custom ones."""
+    return {**AGENTS, **_custom_agents()[0]}
+
+
+def custom_agent_problems() -> dict:
+    """{kind: what is wrong} for the "customAgents" entries grove left out."""
+    return _custom_agents()[1]
+
+
+def herdr_start_kind(kind: str) -> str | None:
+    """The kind herdr agent start is given for the agent: a built-in one's own,
+    a custom one's "herdrKind", None when grove runs its command itself."""
+    spec = agent_specs()[kind]
+    return spec["custom"]["herdrKind"] if "custom" in spec else kind
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def codex_transcript(path: Path, newest: int = 300) -> Path | None:
+    """The newest Codex session transcript started in the worktree:
+    <CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl whose first line (its
+    session_meta) has the worktree as its cwd, among the newest sessions.
+    None when there is none, or it cannot be read."""
+    root = os.path.realpath(path)
+    try:
+        files = sorted(codex_home().glob("sessions/*/*/*/rollout-*.jsonl"), key=lambda f: f.name, reverse=True)[:newest]
+    except OSError:
+        return None
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                first = json.loads(fh.readline() or "{}")
+        except (OSError, ValueError):
+            continue
+        cwd = (first.get("payload") or {}).get("cwd") if isinstance(first, dict) else None
+        if isinstance(cwd, str) and os.path.realpath(cwd) == root:
+            return f
+    return None
+
+
+def codex_model(path: Path) -> str | None:
+    """The model of the newest turn in the worktree's Codex transcript, None when it has none."""
+    f = codex_transcript(path)
+    if not f:
+        return None
+    try:
+        with open(f, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 256 * 1024))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "turn_context":
+            model = (row.get("payload") or {}).get("model")
+            if isinstance(model, str) and model:
+                return model
+    return None
 
 
 def agent_name_of(kind: str) -> str:
     """The product an agent kind is, for messages: "Claude Code", "OpenCode"."""
-    return AGENTS[kind]["name"] if kind in AGENTS else kind
+    specs = agent_specs()
+    return specs[kind]["name"] if kind in specs else kind
 
 
 def resume_hint(kind: str | None = None) -> str:
     """How a closed session of the agent grove starts comes back, for messages."""
     kind = kind or default_agent()
-    spec = AGENTS.get(kind, AGENTS["claude"])
+    spec = agent_specs().get(kind, AGENTS["claude"])
     return f"a{'n' if spec['name'][0] in 'AEIOU' else ''} {spec['name']} session resumes with '{spec['resume']}'"
 
 
-def agent_command(kind: str, model: str | None, prompt: str | None) -> tuple[list[str], list[str]]:
+def agent_command(kind: str, model: str | None, prompt: str | None, mode: str | None = None,
+                  resume: list[str] | None = None) -> tuple[list[str], list[str]]:
     """(the agent's arguments after herdr agent start's --, the workspace's
-    KEY=VALUE environment) that start kind on model with prompt."""
-    spec = AGENTS[kind]
-    args, env = [], []
+    KEY=VALUE environment) that start kind on model in permission mode (MODES)
+    with prompt, resuming its last session with resume's arguments when given."""
+    spec = agent_specs()[kind]
+    args, env, config = list(resume or []), [], {}
+    how = spec["model"]
     if model:
-        how = spec["model"]
-        if how[0] == "env":
-            env.append(f"{how[1]}={json.dumps({'model': model})}")
-            args += how[2]
+        if how is None:
+            note(f"  {spec['name']} takes no model from grove: it starts on {spec['own_model']}, not {model}.")
+        elif how[0] == "env":
+            config["model"] = model
         else:
             args += [*how[1], model]
+    if mode and "custom" in spec:
+        note(f"  {spec['name']} has no permission mode grove can set: it starts in its own ({mode} not applied).")
+    elif mode:
+        margs, mconfig, menv = mode_settings(kind, mode)
+        args += margs
+        config.update(mconfig)
+        env += [f"{k}={v}" for k, v in menv.items()]
+    if config:  # only OpenCode takes its settings as JSON in the environment
+        env.insert(0, f"{how[1]}={json.dumps(config)}")
+        args += [f for f in how[2] if f not in args]
     if prompt:
-        args += [*spec["prompt"], prompt]
+        if spec["prompt"] is None:
+            note(f"  {spec['name']} takes no start message on its command line: give it the brief yourself.")
+        else:
+            args += [*spec["prompt"], prompt]
     return args, env
+
+
+# --- permission modes ---------------------------------------------------------
+# One set of modes for every agent, safest first, each mapped to the agent's own
+# settings (mode_settings); an agent with no setting for a mode gets the nearest
+# safer one it has (native_mode). A repo's policy "agentMode" is what its agents
+# start in; grove mode switches a running one, and the mode last set is recorded
+# beside the agent kind (grove-mode in the worktree's git folder).
+MODES = ("ask", "edits", "auto", "full")
+MODE_HELP = ("ask (asks before edits and commands), edits (edits files without asking, asks before commands), "
+             "auto (acts without asking, holding back what looks risky), full (asks nothing)")
+# Each agent's own setting for each mode; a mode missing is one it has none for.
+#   claude:   its --permission-mode (ask: "manual", "default" before Claude Code named it so)
+#   opencode: its TUI's session.permissions (prompt or autoaccept, in OPENCODE_CLI_CONFIG_CONTENT)
+#             and the server's permission rules (in OPENCODE_CONFIG_CONTENT)
+#   agy:      its --mode, or --dangerously-skip-permissions; ask is no flag
+#   codex:    its --sandbox and --ask-for-approval: ask is read-only (every edit and
+#             command asks), edits is workspace-write (edits freely, asks to go beyond
+#             the sandbox), auto is --approve-for-me (its automatic review of requests),
+#             full is --dangerously-bypass-approvals-and-sandbox
+NATIVE_MODES = {
+    "claude": {"ask": "default", "edits": "acceptEdits", "auto": "auto", "full": "bypassPermissions"},
+    "opencode": {"ask": "prompt", "edits": "prompt", "auto": "autoaccept", "full": "autoaccept"},
+    "agy": {"ask": "", "edits": "accept-edits", "auto": "auto", "full": "skip-permissions"},
+    "codex": {"ask": "read-only", "edits": "workspace-write", "auto": "approve-for-me", "full": "bypass"},
+}
+# Claude Code's permission modes as grove names them; plan and dontAsk have no grove mode.
+CLAUDE_MODES = {"default": "ask", "manual": "ask", "acceptEdits": "edits", "auto": "auto", "bypassPermissions": "full"}
+# OpenCode has no judge of risk: its auto auto-accepts everything but these commands, denied.
+OPENCODE_RISKY = ("git push --force*", "git push -f*", "git reset --hard*", "git clean -f*", "rm -rf *", "sudo *")
+
+
+def check_mode(value: str, where: str) -> str:
+    v = (value or "").strip().lower()
+    if v not in MODES:
+        raise Fail(f"{where}: a permission mode is one of {', '.join(MODES)}, not {json.dumps(value)}. {MODE_HELP}.")
+    return v
+
+
+def native_mode(kind: str, mode: str) -> tuple[str, str]:
+    """(the agent's own setting, the grove mode it is) for mode: mode's own, else
+    the nearest safer mode the agent has."""
+    own = NATIVE_MODES.get(kind, {})
+    for m in reversed(MODES[:MODES.index(mode) + 1]):
+        if m in own:
+            return own[m], m
+    raise Fail(f"{agent_name_of(kind)} has no permission mode grove can set.")
+
+
+_claude_ask: str | None = None
+
+
+def claude_ask_mode() -> str:
+    """Claude Code's name for its asking mode: "manual" where its --help lists it, else "default"."""
+    global _claude_ask
+    if _claude_ask is None:
+        try:
+            r = subprocess.run(["claude", "--help"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+            _claude_ask = "manual" if b'"manual"' in r.stdout else "default"
+        except (OSError, subprocess.TimeoutExpired):
+            _claude_ask = "default"
+    return _claude_ask
+
+
+def mode_settings(kind: str, mode: str) -> tuple[list[str], dict, dict]:
+    """(command-line arguments, settings for the agent's JSON config, extra
+    environment) that start kind in mode."""
+    native, mode = native_mode(kind, mode)
+    if kind == "claude":
+        return ["--permission-mode", claude_ask_mode() if native == "default" else native], {}, {}
+    if kind == "opencode":
+        bash = ({"*": "ask"} if mode in ("ask", "edits") else
+                {"*": "allow", **{p: "deny" for p in OPENCODE_RISKY}} if mode == "auto" else {"*": "allow"})
+        rules = {"edit": "ask" if mode == "ask" else "allow", "bash": bash,
+                 "webfetch": "ask" if mode in ("ask", "edits") else "allow"}
+        return [], {"permission": rules}, {"OPENCODE_CLI_CONFIG_CONTENT": json.dumps({"session": {"permissions": native}})}
+    if kind == "agy":
+        return ([] if not native else ["--dangerously-skip-permissions"] if native == "skip-permissions"
+                else ["--mode", native]), {}, {}
+    if kind == "codex":
+        return {"read-only": ["-s", "read-only", "-a", "on-request"],
+                "workspace-write": ["-s", "workspace-write", "-a", "on-request"],
+                "approve-for-me": ["--approve-for-me"],
+                "bypass": ["--dangerously-bypass-approvals-and-sandbox"]}[native], {}, {}
+    return [], {}, {}
+
+
+def mode_record(path: Path) -> Path | None:
+    """grove-mode in the worktree's own git folder, beside grove-agent: found
+    from its .git file without running git (the board asks for every row)."""
+    dot = path / ".git"
+    try:
+        if dot.is_dir():
+            return dot / "grove-mode"
+        line = dot.read_text(encoding="utf-8").strip() if dot.is_file() else ""
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = Path(line[len("gitdir:"):].strip())
+    return (gitdir if gitdir.is_absolute() else path / gitdir) / "grove-mode"
+
+
+def recorded_mode(path: Path) -> str | None:
+    """The permission mode grove last started or switched the worktree's agent to."""
+    f = mode_record(path)
+    try:
+        mode = f.read_text(encoding="utf-8").strip() if f and f.is_file() else ""
+    except OSError:
+        return None
+    return mode if mode in MODES else None
+
+
+def record_mode(path: Path, mode: str | None) -> None:
+    f = mode_record(path)
+    try:
+        if f and mode:
+            f.write_text(mode + "\n", encoding="utf-8")
+        elif f and f.is_file():
+            f.unlink()
+    except OSError as e:
+        warn(f"could not record {path}'s permission mode ({mode}): {e}")
+
+
+def policy_mode(repo: str) -> str | None:
+    """The repo's policy "agentMode", read with no side effects: no repo list
+    seeded, no warning, no failure. herdr_open asks on every start, including
+    in commands that never read the repo list before (grove open), and those
+    must behave as they did. repos.local.json's entry wins over repos.json's,
+    then config.json's old entries; a value that is not a mode is none."""
+    for path in (REPOS_LOCAL_PATH, REPOS_PATH, CONFIG_PATH):
+        try:
+            items = read_json(path).get("repos") if path.is_file() else None
+        except Exception:  # noqa: BLE001 - unreadable: no mode from it, as if absent
+            items = None
+        for e in items if isinstance(items, list) else []:
+            if isinstance(e, dict) and str(e.get("name", "")).lower() == repo.lower() and "agentMode" in e:
+                return e["agentMode"] if e["agentMode"] in MODES else None
+    return None
+
+
+def worktree_mode(repo: str, path: Path, asked: str | None = None) -> str | None:
+    """The permission mode to start the worktree's agent in: --mode, else the
+    one grove set there last, else the repo's policy, else None (the agent's own default)."""
+    if asked:
+        return check_mode(asked, "--mode")
+    return recorded_mode(path) or policy_mode(repo)
+
+
+def herdr_screen(pane_id: str, lines: int = 12) -> str:
+    """The last lines a pane shows, as text."""
+    try:
+        r = subprocess.run([herdr_cli() or "herdr", "pane", "read", pane_id, "--lines", str(lines)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise HerdrError("cli", str(e)) from e
+    if r.returncode:
+        raise HerdrError("cli", r.stderr.decode("utf-8", "replace").strip() or f"exit {r.returncode}")
+    return r.stdout.decode("utf-8", "replace")
+
+
+# What Claude Code's footer says in each of its modes; none of them is its asking mode.
+CLAUDE_FOOTER = (("bypassPermissions", "bypass permissions on"), ("acceptEdits", "accept edits on"),
+                 ("plan", "plan mode on"), ("auto", "auto mode on"), ("dontAsk", "don't ask mode on"),
+                 ("default", "manual mode on"))
+
+
+def claude_screen_mode(screen: str) -> str:
+    """Claude Code's permission mode from the footer of its screen: "default" when it shows none."""
+    tail = "\n".join([ln for ln in screen.splitlines() if ln.strip()][-3:]).lower()
+    return next((mode for mode, text in CLAUDE_FOOTER if text in tail), "default")
+
+
+def claude_cycle(pane_id: str, want: str, tries: int = 6) -> bool:
+    """Shift+Tab into a running claude until its footer shows want (a Claude
+    Code mode). False, back in the mode it was in, when its cycle has no want
+    (bypassPermissions is in it only for a claude started allowing it)."""
+    def now() -> str:
+        return claude_screen_mode(herdr_screen(pane_id))
+
+    def press(before: str) -> str:
+        herdr("pane", "send-keys", pane_id, "shift+tab")
+        for _ in range(20):
+            time.sleep(0.15)
+            after = now()
+            if after != before:
+                return after
+        return before
+
+    start = cur = now()
+    if CLAUDE_MODES.get(cur, cur) == CLAUDE_MODES.get(want, want):
+        return True
+    for _ in range(tries):
+        cur = press(cur)
+        if CLAUDE_MODES.get(cur, cur) == CLAUDE_MODES.get(want, want):
+            return True
+        if cur == start:
+            return False
+    for _ in range(tries):  # not found: back where it was
+        if cur == start:
+            return False
+        cur = press(cur)
+    if cur != start:
+        raise Fail(f"Shift+Tab could not put the claude in {pane_id} back in {start} (it shows {cur}): set it there.")
+    return False
+
+
+def pane_runs_agent(pane_id: str, kind: str) -> bool:
+    info = herdr("pane", "process-info", "--pane", pane_id)["process_info"]
+    names = set(agent_specs()[kind]["processes"])
+    return any(f.get("name") in names or Path((f.get("argv") or [""])[0]).name in names
+               for f in info.get("foreground_processes", []))
+
+
+def pane_env(pane_id: str, var: str) -> str | None:
+    """var in the environment of the pane's shell (Linux: /proc), None when unreadable."""
+    try:
+        pid = herdr("pane", "process-info", "--pane", pane_id)["process_info"].get("shell_pid")
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except (HerdrError, OSError, TypeError):
+        return None
+    for item in raw.split(b"\0"):
+        k, _, v = item.partition(b"=")
+        if k.decode("utf-8", "replace") == var:
+            return v.decode("utf-8", "replace")
+    return None
+
+
+# Starting an agent again in its pane exports its settings in the pane's shell
+# (POSIX export) and reads the shell's environment from /proc: not on Windows.
+ON_WINDOWS = os.name == "nt"
+
+
+def restart_refused(kind: str, where: str, repo: str, folder: str, mode: str) -> Fail:
+    """Why a switch that needs the agent started again is refused on Windows, nothing having changed."""
+    return Fail(f"Switching the {kind} in {where} to {mode} needs it started again in its pane, which grove does not do "
+                f"on Windows: nothing was changed. Switch it there yourself, or close its workspace (grove close {repo} {folder}) "
+                f"and grove open {repo} {folder} --mode {mode}, which starts it in {mode}.")
+
+
+def restart_agent(path: Path, pane: dict, mode: str) -> None:
+    """Quit the idle agent in pane (/exit) and start it again in the same pane
+    in mode, continuing its session, on the model it ran. Never on Windows
+    (cmd_mode refuses first; this refuses before touching the pane too)."""
+    kind, pid = pane["agent"], pane["pane_id"]
+    if ON_WINDOWS:
+        raise restart_refused(kind, pane.get("workspace") or pid, path.parent.name, path.name, mode)
+    model, resume = None, ["--continue"]
+    if kind == "claude":
+        # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
+        sessions = tui_module("mode").Sessions()
+        resume = []
+        if pane.get("session") and sessions.find(pane["session"]):
+            resume = ["--resume", pane["session"]]
+            found = sessions.read(pane["session"])
+            model = found["id"] if found else None
+    elif kind == "codex":
+        resume = ["resume", "--last"]  # the newest session of this folder; its subcommand comes before the flags
+    elif kind == "opencode":
+        try:
+            model = json.loads(pane_env(pid, AGENTS[kind]["model"][1]) or "{}").get("model")
+        except (ValueError, AttributeError):
+            model = None
+    model = model or (default_model() if kind == default_agent() else None)
+    herdr("pane", "send-text", pid, "/exit")
+    herdr("pane", "send-keys", pid, "Enter")
+    for i in range(60):
+        time.sleep(0.25)
+        if not pane_runs_agent(pid, kind):
+            break
+        if i == 6:  # OpenCode's command menu takes a second Enter
+            herdr("pane", "send-keys", pid, "Enter")
+    else:
+        raise Fail(f"The {kind} in {pane['workspace'] or pid} did not quit on /exit: switch it there.")
+    args, env = agent_command(kind, model, None, mode, resume)
+    import shlex
+    for kv in env:  # the workspace's environment was set when it opened: these replace it in its shell
+        k, _, v = kv.partition("=")
+        herdr("pane", "send-text", pid, f"export {k}={shlex.quote(v)}")
+        herdr("pane", "send-keys", pid, "Enter")
+    taken = {a.get("name") for a in herdr("agent", "list")["agents"]}
+    name = pane.get("name") if pane.get("name") and pane.get("name") not in taken else agent_name(path.name, taken)
+    try:
+        herdr("agent", "start", name, "--kind", kind, "--pane", pid, "--", *args, timeout=60)
+    except HerdrError as e:
+        if e.code != "agent_not_ready":
+            import shlex
+            raise Fail(f"The {kind} in {pane['workspace'] or pid} quit but did not start again ({e}): "
+                       f"start it there, {kind} {shlex.join(args)}") from None
+        note(f"  {kind} started again (agent {name}) and is waiting at a prompt: answer it in {pane['workspace'] or pid}.")
+
+
+def shell_line(argv: list[str]) -> str:
+    """argv as one line for the pane's shell to run: POSIX quoting, or Windows' own on Windows."""
+    if os.name == "nt":
+        return subprocess.list2cmdline(argv)
+    import shlex
+    return shlex.join(argv)
 
 
 def agent_record(path: Path) -> Path | None:
@@ -2502,7 +3011,7 @@ def recorded_agent(path: Path) -> str | None:
         kind = f.read_text(encoding="utf-8").strip() if f and f.is_file() else ""
     except OSError:
         return None
-    return kind if kind in AGENTS and kind in offered_agents() else None
+    return kind if kind in agent_specs() and kind in offered_agents() else None
 
 
 def worktree_agent(path: Path, asked: str | None = None) -> str:
@@ -2541,7 +3050,8 @@ def trust_folder(path: Path, kind: str = "claude") -> None:
     """Pre-trust a worktree for the agent grove starts there, so it starts
     without the folder trust prompt: Claude Code's .claude.json
     (hasTrustDialogAccepted; in CLAUDE_CONFIG_DIR when it is set, else the home
-    folder), Antigravity's settings.json (trustedWorkspaces).
+    folder), Antigravity's settings.json (trustedWorkspaces), Codex's
+    config.toml (trust_level, codex_trust).
     Best effort: a warning on failure, and a file that is unreadable is left alone."""
     def claude(data: dict) -> bool:
         entry = data.setdefault("projects", {}).setdefault(str(path), {})
@@ -2563,6 +3073,9 @@ def trust_folder(path: Path, kind: str = "claude") -> None:
         cfg, change = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json", claude
     elif kind == "agy":
         cfg, change = AGY_SETTINGS, agy
+    elif kind == "codex":
+        codex_trust(path)
+        return
     else:
         return
     try:
@@ -2572,19 +3085,59 @@ def trust_folder(path: Path, kind: str = "claude") -> None:
         warn(f"could not pre-trust {path} for {agent_name_of(kind)}: {e}")
 
 
+def codex_trust(path: Path) -> None:
+    """Pre-trust the worktree in Codex's config.toml (CODEX_HOME, else ~/.codex):
+    a [projects."<path>"] table with trust_level = "trusted", appended. Only
+    where that folder exists (Codex has run here), never where the path has a
+    table already (trusted or not: the user's choice stands), and never in a
+    file whose projects are written another way (projects = ..., or dotted
+    keys), which a new table could break. Where Python reads TOML (3.11+), the
+    new file is parsed first and left unwritten if it would not parse."""
+    home = codex_home()
+    cfg = home / "config.toml"
+    if not home.is_dir():
+        return
+    try:
+        text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+        key = json.dumps(str(path), ensure_ascii=False)
+        if re.search(r"^\s*\[\s*projects\s*\.\s*(" + re.escape(key) + "|" + re.escape("'" + str(path) + "'") + r")\s*\]", text, re.M):
+            return
+        if re.search(r"^\s*projects\s*(=|\.)", text, re.M):
+            raise ValueError("its projects are not written as [projects.\"<path>\"] tables, so grove leaves it alone")
+        new = text + ("" if not text or text.endswith("\n") else "\n") + f"\n[projects.{key}]\ntrust_level = \"trusted\"\n"
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib:
+            try:
+                tomllib.loads(new)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"it would not parse with the trust added ({e}), so grove leaves it alone")
+        tmp = cfg.with_name(cfg.name + ".grove-tmp")
+        tmp.write_text(new, encoding="utf-8")
+        os.replace(tmp, cfg)
+        print(f"  trusted {path} for Codex")
+    except (OSError, ValueError) as e:
+        warn(f"could not pre-trust {path} for Codex ({cfg}): {e}")
+
+
 def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, model: str | None = None,
-               prompt: str | None = None, agent: str | None = None) -> bool:
+               prompt: str | None = None, agent: str | None = None, mode: str | None = None) -> bool:
     """Open a herdr workspace in the worktree and start its agent in it (focus:
     and switch to it): agent (--agent), else the kind grove started there
     before, else the default (worktree_agent); on model, else config.json's
-    default model when the agent is the default one, else the agent's own, with
-    prompt as its first message when given. False (with a warning) when herdr
+    default model when the agent is the default one, else the agent's own; in
+    permission mode (--mode), else the one set there last, else the repo's
+    policy (worktree_mode); with prompt as its first message when given. False (with a warning) when herdr
     would not; the worktree itself is ready either way. A refused --agent
     raises Fail before anything opens."""
     label = herdr_label(repo, path.name)
     agent_kind = worktree_agent(path, agent)
     model = model or (default_model() if agent_kind == default_agent() else None)
-    step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else ""))
+    mode = worktree_mode(repo, path, mode)
+    step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else "")
+         + (f", mode {mode}" if mode else ""))
     try:
         existing = herdr_workspaces(label)
         if existing:
@@ -2595,7 +3148,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                 note(f"  herdr workspace {existing[0]['workspace_id']} is already labelled \"{label}\"; left as it is.")
             return True
         trust_folder(path, agent_kind)
-        agent_args, agent_env = agent_command(agent_kind, model, prompt)
+        agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
                      *[x for kv in agent_env for x in ("--env", kv)])
         wid, pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
@@ -2603,8 +3156,22 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         taken = {a.get("name") for a in herdr("agent", "list")["agents"]}
         name = agent_name(path.name, taken)
         record_agent(path, agent_kind)
+        record_mode(path, mode)
+        spec = agent_specs()[agent_kind]
+        if "custom" in spec:
+            command = spec["custom"]["command"]
+            if not spec["custom"]["herdrKind"]:
+                # herdr knows no such kind: the pane's shell runs it, and herdr reports no state for it.
+                herdr("pane", "run", pane, shell_line([*command, *agent_args]))
+                print(f"  {agent_kind} started there ({' '.join(command)}; herdr reports no state for it, so the board shows -)")
+                if not focus:
+                    print(f"  Switch to it in the herdr sidebar, or: herdr workspace focus {wid}")
+                return True
+            # herdr starts its kind's own program: the command's arguments go after it.
+            agent_args = [*command[1:], *agent_args]
         try:
-            herdr("agent", "start", name, "--kind", agent_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
+            herdr("agent", "start", name, "--kind", herdr_start_kind(agent_kind), "--pane", pane,
+                  *(["--", *agent_args] if agent_args else []), timeout=60)
             print(f"  {agent_kind} started there (agent {name}" + (f", on {model}" if model else "") + ")")
         except HerdrError as e:
             if e.code != "agent_not_ready":
@@ -2869,6 +3436,8 @@ def asked_agent(a) -> str | None:
 
 def cmd_new_ticket(a) -> None:
     asked_agent(a)
+    if gate_start(a, "ticket"):
+        return
     tracker = entry_tracker(find_repo(a.repo))
     key = ticket_key(a.repo, tracker, a.ticket)
     from_branch = bool(getattr(a, "from_branch", False))
@@ -2960,8 +3529,11 @@ def cmd_new_ticket(a) -> None:
         n += 1
     else:
         prompt = (f"Start work on {key} ({folder}): read the {'issue' if tracker['type'] == 'github' else 'ticket'} "
-                  "and its comments first, and follow a plan in a comment if there is one.")
+                  "and its comments first, and follow a plan in a comment if there is one."
+                  + (f" Also: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "")
+                  + secrets_hint())
     opened = herdr_on and herdr_open(a.repo, path, f"{n}/{steps}", model=getattr(a, "model", None), prompt=prompt,
+                                     mode=getattr(a, "mode", None),
                                      agent=asked_agent(a))
     worktree_ready(path, f"{steps}/{steps}", opened)
     if prompt and not opened:
@@ -2971,6 +3543,8 @@ def cmd_new_ticket(a) -> None:
 
 def cmd_new_quick(a) -> None:
     asked_agent(a)
+    if gate_start(a, "quick"):
+        return
     branch = quick_branch(valid_shortname(a.shortname))
     from_branch = bool(getattr(a, "from_branch", False))
     if getattr(a, "note", None) and not from_branch:
@@ -2978,13 +3552,14 @@ def cmd_new_quick(a) -> None:
     herdr_on = bool(herdr_bin())
     steps = 4 + herdr_on + from_branch
     path = add_change_worktree(a.repo, branch, steps, a.base, from_branch=from_branch)
-    prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user."
+    prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user." + (f" Its task: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "") + secrets_hint()
     if from_branch:
         step(f"4/{steps} its claude's brief: the hand-over")
         brief = write_grove_brief(f"{a.repo}-{branch}", handover_brief(a.repo, branch, path, a.base, a.note))
         print(f"  brief {brief}")
         prompt = brief_prompt(brief)
     opened = herdr_on and herdr_open(a.repo, path, f"{steps - 1}/{steps}", model=getattr(a, "model", None), prompt=prompt,
+                                     mode=getattr(a, "mode", None),
                                      agent=asked_agent(a))
     worktree_ready(path, f"{steps}/{steps}", opened)
     if from_branch and not opened:
@@ -3003,10 +3578,12 @@ def cmd_new_quick(a) -> None:
 # knows no machine: the person, or a program such as grove-mobile, carries the
 # command to the other one.
 
-def handoff_doc(repo: str, target: str, note: str | None) -> dict:
+def handoff_doc(repo: str, target: str, note: str | None, agent: str | None = None, budget: int | None = None) -> dict:
     """grove handoff's checks and result, as handoff --json gives it. Refuses
     (Fail) what would leave work behind: uncommitted or untracked changes,
-    a branch origin lacks, commits not pushed."""
+    a branch origin lacks, commits not pushed. agent (--agent): continue there
+    with that agent kind instead, the conversation so far (switch-agent's,
+    within budget characters) carried in the hand-over note."""
     path = find_worktree(repo, target)
     folder = path.name
     if re.match(r"^review-PR[0-9]+$", folder, re.I):
@@ -3041,18 +3618,51 @@ def handoff_doc(repo: str, target: str, note: str | None) -> dict:
     # The agent grove started in the worktree goes along when it is not the
     # default one (the other machine's default may differ; there --agent is
     # refused, before anything is made, if that grove does not offer it).
-    agent = recorded_agent(path)
-    try:
-        default = default_agent()
-    except Fail:
-        default = None
-    if agent and agent != default:
+    was = recorded_agent(path)
+    if agent:
+        # Checked against what grove knows, not what this grove offers: the
+        # other machine's grove refuses it, before anything is made, if it
+        # does not offer it.
+        if agent not in AGENTS:
+            raise Fail(f"--agent is \"{agent}\": grove knows {', '.join(AGENTS)}.")
         args += ["--agent", agent]
+        carried = handoff_conversation(path, was, budget if budget and budget > 0 else HANDOFF_BUDGET)
+        note = (note.strip() + "\n\n" if note and note.strip() else "") + carried
+    else:
+        agent = was
+        try:
+            default = default_agent()
+        except Fail:
+            default = None
+        if agent and agent != default:
+            args += ["--agent", agent]
     if note and note.strip():
         args += ["--note", note.strip()]
     return {"version": CONTRACTS["handoff"], "ok": True, "repo": repo, "folder": folder, "branch": branch, "base": target_base,
             "head": git_out("rev-parse", "HEAD", cwd=path), "subject": git_out("log", "-1", "--format=%s", cwd=path),
             "behind": behind, "note": (note or "").strip(), "agent": agent, "command": args}
+
+
+def handoff_conversation(path: Path, kind: str | None, budget: int) -> str:
+    """The conversation of the worktree's agent, for a hand-over note to another
+    agent on another machine (which can read nothing here): its open pane's, or
+    the folder's newest Claude Code transcript."""
+    pane = None
+    if herdr_bin():
+        try:
+            spaces = herdr_workspaces(herdr_label(path.parent.name, path.name))
+            own = {w["workspace_id"] for w in spaces}
+            pane = next((p for p in herdr_panes() if p.get("agent") and p["workspace_id"] in own), None)
+        except HerdrError:
+            pane = None
+    kind = (pane or {}).get("agent") or kind
+    kind = kind if kind in AGENTS else None
+    conv, screen, _ = agent_conversation(path, pane, kind)
+    if kind is None and conv and conv["turns"]:
+        kind = "claude"  # its transcript is Claude Code's
+    name = agent_name_of(kind) if kind else "the previous agent"
+    return (f"Until now {name} worked on this on the other machine; its conversation, for you to carry on from:\n\n"
+            + conversation_text(conv, screen, name, budget, local=False))
 
 
 def cmd_handoff(a) -> None:
@@ -3061,7 +3671,7 @@ def cmd_handoff(a) -> None:
     and stops nothing."""
     try:
         repo, target = worktree_args(a.repo, a.target, "handoff")
-        doc = handoff_doc(repo, target, a.note)
+        doc = handoff_doc(repo, target, a.note, getattr(a, "agent", None), getattr(a, "budget", None))
     except Fail as e:
         if a.json:
             print(json.dumps({"version": CONTRACTS["handoff"], "ok": False, "why": str(e)}))
@@ -3082,6 +3692,375 @@ def cmd_handoff(a) -> None:
     print()
     dim(f"  Leave this worktree idle from now on: anything done here must be pushed again before the other machine continues. "
         f"Once the work goes on there, grove remove {doc['repo']} {doc['folder']} --force removes it here (its commits are on origin).")
+
+
+# --- commands: switch-agent ------------------------------------------------------
+# A change is not tied to the agent it started with. grove switch-agent stops
+# the agent in the worktree's herdr workspace and starts another kind there,
+# briefed with a switch note: the ticket, what was done (git), how the session
+# began, its last exchanges and what was left open, read from the agent's
+# transcript (Claude Code's, which grove reads) or, for another agent, from
+# the end of its terminal, all within a size budget. The worktree itself is
+# left as it is: commits and uncommitted changes carry over untouched.
+# grove handoff --agent carries the same conversation in the hand-over note,
+# for another machine and another agent at once.
+
+SWITCH_BUDGET = 12000   # characters of conversation in a switch note
+HANDOFF_BUDGET = 6000   # ... in a hand-over note, which travels on a command line
+TURN_CAP = 2000         # characters of one message, at most
+SCREEN_LINES = 300      # lines of terminal read from an agent grove has no transcript reader for
+
+
+def claude_projects() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+
+def claude_transcript(path: Path, session: str | None) -> Path | None:
+    """A Claude Code session's transcript: by herdr's session id when it has
+    one, else the newest one of the worktree's own projects folder (Claude Code
+    names it for the folder, every character that is not a letter or digit a -)."""
+    projects = claude_projects()
+    if session and re.match(r"^[0-9a-fA-F-]{36}$", session):
+        found = next((p for p in projects.glob(f"*/{session}.jsonl") if p.is_file()), None)
+        if found:
+            return found
+    folder = projects / claude_project_folder(str(path))
+    try:
+        files = [p for p in folder.glob("*.jsonl") if p.is_file()]
+    except OSError:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
+def claude_project_folder(path: str) -> str:
+    """The name Claude Code gives a working folder's projects folder: every
+    character that is not a letter or digit a - (/home/me/dev/x as
+    -home-me-dev-x, C:\\dev\\x as C--dev-x)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def edited_relative(files: list[str], root: str, pathmod=os.path) -> list[str]:
+    """The files an agent edited, relative to the worktree when inside it
+    (pathmod: os.path, or ntpath / posixpath to read another system's paths:
+    on Windows case-insensitive and with either slash), else as they are."""
+    top = pathmod.normcase(pathmod.normpath(root)).rstrip(pathmod.sep) + pathmod.sep
+    out = []
+    for f in files:
+        if pathmod.normcase(pathmod.normpath(f)).startswith(top):
+            f = pathmod.relpath(f, root).replace(pathmod.sep, "/")
+        if f not in out:
+            out.append(f)
+    return out
+
+
+# What the harness puts in a user turn that the person did not type.
+_NOT_TYPED = re.compile(r"^\s*(<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|"
+                        r"local-command-caveat|system-reminder|bash-input|bash-stdout|bash-stderr|task-notification)\b|Caveat: )")
+
+
+def read_claude_conversation(transcript: Path) -> dict:
+    """A Claude Code transcript as {"turns": [(role, text)], "files": [paths
+    edited]}: what the person typed and the agent's text replies, oldest first
+    (tool calls and results, thinking, side chains and harness messages left
+    out). Unreadable lines are skipped, never guessed at."""
+    turns, files = [], []
+    try:
+        lines = transcript.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {"turns": [], "files": []}
+    for line in lines:
+        if '"user"' not in line and '"assistant"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("isSidechain") or e.get("isMeta") or e.get("type") not in ("user", "assistant"):
+            continue
+        content = (e.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content if isinstance(content, list) else []
+        text = []
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and isinstance(b.get("text"), str):
+                if e["type"] == "user" and _NOT_TYPED.match(b["text"]):
+                    continue
+                text.append(b["text"].strip())
+            elif b.get("type") == "tool_use" and isinstance(b.get("input"), dict):
+                f = b["input"].get("file_path") or b["input"].get("notebook_path")
+                if b.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit") and isinstance(f, str) and f not in files:
+                    files.append(f)
+        text = "\n\n".join(t for t in text if t)
+        if not text:
+            continue
+        if turns and turns[-1][0] == e["type"]:  # one reply in several entries
+            turns[-1] = (e["type"], turns[-1][1] + "\n\n" + text)
+        else:
+            turns.append((e["type"], text))
+    return {"turns": turns, "files": files}
+
+
+def herdr_screen(pane: str, lines: int = SCREEN_LINES) -> str:
+    """The end of a herdr pane's terminal, as text ("" when herdr cannot read it)."""
+    try:
+        r = subprocess.run([herdr_cli() or "herdr", "pane", "read", pane, "--source", "recent-unwrapped", "--lines", str(lines)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "replace").rstrip() if r.returncode == 0 else ""
+
+
+def _cut(text: str, cap: int) -> str:
+    text = text.strip()
+    return text if len(text) <= cap else text[:cap].rstrip() + f" […{len(text) - cap} more characters]"
+
+
+def open_questions(turns: list[tuple[str, str]]) -> list[str]:
+    """What was left open: the questions in the agent's last reply, when the
+    person has not answered it yet."""
+    if not turns or turns[-1][0] != "assistant":
+        return []
+    found = []
+    for line in turns[-1][1].splitlines():
+        line = line.strip().lstrip("-*0123456789. ").strip()
+        for q in re.split(r"(?<=[.!?:])\s+", line):
+            if q.endswith("?") and len(q) > 8 and q not in found:
+                found.append(_cut(q, 400))
+    return found[-8:]
+
+
+def conversation_text(conv: dict | None, screen: str, from_name: str, budget: int, transcript: Path | None = None,
+                      local: bool = True) -> str:
+    """The conversation sections of a switch or hand-over note: how the session
+    began, the last exchanges (newest kept first, within budget characters),
+    what is still open. From the terminal's end (screen) when there is no
+    transcript."""
+    turns = (conv or {}).get("turns") or []
+    if not turns:
+        if screen:
+            shown = screen[-budget:]
+            return (f"## The end of {from_name}'s session\n\ngrove has no transcript of it, so this is its terminal's last "
+                    f"{len(shown.splitlines())} lines, as they were:\n\n```\n{shown}\n```\n")
+        return f"## The conversation\n\ngrove could read nothing of {from_name}'s session: no transcript, no terminal.\n"
+    who = {"user": "User", "assistant": from_name}
+    out = []
+    first, rest = turns[0], turns[1:]
+    if first[0] == "user":
+        began = _cut(first[1], min(TURN_CAP, budget // 4))
+        out.append(f"## How the session began\n\nThe user's first message:\n\n> " + began.replace("\n", "\n> ") + "\n")
+        budget -= len(began)
+    else:
+        rest = turns
+    kept, used = [], 0
+    for role, text in reversed(rest):
+        piece = f"**{who[role]}:** {_cut(text, TURN_CAP)}\n"
+        if kept and used + len(piece) > budget:
+            break
+        kept.append(piece)
+        used += len(piece)
+    kept.reverse()
+    left = len(rest) - len(kept)
+    head = "## The last exchanges, oldest first\n\n"
+    if left:
+        head += (f"({left} earlier message(s) left out" +
+                 (f"; the whole transcript is {transcript}" if local and transcript else "") + ".)\n\n")
+    out.append(head + "\n".join(kept))
+    qs = open_questions(turns)
+    if turns[-1][0] == "user":
+        out.append("## Still open\n\nThe user's last message, above, has no reply yet: start there.\n")
+    elif qs:
+        out.append(f"## Still open\n\n{from_name}'s last message asked this, and the user has not answered yet:\n\n"
+                   + "\n".join(f"- {q}" for q in qs) + "\n\nAsk the user again only what they have not answered above.\n")
+    else:
+        out.append(f"## Still open\n\nNothing was left as a question: {from_name}'s last message, above, says where it stood.\n")
+    return "\n".join(out)
+
+
+def ticket_section(repo: str, folder: str) -> str:
+    """What the switch note says about the change's ticket, and how to read it."""
+    tracker = entry_tracker(find_repo(repo))
+    m = re.match(r"^([A-Z][A-Z0-9]+-[0-9]+)[-_]", folder)
+    if folder.startswith("quick-") or not m or not tracker:
+        return "This is a quick change: it has no ticket, so what it is for is in the conversation below."
+    key = m.group(1)
+    if tracker["type"] == "github":
+        n = issue_number(key)
+        return (f"{key} is issue #{n} of {tracker['repo']}. Read it and its comments first: "
+                f"`gh issue view {n} -R {tracker['repo']} --comments`. The work is still what it says.")
+    return (f"{key} is a Jira ticket. Read it and its comments first (getJiraIssue through {jira_mcp()}, or your Jira tool). "
+            "The work is still what it says.")
+
+
+def work_section(repo: str, path: Path, files: list[str]) -> str:
+    """What was done, from git (never from memory): the branch's commits since
+    its base, what is not committed, and the files the agent edited."""
+    branch = git_out("branch", "--show-current", cwd=path) or "(detached)"
+    target = base_branch(ticket_base(repo), branch) if branch != "(detached)" else "main"
+    since = f"origin/{target}" if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}", cwd=path) else target
+    count = git_count(f"{since}..HEAD", path)
+    log = git_out("log", "--format=- %h %s (%ar)", "-15", f"{since}..HEAD", cwd=path)
+    out = [f"Branch {branch}, base {target}: /finish-ticket rebases on it and opens the PR against it."]
+    out.append(f"\nIts {count} commit(s) since {target}, newest first:\n\n{log}" + (f"\n- ... and {count - 15} older" if count > 15 else "")
+               if count else f"\nNo commits since {target} yet.")
+    dirty = git_out("status", "--porcelain", cwd=path).splitlines()
+    if dirty:
+        shown = "\n".join(f"    {l}" for l in dirty[:20]) + (f"\n    ... and {len(dirty) - 20} more" if len(dirty) > 20 else "")
+        out.append(f"\nNot committed yet (left exactly as it was, yours to carry on):\n\n{shown}")
+    else:
+        out.append("\nNothing uncommitted.")
+    if files:
+        rel = edited_relative(files, str(path))
+        out.append("\nFiles it edited in the session: " + ", ".join(rel[-30:]) + ".")
+    return "\n".join(out)
+
+
+def switch_note(repo: str, path: Path, from_kind: str | None, to_kind: str, conv: dict | None, screen: str,
+                budget: int, transcript: Path | None = None) -> str:
+    """The new agent's first read after grove switch-agent: the ticket, what was
+    done, the conversation, what is open, and how to carry on."""
+    from_name = agent_name_of(from_kind) if from_kind else "the previous agent"
+    to_name = agent_name_of(to_kind)
+    files = (conv or {}).get("files") or []
+    same = from_kind == to_kind
+    lead = (f"You take over this change from an earlier {from_name} session" if same else
+            f"You ({to_name}) take over this change from {from_name}") + (
+        ", which worked on it in this same worktree until now: grove stopped it and started you. Nothing on disk moved: "
+        "the commits and uncommitted changes are exactly as it left them. The user should not have to repeat anything: "
+        "what they asked and what was said is below.")
+    return f"""# {path.name} ({repo}): switched from {from_name} to {to_name}
+
+{lead}
+
+## The ticket
+
+{ticket_section(repo, path.name)}
+
+## What was done
+
+{work_section(repo, path, files)}
+
+{conversation_text(conv, screen, from_name, budget, transcript)}
+## Carry on
+
+1. Read the ticket (if it has one), then the commits and the uncommitted diff (git log -p, git diff) as far as you need.
+2. Say in a few lines where the work stands and what is next, then carry on. Do not ask the user for what is already above.
+3. Follow the repo's conventions (its CLAUDE.md or AGENTS.md). Commit as you go; /finish-ticket, when the user asks, opens the PR.
+4. Never ask for a secret in chat or echo one: use `grove secret run --env NAME=op://Grove/item/field -- <command>`.
+"""
+
+
+def agent_conversation(path: Path, pane: dict | None, kind: str | None) -> tuple[dict | None, str, Path | None]:
+    """(conversation, terminal end, transcript) of the agent in the worktree:
+    Claude Code's transcript (its pane's session, else the folder's newest),
+    else the end of its pane's terminal."""
+    conv, transcript, screen = None, None, ""
+    if kind in (None, "claude"):
+        transcript = claude_transcript(path, pane.get("session") if pane else None)
+        if transcript:
+            conv = read_claude_conversation(transcript)
+    if not (conv and conv["turns"]) and pane:
+        screen = herdr_screen(pane["pane_id"])
+    return conv, screen, transcript
+
+
+def cmd_switch_agent(a) -> None:
+    """grove switch-agent [[<repo>] <folder>] <agent> [--model M] [--budget N]:
+    stop the agent in the worktree's herdr workspace and start <agent> there,
+    with a switch note as its start prompt. Inside herdr only; --note-only
+    writes the note and starts nothing (anywhere)."""
+    # The agent is the last positional: [[<repo>] <folder>] come before it.
+    pos = [x for x in (a.repo, a.target, a.agent) if x is not None]
+    if not pos:
+        raise Fail(f"grove switch-agent [[<repo>] <folder>] <agent>: the agent is one of {', '.join(offered_agents())}.")
+    *where, kind = pos
+    repo, target = worktree_args(*(where + [None] * (2 - len(where))), "switch-agent")
+    to_kind = check_agent(kind, "the agent")
+    path = find_worktree(repo, target)
+    if re.match(r"^review-PR[0-9]+$", path.name, re.I):
+        raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
+    budget = a.budget if a.budget and a.budget > 0 else SWITCH_BUDGET
+    in_herdr = bool(herdr_bin())
+    if not in_herdr and not a.note_only:
+        raise Fail("grove switch-agent stops and starts agents through herdr: run it in a herdr pane "
+                   "(or --note-only, to write the switch note and start the new agent yourself).")
+    spaces, panes = (herdr_scan(repo, path) or ([], [])) if in_herdr else ([], [])
+    own_ws = {w["workspace_id"] for w in spaces}
+    agents = [p for p in panes if p.get("agent") and p["workspace_id"] in own_ws]
+    old = None
+    if agents:
+        # The one that least needs attention: an idle one if there is one.
+        agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+        old = agents[-1]
+        mine = old["pane_id"] == os.environ.get("HERDR_PANE_ID")
+        if old["status"] in ("working", "blocked") and not (mine or a.force or a.note_only):
+            raise Fail(f"The {old['agent']} in \"{old['workspace']}\" is "
+                       f"{'working' if old['status'] == 'working' else 'waiting at a prompt'}: let it finish its turn "
+                       "(or answer it), then switch; --force switches it anyway.")
+    from_kind = old["agent"] if old else recorded_agent(path)
+    from_kind = from_kind if from_kind in AGENTS else None
+    step(f"1/3 the switch note for {agent_name_of(to_kind)}")
+    conv, screen, transcript = agent_conversation(path, old, from_kind)
+    if from_kind is None and conv and conv["turns"]:
+        from_kind = "claude"  # its transcript is Claude Code's
+    text = switch_note(repo, path, from_kind, to_kind, conv, screen, budget, transcript)
+    brief = write_grove_brief(f"{repo}-{path.name}-switch", text)
+    turns = len((conv or {}).get("turns") or [])
+    print(f"  {brief}  ({len(text)} characters; " + (f"{turns} message(s) in the transcript {transcript})" if turns else
+                                                    "from the terminal's end)" if screen else "no conversation found)"))
+    prompt = brief_prompt(brief)
+    if a.note_only:
+        ok("Switch note written; nothing stopped or started (--note-only).")
+        print(f"  Start {agent_name_of(to_kind)} in {path} and tell it: \"{prompt}\"")
+        return
+    model = a.model or (default_model() if to_kind == default_agent() else None)
+    if not spaces:
+        step("2/3 no herdr workspace is open there: nothing to stop")
+        step("3/3 open one")
+        if not herdr_open(repo, path, "3/3", focus=True, model=model, prompt=prompt, agent=to_kind):
+            raise Fail(f"herdr would not open a workspace for {path}. Start {agent_name_of(to_kind)} there yourself: \"{prompt}\"")
+        return
+    anchor = old or next((p for p in panes if p["workspace_id"] in own_ws), None)
+    if anchor is None:
+        raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}: grove close {repo} {path.name}, "
+                   f"then grove switch-agent {repo} {path.name} {to_kind} opens one.")
+    agent_args, agent_env = agent_command(to_kind, model, prompt)
+    trust_folder(path, to_kind)
+    try:
+        # A new pane beside the old one first, so the workspace (and any other
+        # pane in it, a server say) stays open while the old agent goes.
+        step(f"2/3 start {agent_name_of(to_kind)}" + (f" on {model}" if model else "") + f" beside pane {anchor['pane_id']}")
+        made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(path), "--no-focus",
+                     *[x for kv in agent_env for x in ("--env", kv)])
+        pane = (made.get("pane") or made)["pane_id"]
+        # Run from the old agent's own pane (it was asked to switch itself),
+        # closing that pane ends this command too: it goes last.
+        mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
+        if old and not mine:
+            herdr("pane", "close", old["pane_id"])
+            print(f"  stopped the {old['agent']} in pane {old['pane_id']} (closed it)")
+        taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
+        name = agent_name(path.name, taken)
+        record_agent(path, to_kind)
+        try:
+            herdr("agent", "start", name, "--kind", to_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
+            print(f"  {to_kind} started in pane {pane} (agent {name}" + (f", on {model}" if model else "") + ")")
+        except HerdrError as e:
+            if e.code != "agent_not_ready":
+                raise
+            note(f"  {to_kind} started (agent {name}) and is waiting at a prompt: answer it in pane {pane}.")
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}. The switch note is {brief}: start {agent_name_of(to_kind)} in {path} with \"{prompt}\".")
+    step("3/3 done")
+    ok(f"{path.name}: {agent_name_of(from_kind) if from_kind else 'its agent'} -> {agent_name_of(to_kind)}, briefed with {brief}.")
+    if from_kind:
+        dim(f"  The old session is kept: {resume_hint(from_kind)} (in {path}).")
+    if mine:
+        sys.stdout.flush()
+        try:
+            herdr("pane", "close", old["pane_id"])
+        except HerdrError as e:
+            warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
 
 
 # --- commands: remove ---------------------------------------------------------
@@ -3136,7 +4115,7 @@ def cmd_open(a) -> None:
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
-                      agent=asked_agent(a)):
+                      agent=asked_agent(a), mode=getattr(a, "mode", None)):
         raise Fail(f"herdr would not open a workspace for {path}.")
 
 
@@ -4348,7 +5327,8 @@ def cmd_new_review(a) -> None:
     install_dependencies(a.repo, base, path, setup, review=True)
     hint_ignored(a.repo, base, path)
     dim("  Data and caches stay in main; see the Data lives once rule.")
-    opened = steps == 6 and herdr_open(a.repo, path, f"5/{steps}", model=getattr(a, "model", None), agent=asked_agent(a))
+    opened = steps == 6 and herdr_open(a.repo, path, f"5/{steps}", model=getattr(a, "model", None), agent=asked_agent(a),
+                                       mode=getattr(a, "mode", None))
     worktree_ready(path, f"{steps}/{steps}", opened)
     review_ready_notes(a.repo, n, pr)
 
@@ -5486,12 +6466,388 @@ def board_json(repo: str | None, local: bool) -> None:
     import contextlib
     out = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        doc = tui_module("board --json").board_doc(grove_module(), repo, local)
-        doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc}
+        keep: dict = {}
+        doc = tui_module("board --json").board_doc(grove_module(), repo, local, keep=keep)
+        try:
+            load = machine_load(lenient=True, panes=keep.get("panes", _UNREAD))
+        except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
+            load = None
+        doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
     out.write(text + "\n")
     out.flush()
 
+
+
+# --- load, limits and the queue -----------------------------------------------
+# Nothing decided where new work should go, or held it back on a full machine.
+# Each grove reports its machine's load (grove load, and "load" in board --json,
+# which the bridge passes on), config.json's "maxAgents" and "minFreeMemory"
+# (MB) say when this machine is full, and a start that finds it full waits in
+# ~/.grove/queue.json: `grove queue run --watch`, which the first queued start
+# launches by itself, starts it when room frees up. --machine auto picks, among
+# this machine and the linked ones (peers.local.json), one with room.
+
+LOAD_VERSION = 1
+QUEUE_FILE = STATE_DIR / "queue.json"
+QUEUE_PID = STATE_DIR / "queue.pid"
+QUEUE_POLL = float(os.environ.get("GROVE_QUEUE_POLL") or 20.0)  # seconds between the watcher's looks
+
+
+def machine_name() -> str:
+    """This machine's short name, the one --machine takes and the board's MACHINE column shows."""
+    return (platform.node() or "here").split(".")[0]
+
+
+def machine_limits(lenient: bool = False) -> dict:
+    """config.json's "maxAgents" (agents running here at most) and "minFreeMemory"
+    (MB available at least, to start one more); None for each one not set.
+    A malformed one is a Fail, or with lenient (a start, the board) a warning
+    and ignored: a typo in config.json never stops a start. lenient: a
+    config.json that cannot be read is no limits here (what reads it next
+    reports it, as it always did)."""
+    try:
+        data = config_data()
+    except Fail:
+        if not lenient:
+            raise
+        data = {}
+    out = {}
+    for key in ("maxAgents", "minFreeMemory"):
+        v = data.get(key)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+            msg = f'{CONFIG_PATH}: "{key}" is a whole number of {"agents" if key == "maxAgents" else "MB"} (0 or more), not {json.dumps(v)}.'
+            if not lenient:
+                raise Fail(msg)
+            warn_once(msg + " It is ignored.")
+            v = None
+        out[key] = v
+    return out
+
+
+def load_verdict(agents: int, free_mb: int, limits: dict) -> tuple[bool, str]:
+    """(room, why not): whether one more agent may start on a machine with these numbers."""
+    top, floor = limits.get("maxAgents"), limits.get("minFreeMemory")
+    if top is not None and agents >= top:
+        return False, f"{agents} agents running, maxAgents is {top}"
+    if floor is not None and free_mb < floor:
+        return False, f"{free_mb} MB available, minFreeMemory is {floor}"
+    return True, ""
+
+
+_UNREAD = object()
+
+
+def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
+    """This machine's load, as `grove load --json` and board --json's "load" give
+    it: memory (available and total, MB), agents (panes with an agent, in herdr),
+    cpu (the 1-minute load average as a percent of the cores; None where the OS
+    has none), the limits, and room: may one more agent start here. A Fail when
+    it cannot be measured (no psutil); lenient: see machine_limits. panes: herdr's,
+    already read by the caller (None: herdr not read), so herdr is not asked again."""
+    if psutil is None:
+        raise Fail("grove load needs psutil, which is not installed: uv tool install --editable --reinstall " + str(ENGINE_HOME))
+    try:
+        mem = psutil.virtual_memory()
+        cores = psutil.cpu_count() or 1
+    except Exception as e:  # an OS psutil cannot read
+        raise Fail(f"this machine's memory could not be read ({e})")
+    if panes is _UNREAD:
+        try:
+            _, panes, _ = herdr_state()
+        except Exception:  # herdr unreadable: the agents are not counted
+            panes = None
+    agents = sum(1 for p in panes or [] if p.get("agent"))
+    try:
+        cpu = round(os.getloadavg()[0] / cores * 100)
+    except (AttributeError, OSError):
+        cpu = None
+    limits = machine_limits(lenient)
+    free = int(mem.available // (1024 * 1024))
+    room, why_not = load_verdict(agents, free, limits)
+    return {"version": LOAD_VERSION, "machine": machine_name(), "at": int(time.time()), "freeMemoryMB": free,
+            "totalMemoryMB": int(mem.total // (1024 * 1024)), "agents": agents, "agentsRead": panes is not None,
+            "cpuPercent": cpu, "cores": cores, "maxAgents": limits["maxAgents"], "minFreeMemory": limits["minFreeMemory"],
+            "room": room, "why": why_not}
+
+
+def queue_read() -> dict:
+    try:
+        data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"next": 1, "items": []}
+
+
+def queue_write(q: dict) -> None:
+    QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = QUEUE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(q, indent=2), encoding="utf-8")
+    os.replace(tmp, QUEUE_FILE)
+
+
+def queue_argv(a) -> list[str]:
+    """The command a start was asked as, to run again later: the original
+    arguments without --machine and --now (it is queued on this machine, to run here)."""
+    out, skip = [], False
+    for x in list(RAW_ARGV):
+        if skip:
+            skip = False
+        elif x == "--machine":
+            skip = True
+        elif x != "--now" and not x.startswith("--machine="):
+            out.append(x)
+    return out
+
+
+RAW_ARGV: list[str] = []  # the command line main() was given, for queue_argv
+
+
+def queue_add(a) -> dict:
+    q = queue_read()
+    item = {"id": q["next"], "argv": queue_argv(a), "at": int(time.time()), "machine": machine_name()}
+    q["next"] += 1
+    q["items"].append(item)
+    queue_write(q)
+    return item
+
+
+def queue_runner_alive() -> bool:
+    if psutil is None:
+        return False
+    try:
+        pid = int(QUEUE_PID.read_text(encoding="utf-8").strip())
+        return psutil.pid_exists(pid) and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except (OSError, ValueError, psutil.Error):
+        return False
+
+
+def queue_ensure_runner() -> None:
+    """Start `grove queue run --watch` in the background unless one runs: it
+    starts the queue as room frees up, and ends when the queue is empty."""
+    if os.environ.get("GROVE_QUEUE_NO_RUNNER") or queue_runner_alive():
+        return
+    log = STATE_DIR / "logs" / "queue.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    args = [sys.executable, os.path.abspath(__file__), "queue", "run", "--watch"]
+    with open(log, "a", encoding="utf-8") as out:
+        kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
+        try:
+            p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
+        except OSError:
+            p = subprocess.Popen(args, creationflags=DETACH, **kw)
+    QUEUE_PID.write_text(str(p.pid), encoding="utf-8")
+    dim(f"  queue runner pid {p.pid}, log {log}")
+
+
+def queue_describe(item: dict) -> str:
+    return "grove " + " ".join(item.get("argv") or [])
+
+
+def queue_start_next() -> str | None:
+    """Start the oldest waiting start, if this machine has room: its command
+    runs here (--now). The line that says what happened, or None (nothing
+    waits, or no room). A start that fails stays listed with its error, and
+    is not tried again until removed."""
+    q = queue_read()
+    item = next((i for i in q["items"] if not i.get("error")), None)
+    if item is None:
+        return None
+    load = machine_load()
+    if not load["room"]:
+        return None
+    a = parser().parse_args([*item["argv"], "--now"])
+    try:
+        a.fn(a)
+    except Fail as e:
+        item["error"] = str(e)
+        queue_write(q)
+        return f"#{item['id']} could not start: {e}"
+    q = queue_read()  # what the start itself changed
+    q["items"] = [i for i in q["items"] if i["id"] != item["id"]]
+    queue_write(q)
+    return f"#{item['id']} started: {queue_describe(item)}"
+
+
+def machine_args(sp) -> None:
+    sp.add_argument("--machine", metavar="<name>|auto",
+                    help="start it on a linked machine (peers.local.json), or auto: on one with room, this one first; "
+                         "a full machine queues the start (grove queue)")
+    sp.add_argument("--now", action="store_true", help="start it here whatever the load: maxAgents and minFreeMemory are not asked")
+
+
+def cmd_load(a) -> None:
+    """grove load [--json]: this machine's load and whether it has room."""
+    doc = machine_load()
+    if a.json:
+        print(json.dumps(doc))
+        return
+    rows = [["machine", doc["machine"]], ["memory", f"{doc['freeMemoryMB']} MB available of {doc['totalMemoryMB']}"
+                                           + (f" (minFreeMemory {doc['minFreeMemory']})" if doc["minFreeMemory"] is not None else "")],
+            ["agents", f"{doc['agents']}" + (f" (maxAgents {doc['maxAgents']})" if doc["maxAgents"] is not None else "")
+                       + ("" if doc["agentsRead"] else " (herdr not read)")],
+            ["cpu", f"{doc['cpuPercent']}% of {doc['cores']} cores" if doc["cpuPercent"] is not None else f"{doc['cores']} cores"],
+            ["room", "yes" if doc["room"] else f"no: {doc['why']}"]]
+    width = max(len(k) for k, _ in rows)
+    for k, v in rows:
+        print(f"{k:<{width}}  {v}")
+
+
+def cmd_queue(a) -> None:
+    """grove queue [list | run [--watch] | remove <id> | clear]: the starts waiting
+    for a machine with room."""
+    action = a.action or "list"
+    q = queue_read()
+    if action == "list":
+        if a.json:
+            print(json.dumps({"version": LOAD_VERSION, "items": q["items"], "runner": queue_runner_alive(), "load": machine_load()}))
+            return
+        if not q["items"]:
+            print("Nothing is waiting.")
+            return
+        table(["#", "WAITING", "COMMAND"], [[str(i["id"]), f"{max(0, int(time.time()) - i.get('at', 0)) // 60} min",
+                                              queue_describe(i) + (f"   FAILED: {i['error']}" if i.get("error") else "")]
+                                             for i in q["items"]])
+        load = machine_load()
+        dim(("Room here: the first starts at the next look." if load["room"] else f"No room here: {load['why']}.")
+            + (" The runner is going." if queue_runner_alive() else " No runner: grove queue run --watch starts it by itself."))
+    elif action == "run":
+        if a.watch:
+            QUEUE_PID.parent.mkdir(parents=True, exist_ok=True)
+            QUEUE_PID.write_text(str(os.getpid()), encoding="utf-8")
+        while True:
+            line = queue_start_next()
+            if line:
+                ok(line)
+            if not a.watch:
+                if line is None and any(not i.get("error") for i in queue_read()["items"]):
+                    note(f"No room here: {machine_load()['why'] or 'nothing to start'}.")
+                if line is None or not queue_read()["items"]:
+                    return
+                continue
+            if not any(not i.get("error") for i in queue_read()["items"]):
+                return
+            time.sleep(QUEUE_POLL)
+    elif action == "remove":
+        if not a.id:
+            raise Fail("grove queue remove <id>: the # grove queue lists.")
+        keep = [i for i in q["items"] if str(i["id"]) != str(a.id).lstrip("#")]
+        if len(keep) == len(q["items"]):
+            raise Fail(f"Nothing in the queue is #{str(a.id).lstrip('#')}.")
+        q["items"] = keep
+        queue_write(q)
+        ok(f"#{str(a.id).lstrip('#')} is out of the queue.")
+    elif action == "clear":
+        q["items"] = []
+        queue_write(q)
+        ok("The queue is empty.")
+    else:
+        raise Fail("grove queue [list | run [--watch] | remove <id> | clear]")
+
+
+def peers_of_machine() -> tuple[object, list]:
+    gp = peers_module()
+    peers, errors = gp.load_peers(gp.peers_path(grove_module()))
+    for e in errors:
+        warn(e)
+    return gp, [p for p in peers if p.enabled]
+
+
+def peers_module():
+    """grove_peers, imported, or loaded from beside this file (an install made before it existed)."""
+    try:
+        import grove_peers
+        return grove_peers
+    except ImportError:
+        spec = importlib.util.spec_from_file_location("grove_peers", HERE / "grove_peers.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["grove_peers"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def route_machine(a, kind: str) -> bool:
+    """--machine <name>|auto on new-ticket / new-quick: True when the start was
+    handled (on a linked machine, or queued), False to go on here. --now, a
+    start from the queue, never routes."""
+    want = (getattr(a, "machine", None) or "").strip()
+    if not want or getattr(a, "now", False):
+        return False
+    plain = not any(getattr(a, k, None) for k in ("base", "model", "agent", "from_branch", "no_code", "note", "epic", "no_jira", "prompt"))
+    here = machine_name()
+    if want.lower() in (here.lower(), "here", "local"):
+        return False
+    gp, peers = peers_of_machine()
+    if want.lower() != "auto":
+        peer = next((p for p in peers if p.name.lower() == want.lower()), None)
+        if peer is None:
+            raise Fail(f'No linked machine is called "{want}" ({", ".join([here, *(p.name for p in peers)])}; peers.local.json links them).')
+        if getattr(a, "mode", None):
+            raise Fail(f"A start on {peer.name} goes through its bridge, which takes no --mode: leave it out, or run it there.")
+        if not plain:
+            raise Fail(f"A start on {peer.name} goes through its bridge, which takes the repo and the name only: "
+                       "leave out --base, --model, --agent, --prompt, --from-branch, --no-code, --note, --epic and --no-jira, or run it there.")
+        return remote_start(gp, [peer], a, kind, only=True)
+    try:
+        mine = machine_load(lenient=True)
+    except Exception as e:  # not measured here: ask the linked machines, else start here
+        dim(f"  Load here not measured ({e}).")
+        mine = None
+    if mine is not None and mine["room"]:
+        return False  # here, with no wait: this machine has room
+    if peers and plain and remote_start(gp, peers, a, kind, only=False):
+        return True
+    return False  # no machine has room: the gate here queues it
+
+
+def remote_start(gp, peers: list, a, kind: str, only: bool) -> bool:
+    """Start the change on the first of peers (the one with the most memory
+    available first) that answers with room; only: that one, with or without room (it queues there)."""
+    import asyncio
+    repo = a.repo
+    fields = ("new-quick", {"repo": repo, "name": a.shortname}) if kind == "quick" else \
+             ("new-ticket", {"repo": repo, "key": a.ticket, **({"name": a.shortname} if a.shortname else {})})
+    where, out = asyncio.run(gp.start_where(peers, fields[0], fields[1], require_room=not only))
+    if where is None:
+        if only:
+            raise Fail(out)
+        note(f"No linked machine has room ({out}).")
+        return False
+    ok(f"Started on {where}.")
+    for line in out.splitlines():
+        print(f"  {line}")
+    return True
+
+
+def gate_start(a, kind: str) -> bool:
+    """A new-ticket / new-quick, before anything is made: True when it was sent
+    elsewhere or queued (nothing more to do), False to start it here.
+
+    Opt-in and fail-safe: with no --machine and neither maxAgents nor
+    minFreeMemory set it returns at once, measuring nothing (no psutil, no
+    herdr read: the start as it always was). With them, a load that cannot be
+    measured starts here as before, with a dim note; a malformed limit is a
+    warning, ignored."""
+    if getattr(a, "now", False) or getattr(a, "from_branch", False):
+        return False
+    asked = bool((getattr(a, "machine", None) or "").strip())
+    if not asked and all(v is None for v in machine_limits(lenient=True).values()):
+        return False
+    if asked and route_machine(a, kind):
+        return True
+    try:
+        load = machine_load(lenient=True)
+    except Exception as e:  # no psutil, an OS without the data: start here, as before
+        dim(f"  Load not measured ({e}): starting here.")
+        return False
+    if load["room"]:
+        return False
+    item = queue_add(a)
+    ok(f"{machine_name()} is full ({load['why']}): queued as #{item['id']}. It starts by itself when there is room (grove queue).")
+    queue_ensure_runner()
+    return True
 
 
 # --- who this grove is ----------------------------------------------------------
@@ -5615,8 +6971,20 @@ def agents_feature() -> dict:
         kinds, default = offered_agents(), default_agent()
     except Fail as e:
         return {"available": False, "why": str(e), "default": None, "kinds": []}
-    rows = [{"kind": k, "name": agent_name_of(k), "installed": bool(shutil.which(AGENTS[k]["processes"][0]))} for k in kinds]
-    return {"available": True, "why": "", "default": default, "kinds": rows}
+    specs, problems = agent_specs(), custom_agent_problems()
+    rows = []
+    for k in kinds:
+        spec = specs[k]
+        if "custom" in spec:  # a custom agent's row says so, with its commands; a built-in's is as it was
+            c = spec["custom"]
+            rows.append({"kind": k, "name": spec["name"], "installed": bool(shutil.which(c["command"][0])), "custom": True,
+                         "command": c["command"], "herdrKind": c["herdrKind"], "acp": c["acp"]})
+        else:
+            rows.append({"kind": k, "name": spec["name"], "installed": bool(shutil.which(spec["processes"][0]))})
+    out = {"available": True, "why": "", "default": default, "kinds": rows}
+    if problems:
+        out["problems"] = problems
+    return out
 
 
 def grove_info(herdr: tuple[bool, str] | None = None) -> dict:
@@ -5678,6 +7046,8 @@ def cmd_info(a) -> None:
     rows.append(["agents", ", ".join(f"{a['kind']}" + (" (default)" if a["kind"] == ag["default"] else "")
                                      + ("" if a["installed"] else " (not installed)") for a in ag["kinds"])
                  if ag["available"] else f"no: {ag['why']}"])
+    for why in (ag.get("problems") or {}).values():
+        rows.append(["", f"left out: {why}"])
     try:
         pack_plugins()
         rows.append(["plugins", ", ".join(f"{p['id']}" + ("" if p["available"] else f" (no: {p['why']})")
@@ -5687,6 +7057,383 @@ def cmd_info(a) -> None:
     width = max(len(k) for k, _ in rows)
     for k, v in rows:
         print(f"{k:<{width}}  {v}")
+
+# --- triage ----------------------------------------------------------------------
+# grove triage [<text>]: when grove misbehaves, an agent finds out why. grove
+# gathers what it knows about itself into a snapshot (its version and source,
+# grove info, policy and tickets as the user would see them, a check of the repo
+# lists, herdr's state, its own logs, the bridge's log, the engine's open
+# issues, the config files), each part on its own so one that fails is a line
+# in the snapshot, never the end of it, with anything that looks like a secret
+# masked. Then it briefs a claude with a playbook: diagnose from the snapshot
+# and grove's source, explain, check the known issues and draft one; it reads
+# only, and asks before posting or changing anything. Inside herdr the claude
+# starts in its own workspace, in ~/.grove/triage/<stamp>/ (no worktree: it
+# changes no repo); elsewhere grove prints the command that starts it.
+# --no-agent gathers the snapshot only; --json says what was made, for a
+# program such as the bridge (a triage started from the phone). It reads the
+# pack's files itself, so it runs even when the pack is broken: that is when
+# it is wanted.
+
+TRIAGE_VERSION = 1  # triage --json's document
+TRIAGE_DIR = STATE_DIR / "triage"
+TRIAGE_KEYS = ("name", "url", *POLICY_KEYS)
+TRIAGE_TAIL = 40          # lines of each log
+TRIAGE_LOGS = 6           # grove's newest logs
+TRIAGE_FILE_CAP = 20_000  # characters of each file shown
+SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|PRIVATE|CREDENTIAL", re.I)
+SECRET_RES = [
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?i)(\bauthorization:\s*|\bbearer\s+|\bbasic\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)(\b[A-Z0-9_]*(?:token|secret|passw(?:or)?d|api_?key)[A-Z0-9_]*\b\s*[=:]\s*[\"']?)[^\s\"',}]{6,}"),
+]
+MASK = "<redacted>"
+
+
+def redact(text: str) -> str:
+    """text with what looks like a secret masked: the values of this process's
+    environment variables named like one, and common token shapes."""
+    for k, v in os.environ.items():
+        if SECRET_NAME_RE.search(k) and len(v) >= 6:
+            text = text.replace(v, MASK)
+    for rx in SECRET_RES:
+        text = rx.sub(lambda m: (m.group(1) if m.groups() and m.group(1) else "") + MASK, text)
+    return text
+
+
+def tail_text(path: Path, lines: int = TRIAGE_TAIL) -> str:
+    """The last lines of a text file, read from its end (a log can be big)."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - 64_000))
+        data = f.read().decode("utf-8", "replace")
+    return "\n".join(data.splitlines()[-lines:])
+
+
+def triage_run(args: list[str], timeout: float = 60, env: dict | None = None) -> str:
+    """One command as the user would run it: its exit code, then its output and
+    errors; a command that cannot start or hangs says so."""
+    try:
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"(could not run: {e})"
+    out = r.stdout.decode("utf-8", "replace").rstrip()
+    return f"exit {r.returncode}\n{out}" if out else f"exit {r.returncode} (no output)"
+
+
+def triage_grove(*args: str, timeout: float = 60) -> str:
+    """grove <args>, this same grove.py, as a separate run. Its output in UTF-8
+    (as grove tui runs grove), so a Windows console's code page does not garble
+    it on the way to the snapshot."""
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    return triage_run([sys.executable, str(HERE / "grove.py"), *args], timeout=timeout, env=env)
+
+
+def policy_problems() -> list[str]:
+    """What is wrong in the repo lists, read from the files themselves
+    (repos.json, repos.local.json, config.json) and never written: a value grove
+    does not take, and what grove does with it instead; a key it does not read;
+    a name given twice; a repo config.json's list names that no file knows.
+    Only grove triage asks: every other command reads the lists as before."""
+    out: list[str] = []
+    names: dict[str, list[str]] = {}
+
+    def entries(path: Path, key: str = "repos") -> list | None:
+        if not path.exists():
+            return None
+        try:
+            data = read_json(path)
+        except Exception as e:  # noqa: BLE001 - what is wrong is the finding
+            out.append(f"{path}: not readable JSON ({e}). Every command that reads it fails or skips it.")
+            return None
+        if not isinstance(data, dict):
+            out.append(f"{path}: not a JSON object.")
+            return None
+        if key not in data:
+            return None
+        if not isinstance(data[key], list):
+            out.append(f'{path}: "{key}" is not a list.')
+            return None
+        return data[key]
+
+    def check(where: str, e: dict) -> None:
+        name = e.get("name")
+        at = f"{where}: {name or '(no name)'}"
+        if not isinstance(name, str) or not name.strip():
+            out.append(f'{where}: an entry with no "name" ({json.dumps(e)[:120]}): grove skips it.')
+            return
+        names.setdefault(name.lower(), []).append(where)
+        for k in e:
+            if k not in TRIAGE_KEYS and not k.startswith("_"):
+                close = difflib.get_close_matches(k, TRIAGE_KEYS, n=1, cutoff=0.6)
+                out.append(f'{at}: "{k}" is not a key grove reads, so it is ignored'
+                           + (f' (did you mean "{close[0]}"?)' if close else "") + ".")
+        if "scope" in e and e["scope"] not in ("work", "personal"):
+            out.append(f'{at}: "scope" is work or personal, not {json.dumps(e["scope"])}.')
+        if "tracker" in e:
+            t = e["tracker"]
+            if isinstance(t, str):
+                out.append(f'{at}: "tracker" is the string {json.dumps(t)}, but an entry\'s tracker is an object '
+                           f'({{"type": "jira", "project": "PROJ"}} or {{"type": "github", "repo": "<owner>/<name>"}}) or null: '
+                           f"grove reads this as no tracker, so the repo gets quick changes only and new-ticket refuses it."
+                           + (f" ({json.dumps(t)} is how grove policy shows one; grove policy {name} --set tracker={t} writes it.)"
+                              if re.match(r"^(jira|github):", t) else ""))
+            elif t is not None and not isinstance(t, dict):
+                out.append(f'{at}: "tracker" is {json.dumps(t)}: grove reads it as no tracker.')
+            elif isinstance(t, dict):
+                kind = t.get("type") or "jira"
+                if kind not in ("jira", "github"):
+                    out.append(f'{at}: tracker type {json.dumps(kind)} is not one grove knows (jira, github).')
+                elif kind == "jira" and not re.match(r"^[A-Z][A-Z0-9]+$", str(t.get("project") or "")):
+                    out.append(f'{at}: a Jira tracker needs "project", a key such as PROJ, not {json.dumps(t.get("project"))}.')
+                elif kind == "github" and not re.match(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$", str(t.get("repo") or "")):
+                    out.append(f'{at}: a GitHub tracker needs "repo", <owner>/<name>, not {json.dumps(t.get("repo"))}.')
+        if "defaultChange" in e and e["defaultChange"] not in ("ticket", "quick", None, ""):
+            out.append(f'{at}: "defaultChange" is ticket or quick, not {json.dumps(e["defaultChange"])}.')
+        for k in BOOL_KEYS:
+            if k in e and not isinstance(e[k], bool) and e[k] is not None:
+                out.append(f'{at}: "{k}" is true or false, not {json.dumps(e[k])}: grove reads it as '
+                           f'{str(bool(e[k])).lower()}' + (" (a non-empty string is true, even \"false\")" if isinstance(e[k], str) else "") + ".")
+        if "ticketsFolder" in e and e["ticketsFolder"] is not None and not isinstance(e["ticketsFolder"], str):
+            out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
+
+    for path in (REPOS_PATH, REPOS_LOCAL_PATH):
+        items = entries(path)
+        for e in items or []:
+            if isinstance(e, dict):
+                check(path.name, e)
+            else:
+                out.append(f"{path}: an entry that is not an object ({json.dumps(e)[:80]}): grove skips it.")
+    listed = entries(CONFIG_PATH)
+    for item in listed or []:
+        if isinstance(item, dict):
+            check(CONFIG_PATH.name, item)
+    for name, where in names.items():
+        for w in sorted({w for w in where if where.count(w) > 1}):
+            out.append(f"{w}: {name} is listed more than once; grove takes the first.")
+    known = set(names)
+    for item in listed or []:
+        if isinstance(item, str) and item.lower() not in known:
+            out.append(f'{CONFIG_PATH}: "repos" names {item}, which no repo list ({REPOS_PATH.name}, {REPOS_LOCAL_PATH.name}) has.')
+    return out
+
+
+def bridge_log(platform_name: str | None = None) -> str:
+    """The grove bridge's log: GROVE_BRIDGE_LOG, else ~/.grove/grove-bridge.log
+    (where the bridge's Windows task writes it: %USERPROFILE%\\.grove), else, on
+    Linux, its systemd user unit's journal; what was looked at when there is none."""
+    platform_name = platform_name or sys.platform
+    looked = []
+    for p in [os.environ.get("GROVE_BRIDGE_LOG"), str(STATE_DIR / "grove-bridge.log")]:
+        if not p:
+            continue
+        looked.append(p)
+        if Path(p).is_file():
+            try:
+                return f"{p} (last {TRIAGE_TAIL} lines)\n{tail_text(Path(p))}"
+            except OSError as e:
+                return f"{p}: could not be read ({e})"
+    if platform_name.startswith("linux") and shutil.which("journalctl"):
+        r = triage_run(["journalctl", "--user", "-u", "grove-bridge", "-n", str(TRIAGE_TAIL), "--no-pager", "-q"], timeout=10)
+        if r.startswith("exit 0\n"):
+            return "journalctl --user -u grove-bridge\n" + r.split("\n", 1)[1]
+        looked.append("journalctl --user -u grove-bridge")
+    return "No bridge log found (looked at: " + ", ".join(looked) + "). The bridge may not run on this machine."
+
+
+def engine_github_repo(path: Path) -> str | None:
+    """<owner>/<name> of the GitHub repo path is a checkout of, or None."""
+    url = git_out("remote", "get-url", "origin", cwd=path) if path.is_dir() else ""
+    m = re.search(r"github\.com[:/]([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$", url or "")
+    return m.group(1) if m else None
+
+
+def triage_snapshot(text: str) -> tuple[str, dict]:
+    """The snapshot's Markdown, and what is known for --json (problems, the
+    engine's repo). Each part is gathered on its own: one that fails says so."""
+    parts: list[tuple[str, str]] = []
+    facts: dict = {}
+
+    def part(title: str, fn, fence: bool = True) -> None:
+        try:
+            body = str(fn()).rstrip() or "(nothing)"
+        except Exception as e:  # noqa: BLE001 - a part that fails is itself a finding
+            body, fence = f"(could not be gathered: {type(e).__name__}: {e})", True
+        parts.append((title, redact(f"```\n{body}\n```" if fence else body)))
+
+    def engine() -> str:
+        is_git = (HERE / ".git").exists()
+        rows = [f"grove version: {grove_version() or '?'}", f"grove.py: {HERE / 'grove.py'}",
+                f"engine home (what uv tool install --editable installs): {ENGINE_HOME}",
+                f"python: {sys.version.split()[0]} ({sys.executable})", f"platform: {platform.platform()}",
+                f"dev root: {DEV_ROOT}", f"pack: {PACK_DIR} (from {PACK_SOURCE or 'the folder at or above grove.py'})",
+                f"config.json and repos.local.json: {PACK_HOME}", f"state: {STATE_DIR}"]
+        if is_git:
+            rows += [f"engine checkout: branch {git_out('branch', '--show-current', cwd=HERE) or '(detached)'}, "
+                     f"commit {git_out('log', '-1', '--format=%h %s (%cr)', cwd=HERE)}",
+                     "engine checkout changes: " + (", ".join(git_out("status", "--porcelain", cwd=HERE).splitlines()[:10]) or "none")]
+            facts["engine_repo"] = engine_github_repo(HERE)
+            if facts["engine_repo"]:
+                rows.append(f"engine repo: {facts['engine_repo']}")
+        rows.append("pack errors (every command but triage refuses while there is one): "
+                    + ("; ".join(PACK_ERRORS) if PACK_ERRORS else "none"))
+        return "\n".join(rows)
+
+    def problems() -> str:
+        found = policy_problems()
+        facts["problems"] = found
+        return "\n".join(f"- {p}" for p in found) if found else "No problems found in the repo lists."
+
+    def herdr_part() -> str:
+        spaces, panes, why = herdr_state()
+        if panes is None:
+            return f"herdr: {why}." + ("" if os.environ.get("HERDR_ENV") == "1" else " (This shell is not inside herdr.)")
+        lines = [f"{len(spaces)} workspace(s), {len(panes)} pane(s). This shell inside herdr: {os.environ.get('HERDR_ENV') == '1'}."]
+        for w in spaces:
+            lines.append(f"- workspace {w.get('workspace_id')}: {w.get('label') or '(no label)'}")
+        for p in panes:
+            if p.get("agent"):
+                lines.append(f"  - pane {p.get('pane_id')} ({p.get('workspace')}/{p.get('tab')}): agent {p.get('agent')}, "
+                             f"{p.get('status')}, in {', '.join(p.get('cwds') or []) or '?'}")
+        return "\n".join(lines)
+
+    def logs() -> str:
+        found = sorted((STATE_DIR / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True) \
+            if (STATE_DIR / "logs").is_dir() else []
+        pending = sorted((STATE_DIR / "pending").glob("*.json")) if (STATE_DIR / "pending").is_dir() else []
+        out = [f"{len(found)} log(s) in {STATE_DIR / 'logs'}; the {min(len(found), TRIAGE_LOGS)} newest:"]
+        for p in found[:TRIAGE_LOGS]:
+            when = _dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            out += [f"\n#### {p.name} ({when}, last {TRIAGE_TAIL} lines)", "```", tail_text(p), "```"]
+        out.append(f"\nRemovals pending ({STATE_DIR / 'pending'}): " + (", ".join(p.stem for p in pending) or "none"))
+        return "\n".join(out)
+
+    def issues() -> str:
+        slug = facts.get("engine_repo") or engine_github_repo(HERE)
+        if not slug:
+            return "The engine is not a checkout of a GitHub repo here: no issues read."
+        if not gh_exe():
+            return f"gh is not on PATH: {slug}'s issues not read."
+        r = triage_run([gh_exe(), "issue", "list", "-R", slug, "--state", "open", "--limit", "40"], timeout=30)
+        return f"gh issue list -R {slug} --state open\n{r}"
+
+    def files() -> str:
+        out = []
+        for p in (PACK_DIR / PACK_JSON, REPOS_PATH, REPOS_LOCAL_PATH, CONFIG_PATH):
+            if not p.is_file():
+                out.append(f"#### {p}\n(none)")
+                continue
+            body = p.read_text(encoding="utf-8", errors="replace")
+            cut = body[:TRIAGE_FILE_CAP] + ("\n... (cut)" if len(body) > TRIAGE_FILE_CAP else "")
+            out.append(f"#### {p}\n```json\n{cut.rstrip()}\n```")
+        return "\n\n".join(out)
+
+    part("grove itself", engine)
+    part("Repo lists checked (repos.json, repos.local.json, config.json)", problems, fence=False)
+    part("grove info", lambda: triage_grove("info"))
+    part("grove policy", lambda: triage_grove("policy"))
+    part("grove tickets", lambda: triage_grove("tickets", timeout=90))
+    part("herdr", herdr_part)
+    part("grove's logs", logs, fence=False)
+    part("The bridge's log", bridge_log)
+    part("Known open issues", issues)
+    part("Config files (secrets masked)", files, fence=False)
+    stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    md = [f"# grove triage snapshot, {stamp}", "", f"On {grove_host()}. What the user said: "
+          + (redact(text.strip()) if text.strip() else "(nothing: look for anything wrong)"), ""]
+    for title, body in parts:
+        md += [f"## {title}", "", body, ""]
+    return "\n".join(md), facts
+
+
+def triage_brief(text: str, folder: Path, snapshot: Path, engine_repo: str | None) -> str:
+    """The playbook a triage claude is told to follow."""
+    where = f"the engine's repo, {engine_repo}" if engine_repo else "the engine's repo (its GitHub remote was not found: ask the user)"
+    return f"""# grove triage
+
+You are diagnosing a problem with grove, the worktree workflow tool (the `grove` command). You were started by `grove triage`.
+{"The user said: " + redact(text.strip()) if text.strip() else "The user gave no description: look for anything wrong."}
+
+Your folder is {folder}. It is not a repo, and nothing in it is committed.
+
+## Read first
+- The snapshot grove gathered just now: {snapshot}. It has grove's version and source, grove info, policy and tickets as the user sees them, a check of the repo lists ("Repo lists checked"), herdr's state, grove's logs, the bridge's log, the engine's open issues and the config files (secrets masked).
+- grove's source is {HERE / 'grove.py'} (grove tui: grove_tui.py beside it; its README beside it too). Read the code behind what you see rather than guessing.
+
+## Playbook
+1. Say in one line what you are looking at.
+2. Find the cause. Start from the snapshot; to look further, run grove's read-only commands (`grove info`, `grove policy [<repo>]`, `grove tickets`, `grove board --local`, `grove holders <path>`, `grove <command> --help`), read the files and logs it names, and read grove's code. Run nothing that starts, removes, finishes, publishes or edits anything.
+3. Explain it to the user plainly: what is wrong, where (file and key, or code and line), why grove behaves as it does, and the fix. Keep it short.
+4. Check the known open issues in the snapshot (and `gh issue list -R {engine_repo or '<owner>/<name>'} --search <words>`) for this one.
+5. Draft an issue in {folder / 'issue-draft.md'}: a title; what happens; how to reproduce it; the evidence (snippets of the snapshot); the cause; the fix you suggest; and the related issues. When the cause is only this machine's own config (a typo in repos.local.json, say), the draft says how grove could have caught or explained it better, or you say that no issue is needed.
+6. Ask the user before anything that changes something: posting the issue (`gh issue create -R {engine_repo or '<owner>/<name>'} --title ... --body-file {folder / 'issue-draft.md'}`, to {where}), commenting on one, or fixing their config. A fix to grove's code is a change of its own, started from the launcher, not here.
+
+## Rules
+- Never print, paste or post a secret; the snapshot masks them, keep it that way in the draft.
+- Never edit anything under {DEV_ROOT}, the pack, or grove's own files, unless the user asks for that one change.
+"""
+
+
+def triage_start_lines(folder: Path, prompt: str, windows: bool | None = None) -> list[str]:
+    """How to start the triage agent by hand, outside herdr. On Windows two
+    lines, each fine in cmd and in either PowerShell (Windows PowerShell 5.1
+    has no &&); elsewhere one, for any POSIX shell. Paths quoted: a Windows
+    user folder may have a space."""
+    windows = os.name == "nt" if windows is None else windows
+    if windows:
+        return [f'cd "{folder}"', f'claude "{prompt}"']
+    import shlex
+    return [f"cd {shlex.quote(str(folder))} && claude {shlex.quote(prompt)}"]
+
+
+def cmd_triage(a) -> None:
+    """grove triage [<text>] [--no-agent] [--json] [--model <m>] [--agent <kind>]."""
+    import contextlib
+    text = " ".join(a.text or [])
+    out = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        folder = TRIAGE_DIR / stamp
+        folder.mkdir(parents=True, exist_ok=True)
+        step("1/3 the snapshot: grove, its repo lists, herdr, logs, the bridge, known issues")
+        md, facts = triage_snapshot(text)
+        snapshot = folder / "snapshot.md"
+        snapshot.write_text(md, encoding="utf-8")
+        print(f"  {snapshot}")
+        for p in facts.get("problems") or []:
+            warn(p)
+        step("2/3 the brief: the playbook")
+        brief = write_grove_brief(f"triage-{stamp}", triage_brief(text, folder, snapshot, facts.get("engine_repo")))
+        print(f"  {brief}")
+        prompt = brief_prompt(brief)
+        opened = False
+        if a.no_agent:
+            note("3/3 no agent (--no-agent): the snapshot is all.")
+        elif herdr_bin():
+            try:
+                opened = herdr_open("grove", folder, "3/3", focus=not a.json, model=a.model, prompt=prompt, agent=a.agent)
+            except Fail as e:
+                warn(f"no agent started: {e}")
+        else:
+            step("3/3 its agent: outside herdr, start it yourself")
+        if not a.no_agent and not opened:
+            for line in triage_start_lines(folder, prompt):
+                print(f"  {line}")
+    if a.json:
+        doc = {"version": TRIAGE_VERSION, "ok": True, "folder": str(folder), "snapshot": str(snapshot), "brief": str(brief),
+               "prompt": prompt, "opened": opened, "label": herdr_label("grove", folder.name), "problems": facts.get("problems") or [],
+               "engine_repo": facts.get("engine_repo")}
+        out.write(json.dumps(doc) + "\n")
+        out.flush()
+    else:
+        ok(f"Triage {'started in herdr' if opened else 'ready'}: {folder}")
+
 
 # --- epics ----------------------------------------------------------------------
 # A big task is a Jira epic: its children are the plan (a step identified but
@@ -6067,7 +7814,8 @@ def epic_start(epic: str, a) -> None:
         more = len(row["worktrees"]) - 1
         note(f"{key} is started already: {w['path']}" + (f" (and {more} more)" if more else ""))
         if herdr_bin():
-            herdr_open(w["repo"], Path(w["path"]), "1/1", focus=True, model=getattr(a, "model", None), agent=asked_agent(a))
+            herdr_open(w["repo"], Path(w["path"]), "1/1", focus=True, model=getattr(a, "model", None), agent=asked_agent(a),
+                       mode=getattr(a, "mode", None))
         else:
             print("  Its agent tab is there: open one in that folder if none is.")
         return
@@ -6092,7 +7840,7 @@ def epic_start(epic: str, a) -> None:
     tracker = entry_tracker(find_repo(repo)) if kind == "github" and find_repo(repo) else None
     cmd_new_ticket(argparse.Namespace(
         repo=repo, ticket=key, shortname=short, base=branch, from_epic=epic, epic=None, no_jira=a.no_jira,
-        model=getattr(a, "model", None), agent=getattr(a, "agent", None), no_code=False, note=None,
+        model=getattr(a, "model", None), mode=getattr(a, "mode", None), agent=getattr(a, "agent", None), no_code=False, note=None,
         step_brief=lambda folder, moved: step_brief(repo, info, row, branch, merged, label, moved, folder, tracker)))
 
 
@@ -6708,12 +8456,128 @@ def cmd_model(a) -> None:
                    + ("let it finish" if pane["status"] == "working" else "answer its prompt") + f", then grove model {model} again.")
     switch = AGENTS[pane["agent"]]["switch"]
     if switch is None:
-        raise Fail(f"{agent_name_of(pane['agent'])} takes no model by name in a running session: pick it there (/models), "
+        raise Fail(f"{agent_name_of(pane['agent'])} takes no model by name in a running session: pick it there ({AGENTS[pane['agent']]['picker']}), "
                    f"or close its workspace (grove close {repo} {path.name}) and grove open {repo} {path.name} --model {model}.")
     herdr("pane", "send-text", pane["pane_id"], switch.format(model=model))
     herdr("pane", "send-keys", pane["pane_id"], "Enter")
     ok(f"{switch.format(model=model)} typed into the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}). "
        f"{agent_name_of(pane['agent'])} saves a /model choice as its own default; the agents grove starts get config.json's \"model\" instead.")
+
+
+def pane_mode(path: Path, pane: dict, sessions=None) -> dict:
+    """The permission mode of the agent in pane: {"mode": a grove mode, or
+    Claude Code's own name for one grove has none for (plan), or None when
+    unknown, "native": the agent's own name, "from": "transcript" (a claude's,
+    newer than grove's record) or "grove" (what grove last set) or None}."""
+    rec = mode_record(path)
+    mode = recorded_mode(path)
+    out = {"mode": mode, "native": native_mode(pane["agent"], mode)[0] if mode and pane["agent"] in NATIVE_MODES else None,
+           "from": "grove" if mode else None}
+    if pane["agent"] == "claude" and pane.get("session") and sessions is not None:
+        found = sessions.mode(pane["session"])
+        if found:
+            native, stamp = found
+            try:
+                newer = not (rec and rec.is_file()) or stamp >= rec.stat().st_mtime
+            except OSError:
+                newer = True
+            if newer:
+                out = {"mode": CLAUDE_MODES.get(native, native), "native": native, "from": "transcript"}
+    return out
+
+
+def tree_modes(repo: str, path: Path, spaces: list[dict] | None, panes: list[dict] | None, sessions=None) -> list[dict]:
+    """Each agent running in the worktree with its permission mode (pane_mode),
+    most needs-you first: [{"agent": "claude", "pane": ..., "mode": "auto", ...}]."""
+    if panes is None:
+        return []
+    own = [w for w in spaces or [] if w.get("label") == herdr_label(repo, path.name)]
+    ps = sorted((q for q in panes_in(panes, path, own) if q["agent"]),
+                key=lambda q: AGENT_RANK.index(q["status"]) if q["status"] in AGENT_RANK else len(AGENT_RANK))
+    return [{"agent": q["agent"], "pane": q["pane_id"], **pane_mode(path, q, sessions)} for q in ps]
+
+
+def cmd_mode(a) -> None:
+    """grove mode [[<repo>] <folder>] [<mode>]: with a mode, switch the
+    worktree's agent to it (a claude by Shift+Tab, read back from its footer;
+    another agent, or a claude into full, by /exit and a start again in its
+    pane, continuing its session, idle only), or open its workspace with one in
+    it; with none, every open worktree's agents and their modes."""
+    args = [x for x in (a.repo, a.target, a.mode) if x is not None]
+    mode = None
+    if args and args[-1].lower() in MODES:
+        mode = args.pop().lower()
+    elif args and args[0].lower() in MODES:  # the mode first, as grove model takes it
+        mode = args.pop(0).lower()
+    if len(args) > 2:
+        raise Fail(f"grove mode [[<repo>] <folder>] [<mode>]: a mode is one of {', '.join(MODES)}, not {args[-1]}.")
+    if mode is None:
+        show_modes(*(args + [None, None])[:2])
+        return
+    repo, target = worktree_args(args[0] if args else None, args[1] if len(args) > 1 else None, "mode")
+    path = find_worktree(repo, target)
+    if not herdr_bin():
+        raise Fail("grove mode switches an agent through herdr: run it in a herdr pane (or Shift+Tab in that claude).")
+    scan = herdr_scan(repo, path)
+    if scan is None:
+        raise Fail(f"herdr could not say what runs in {path}.")
+    spaces, panes = scan
+    agents = [p for p in panes if p.get("agent") in AGENTS]
+    if not agents:
+        if spaces:
+            raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
+                       f"then grove mode {repo} {path.name} {mode} opens one in {mode}.")
+        if not herdr_open(repo, path, "1/1", focus=True, mode=mode):
+            raise Fail(f"herdr would not open a workspace for {path}.")
+        return
+    agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+    pane = agents[-1]  # the one that least needs you: an idle one if there is one
+    kind, where = pane["agent"], pane["workspace"] or pane["pane_id"]
+    native, got = native_mode(kind, mode)
+    if got != mode:
+        note(f"  {agent_name_of(kind)} has no {mode} mode: {got}, the nearest safer one.")
+    if kind == "claude" and pane["status"] != "blocked":
+        if claude_cycle(pane["pane_id"], native):  # False: back in the mode it was in
+            record_mode(path, got)
+            ok(f"The claude in {where} ({path.name}) is in {got} ({claude_ask_mode() if native == 'default' else native}).")
+            return
+        if ON_WINDOWS:
+            raise restart_refused(kind, where, repo, path.name, got)
+        note(f"  {native} is not in this claude's Shift+Tab cycle (it was started without it): starting it again in {got}.")
+    elif ON_WINDOWS and kind != "claude":  # before any key: the agent is left exactly as it is (a blocked claude can Shift+Tab once answered)
+        raise restart_refused(kind, where, repo, path.name, got)
+    if pane["status"] not in ("idle", "done"):
+        raise Fail(f"The {kind} in {where} is {pane['status']}: "
+                   + ("let it finish" if pane["status"] == "working" else "answer its prompt") + f", then grove mode {mode} again.")
+    restart_agent(path, pane, got)
+    record_mode(path, got)
+    ok(f"The {kind} in {where} ({path.name}) started again in {got}, continuing its session.")
+
+
+def show_modes(repo: str | None = None, target: str | None = None) -> None:
+    """grove mode with no mode: each open worktree's agents with their permission modes (one worktree's with a folder)."""
+    trees = board_trees(board_repos())
+    if target is not None or repo is not None:
+        r, t = worktree_args(repo, target, "mode")
+        path = find_worktree(r, t)
+        trees = [x for x in trees if x[1] == path]
+    spaces, panes, why = herdr_state()
+    if panes is None:
+        dim(f"No agent state ({why}).")
+        return
+    sessions = tui_module("mode").Sessions()
+    rows = []
+    for r, p, _ in trees:
+        for m in tree_modes(r, p, spaces, panes, sessions):
+            rows.append([r, p.name, m["agent"], m["mode"] or "-", m["native"] or "-",
+                         {"transcript": "its transcript", "grove": "grove"}.get(m["from"], "-"),
+                         policy_mode(r) or "-"])
+    if rows:
+        table(["REPO", "WORKTREE", "AGENT", "MODE", "ITS OWN", "FROM", "REPO DEFAULT"], rows)
+        dim("MODE - is the agent's own default (grove set none). REPO DEFAULT is the policy's agentMode: "
+            "grove policy <repo> --set agentMode=<mode>|none.")
+    else:
+        dim("No agent open in a worktree.")
 
 
 def show_models() -> None:
@@ -6738,13 +8602,14 @@ def show_models() -> None:
             if q.get("agent") not in AGENTS:
                 continue
             found = sessions.read(q.get("session")) if q["agent"] == "claude" else None
+            codex = (codex_model(p) or "?") if q["agent"] == "codex" else None
             rows.append([r, p.name, q["workspace"] or q["pane_id"], q["status"] if q["agent"] == "claude" else f"{q['agent']} {q['status']}",
-                         found["id"] if found else "?" if q["agent"] == "claude" else "-",
+                         found["id"] if found else "?" if q["agent"] == "claude" else codex or "-",
                          tui.tokens(found["context"]) if found and found["context"] else "-"])
     if rows:
         table(["REPO", "WORKTREE", "HERDR", "AGENT", "MODEL", "CONTEXT"], rows)
-        dim("MODEL is the model of the claude's last reply, or a /model switch since, from its session's transcript; ? when it has none yet "
-            "(- for another agent, whose transcript grove does not read).")
+        dim("MODEL is the model of the claude's last reply, or a /model switch since, from its session's transcript (a codex's: its last turn's); "
+            "? when it has none yet (- for another agent, whose transcript grove does not read).")
     else:
         dim("No claude open in a worktree.")
 
@@ -6765,7 +8630,7 @@ def table(headers: list[str], rows: list[list[str]], indent: str = "") -> None:
 
 
 POLICY_VALUES = {"scope": ("work", "personal"), "defaultChange": ("ticket", "quick"), "directPush": ("true", "false"),
-                 "protected": ("true", "false"), "autoReview": ("true", "false")}
+                 "protected": ("true", "false"), "autoReview": ("true", "false"), "agentMode": (*MODES, "none")}
 
 
 TICKETS_FOLDER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
@@ -6784,7 +8649,8 @@ def parse_tickets_folder(v: str) -> str | None:
 
 def policy_fields(sets: list[str]) -> dict:
     """--set key=value ... as entry fields: a tracker as repos.json writes it,
-    directPush, protected and autoReview bools, ticketsFolder a folder or None."""
+    directPush, protected and autoReview bools, ticketsFolder a folder or None,
+    agentMode a permission mode or None (none)."""
     out = {}
     for s in sets:
         k, sep, v = s.partition("=")
@@ -6795,10 +8661,10 @@ def policy_fields(sets: list[str]) -> dict:
                 out[k] = parse_tracker(v) if k == "tracker" else parse_tickets_folder(v)
             except ValueError as e:
                 raise Fail(f"--set {s}: {e}.") from None
-        elif v not in POLICY_VALUES[k]:
+        elif (v := v.lower() if k == "agentMode" else v) not in POLICY_VALUES[k]:
             raise Fail(f"--set {s}: {k} is one of {', '.join(POLICY_VALUES[k])}.")
         else:
-            out[k] = v == "true" if k in BOOL_KEYS else v
+            out[k] = v == "true" if k in BOOL_KEYS else None if v == "none" else v
     return out
 
 
@@ -6940,9 +8806,11 @@ def cmd_policy(a) -> None:
         if not repos:
             raise Fail(f"{a.repo} is in neither {REPOS_LOCAL_PATH} nor {REPOS_PATH}. grove add-repo {a.repo} adds it.")
     rows = [policy(r) for r in repos]
-    table(["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER"],
+    modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
+    table(["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER", *(["AGENTMODE"] if modes else [])],
           [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
-            str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-"] for p in rows])
+            str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-", *([p["agentMode"] or "-"] if modes else [])]
+           for p in rows])
     over = [r for r in repos if r.get("_overrides")]
     if over:
         print()
@@ -8337,6 +10205,53 @@ def ui_settings() -> None:
             ui_pause()
 
 
+def sibling_module(name: str):
+    """One of grove's own modules (grove_secret, grove_schedule), imported, or
+    loaded from beside this file: an editable install made before the module
+    existed does not list it yet."""
+    try:
+        return importlib.import_module(name)
+    except ImportError as e:
+        if e.name != name:
+            raise
+        spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def secret_module():
+    return sibling_module("grove_secret")
+
+
+def secrets_hint() -> str:
+    """The start prompt's line about grove secret, only where the bridge's secret
+    broker is set up here (its socket exists): elsewhere the prompt is as it was."""
+    try:
+        if not secret_module().socket_path().exists():
+            return ""
+    except Exception:
+        return ""
+    return " " + SECRETS_HINT
+
+
+SECRETS_HINT = "Never ask for a secret in chat or echo one: use `grove secret run --env NAME -- <command>` (the user types it on their phone; it is encrypted to that command)."
+
+
+def cmd_secret(a) -> None:
+    """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
+    grove_secret = secret_module()
+    code = grove_secret.main_run(a) if a.action == "run" else grove_secret.main_get(a)
+    if code:
+        raise SystemExit(code)
+
+
+def cmd_schedule(a) -> None:
+    """grove schedule add|list|run|pause|resume|remove|runs|approve|deny|tick: work on a timer or an event (grove_schedule.py)."""
+    sibling_module("grove_schedule").main(grove_module(), a)
+
+
 def cmd_ui(a) -> None:
     """At a terminal, grove tui on its repos screen (the same, and more, full
     screen); with piped input, or without textual, the line-by-line menu."""
@@ -8379,9 +10294,10 @@ def parser() -> argparse.ArgumentParser:
                         "cutting a new one; its claude is briefed with the hand-over: its commits, and --note")
     model_help = ("the model its agent starts on (Claude Code: opus, sonnet, haiku, fable, or a full id; OpenCode: provider/model); "
                   "default: config.json's \"model\" for the default agent, else the agent's own")
-    agent_help = (f"the agent started in its herdr workspace, one of {', '.join(AGENTS)} that this grove offers "
+    agent_help = (f"the agent started in its herdr workspace, one of {', '.join(AGENTS)} or a custom one (\"customAgents\") that this grove offers "
                   "(pack.json's \"agents\"); default: the one started there before, else config.json's \"agent\", "
                   "else the pack's first")
+    mode_help = f"the permission mode its agent starts in: {MODE_HELP}; default: the one set there last, else the repo's policy \"agentMode\", else the agent's own"
     sp = add("new-ticket", cmd_new_ticket, "start a ticket")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("ticket", help="PROJ-XXXX for a Jira-tracked repo; GH-12, #12 or 12 for a GitHub-tracked one")
@@ -8389,6 +10305,8 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--base", metavar="<branch>", help=base_help)
     sp.add_argument("--no-jira", action="store_true", help=jira_help)
     sp.add_argument("--model", metavar="<model>", help=model_help)
+    sp.add_argument("--prompt", metavar="<text>", help="the task, added to what its agent is told when it starts (grove schedule uses it)")
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-code", action="store_true",
                     help="a no-code ticket (configuration, investigation, admin): its notes in the repo's ticketsFolder, "
@@ -8398,18 +10316,39 @@ def parser() -> argparse.ArgumentParser:
                     help="this ticket's branch is the epic's integration branch (recorded as branch.<name>.grove-epic): "
                          "the epic's other children started without --base are cut from it")
     sp.add_argument("--from-branch", action="store_true", help=from_branch_help + "; without a ShortName, origin's one branch for the key")
+    machine_args(sp)
     sp = add("new-quick", cmd_new_quick, "start a quick change")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the change's name: the worktree and branch are quick-<shortname>")
     sp.add_argument("--base", metavar="<branch>", help=base_help)
     sp.add_argument("--model", metavar="<model>", help=model_help)
+    sp.add_argument("--prompt", metavar="<text>", help="the task, added to what its agent is told when it starts (grove schedule uses it)")
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--from-branch", action="store_true", help=from_branch_help)
     sp.add_argument("--note", metavar="<text>", help="with --from-branch: the hand-over note (what is left), in its claude's brief")
+    machine_args(sp)
+    sp = add("load", cmd_load, "this machine's load (memory available, agents running, CPU) and whether it has room for one more")
+    sp.add_argument("--json", action="store_true", help="as one JSON document on stdout, as board --json's \"load\"")
+    sp = add("queue", cmd_queue, "the starts waiting for a machine with room: list, run [--watch], remove <id>, clear")
+    sp.add_argument("action", nargs="?", choices=("list", "run", "remove", "clear"), help="default: list")
+    sp.add_argument("id", nargs="?", help="with remove: the # of the start")
+    sp.add_argument("--watch", action="store_true", help="with run: keep going, starting each as room frees up, until the queue is empty")
+    sp.add_argument("--json", action="store_true", help="with list: as one JSON document")
     sp = add("handoff", cmd_handoff, "check a change can be continued on another machine (clean, pushed) and print the command for it there")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="PROJ-XXXX[-Name], GH-12[-Name] or quick-<Name>; with this alone, a folder of the repo it runs in")
     sp.add_argument("--note", metavar="<text>", help="what is left: put in the command, as the hand-over note its claude there is briefed with")
+    sp.add_argument("--agent", metavar="<agent>", help=f"continue there with this agent ({', '.join(AGENTS)}), its conversation so far carried in the hand-over note")
+    sp.add_argument("--budget", type=int, metavar="<chars>", help=f"with --agent: the most characters of conversation carried (default {HANDOFF_BUDGET})")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout, a refusal too ({\"ok\": false, \"why\": ...}), for a program such as grove-mobile")
+    sp = add("switch-agent", cmd_switch_agent, "stop the agent in a worktree's herdr workspace and start another kind there, briefed with what was done and said")
+    sp.add_argument("repo", nargs="?", help=repo_help)
+    sp.add_argument("target", nargs="?", metavar="folder", help="PROJ-XXXX[-Name], GH-12[-Name] or quick-<Name>; with neither, the worktree it runs in")
+    sp.add_argument("agent", nargs="?", metavar="agent", help=f"the agent to switch to: {', '.join(AGENTS)} (those this grove offers)")
+    sp.add_argument("--model", metavar="<model>", help="the new agent's model")
+    sp.add_argument("--budget", type=int, metavar="<chars>", help=f"the most characters of conversation in the switch note (default {SWITCH_BUDGET})")
+    sp.add_argument("--force", action="store_true", help="switch even while the agent is working or waiting at a prompt")
+    sp.add_argument("--note-only", action="store_true", help="write the switch note and print its prompt; stop and start nothing (works outside herdr)")
     sp = add("remove", cmd_remove, "remove a worktree: a ticket's or quick change's after merge, or a review checkout")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder",
@@ -8431,6 +10370,7 @@ def parser() -> argparse.ArgumentParser:
     sp = add("new-review", cmd_new_review, "check out someone else's PR to review it (again: move it to the PR's new head)")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--model", metavar="<model>", help=model_help)
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")
@@ -8492,6 +10432,7 @@ def parser() -> argparse.ArgumentParser:
                                                           "with --done: a step whose PR is open")
     sp.add_argument("--no-jira", action="store_true", help="with --start: leave the step's Jira status as it is")
     sp.add_argument("--model", metavar="<model>", help="with --start: " + model_help)
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help="with --start: " + mode_help)
     sp.add_argument("--agent", metavar="<agent>", help="with --start: " + agent_help)
     sp.add_argument("--json", action="store_true", help="the plan as JSON (what grove tui's epic screen reads)")
     sp = add("tui", cmd_tui,"the board, live, for a person at a terminal: worktrees, agents, tickets, PRs; start, open, finish and remove work; repos")
@@ -8500,6 +10441,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
     sp.add_argument("--model", metavar="<model>", help=model_help)
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
@@ -8516,6 +10458,11 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
     sp.add_argument("--default", metavar="<model>|none", help="set config.json's \"model\", what every claude grove starts gets; none drops it")
+    sp = add("mode", cmd_mode, "each open worktree's agent and its permission mode; switch one to ask, edits, auto or full")
+    sp.add_argument("repo", nargs="?", help=repo_help + "; with neither, the worktree it runs in")
+    sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
+    sp.add_argument("mode", nargs="?", help=f"the mode to switch its agent to: {MODE_HELP}; "
+                                            "left out, the worktrees' agents with their modes and their repos' defaults")
     sp = add("deps", cmd_deps, "apply the worktree setup again to a worktree that exists: its .venv, copies, npm install")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
@@ -8536,7 +10483,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview or ticketsFolder in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder or agentMode in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
@@ -8549,6 +10496,39 @@ def parser() -> argparse.ArgumentParser:
                                                         "carry), for a program such as grove-mobile; no network")
     sp.add_argument("--name", metavar="<text>|none", help="set this grove's display name (config.json's \"name\"); none: the default, "
                                                           "\"<host> (<environment>)\"")
+    sp = add("triage", cmd_triage, "when grove misbehaves: gather its state and logs, and start an agent that finds the cause and drafts an issue")
+    sp.add_argument("text", nargs="*", help="what went wrong, in your words (optional)")
+    sp.add_argument("--no-agent", action="store_true", help="only gather the snapshot (~/.grove/triage/<stamp>/snapshot.md); start no agent")
+    sp.add_argument("--json", action="store_true", help="what was made as one JSON document on stdout, for a program such as the bridge")
+    sp.add_argument("--model", help=model_help)
+    sp.add_argument("--agent", help=agent_help)
+    sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
+    ssub = sp.add_subparsers(dest="action", metavar="run|get", required=True)
+    reason_help = "what it is for, shown on the phone with the request"
+    ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
+    ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
+    ssp.add_argument("--reason", metavar="<text>", help=reason_help)
+    ssp.add_argument("command", nargs=argparse.REMAINDER, help="after --: the command")
+    ssp = ssub.add_parser("get", allow_abbrev=False, help="write one secret to a new file (0600), for a tool that needs a file; never to stdout")
+    ssp.add_argument("target", metavar="NAME[=label]", help="what to ask for (or an op://vault/item/field reference, the 1Password form)")
+    ssp.add_argument("--to-file", metavar="<path>", help="the file to write (required)")
+    ssp.add_argument("--reason", metavar="<text>", help=reason_help)
+    ssp.add_argument("--force", action="store_true", help="replace the file if it exists")
+    sp = add("schedule", cmd_schedule, "work on a timer or an event: a nightly prompt, a review when one is requested; each run recorded, steps may wait for your approval")
+    sp.add_argument("action", nargs="?", choices=["list", "add", "run", "pause", "resume", "remove", "runs", "approve", "deny", "tick"],
+                    help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
+    sp.add_argument("name", nargs="?", help="the schedule (add, run, pause, resume, remove, runs), or the run's number (approve, deny)")
+    sp.add_argument("--cron", metavar="'m h dom mon dow'", help="add: fire on this cron line (local time)")
+    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label> or pr-checks-failed")
+    sp.add_argument("--repo", metavar="<repo>", help="add: the repo it works in (review-requested: any here); run: the repo of the event")
+    sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|nudge", help="add: one step to do")
+    sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, nudge, wait-pr, ask=<question>); repeatable")
+    sp.add_argument("--prompt", metavar="<text>", help="add: the text of the first step (the task its agent is told)")
+    sp.add_argument("--ticket", metavar="<key>", help="add: the ticket a ticket step starts; run: the key of the event")
+    sp.add_argument("--number", metavar="<n>", help="run: the PR or issue number of the event")
+    sp.add_argument("--share", action="store_true", help="add, remove: the pack's schedules.json (by PR) instead of schedules.local.json")
+    sp.add_argument("--watch", action="store_true", help="tick: keep going (what add starts in the background)")
+    sp.add_argument("--json", action="store_true", help="list, runs: as JSON, for a program such as grove-mobile (with the approvals waiting for you)")
     add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
@@ -8561,6 +10541,7 @@ def main(argv: list[str] | None = None) -> int:
     """The grove command (pyproject.toml's console script), or python grove.py."""
     p = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
+    RAW_ARGV[:] = raw
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
@@ -8572,6 +10553,15 @@ def main(argv: list[str] | None = None) -> int:
         p.print_help()
         return 0
     try:
+        if a.fn is cmd_triage:
+            # triage is for when grove is broken, a broken pack included: it reports
+            # what the check below would refuse instead of refusing.
+            try:
+                default_policy(), ticket_questions("")
+            except Fail as e:
+                PACK_ERRORS.append(str(e))
+            a.fn(a)
+            return 0
         default_policy(), ticket_questions("")  # read now, so a malformed one is refused before anything runs
         if PACK_ERRORS:
             raise Fail(PACK_ERRORS[0])

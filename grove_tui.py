@@ -395,6 +395,8 @@ class Board:
                 "id": f"{r}\0{p}", "repo": r, "path": p, "folder": folder, "elsewhere": elsewhere, "branch": branch, "kind": kind,
                 "where": where, "workspace": own[0] if own else None, "agent": agent, "agent_top": agent.split(" ")[0],
                 "agents": g.tree_agents(r, p, self.spaces, self.panes),
+                "modes": [{k: m[k] for k in ("agent", "mode", "native", "from")}
+                          for m in g.tree_modes(r, p, self.spaces, self.panes, self.sessions)],
                 "ticket": key[2] if key and key[0] in ("jira", "github") else "", "tracker": key[0] if key else "",
                 "tracker_repo": key[1] if key else "", "status": status, "ticket_summary": summary if kind != "review" else "",
                 "summary": summary or (pr or {}).get("title", ""), "pr": pr, "git": gs, "base": gs.get("base", ""),
@@ -410,7 +412,7 @@ class Board:
 BOARD_JSON_VERSION = 1
 
 
-def board_doc(g, only: str | None, local: bool = False) -> dict:
+def board_doc(g, only: str | None, local: bool = False, keep: dict | None = None) -> dict:
     """grove board --json: the board as one document: the rows Board.rows makes
     (each with needs_you), the PRs asking for my review and my own open PRs,
     read once, herdr and git at the same time. local: only what this machine
@@ -427,6 +429,8 @@ def board_doc(g, only: str | None, local: bool = False) -> dict:
         herdr, git = pool.submit(b.read_herdr), pool.submit(b.read_git, False)
         herdr.result(), git.result()
     b.read_models()  # after both: the panes herdr showed, on git's clock
+    if keep is not None:
+        keep["panes"] = b.panes  # board --json's load counts its agents from these: no second herdr read
     remote_why = ""
     if not local:
         try:
@@ -783,6 +787,7 @@ class Sessions:
         self.home = home
         self.paths: dict[str, Path] = {}
         self.seen: dict[str, tuple[tuple, dict | None]] = {}
+        self.modes: dict[str, tuple[tuple, str | None, float]] = {}
 
     def find(self, session: str) -> Path | None:
         path = self.paths.get(session)
@@ -813,7 +818,35 @@ class Sessions:
             return None
         found = parse_tail(tail, st.st_size > TAIL)
         self.seen[session] = (stamp, found)
+        self.modes[session] = (stamp, parse_mode(tail), st.st_mtime)
         return found
+
+    def mode(self, session: str | None) -> tuple[str, float] | None:
+        """(the claude's permission mode, as its transcript last records it, the
+        transcript's mtime), or None when it records none yet."""
+        if not session or not SESSION_RE.match(session):
+            return None
+        path = self.find(session)
+        try:
+            st = path.stat() if path else None
+        except OSError:
+            return None
+        if st is None:
+            return None
+        if (st.st_mtime_ns, st.st_size) != (self.modes.get(session) or ((),))[0]:
+            self.seen.pop(session, None)
+            self.read(session)
+        got = self.modes.get(session)
+        return (got[1], got[2]) if got and got[1] else None
+
+
+def parse_mode(tail: bytes) -> str | None:
+    """The newest permission mode a transcript's last bytes record (Claude Code
+    writes {"type": "permission-mode", "permissionMode": ...} lines, and a
+    "permissionMode" on each prompt): "auto", "acceptEdits", ..., or None."""
+    import re
+    found = re.findall(rb'"permissionMode"\s*:\s*"([A-Za-z]+)"', tail)
+    return found[-1].decode() if found else None
 
 
 def parse_tail(tail: bytes, cut: bool) -> dict | None:

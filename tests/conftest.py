@@ -14,7 +14,8 @@ read or written:
   gitconfig    GIT_CONFIG_GLOBAL (system config off): this machine's or the
                runner's own git config is never read or changed
   bin/         first on PATH: a gh stub that answers `gh pr view` from
-               bin/prs.json and refuses everything else, so no test reaches
+               bin/prs.json, and `gh search prs`, `gh issue list` and `gh pr list`
+               from bin/search.json, issues.json and pr-list.json, and refuses everything else, so no test reaches
                GitHub, and an npm stub that only logs its arguments, so no
                test reaches the registry; Jira and herdr stay off (their
                variables are unset, and GROVE_USER_ENV=0 keeps grove from
@@ -70,6 +71,11 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
         sys.exit(0)
     print(f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", file=sys.stderr)
     sys.exit(1)
+lists = {"search prs": "search.json", "issue list": "issues.json", "pr list": "pr-list.json"}
+key = " ".join(args[:2])
+if key in lists and (here / lists[key]).exists():
+    print((here / lists[key]).read_text(encoding="utf-8"))
+    sys.exit(0)
 print("gh stub: tests never reach GitHub", file=sys.stderr)
 sys.exit(1)
 '''
@@ -100,6 +106,8 @@ class Sandbox:
         self.gitconfig.write_text("[user]\n\tname = grove tests\n\temail = tests@example.invalid\n"
                                   "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
+        shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
+        shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,

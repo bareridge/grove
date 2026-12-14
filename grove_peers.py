@@ -178,6 +178,7 @@ class PeerState:
     remote: bool = False          # the board's PRs and tickets have been read there
     notes: list[str] = field(default_factory=list)
     board_error: str = ""
+    load: dict = field(default_factory=dict)          # the machine's load (grove load --json), from the board
 
 
 class PeerLink:
@@ -291,6 +292,7 @@ class PeerLink:
                 s.board_read = True
                 s.remote = bool(board.get("remote"))
                 s.notes = [n for n in board.get("notes") or [] if isinstance(n, str)]
+                s.load = board["load"] if isinstance(board.get("load"), dict) else {}
                 s.rows = [r for r in board.get("rows") or [] if isinstance(r, dict) and self.shows(r.get("grove"))]
             else:
                 s.rows = []
@@ -468,3 +470,64 @@ def peer_row(link: PeerLink, r: dict) -> dict:
         "mine": None, "running": [], "urls": [u for u in r.get("urls") or [] if isinstance(u, str)],
         "is_running": bool(r.get("running")), "needs": bool(r.get("needsYou")), "state": str(r.get("state", "")),
     }
+
+
+# --- starting work on the machine with room ----------------------------------------
+
+READ_TIMEOUT = 10.0  # seconds for each machine to answer with its board
+
+
+def has_room(load: dict) -> bool:
+    """Whether a machine's reported load says one more agent may start: its own
+    verdict ("room"), else true when it reports none (a grove from before load)."""
+    return bool(load.get("room", True)) if load else True
+
+
+def free_memory(load: dict) -> int:
+    return int(load.get("freeMemoryMB") or 0) if load else 0
+
+
+async def read_board(link: PeerLink, timeout: float = READ_TIMEOUT) -> None:
+    """Wait until the link has its machine's board (or says it cannot)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if link.state.board_read or link.state.status in ("refused", "too old"):
+            return
+        await asyncio.sleep(0.05)
+
+
+async def start_where(peers: list[Peer], action: str, fields: dict, require_room: bool = True,
+                      connect=None) -> tuple[str | None, str]:
+    """Start new-quick / new-ticket (grove.do) on the first of peers that is
+    online and has room, the one with most memory available first (require_room
+    False: the first online, whatever it has: it queues the start itself).
+    (name, what grove there printed), or (None, why none could)."""
+    links = [PeerLink(p, connect=connect) for p in peers]
+    tasks = [asyncio.ensure_future(link.run()) for link in links]
+    try:
+        await asyncio.gather(*(read_board(link) for link in links))
+        online = [link for link in links if link.state.status == "online" and link.state.board_read]
+        full = [link.peer.name for link in online if not has_room(link.state.load)]
+        usable = [link for link in online if not require_room or has_room(link.state.load)]
+        usable.sort(key=lambda link: -free_memory(link.state.load))
+        if not usable:
+            away = [f"{link.peer.name} {link.state.status}" + (f" ({link.state.error})" if link.state.error else "")
+                    for link in links if link not in online]
+            why = ", ".join([*(f"{n} is full" for n in full), *away])
+            return None, why or "no linked machine"
+        link = usable[0]
+        groves = [x for x in link.state.groves if not x.get("unsupported") and not x.get("error")]
+        if not groves:
+            return None, f"{link.peer.name} has no grove that answers"
+        ok, out = await link.grove_do(action, groves[0]["id"], **fields)
+        if not ok:
+            return None, f"{link.peer.name}: {out or 'it refused'}"
+        return link.peer.name, out
+    except Refused as e:
+        return None, str(e)
+    finally:
+        for link in links:
+            link.stop()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

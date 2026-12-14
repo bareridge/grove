@@ -1,0 +1,97 @@
+{
+ "object": {
+  "commands": {
+   "array": "string"
+  },
+  "contracts": {
+   "object": {
+    "board": "number",
+    "epic": "number",
+    "handoff": "number",
+    "info": "number",
+    "plugins": "number"
+   }
+  },
+  "dev_root": "string",
+  "environment": "string",
+  "features": {
+   "object": {
+    "agents": {
+     "object": {
+      "available": "boolean",
+      "default": "string",
+      "kinds": {
+       "array": {
+        "object": {
+         "installed": "boolean",
+         "kind": "string",
+         "name": "string"
+        }
+       }
+      },
+      "why": "string"
+     }
+    },
+    "epics": {
+     "object": {
+      "available": "boolean",
+      "why": "string"
+     }
+    },
+    "handoff": {
+     "object": {
+      "available": "boolean",
+      "why": "string"
+     }
+    },
+    "herdr": {
+     "object": {
+      "available": "boolean",
+      "why": "string"
+     }
+    },
+    "plugins": "array",
+    "serve": {
+     "object": {
+      "available": "boolean",
+      "repos": "array",
+      "why": "string"
+     }
+    },
+    "tasks": {
+     "object": {
+      "available": "boolean",
+      "repos": {
+       "object": {}
+      },
+      "why": "string"
+     }
+    },
+    "trackers": {
+     "array": "string"
+    }
+   }
+  },
+  "grove_version": "string",
+  "host": "string",
+  "jira": {
+   "object": {
+    "cloudId": "string",
+    "mcp": "string",
+    "site": "string",
+    "statuses": {
+     "object": {
+      "declined": "string",
+      "done": "string",
+      "review": "string",
+      "start": "string"
+     }
+    }
+   }
+  },
+  "name": "string",
+  "pack": "string",
+  "pack_path": "string",
+  "version": "number"
+ }
+}

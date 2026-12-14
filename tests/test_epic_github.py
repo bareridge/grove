@@ -220,7 +220,7 @@ def test_start_cuts_the_step_from_the_branch_and_briefs_its_claude(sb, ghrepo, g
     opened = []
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setattr(grove_mod, "herdr_cli", lambda: "herdr")
-    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None:
+    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None, mode=None:
                         opened.append((repo, path.name, focus, prompt)) or True)
     gh.heads = {"GH-5-Chat": gh_pr(11, "GH-5-Chat", "GH-2-Branch", state="MERGED")}
     out = run(grove_mod, capsys, "epic", "#1", "--start", "#4")

@@ -67,7 +67,7 @@ class Fakes:
             return {"snapshot": {"workspaces": self.workspaces, "tabs": [{"tab_id": p["tab_id"], "label": p.get("tab", "1")} for p in self.panes],
                                  "agents": [], "panes": self.panes}}
         # The writes grove open and grove tui make: a workspace, claude in it, switching to it, typing into it.
-        if args[:2] in (("pane", "send-text"), ("pane", "send-keys"), ("workspace", "focus")):
+        if args[:2] in (("pane", "send-text"), ("pane", "send-keys"), ("pane", "run"), ("workspace", "focus")):
             return {}
         if args[:2] == ("workspace", "create"):
             wid = f"w{len(self.workspaces) + 10}"
@@ -80,6 +80,16 @@ class Fakes:
             self.workspaces = [w for w in self.workspaces if w["workspace_id"] != args[2]]
             self.panes = [p for p in self.panes if p["workspace_id"] != args[2]]
             return {}
+        if args[:2] == ("pane", "split"):  # grove switch-agent: a pane beside the old agent's, in its workspace
+            near = next(p for p in self.panes if p["pane_id"] == args[2])
+            n = sum(p["workspace_id"] == near["workspace_id"] for p in self.panes) + 1
+            pane = {"pane_id": f"{near['workspace_id']}:p{n}", "workspace_id": near["workspace_id"], "tab_id": near["tab_id"],
+                    "agent": None, "agent_status": "unknown", "cwd": args[args.index("--cwd") + 1]}
+            self.panes.append(pane)
+            return {"pane": {"pane_id": pane["pane_id"]}}
+        if args[:2] == ("pane", "close"):
+            self.panes = [p for p in self.panes if p["pane_id"] != args[2]]
+            return {"type": "ok"}
         if args[:2] == ("agent", "list"):
             return {"agents": [{"name": p["agent"]} for p in self.panes if p.get("agent")]}
         if args[:2] == ("agent", "start"):
@@ -596,7 +606,7 @@ def test_info_features_say_what_is_missing(sb, repo, grove_mod, fakes, monkeypat
 def test_board_json_carries_the_grove_and_is_otherwise_unchanged(sb, repo, grove_mod, fakes, capsys):
     board_world(sb, repo, fakes)
     doc = board_json(grove_mod, capsys, local=True)
-    assert list(doc)[0] == "grove" and set(doc) == BOARD_KEYS | {"grove"} and doc["version"] == 1
+    assert list(doc)[0] == "grove" and set(doc) == BOARD_KEYS | {"grove", "load"} and doc["version"] == 1
     assert doc["grove"] == grove_mod.grove_info()  # the same object grove info --json prints
     assert doc["grove"]["features"]["herdr"]["available"] == doc["herdr"]["read"]
     assert not any(c[0] in ("gh", "jira") for c in fakes.calls)

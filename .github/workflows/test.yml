@@ -1,20 +1,27 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
 # that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed. The repo is private: Linux minutes
-# count once, Windows twice and macOS ten times, so a run is kept short and
-# doc-only changes skip it.
+# platform-only line cannot land unnoticed. Doc-only changes skip it.
+#
+# The userspace contract (tests/contract/README.md) runs first, as its own
+# step, on every pull request this workflow tests.
+# The skills and dev/CLAUDE.md are Markdown but part of the contract (their
+# grove calls are pinned), so a change to them runs too. The userspace gate
+# job checks that a change to the contract, rather than an addition, is a
+# commit of its own saying "userspace change", named in the PR description by its subject line.
 name: tests
 
 on:
   pull_request:
-    paths-ignore: ["**.md", "docs/**"]
+    # edited: a description changed, so the gate reads the callout again (the tests themselves skip it)
+    types: [opened, synchronize, reopened, edited]
+    paths: ["**", "!**.md", "!docs/**", "claude/**", "dev/**", "tests/**"]
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**"]
+    paths: ["**", "!**.md", "!docs/**", "claude/**", "dev/**", "tests/**"]
 
-# A new push to a PR cancels the run it replaces.
+# A new push to a PR cancels the run it replaces (a description edit only its own gate run).
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  group: tests-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'edited' && 'edited' || 'run' }}
   cancel-in-progress: true
 
 permissions:
@@ -22,6 +29,8 @@ permissions:
 
 jobs:
   pytest:
+    # A description edit (edited) runs the userspace gate only.
+    if: ${{ github.event.action != 'edited' }}
     strategy:
       fail-fast: false  # a failure on one OS is the news; see whether the others agree
       matrix:
@@ -37,8 +46,12 @@ jobs:
       - run: |
           git config --global user.name "grove CI"
           git config --global user.email "ci@example.invalid"
+      # Never break userspace: what existing grove users run, first and on its own, so a break is the news.
+      - name: userspace contract (tests/contract)
+        run: uv run pytest tests/contract
       # The engine's tests run against the fixture pack in tests/pack (conftest lays it beside each sandbox's grove.py).
-      - run: uv run pytest
+      - name: the rest of the tests
+        run: uv run pytest --ignore=tests/contract
       # The example pack a new pack starts from is one grove reads: info and policy work with GROVE_PACK naming
       # it, in a dev folder of its own (nothing cloned there), and its pack.json sets no error.
       - name: the example pack is valid
@@ -48,3 +61,19 @@ jobs:
           uv run grove info --json > "${{ runner.temp }}/info.json"
           uv run python -c "import json, os, sys; d = json.load(open(sys.argv[1])); assert os.path.samefile(d['pack_path'], sys.argv[2]), d; print('example pack:', d['pack'], d['jira'])" "${{ runner.temp }}/info.json" "$GROVE_PACK"
           uv run grove policy
+
+  # A change to the userspace contract is the user's to approve: its own
+  # commit, saying "userspace change" and why, named in the PR description by its subject
+  # (.github/scripts/userspace_gate.py). Adding to the contract is free.
+  userspace-gate:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: a userspace change is its own commit, called out in the PR
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .github/scripts/userspace_gate.py "origin/${{ github.base_ref }}"

@@ -108,7 +108,7 @@ def test_an_agent_the_grove_does_not_offer_is_refused_before_anything_is_made(sb
 
 
 def test_the_pack_picks_the_kinds_and_the_default(sb, repo, grove_mod, monkeypatch):
-    assert grove_mod.offered_agents() == ["claude", "opencode", "agy"] and grove_mod.default_agent() == "claude"
+    assert grove_mod.offered_agents() == ["claude", "opencode", "agy", "codex"] and grove_mod.default_agent() == "claude"
     monkeypatch.setitem(grove_mod.PACK, "agents", ["opencode", "claude", "opencode"])
     assert grove_mod.offered_agents() == ["opencode", "claude"] and grove_mod.default_agent() == "opencode"
     (sb.tool / "config.json").write_text(json.dumps({"agent": "claude"}), encoding="utf-8")
@@ -140,7 +140,7 @@ def test_board_json_and_info_name_the_agent(sb, repo, grove_mod, fakes, capsys):
     assert rows["review-PR7"]["agents"] == []
     agents = doc["grove"]["features"]["agents"]
     assert agents["available"] and agents["default"] == "claude"
-    assert [k["kind"] for k in agents["kinds"]] == ["claude", "opencode", "agy"]
+    assert [k["kind"] for k in agents["kinds"]] == ["claude", "opencode", "agy", "codex"]
 
 
 def test_help_lists_agent(sb, repo):

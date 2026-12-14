@@ -292,7 +292,7 @@ def test_start_cuts_the_step_from_the_branch_and_briefs_its_claude(sb, repo, gro
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setattr(grove_mod, "herdr_cli", lambda: "herdr")
     monkeypatch.setattr(grove_mod, "herdr_state", lambda: (None, None, "faked"))
-    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None:
+    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None, mode=None:
                         opened.append((repo, path.name, focus, prompt)) or True)
     moved = []
     monkeypatch.setattr(grove_mod, "jira_transition", lambda key, target: moved.append((key, target)) or True)
