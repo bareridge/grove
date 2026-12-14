@@ -364,3 +364,205 @@ def test_anything_reference_shaped_is_still_checked_as_one(sb, tmp_path, sockdir
     b = bridge(lambda q: [{"ok": True, "value": "x"}])
     assert grove_secret(sb, sockdir, "run", "--env", f"T={bad}", "--", "true").code == 1
     assert b.requests == []
+
+
+# --- the Grove vault (V4): opt-in, and nothing differs where there is none ---
+
+@pytest.fixture
+def vault(tmp_path):
+    """A vault folder with its names index, as the bridge keeps it."""
+    d = tmp_path / "vault"
+    d.mkdir()
+    return d
+
+
+def remember(d, *names):
+    (d / "names.json").write_text(json.dumps(list(names)))
+
+
+def grove_vault(sb, sockdir, vault_dir, *args, ok=None):
+    sb.env["GROVE_VAULT_DIR"] = str(vault_dir)
+    return grove_secret(sb, sockdir, *args, ok=ok)
+
+
+def test_without_a_vault_index_nothing_differs_and_no_vault_op_is_sent(sb, tmp_path, sockdir, bridge, value):
+    b = bridge(fake_phone(value))
+    r = grove_vault(sb, sockdir, tmp_path / "none", "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass")
+    assert r.code == 0, r
+    assert [q["op"] for q in b.requests] == ["ask"]
+    assert "vault" not in r.err.lower()
+
+
+def test_a_remembered_name_is_read_from_the_vault_not_asked(sb, tmp_path, sockdir, bridge, vault, value):
+    remember(vault, "TOKEN")
+    b = bridge(lambda q: [{"ok": True, "value": value}])
+    out = tmp_path / "seen.txt"
+    r = grove_vault(sb, sockdir, vault, "run", "--env", "TOKEN=the token", "--reason", "deploy", "--",
+                    sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(os.environ['TOKEN'])")
+    assert r.code == 0, r
+    assert out.read_text() == value and value not in r.out + r.err
+    q = b.requests[0]
+    assert q["op"] == "vault-read" and q["name"] == "TOKEN" and q["reason"] == "deploy" and len(b.requests) == 1
+
+
+def test_a_name_not_remembered_is_still_asked_and_no_stored_forces_it(sb, tmp_path, sockdir, bridge, vault, value):
+    remember(vault, "OTHER", "TOKEN")
+    b = bridge(fake_phone(value))
+    assert grove_vault(sb, sockdir, vault, "run", "--env", "NEW", "--", sys.executable, "-c", "pass").code == 0
+    assert grove_vault(sb, sockdir, vault, "run", "--no-stored", "--env", "TOKEN", "--", sys.executable, "-c", "pass").code == 0
+    assert [q["op"] for q in b.requests] == ["ask", "ask"]
+
+
+@pytest.mark.parametrize("error,code", [("Denied.", 20), ("Nobody approved it in time.", 21)])
+def test_a_refused_vault_read_is_final_and_does_not_ask_again(sb, tmp_path, sockdir, bridge, vault, error, code):
+    remember(vault, "TOKEN")
+    b = bridge(lambda q: [{"ok": False, "error": error}])
+    marker = tmp_path / "ran"
+    r = grove_vault(sb, sockdir, vault, "run", "--env", "TOKEN", "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+    assert r.code == code and not marker.exists()
+    assert [q["op"] for q in b.requests] == ["vault-read"]
+
+
+def test_a_failing_vault_falls_back_to_typed_input_with_one_line(sb, tmp_path, sockdir, bridge, vault, value):
+    remember(vault, "TOKEN")
+    phone = fake_phone(value)
+    b = bridge(lambda q: [{"ok": False, "error": "The vault didn't start."}] if q["op"] == "vault-read" else phone(q))
+    out = tmp_path / "seen.txt"
+    r = grove_vault(sb, sockdir, vault, "run", "--env", "TOKEN", "--", sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(os.environ['TOKEN'])")
+    assert r.code == 0, r
+    assert out.read_text() == value
+    assert [q["op"] for q in b.requests] == ["vault-read", "ask"]
+    assert "Asking for it to be typed instead" in r.err
+
+
+def test_a_bridge_without_the_vault_falls_back_too(sb, tmp_path, sockdir, bridge, vault, value):
+    remember(vault, "TOKEN")
+    phone = fake_phone(value)
+    bridge(lambda q: [{"ok": False, "error": 'op is "ask", "read" or "pair".'}] if q["op"] == "vault-read" else phone(q))
+    assert grove_vault(sb, sockdir, vault, "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass").code == 0
+
+
+def test_get_reads_a_remembered_name_into_a_0600_file(sb, tmp_path, sockdir, bridge, vault, value):
+    remember(vault, "KEY")
+    bridge(lambda q: [{"ok": True, "value": value}])
+    dest = tmp_path / "key"
+    r = grove_vault(sb, sockdir, vault, "get", "KEY", "--to-file", str(dest))
+    assert r.code == 0 and dest.read_text() == value and stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert value not in r.out + r.err
+
+
+def test_a_damaged_index_is_ignored(sb, tmp_path, sockdir, bridge, vault, value):
+    (vault / "names.json").write_text("{not json")
+    b = bridge(fake_phone(value))
+    assert grove_vault(sb, sockdir, vault, "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass").code == 0
+    assert [q["op"] for q in b.requests] == ["ask"]
+
+
+def test_the_vault_folder_is_found_the_way_the_bridge_finds_it(monkeypatch, tmp_path):
+    sys.path.insert(0, str(CHECKOUT))
+    import grove_secret as gs
+    for k in ("GROVE_VAULT_DIR", "GM_VAULT_DIR", "HOME", "USERPROFILE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "win"))  # a Windows profile: no HOME
+    assert gs.vault_dir() == tmp_path / "win" / ".local" / "share" / "grove-bridge" / "vault"
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    assert gs.vault_dir() == tmp_path / "h" / ".local" / "share" / "grove-bridge" / "vault"
+    monkeypatch.setenv("GM_VAULT_DIR", "/v")
+    assert str(gs.vault_dir()) == "/v"
+    monkeypatch.setenv("GROVE_VAULT_DIR", "/w")
+    assert str(gs.vault_dir()) == "/w"
+
+
+def test_list_prints_names_only_and_says_so_when_there_is_no_vault(sb, tmp_path, vault):
+    sb.env["GROVE_VAULT_DIR"] = str(vault)
+    remember(vault, "B_TOKEN", "A_TOKEN", "bad name")
+    r = sb.grove("secret", "list")
+    assert r.code == 0 and r.out.split() == ["A_TOKEN", "B_TOKEN"]
+    sb.env["GROVE_VAULT_DIR"] = str(tmp_path / "none")
+    r = sb.grove("secret", "list")
+    assert r.code == 0 and r.out == "" and "No Grove vault" in r.err
+
+
+def test_forget_asks_the_bridge_and_a_bridge_without_it_says_where(sb, tmp_path, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True}])
+    r = grove_secret(sb, sockdir, "forget", "TOKEN")
+    assert r.code == 0 and b.requests[0]["op"] == "vault-forget" and b.requests[0]["name"] == "TOKEN"
+    b.replies = lambda q: [{"ok": False, "error": 'op is "ask", "read" or "pair".'}]
+    r = grove_secret(sb, sockdir, "forget", "TOKEN")
+    assert r.code == 1 and "forget it in the app" in r.err
+    assert grove_secret(sb, sockdir, "forget", "1bad").code == 1
+
+
+FAKE_OP = '''#!{py}
+import json, os, sys
+log = os.environ["FAKE_OP_LOG"]
+if sys.argv[1:3] == ["item", "get"]:
+    sys.exit(0 if os.environ.get("FAKE_OP_EXISTS") else 1)
+if sys.argv[1:3] == ["item", "create"]:
+    body = sys.stdin.read()
+    open(log, "w").write(json.dumps({{"argv": sys.argv[1:], "stdin": json.loads(body)}}))
+    if os.environ.get("FAKE_OP_FAIL"):
+        sys.stderr.write("op: denied, key was " + json.loads(body)["fields"][0]["value"])
+        sys.exit(1)
+    sys.exit(0)
+sys.exit(2)
+'''
+
+
+@pytest.fixture
+def fake_op(tmp_path, sb):
+    op = tmp_path / "fakeop"
+    op.write_text(FAKE_OP.format(py=sys.executable))
+    op.chmod(0o755)
+    sb.env["GROVE_OP"] = str(op)
+    sb.env["FAKE_OP_LOG"] = str(tmp_path / "op.log")
+    sb.env["GROVE_VAULT_DIR"] = str(tmp_path / "no-vault-here")
+    return tmp_path / "op.log"
+
+
+KEY = "k" * 43 + "="
+
+
+def test_backup_puts_the_key_into_1password_on_stdin_and_prints_none(sb, tmp_path, sockdir, bridge, fake_op):
+    b = bridge(fake_phone(KEY))
+    r = grove_secret(sb, sockdir, "backup", "--to-1password")
+    assert r.code == 0, r
+    assert KEY not in r.out + r.err
+    seen = json.loads(fake_op.read_text())
+    assert KEY not in json.dumps(seen["argv"]) and seen["stdin"]["fields"][0]["value"] == KEY
+    assert seen["argv"] == ["item", "create", "--vault=Private"] and seen["stdin"]["title"] == "Grove vault backup key"
+    assert b.requests[0]["op"] == "ask" and b.requests[0]["name"] == "GROVE_VAULT_KEY"
+
+
+def test_backup_refuses_an_existing_item_the_vault_host_a_missing_op_and_no_flag(sb, tmp_path, sockdir, bridge, fake_op):
+    b = bridge(fake_phone(KEY))
+    sb.env["FAKE_OP_EXISTS"] = "1"
+    r = grove_secret(sb, sockdir, "backup", "--to-1password")
+    assert r.code == 1 and "already has" in r.err and not b.requests
+    del sb.env["FAKE_OP_EXISTS"]
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "bao").write_text("x")
+    r = grove_vault(sb, sockdir, host, "backup", "--to-1password")
+    assert r.code == 1 and "lives on this machine" in r.err and not b.requests
+    assert grove_vault(sb, sockdir, host, "backup", "--to-1password", "--allow-vault-host").code == 0
+    assert grove_secret(sb, sockdir, "backup").code == 1
+    sb.env["GROVE_OP"] = ""
+    sb.env["PATH"] = str(tmp_path / "nopath")
+    r = grove_secret(sb, sockdir, "backup", "--to-1password")
+    assert r.code == 1 and "not installed" in r.err
+
+
+def test_backup_refuses_what_is_not_a_key_and_never_echoes_the_key_when_op_fails(sb, tmp_path, sockdir, bridge, fake_op):
+    b = bridge(fake_phone("not a key!"))
+    r = grove_secret(sb, sockdir, "backup", "--to-1password")
+    assert r.code == 1 and "not a vault key" in r.err and not fake_op.exists()
+    b.replies = fake_phone(KEY)
+    sb.env["FAKE_OP_FAIL"] = "1"
+    r = grove_secret(sb, sockdir, "backup", "--to-1password")
+    assert r.code == 1 and "1Password did not save" in r.err and KEY not in r.out + r.err
+
+
+def test_the_old_forms_are_untouched_by_the_new_subcommands(sb):
+    r = sb.grove("secret", "--help")
+    assert r.code == 0 and "run" in r.out and "get" in r.out

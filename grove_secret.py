@@ -40,6 +40,18 @@ Exit codes (a program, an agent, tells them apart): 0 done (run: the command's o
 code), 1 any other failure, 20 denied, 21 expired (no answer), 22 the bridge is
 unreachable, 23 secrets are off on the bridge.
 
+The vault (opt-in; the bridge's GM_VAULT=on, set up from the phone): a secret the user let the phone
+remember is kept in a sealed OpenBao vault on the bridge's machine. Where the bridge's index of
+remembered names (names.json in its vault folder, names only) lists NAME, `run` and `get` ask the bridge
+to read it ({"op": "vault-read", "name", "reason", "pid", "cwd"}: still a phone approval, the value
+comes back to this process only) instead of asking for it to be typed; any other failure of the vault
+says one line and asks for the value to be typed as before. Where there is no such index (no vault
+here) nothing differs from before: no extra request is made.
+
+    grove secret list                    the remembered names (never a value)
+    grove secret forget NAME             the bridge forgets NAME (a phone approval)
+    grove secret backup --to-1password   the vault's key, from the phone, into the user's 1Password with the desktop `op`
+
 Not protected against: a process of the same user on this machine, which can read the
 running command's environment.
 """
@@ -50,6 +62,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -107,6 +120,31 @@ def check_ref(ref: str) -> str:
 
 
 Source = tuple  # ("op", ref) or ("ask", label)
+
+BACKUP_TITLE = "Grove vault backup key"
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{32,128}={0,2}$")  # the unseal key OpenBao prints: base64, 44 characters today
+
+
+def vault_dir() -> Path:
+    """The bridge's vault folder (bridge/secrets/vault/bao.ts defaultVaultDir): GM_VAULT_DIR, else under the user's home."""
+    env = os.environ
+    named = env.get("GROVE_VAULT_DIR") or env.get("GM_VAULT_DIR")
+    if named:
+        return Path(named)
+    home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
+    return Path(home) / ".local" / "share" / "grove-bridge" / "vault"
+
+
+def remembered_names() -> list[str] | None:
+    """The names the vault remembers, from the bridge's own index (names only, never a value); None when there is no vault
+    index here or it cannot be read. Never raises: a vault problem must not reach any other command."""
+    try:
+        data = json.loads((vault_dir() / "names.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return sorted(n for n in data if isinstance(n, str) and NAME_RE.match(n))
 
 
 def parse_source(text: str) -> Source:
@@ -259,11 +297,32 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
     return unseal(blob, private, pub, request, nonce)
 
 
-def obtain(name: str, source: Source, reason: str, sock: Path | None, say) -> str:
-    return request(source[1], reason, sock, say=say) if source[0] == "op" else ask(name, source[1], reason, sock, say=say)
+def vault_read(name: str, reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
+    """A remembered secret: the bridge asks the phone to unseal the vault for this one read. Its value, or a SecretError."""
+    reply = _exchange({"op": "vault-read", "name": name, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd()}, name, sock, wait, say)
+    value = reply.get("value")
+    if not isinstance(value, str):
+        raise SecretError("The bridge's answer had no value.")
+    return value
 
 
-def run(env_items: list[str], command: list[str], reason: str = "", sock: Path | None = None, say=None) -> int:
+def obtain(name: str, source: Source, reason: str, sock: Path | None, say, stored: bool = True) -> str:
+    if source[0] == "op":
+        return request(source[1], reason, sock, say=say)
+    if stored and name and name in (remembered_names() or ()):
+        if say:
+            say(f"{name} is remembered in the Grove vault: asking the phone to approve reading it.")
+        try:
+            return vault_read(name, reason, sock, say=say)
+        except SecretError as e:
+            if e.code != EXIT_FAIL:  # denied, no answer, bridge unreachable or secrets off: as for any request, no second ask
+                raise
+            if say:
+                say(f"The vault could not give {name} ({e}) Asking for it to be typed instead.")
+    return ask(name, source[1], reason, sock, say=say)
+
+
+def run(env_items: list[str], command: list[str], reason: str = "", sock: Path | None = None, say=None, stored: bool = True) -> int:
     """Runs the command with the secrets in its environment only; its exit code."""
     pairs = parse_env(env_items)
     if not pairs:
@@ -272,7 +331,7 @@ def run(env_items: list[str], command: list[str], reason: str = "", sock: Path |
         raise SecretError("Give the command to run after --, e.g. grove secret run --env TOKEN -- some-cli")
     env = dict(os.environ)
     for name, source in pairs:
-        env[name] = obtain(name, source, reason, sock, say)
+        env[name] = obtain(name, source, reason, sock, say, stored)
     try:
         return subprocess.run(command, env=env).returncode
     except FileNotFoundError:
@@ -281,7 +340,7 @@ def run(env_items: list[str], command: list[str], reason: str = "", sock: Path |
         raise SecretError(f"Could not run {command[0]}: {e.strerror or type(e).__name__}") from None
 
 
-def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False, sock: Path | None = None, say=None) -> Path:
+def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False, sock: Path | None = None, say=None, stored: bool = True) -> Path:
     """One secret (NAME[=label], or an op:// reference) into a new file, mode 0600. Never stdout: that is the agent's transcript."""
     if target.startswith("op:") or "://" in target:
         name, source = "", parse_source(target)
@@ -303,7 +362,7 @@ def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False
         raise SecretError(f"{path} exists; --force replaces it.")
     if not path.parent.is_dir():
         raise SecretError(f"{path.parent} is not a folder.")
-    value = obtain(name, source, reason, sock, say)
+    value = obtain(name, source, reason, sock, say, stored)
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | (os.O_TRUNC if force else os.O_EXCL)
     try:
         fd = os.open(path, flags, 0o600)
@@ -322,7 +381,7 @@ def main_run(a) -> int:
         command = list(a.command)
         if command[:1] == ["--"]:
             command = command[1:]
-        return run(a.env or [], command, a.reason or "", say=say)
+        return run(a.env or [], command, a.reason or "", say=say, stored=not getattr(a, "no_stored", False))
     except SecretError as e:
         print(str(e), file=sys.stderr)
         return e.code
@@ -331,9 +390,92 @@ def main_run(a) -> int:
 def main_get(a) -> int:
     say = lambda m: print(m, file=sys.stderr)  # noqa: E731
     try:
-        path = get_to_file(a.target, a.to_file or "", a.reason or "", a.force, say=say)
+        path = get_to_file(a.target, a.to_file or "", a.reason or "", a.force, say=say, stored=not getattr(a, "no_stored", False))
     except SecretError as e:
         print(str(e), file=sys.stderr)
         return e.code
     print(f"Wrote {path} (0600).")
+    return 0
+
+
+def forget(name: str, sock: Path | None = None, say=None) -> None:
+    """Asks the bridge to forget a remembered secret (the phone approves). A bridge that cannot do this from the desktop says so."""
+    if not NAME_RE.match(name):
+        raise SecretError(f"grove secret forget wants a NAME (letters, digits, _), got {name[:40]!r}.")
+    try:
+        _exchange({"op": "vault-forget", "name": name, "pid": os.getpid(), "cwd": os.getcwd()}, name, sock, ASK_WAIT_LIMIT, say)
+    except SecretError as e:
+        if e.code == EXIT_FAIL and "op is" in str(e):  # the bridge's reply to an op it has not got
+            raise SecretError(f"This bridge cannot forget {name} from the desktop yet: forget it in the app (Settings, Grove vault).") from None
+        raise
+
+
+def main_list(a) -> int:
+    names = remembered_names()
+    if names is None:
+        print("No Grove vault is set up on this machine (no remembered names found).", file=sys.stderr)
+        return 0
+    for n in names:
+        print(n)
+    if not names:
+        print("The vault remembers no secrets.", file=sys.stderr)
+    return 0
+
+
+def main_forget(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        forget(a.name, say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"Forgot {a.name}.")
+    return 0
+
+
+def _clean(text: str, key: str) -> str:
+    return text.replace(key, "<key>")[:300].strip()
+
+
+def backup_to_1password(vault: str = "Private", title: str = BACKUP_TITLE, allow_host: bool = False, sock: Path | None = None, say=None) -> str:
+    """The vault's unseal key, typed-input style from the phone (sealed to this process), into 1Password as one item,
+    through the desktop `op` (1Password's own approval). The key goes to `op` on stdin, never argv. Returns the item's title."""
+    op = os.environ.get("GROVE_OP") or shutil.which("op")
+    if not op:
+        raise SecretError("The 1Password CLI (`op`) is not installed here. Install it on your desktop, or save the key by hand from the phone.")
+    d = vault_dir()
+    if not allow_host and d.is_dir() and any(d.iterdir()):
+        raise SecretError(f"The vault itself lives on this machine ({d}); a backup key belongs on another one. Run this on your desktop, "
+                          "or pass --allow-vault-host to put it here anyway.")
+    taken = subprocess.run([op, "item", "get", title, f"--vault={vault}"], capture_output=True, text=True)
+    if taken.returncode == 0:
+        raise SecretError(f'1Password already has "{title}" in {vault}; nothing was changed. Pass --title for another name.')
+    key = ask("GROVE_VAULT_KEY", "Grove vault backup key", "back the vault's key up to 1Password", sock, say=say)
+    key = key.strip()
+    if not KEY_RE.match(key):
+        raise SecretError("What the phone sent is not a vault key; nothing was saved.")
+    item = {"title": title, "category": "PASSWORD",
+            "fields": [{"id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "unseal key", "value": key},
+                       {"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain",
+                        "value": "Backup of the Grove vault's unseal key (the phone holds the other copy). Either unseals the vault alone."}]}
+    try:
+        made = subprocess.run([op, "item", "create", f"--vault={vault}"], input=json.dumps(item), capture_output=True, text=True)
+    except OSError as e:
+        raise SecretError(f"Could not run op: {e.strerror or type(e).__name__}") from None
+    if made.returncode != 0:
+        raise SecretError(f"1Password did not save the key: {_clean(made.stderr, key) or 'op failed'}")
+    return title
+
+
+def main_backup(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    if not a.to_1password:
+        print("grove secret backup needs --to-1password.", file=sys.stderr)
+        return 1
+    try:
+        title = backup_to_1password(a.vault, a.title, a.allow_vault_host, say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f'Saved "{title}" in 1Password ({a.vault}). Check it opens in the app before relying on it.')
     return 0

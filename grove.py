@@ -10247,7 +10247,8 @@ SECRETS_HINT = "Never ask for a secret in chat or echo one: use `grove secret ru
 def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
-    code = grove_secret.main_run(a) if a.action == "run" else grove_secret.main_get(a)
+    code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
+            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup}[a.action](a)
     if code:
         raise SystemExit(code)
 
@@ -10508,17 +10509,27 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
     ssp.add_argument("--reason", metavar="<text>", help=reason_help)
+    ssp.add_argument("--no-stored", action="store_true", help="always ask for the value to be typed, even where the Grove vault remembers it")
     ssp.add_argument("command", nargs=argparse.REMAINDER, help="after --: the command")
     ssp = ssub.add_parser("get", allow_abbrev=False, help="write one secret to a new file (0600), for a tool that needs a file; never to stdout")
     ssp.add_argument("target", metavar="NAME[=label]", help="what to ask for (or an op://vault/item/field reference, the 1Password form)")
     ssp.add_argument("--to-file", metavar="<path>", help="the file to write (required)")
     ssp.add_argument("--reason", metavar="<text>", help=reason_help)
     ssp.add_argument("--force", action="store_true", help="replace the file if it exists")
+    ssp.add_argument("--no-stored", action="store_true", help="always ask for the value to be typed, even where the Grove vault remembers it")
+    ssub.add_parser("list", allow_abbrev=False, help="the names the Grove vault remembers (never a value)")
+    ssp = ssub.add_parser("forget", allow_abbrev=False, help="forget a remembered secret (the phone approves)")
+    ssp.add_argument("name", metavar="NAME")
+    ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
+    ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
+    ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
+    ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
+    ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
     sp = add("schedule", cmd_schedule, "work on a timer or an event: a nightly prompt, a review when one is requested; each run recorded, steps may wait for your approval")
     sp.add_argument("action", nargs="?", choices=["list", "add", "run", "pause", "resume", "remove", "runs", "approve", "deny", "tick"],
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
