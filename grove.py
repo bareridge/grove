@@ -1410,6 +1410,11 @@ def npm_install(path: Path, mode: str) -> None:
     install without one, or when the setup says install."""
     if mode == "none" or not (path / "package.json").is_file():
         return
+    if mode == "auto" and (path / "grove.py").is_file() and (path / "bridge" / "main.ts").is_file():
+        # grove's own checkout: its package.json is the bridge's (Bun, bun.lock), kept at the
+        # root so a git URL still installs it as grove-bridge. A worktree of grove has always
+        # got no npm step, and npm install here would write a package-lock.json into it.
+        return
     npm = shutil.which("npm")
     if not npm:
         warn("  package.json present but npm is not on PATH - skipped npm install.")

@@ -1,0 +1,8 @@
+{
+  "t": "notify.get",
+  "id": 1,
+  "delivery": "webpush",
+  "target": {
+    "endpoint": "https://push.example.test/abc"
+  }
+}

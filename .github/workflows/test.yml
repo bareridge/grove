@@ -14,10 +14,10 @@ on:
   pull_request:
     # edited: a description changed, so the gate reads the callout again (the tests themselves skip it)
     types: [opened, synchronize, reopened, edited]
-    paths: ["**", "!**.md", "!docs/**", "claude/**", "dev/**", "tests/**"]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   push:
     branches: [main]
-    paths: ["**", "!**.md", "!docs/**", "claude/**", "dev/**", "tests/**"]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
 
 # A new push to a PR cancels the run it replaces (a description edit only its own gate run).
 concurrency:

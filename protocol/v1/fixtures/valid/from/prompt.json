@@ -1,0 +1,18 @@
+{
+  "t": "prompt",
+  "pane": "w1:p1",
+  "prompt": {
+    "context": "Do you want to proceed?",
+    "options": [
+      {
+        "index": 0,
+        "label": "Yes"
+      },
+      {
+        "index": 1,
+        "label": "No"
+      }
+    ],
+    "selected": 0
+  }
+}

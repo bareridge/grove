@@ -1,0 +1,7 @@
+{
+  "t": "files.upload",
+  "id": "a3",
+  "pane": "w1:p1",
+  "name": "a.png",
+  "data": "not base64!"
+}

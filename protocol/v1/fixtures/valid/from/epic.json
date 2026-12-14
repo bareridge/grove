@@ -1,0 +1,54 @@
+{
+  "t": "epic",
+  "epic": "PROJ-1",
+  "grove": "local",
+  "plan": {
+    "epic": "PROJ-1",
+    "summary": "Made-up epic",
+    "status": "In Progress",
+    "jira": true,
+    "jiraWhy": "",
+    "repo": "app",
+    "branch": "PROJ-2-Branch",
+    "branchKey": "PROJ-2",
+    "branchFolder": "PROJ-2-Branch",
+    "ahead": 3,
+    "behind": null,
+    "pr": {
+      "number": 9,
+      "state": "draft, review required",
+      "ghState": "OPEN",
+      "draft": true,
+      "review": "",
+      "mergeable": "MERGEABLE",
+      "checks": {
+        "passed": 1,
+        "failed": 0,
+        "pending": 0
+      },
+      "base": "main",
+      "url": "https://github.com/someone/app/pull/9",
+      "title": "Epic",
+      "elsewhere": false
+    },
+    "prWhy": "",
+    "rows": [
+      {
+        "key": "PROJ-3",
+        "isBranchTicket": false,
+        "status": "Done",
+        "summary": "Step one",
+        "worktrees": [],
+        "pr": null,
+        "waitsOn": [],
+        "stray": false
+      }
+    ],
+    "steps": 1,
+    "done": 1,
+    "open": [],
+    "branchOpen": true,
+    "warnings": [],
+    "herdrWhy": ""
+  }
+}

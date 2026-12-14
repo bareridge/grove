@@ -1,0 +1,7 @@
+{
+  "t": "share.prompt",
+  "id": 30,
+  "link": "grove-mobile://prompt?bridge=https%3A%2F%2Fbox.example.ts.net&v=1&grove=local&repo=demo&folder=quick-Thing&exp=1790000000000&text=Rebase+on+main&sig=bm90LWEtcmVhbC1zaWduYXR1cmU",
+  "url": "https://box.example.ts.net/share/prompt?v=1&grove=local&repo=demo&folder=quick-Thing&exp=1790000000000&text=Rebase+on+main&sig=bm90LWEtcmVhbC1zaWduYXR1cmU",
+  "expires": 1790000000000
+}

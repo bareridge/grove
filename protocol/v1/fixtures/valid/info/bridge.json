@@ -1,0 +1,58 @@
+{
+  "protocol": 1,
+  "name": "Box",
+  "machine": "box",
+  "version": "a1b2c3d",
+  "channel": "stable",
+  "herdr": {
+    "connected": true,
+    "version": "0.9.5",
+    "error": ""
+  },
+  "groves": [
+    {
+      "id": "local",
+      "name": "Box",
+      "color": "",
+      "herdr": true,
+      "herdrError": "",
+      "error": "",
+      "read": true,
+      "unsupported": false,
+      "features": {
+        "trackers": [
+          "github"
+        ],
+        "epics": {
+          "available": false,
+          "why": "no tracker with epics"
+        },
+        "herdr": {
+          "available": true,
+          "why": ""
+        },
+        "tasks": {
+          "available": true,
+          "why": ""
+        },
+        "serve": {
+          "available": false,
+          "why": "no repo has a serve task"
+        },
+        "handoff": {
+          "available": true,
+          "why": ""
+        }
+      },
+      "version": "1.0.0",
+      "contracts": {
+        "board": 1,
+        "epic": 1,
+        "info": 1
+      }
+    }
+  ],
+  "extensions": [
+    "mobile"
+  ]
+}

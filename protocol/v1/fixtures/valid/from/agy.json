@@ -1,0 +1,9 @@
+{
+  "t": "agy",
+  "pane": "w2:p1",
+  "status": {
+    "mode": "agent",
+    "model": "made-up-model",
+    "effort": "high"
+  }
+}

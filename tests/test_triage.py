@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 from test_board import grove_mod  # noqa: F401 (fixture)
@@ -91,7 +92,8 @@ def test_secrets_are_masked(sb, repo):
 def test_outside_herdr_it_prints_how_to_start_the_agent(sb, repo):
     r = sb.grove("triage", "something", "broke")
     assert "outside herdr, start it yourself" in r.out
-    assert "&& claude 'Read your brief at" in r.out
+    # POSIX: cd '<folder>' && claude '<prompt>'; Windows: a line each, double-quoted (triage_start_lines).
+    assert ('claude "Read your brief at' if sys.platform == "win32" else "&& claude 'Read your brief at") in r.out
     assert len(list((sb.home / ".grove" / "triage").iterdir())) == 1
 
 

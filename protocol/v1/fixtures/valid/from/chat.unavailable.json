@@ -1,0 +1,6 @@
+{
+  "t": "chat.unavailable",
+  "pane": "w1:p1",
+  "waiting": true,
+  "reason": "Waiting for the conversation to start."
+}

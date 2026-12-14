@@ -1,0 +1,9 @@
+{
+  "t": "vault.unseal",
+  "id": 22,
+  "request": "9b3f6c1e-2d4a-4e7b-8c5d-1a0f3e6b7c82",
+  "device": "pixel-1",
+  "key": "Zm9yLWRvY3VtZW50YXRpb24tb25seS1ub3QtYS1yZWFsLXNlYWxlZC1rZXktZm9yLWRvY3VtZW50YXRpb24tb25seQ==",
+  "value": "Zm9yLWRvY3VtZW50YXRpb24tb25seS1ub3QtYS1yZWFsLXNlYWxlZC12YWx1ZS1mb3ItZG9jdW1lbnRhdGlvbi1vbmx5LW5vdC1yZWFs",
+  "signature": "Zm9yLWRvY3VtZW50YXRpb24tb25seS1ub3QtYS1yZWFsLXNpZ25hdHVyZS1mb3ItZG9jdW1lbnRhdGlvbi1vbmx5LW5vdC1hLXJlYWwtc2lnbg=="
+}

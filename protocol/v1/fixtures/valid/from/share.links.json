@@ -1,0 +1,29 @@
+{
+  "t": "share.links",
+  "watch": true,
+  "links": [
+    {
+      "id": "a1b2c3d4e5f6",
+      "grove": "local",
+      "repo": "demo",
+      "folder": "quick-Thing",
+      "by": "owner@example.com",
+      "viewer": "",
+      "created": 1790000000000,
+      "expires": 1790003600000,
+      "watching": 1
+    }
+  ],
+  "messages": [
+    {
+      "id": "0f1e2d3c4b5a",
+      "link": "a1b2c3d4e5f6",
+      "grove": "local",
+      "repo": "demo",
+      "folder": "quick-Thing",
+      "from": "friend@example.com",
+      "text": "Could you also check the logout path?",
+      "at": 1790000600000
+    }
+  ]
+}

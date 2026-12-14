@@ -1,0 +1,71 @@
+name: bridge tests
+
+# (This is the bridge's half of the repo: grove's own tests are test.yml, and each skips the other's files.)
+# Every pull request and every push to main or edge. Linux runs everything; Windows runs
+# `bun test` again, because the bridge runs on Windows too and some failures only show up
+# there (named pipes, spawning the fake herdr CLI, slow process start-up).
+on:
+  pull_request:
+    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
+  push:
+    branches: [main, edge]
+    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
+  # The release workflow runs these first, on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bridge:
+    name: Bridge (tests, typecheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the Bun version the bridge is developed on; bump it with that.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - name: Unit, contract and protocol tests
+        run: bun test
+      - name: Typecheck
+        run: bun run typecheck
+
+  python:
+    name: Python client (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest the client supports, and a current one.
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      # Bun too: tests/test_real_bridge.py runs the client against the real daemon.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - uses: astral-sh/setup-uv@v6
+      - name: Tests
+        working-directory: python
+        run: uv run --locked --python ${{ matrix.python }} pytest -q
+
+  windows:
+    name: Windows (bridge tests)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - run: bun test

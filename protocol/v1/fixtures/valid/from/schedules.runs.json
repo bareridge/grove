@@ -1,0 +1,33 @@
+{
+  "t": "schedules.runs",
+  "id": 21,
+  "grove": "local",
+  "runs": [
+    {
+      "id": 7,
+      "schedule": "nightly",
+      "at": 1790000000,
+      "trigger": "cron 0 2 * * *",
+      "status": "waiting",
+      "steps": [
+        {
+          "do": "quick",
+          "status": "done"
+        },
+        {
+          "do": "ask",
+          "status": "waiting"
+        }
+      ],
+      "result": ""
+    }
+  ],
+  "approvals": [
+    {
+      "run": 7,
+      "schedule": "nightly",
+      "question": "Open a PR?",
+      "since": 1790000000
+    }
+  ]
+}

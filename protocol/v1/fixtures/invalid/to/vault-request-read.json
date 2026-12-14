@@ -1,0 +1,6 @@
+{
+  "t": "vault.request",
+  "id": 23,
+  "op": "read",
+  "name": "API_TOKEN"
+}

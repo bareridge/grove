@@ -1,0 +1,12 @@
+{
+  "t": "notify.prefs",
+  "id": 3,
+  "sub": "s1",
+  "prefs": {
+    "quietHours": {
+      "from": 1320,
+      "to": 420,
+      "tz": "Europe/Amsterdam"
+    }
+  }
+}

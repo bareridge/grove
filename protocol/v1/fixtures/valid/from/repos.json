@@ -1,0 +1,17 @@
+{
+  "t": "repos",
+  "error": "",
+  "repos": [
+    {
+      "grove": "local",
+      "name": "app",
+      "from": "repos.json",
+      "scope": "personal",
+      "tracker": "github:someone/app",
+      "defaultChange": "quick",
+      "directPush": false,
+      "autoReview": false,
+      "ticketsFolder": ""
+    }
+  ]
+}
