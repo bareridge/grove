@@ -26,6 +26,9 @@ const VALUE = "sk-test-not-a-real-secret-9f8e7d";
 const FAKE = join(import.meta.dir, "fake-bao.ts");
 const REAL = process.env.GM_TEST_BAO;
 
+// Windows: the fake bao is a Bun script, which cannot run as bao.exe, so the tests that start it run on POSIX only.
+const FAKE_RUNS = process.platform !== "win32";
+
 let dir: string;
 beforeEach(() => void (dir = mkdtempSync(join(tmpdir(), "gm-vault-"))));
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -178,7 +181,7 @@ describe("installing the binary", () => {
     await expect(installBao({ dir, tag: "v9.9.9-grove.1", platform: "linux", arch: "arm64", fetch: async () => archive, extract })).rejects.toThrow(/GM_VAULT_SHA256/);
   });
 
-  test("a checked package is unpacked, the binary hashed, and nothing is left over", async () => {
+  test.skipIf(!FAKE_RUNS)("a checked package is unpacked, the binary hashed, and nothing is left over", async () => {
     const urls: string[] = [];
     const sum = await installBao({ dir, tag: "v9.9.9-grove.1", sha256, platform: "linux", arch: "arm64", fetch: async (u) => (urls.push(u), archive), extract });
     expect(urls).toEqual([`https://github.com/JJRPF/openbao/releases/download/v9.9.9-grove.1/${pkg}`]);
@@ -189,7 +192,7 @@ describe("installing the binary", () => {
   });
 });
 
-describe("the vault runner, against a fake bao", () => {
+describe.skipIf(!FAKE_RUNS)("the vault runner, against a fake bao", () => {
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
@@ -407,7 +410,7 @@ async function setUp(h: Awaited<ReturnType<typeof bridgeWith>>) {
   return key;
 }
 
-describe("the vault through the bridge", () => {
+describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
   test("off unless it is set: no messages, no socket ops, not even listed", async () => {
     const h = await bridgeWith({ sealed: false });
     try {
@@ -580,7 +583,7 @@ describe("the vault through the bridge", () => {
 describe("the vault's code stays out of everything else", () => {
   test("only main.ts and the secrets extension's wiring know the vault folder", () => {
     const root = join(import.meta.dir, "..", "bridge");
-    const files = [...new Bun.Glob("**/*.ts").scanSync({ cwd: root })].filter((f) => !f.startsWith("secrets/vault/"));
+    const files = [...new Bun.Glob("**/*.ts").scanSync({ cwd: root })].map((f) => f.replaceAll("\\", "/")).filter((f) => !f.startsWith("secrets/vault/"));
     expect(files.length).toBeGreaterThan(20);
     const importers = files.filter((f) => /from "\.{1,2}\/(\.\.\/)*(secrets\/)?vault["/]|import\("\.\/secrets\/vault"\)/.test(readFileSync(join(root, f), "utf8")));
     // socket.ts and index.ts only import its types; main.ts loads it, and only when GM_VAULT is on.
