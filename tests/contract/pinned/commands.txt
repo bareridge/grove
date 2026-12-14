@@ -65,6 +65,12 @@ new-ticket --no-jira
 new-ticket --note
 new-ticket --now
 new-ticket --prompt
+notify
+notify --hook
+notify --link
+notify --priority
+notify --strict
+notify --tag
 nudge
 nudge --message
 open

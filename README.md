@@ -620,6 +620,22 @@ The note has the ticket and how to read it (a quick change: none), what was done
 
 Definitions are in `schedules.json` beside `repos.json` (the pack's, `--share`, committed by PR) or `schedules.local.json` beside `repos.local.json` (a local one of the same name wins); pausing is local. Each run is recorded in `~/.grove/schedule/runs.json` (its trigger, each step and its result, `grove schedule runs [<name>]`), so a restart carries on where it stopped; a start interrupted by one is marked failed rather than risked twice. A step that starts an agent waits while this machine has no room (`grove load`: `maxAgents`, `minFreeMemory`) and goes on at a later look, so a burst of triggers does not start everything at once. With neither limit set, or a load that cannot be measured (no psutil), it starts at once; a malformed limit is a warning, ignored. `add` (and `resume`, `run`) start `grove schedule tick --watch` in the background unless one runs (log `~/.grove/logs/schedule.log`, `GROVE_SCHEDULE_POLL` seconds between looks, default 30; GitHub is asked at most every `GROVE_SCHEDULE_EVENT_POLL` seconds, default 120); `tick` alone looks once. `list` shows each schedule's trigger, steps and last result, and what waits for the user; `list --json` and `runs --json` give the same to a program (`approvals`: the run, its question, repo and URL: what grove-mobile shows on the phone).
 
+### `grove notify`
+`grove notify "<title>" ["<body>"] [--priority low|default|high|urgent] [--link <url>] [--tag <tag>] [--strict]` and `grove notify --hook [Notification|Stop]`: an agent or a script tells the user something on their phone: a long task finished, it needs their input, a result. It sends the local grove bridge (grove-bridge's notify socket: `GROVE_NOTIFY_SOCKET` or `GM_NOTIFY_SOCKET`, else `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, else `notify.sock` in `GM_NOTIFY_DIR`, default `~/.cache/grove-mobile/notify`) one JSON line `{"op": "notify", "title", "body", "priority", "link", "tag", "pid", "cwd"}` (only what was given), answered `{"ok": true, "id", "devices"}` (`"duplicate": true` for the same message within 10 minutes) or `{"ok": false, "error", "retryAfter"}`. The bridge knows the sender's worktree and agent from the process, pushes to the subscribed devices (a tap opens the worktree's chat, or `--link`), rate limits and keeps the message in the phone's "Agent messages" list. A title is one line of up to 120 characters and a body up to 1000 (grove cuts longer ones); `--tag` makes a newer message from the same worktree replace the older one.
+
+It never blocks or fails an agent: with the bridge missing, off, silent for 8 seconds or refusing (a rate limit), it prints one line on stderr and exits 0. `--strict` is for a script that wants to know: `22` the bridge is unreachable, `24` it refused, `1` anything else. A message grove can see is wrong (no title, a bad `--priority`, `--link` or `--tag`) is a usage error, `2`, and nothing is sent.
+
+**Agent hooks (optional, off until you add them).** `--hook` reads a Claude Code hook's JSON on stdin and sends it as a message (`Notification`: "Needs your input", with the hook's message; `Stop`: "Finished"), and always exits 0. In `~/.claude/settings.json`:
+
+```json
+{"hooks": {
+  "Notification": [{"hooks": [{"type": "command", "command": "grove notify --hook Notification"}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "grove notify --hook Stop --priority low"}]}]
+}}
+```
+
+Where the bridge's notify socket exists when a ticket starts, the start prompts tell agents about the command, and the launcher's CLAUDE.md line applies to such a machine only; elsewhere the prompts are as before.
+
 ### `grove secret`
 Actions: `run`, `get`, `list`, `forget`, `backup`.
 
