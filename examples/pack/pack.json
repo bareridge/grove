@@ -1,0 +1,13 @@
+{
+  "repo": "my-pack",
+  "jira": {
+    "site": "jira.example.com",
+    "cloudId": "",
+    "mcp": "",
+    "statuses": {"start": "In Progress", "review": "In Review", "done": "Done", "declined": "Declined"}
+  },
+  "githubOrg": "my-org",
+  "defaultPolicy": {"tracker": "none", "defaultChange": "quick"},
+  "newTicketQuestions": [],
+  "logo": ""
+}

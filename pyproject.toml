@@ -1,0 +1,41 @@
+[project]
+name = "grove"
+version = "1.0.0"
+description = "grove: the worktree workflow engine, one command for Windows, WSL / Linux and macOS."
+readme = "README.md"
+requires-python = ">=3.9"
+# psutil finds and stops the processes that hold a worktree open, on every OS;
+# colorama turns on ANSI colour in a Windows console and does nothing elsewhere;
+# textual draws grove tui (grove_tui.py), and is imported by that command only;
+# websockets links it to other machines' grove bridges and pyte draws their
+# panes (grove_peers.py), imported only once a peer is linked.
+dependencies = ["psutil>=6", "colorama>=0.4.6", "textual>=1", "websockets>=13", "pyte>=0.8"]
+
+[dependency-groups]
+# uv run pytest installs them; the tests are in tests/ (README: Tests).
+# pytest-xdist runs them in parallel.
+dev = ["pytest>=8", "pytest-xdist>=3.8.0"]
+
+[project.scripts]
+grove = "grove:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# grove.py, with grove_tui.py for grove tui and grove_peers.py for its linked
+# machines. Install it editable from the pack that holds this engine as its
+# grove/ submodule (uv tool install --editable <dev>/<pack repo>/main/grove), so
+# the command runs that checkout's grove.py and reads the pack around it:
+# pulling the pack (with submodule.recurse) updates both. A pack's logo is a
+# file of the pack's, loaded by path (pack.json's "logo"), not a module here.
+py-modules = ["grove", "grove_tui", "grove_peers"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# In parallel (pytest-xdist): every test has its own sandbox, so none waits on
+# another. auto is one worker per core up to 8 (tests/conftest.py, "Process
+# launches are the cost": past that, more workers are slower). -n 0 runs them
+# in turn; --lf reruns the last failures; one file or -k <name> for an area.
+addopts = "-n auto"

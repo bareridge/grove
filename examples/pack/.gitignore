@@ -1,0 +1,4 @@
+# This machine's own files, beside the pack in its base clone: never committed.
+/config.json
+/repos.local.json
+/peers.local.json

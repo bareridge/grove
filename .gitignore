@@ -1,0 +1,19 @@
+# Older setups backed up a replaced target beside itself as <name>.bak-<timestamp>
+# (install now uses ~/.grove/backups). None land here, but keep any stray copies out.
+*.bak-*
+.claude/settings.local.json
+
+# Which repos this machine works with, its profile and worktree setup: local and optional.
+/config.json
+
+# This environment's repos and their policy (written from repos.example.json): local.
+/repos.local.json
+
+# What installing the grove command (uv tool install --editable, pip install -e) leaves in the checkout.
+*.egg-info/
+build/
+
+# uv run pytest: the project's venv and Python's and pytest's caches.
+.venv/
+__pycache__/
+.pytest_cache/

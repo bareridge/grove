@@ -1,0 +1,6 @@
+{
+  "description": "A developer's worktree setup. work-app: the gitignored dev overrides, needed when APP_ENVIRONMENT=DEVELOPMENT.",
+  "worktree": {
+    "work-app": { "copy": ["common/constants_dev.py"] }
+  }
+}

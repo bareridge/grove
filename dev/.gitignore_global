@@ -1,0 +1,23 @@
+﻿# Global ignores - applies to every repo on this machine.
+# Keeps local-only cruft out of shared repos without editing their .gitignore.
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+*.code-workspace
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+# Defensive: dated/backup copies of secret config files
+*config.json
+*config*.bak
+scheduler*.json

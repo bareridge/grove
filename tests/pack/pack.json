@@ -1,0 +1,25 @@
+{
+  "repo": "team-pack",
+  "jira": {
+    "site": "jira.example.invalid",
+    "cloudId": "00000000-0000-4000-8000-000000000000",
+    "mcp": "mcp__jira__",
+    "statuses": {"start": "In Progress", "review": "Awaiting Review", "done": "Done", "declined": "Declined"}
+  },
+  "githubOrg": "acme",
+  "defaultPolicy": {"tracker": "jira:PROJ", "defaultChange": "ticket"},
+  "newTicketQuestions": [
+    {
+      "ask": "Billing work?",
+      "trackers": ["jira"],
+      "instruction": "the epic when it is billing work",
+      "options": [
+        {"value": "no", "label": "No", "brief": "Billing work: no"},
+        {"value": "yes", "label": "Yes",
+         "detail": "invoices, order audits, how orders get billed: epic PROJ-900",
+         "brief": "Billing work: yes, parent epic PROJ-900", "confirm": "under epic PROJ-900"}
+      ]
+    }
+  ],
+  "logo": "logo.py"
+}
