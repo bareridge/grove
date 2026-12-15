@@ -162,9 +162,10 @@ def test_classic_keeps_the_old_footer_and_the_default_has_the_new(sb, grove_mod,
 
 def test_classic_bindings_are_edges_own():
     import subprocess
-    src = subprocess.run(["git", "show", "origin/edge:grove_tui.py"], cwd=CHECKOUT, capture_output=True, text=True).stdout
+    # The tui as it was before the simple one (#25), pinned: origin/edge has the simple one now.
+    src = subprocess.run(["git", "show", "472d10daa9178604ee932abd25da5f6085b5e9ae:grove_tui.py"], cwd=CHECKOUT, capture_output=True, text=True).stdout
     if not src:
-        pytest.skip("origin/edge not fetched")
+        pytest.skip("the commit before #25 is not in this clone (a shallow checkout)")
     for cls, new in (("BoardScreen", grove_tui.ClassicBoardScreen), ("EpicScreen", grove_tui.ClassicEpicScreen),
                      ("ReposScreen", grove_tui.ClassicReposScreen)):
         body = src[src.index(f"class {cls}(Screen):"):]
