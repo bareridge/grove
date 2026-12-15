@@ -984,7 +984,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `vault.status` (from the bridge)
 
-`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here).
+`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so).
 
 ### `vault.request` (to the bridge)
 
@@ -996,11 +996,13 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `vault.unseal` (to the bridge)
 
-`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `recipient?: string` (a `setup`'s one-time X25519 public key, base64), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
+`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `recipient?: string` (a `setup`'s one-time X25519 public key, base64), `input?: { request: string, ciphertext: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
+
+With `input`, the one `signature` covers both: it is over `grove-together-v1`, the vault text above and the input text of `secrets.provide`, joined by `\n`, each built exactly as it is alone from its own request. Everything is checked before anything runs: both requests waiting and not lapsed, the input ciphertext well formed, the signature. Any failure is an `error` and nothing is stored or handed over. Then the `store` runs, and only if it succeeded the ciphertext goes to the input's asker, as `secrets.provide` does (the audit trail has `unsealed`, then `provided`). If the store fails nothing is handed over and the input request stays waiting, so the phone can still send it with `secrets.provide`. Without `input`, nothing changes.
 
 ### `vault.result` (from the bridge)
 
-`id`, `request: string`, `op`, `ok: boolean`, and: for `store`, `read` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, sealed to the `recipient`; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
+`id`, `request: string`, `op`, `ok: boolean`, and: for `store`, `read` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, sealed to the `recipient`; `provided: true` for a `store` that carried an `input` once the ciphertext was handed to the asker; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
 
 ## Schedules
 

@@ -334,6 +334,25 @@ export class Broker {
     return w.settle;
   }
 
+  /** A waiting typed-input request, as the vault part checks it for a together `store` (null once answered, lapsed or unknown). */
+  waitingInput(id: unknown): PendingRequest | null {
+    const w = typeof id === "string" ? this.waiting.get(id) : undefined;
+    return w && w.req.kind === "input" && w.req.expires > this.now() ? w.req : null;
+  }
+
+  /**
+   * Hands a sealed value to the asker of a waiting input request, as `provide` does, once the
+   * vault part has checked the device's signature over it. False when it is no longer waiting.
+   */
+  handOver(id: string, ciphertext: string, device: string): boolean {
+    const w = this.waiting.get(id);
+    if (!w || w.req.kind !== "input" || w.req.expires <= this.now()) return false;
+    this.drop(id);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device });
+    w.settle({ ok: true, ciphertext, fingerprint: w.req.fingerprint ?? "", device, request: w.req.id, nonce: w.req.nonce });
+    return true;
+  }
+
   /** The audit trail, for the vault part (it too never has a value). */
   record(e: Omit<AuditEntry, "at">) {
     this.o.audit({ at: this.now(), ...e });
