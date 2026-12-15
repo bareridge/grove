@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -156,9 +157,14 @@ def installed() -> bool:
 
 
 def healthy(port: int) -> dict | None:
+    """What the bridge on this port says about itself; {} when it answers but will not say (a bridge asks for
+    the Tailscale login that tailscale serve adds, so a call from this machine is refused with 401: it is
+    running all the same); None when nothing answers."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as r:
             return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {} if e.code in (401, 403) else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -167,7 +173,7 @@ def old_way(port: int) -> str:
     """What answers on the bridge's port, or is set up, that this service did not start."""
     if installed():
         return ""
-    if healthy(port):
+    if healthy(port) is not None:
         return f"a bridge is already running on port {port} (started another way: its own clone, a script, or the older Windows task)"
     if kind() == "windows" and (Path.home() / ".grove" / "grove-bridge.cmd").exists():
         return "the older Windows task's launcher, ~/.grove/grove-bridge.cmd, is there"
@@ -235,9 +241,10 @@ def status(g, a) -> None:
     port = port_of(section or {}, os.environ)
     h = healthy(port)
     print(f"service: {'installed' if installed() else 'not installed'}")
-    print(f"bridge:  {'running on port ' + str(port) + (', herdr connected' if h.get('herdr') else ', herdr not connected') if h else 'not answering on port ' + str(port)}")
+    herdr = "" if not h else ", herdr connected" if h.get("herdr") else ", herdr not connected"
+    print(f"bridge:  {'running on port ' + str(port) + herdr if h is not None else 'not answering on port ' + str(port)}")
     print(f"log:     {LOG}")
-    if not h:
+    if h is None:
         raise SystemExit(1)
 
 
