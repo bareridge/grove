@@ -3219,6 +3219,7 @@ class ClassicBoardScreen(BoardScreen, inherit_bindings=False):
         Binding("e", "epic", "epic"),
         Binding("E", "app.epics", "epics", show=False),
         Binding("M", "machine", "machine", show=False),
+        Binding("A", "add_machine", "add a machine", show=False),
         Binding("question_mark", "help", "help"),
         Binding("escape", "clear", "clear", show=False),
         Binding("g", "group", "group", show=False),

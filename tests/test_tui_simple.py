@@ -191,3 +191,18 @@ def test_classic_flag_reaches_the_tui(grove_mod, monkeypatch):
     a = p.parse_args(["ui"])
     a.fn(a)
     assert calls == [(None, "board", False), (None, "board", True), (None, "repos", True), (None, "repos", False)]
+
+
+def test_add_a_machine_is_in_the_menu_not_the_footer():
+    assert "A" not in footer_keys(grove_tui.BoardScreen)
+    assert {b.key: b.action for b in grove_tui.BoardScreen.BINDINGS}["A"] == "add_machine"   # the key still works
+    assert {b.key: b.action for b in grove_tui.ClassicBoardScreen.BINDINGS}["A"] == "add_machine"
+    screen = grove_tui.BoardScreen.__new__(grove_tui.BoardScreen)
+    screen.current = lambda: None
+    class T: links = {}
+    grove_tui.BoardScreen.tui = property(lambda self: T())
+    try:
+        assert "add_machine" in [a for a, _, _ in grove_tui.BoardScreen.menu_items(screen)]
+    finally:
+        del grove_tui.BoardScreen.tui
+        grove_tui.BoardScreen.tui = property(lambda self: self.app)
