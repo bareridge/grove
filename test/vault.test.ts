@@ -10,11 +10,12 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { secrets } from "../bridge/secrets";
+import { hashOf as inputHash, inputText } from "../bridge/secrets/input";
 import { approvalText } from "../bridge/secrets/keys";
 import { Bao, checkBinary, ensureDir, paths, renderConfig, VaultError } from "../bridge/secrets/vault/bao";
 import { installBao, packageFor, PINNED } from "../bridge/secrets/vault/install";
 import { vault } from "../bridge/secrets/vault";
-import { fingerprintOf, hashOf, openFor, openSealed, newVaultKey, sealTo, vaultText } from "../bridge/secrets/vault/seal";
+import { fingerprintOf, hashOf, openFor, openSealed, newVaultKey, sealTo, togetherText, vaultText } from "../bridge/secrets/vault/seal";
 import { winKillOnClose } from "../bridge/secrets/vault/winjob";
 import { startBridge } from "../bridge/server";
 import { startFakeHerdr } from "./fake-herdr";
@@ -329,8 +330,16 @@ function phone() {
     });
     return { request: r.id, device: "pixel", key: k, value: v, recipient: rc, signature: sign(null, Buffer.from(text), signer).toString("base64") };
   };
+  /** A `store` unseal that also carries the typed input it remembers, under one signature over both texts (or over `signOnly`). */
+  const together = (r: any, input: any, parts: { key: string; value: string }, ciphertext: string, signOnly?: "vault" | "input") => {
+    const u = unseal(r, parts);
+    const vtext = vaultText({ request: r.id, op: r.op, name: r.name ?? "", nonce: r.nonce, expires: r.expires, fingerprint: r.fingerprint, keyHash: hashOf(Buffer.from(u.key!, "base64")), valueHash: hashOf(Buffer.from(u.value!, "base64")), recipient: "" });
+    const itext = inputText({ request: input.id, name: input.name, nonce: input.nonce, expires: input.expires, fingerprint: input.fingerprint, ciphertextHash: inputHash(Buffer.from(ciphertext, "base64")) });
+    const text = signOnly === "vault" ? vtext : signOnly === "input" ? itext : togetherText(vtext, itext);
+    return { request: r.id, device: "pixel", key: u.key, value: u.value, input: { request: input.id, ciphertext }, signature: sign(null, Buffer.from(text), privateKey).toString("base64") };
+  };
   const deny = (r: any) => ({ request: r.id, device: "pixel", decision: "deny", scope: "once", signature: sign(null, Buffer.from(approvalText({ request: r.id, ref: "", nonce: r.nonce, expires: r.expires, decision: "deny", scope: "once" })), privateKey).toString("base64") });
-  return { raw, unseal, deny, privateKey, recipientPub, recipientPriv };
+  return { raw, unseal, together, deny, privateKey, recipientPub, recipientPriv };
 }
 
 const ask = (path: string, msg: unknown) =>
@@ -403,7 +412,7 @@ async function bridgeWith(opts: { sealed?: boolean; vaultDir?: string; fakeEnv?:
 /** Sets a vault up through the phone and returns the unseal key the phone was sent. */
 async function setUp(h: Awaited<ReturnType<typeof bridgeWith>>) {
   const r = await h.call({ t: "vault.request", op: "setup" });
-  expect(r.t).toBe("vault.requested");
+  expect(r).toMatchObject({ t: "vault.requested" });
   const out = await h.call({ t: "vault.unseal", ...h.p.unseal(r.request, { recipient: true }) });
   expect(out).toMatchObject({ t: "vault.result", op: "setup", ok: true });
   const key = openFor(out.key, h.p.recipientPriv, h.p.recipientPub, r.request.id, r.request.nonce)!.toString();
@@ -521,6 +530,83 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
       // A wrong unseal key (sealed right, signed right): the vault stays sealed and the error is fixed text.
       const bad = (await h.call({ t: "vault.request", op: "list" })).request;
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(bad, { key: "d3Jvbmcta2V5LXdyb25nLWtleS13cm9uZy1rZXk=" }) })).toMatchObject({ t: "vault.result", ok: false, error: "The vault wouldn't unseal with that key." });
+    } finally {
+      h.close();
+    }
+  });
+
+  test("remember and send with one signature: the store runs, then the typed value is handed over", async () => {
+    const h = await bridgeWith();
+    try {
+      expect(await h.call({ t: "vault.status" })).toMatchObject({ together: true });
+      const key = await setUp(h);
+      const reqKey = generateKeyPairSync("x25519");
+      const pubkey = reqKey.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
+      const cipher = randomBytes(80).toString("base64"); // the bridge can't open it: only its shape counts
+      const seen = new Set<string>();
+      const askInput = () => {
+        const asked = ask(h.socketPath, { op: "ask", name: "TOKEN", reason: "r", pubkey, pid: 4242 });
+        return { asked, req: h.pending((x) => x.kind === "input" && !seen.has(x.id)).then((x: any) => (seen.add(x.id), x)) };
+      };
+      const refused = async (u: object, why: RegExp) => expect(await h.call({ t: "vault.unseal", ...u })).toMatchObject({ t: "error", message: expect.stringMatching(why) });
+      const names = async () => {
+        const l = (await h.call({ t: "vault.request", op: "list" })).request;
+        return (await h.call({ t: "vault.unseal", ...h.p.unseal(l, { key }) })).names;
+      };
+
+      // A signature over only one of the two texts is refused, and nothing is stored or handed over.
+      const a = askInput();
+      const input = await a.req;
+      let store = (await h.call({ t: "vault.request", op: "store", name: "TOKEN" })).request;
+      await refused(h.p.together(store, input, { key, value: VALUE }, cipher, "vault"), /signature/);
+      await refused(h.p.together(store, input, { key, value: VALUE }, cipher, "input"), /signature/);
+      // An input of a plain store isn't allowed on another op, a malformed ciphertext is refused, and a foreign request isn't waiting.
+      await refused({ ...h.p.together(store, input, { key, value: VALUE }, cipher), input: { request: input.id, ciphertext: "nope" } }, /ciphertext/);
+      await refused({ ...h.p.together(store, input, { key, value: VALUE }, cipher), input: { request: store.id, ciphertext: cipher } }, /input request isn't waiting/);
+      await refused({ ...h.p.together(store, input, { key, value: VALUE }, cipher), input: { request: "no-such", ciphertext: cipher } }, /input request isn't waiting/);
+      expect(await names()).toEqual([]);
+
+      // Both texts under one signature: stored, then provided.
+      const ok = await h.call({ t: "vault.unseal", ...h.p.together(store, input, { key, value: VALUE }, cipher) });
+      expect(ok).toMatchObject({ t: "vault.result", op: "store", ok: true, name: "TOKEN", provided: true });
+      expect(await a.asked).toMatchObject({ ok: true, ciphertext: cipher, request: input.id });
+      expect(await names()).toEqual(["TOKEN"]);
+      expect(readFileSync(join(h.sdir, "audit.log"), "utf8")).toMatch(/"event":"unsealed"[\s\S]*"event":"provided"/);
+      // Spent: a replay releases nothing.
+      await refused(h.p.together(store, input, { key, value: VALUE }, cipher), /isn't waiting/);
+
+      // A denied (so no longer waiting) input is refused before the store runs.
+      const b = askInput();
+      const input2 = await b.req;
+      expect(await h.call({ t: "secrets.decide", ...h.p.deny(input2) })).toMatchObject({ t: "ok" });
+      store = (await h.call({ t: "vault.request", op: "store", name: "OTHER" })).request;
+      await refused(h.p.together(store, input2, { key, value: VALUE }, cipher), /input request isn't waiting/);
+      expect(await names()).toEqual(["TOKEN"]);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("remember and send: a store that fails hands nothing over and leaves the input waiting", async () => {
+    const h = await bridgeWith({ fakeEnv: { FAKE_BAO_MODE: "crash-on-put" } });
+    try {
+      const key = await setUp(h);
+      const reqKey = generateKeyPairSync("x25519");
+      const pubkey = reqKey.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
+      const cipher = randomBytes(80).toString("base64");
+      let settled = false;
+      const asked = ask(h.socketPath, { op: "ask", name: "TOKEN", reason: "r", pubkey, pid: 4242 }).then((r) => ((settled = true), r));
+      const input = await h.pending((x) => x.kind === "input");
+      const store = (await h.call({ t: "vault.request", op: "store", name: "TOKEN" })).request;
+      const r = await h.call({ t: "vault.unseal", ...h.p.together(store, input, { key, value: VALUE }, cipher) });
+      expect(r).toMatchObject({ t: "vault.result", ok: false });
+      expect(r.provided).toBeUndefined();
+      await new Promise((res) => setTimeout(res, 50));
+      expect(settled).toBe(false);
+      expect((await h.pending((x) => x.id === input.id)).id).toBe(input.id);
+      // Still answerable on its own: the phone can send it without Remember.
+      expect(await h.call({ t: "secrets.decide", ...h.p.deny(input) })).toMatchObject({ t: "ok" });
+      expect(await asked).toMatchObject({ ok: false, error: "Denied." });
     } finally {
       h.close();
     }

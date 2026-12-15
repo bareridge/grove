@@ -17,10 +17,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import type { Handler } from "../../extension";
 import type { Broker, Outcome } from "../broker";
-import { NAME } from "../input";
+import { hashOf as inputHash, inputText, NAME, sealedBytes as inputSealed } from "../input";
 import { verifySignature } from "../keys";
 import { Bao, defaultVaultDir, VaultError } from "./bao";
-import { fingerprintOf, hashOf, newVaultKey, openSealed, rawKey, sealedBytes, sealTo, vaultText, type VaultKey, type VaultOp } from "./seal";
+import { fingerprintOf, hashOf, newVaultKey, openSealed, rawKey, sealedBytes, sealTo, togetherText, vaultText, type VaultKey, type VaultOp } from "./seal";
 
 export interface VaultConfig {
   /** The vault folder (GM_VAULT_DIR). */
@@ -150,7 +150,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     const part: VaultPart = {
       messages: {
         "vault.status": (conn, m) => {
-          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp });
+          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true });
         },
 
         "vault.request": async (conn, m) => {
@@ -185,7 +185,21 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           if (wantKey !== (m.key !== undefined) || wantValue !== (m.value !== undefined) || wantRecipient !== (m.recipient !== undefined)) return refuse(conn, m, `A ${op} takes ${[wantKey && "key", wantValue && "value", wantRecipient && "recipient"].filter(Boolean).join(", ")}, and nothing else.`, device.id);
           if ((wantKey && !keyBytes) || (wantValue && !valueBytes) || (wantRecipient && !recipient)) return refuse(conn, m, "The key, value or recipient isn't what it should be (sealed bytes, or a raw X25519 public key, base64).", device.id);
           const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "" });
-          if (!verifySignature(device, text, m.signature)) return refuse(conn, m, "The signature doesn't match this request.", device.id);
+          // A `store` may carry the typed input it remembers: one signature then covers both, and everything is checked before anything runs.
+          let signed = text;
+          let together: { request: string; ciphertext: string } | null = null;
+          if (m.input !== undefined) {
+            if (op !== "store") return refuse(conn, m, "Only a store takes an input.", device.id);
+            const inp = m.input;
+            if (!inp || typeof inp !== "object" || typeof inp.request !== "string" || typeof inp.ciphertext !== "string") return refuse(conn, m, "The input is { request, ciphertext }.", device.id);
+            const ireq = broker.waitingInput(inp.request);
+            if (!ireq) return refuse(conn, m, "The input request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
+            const ibytes = inputSealed(inp.ciphertext);
+            if (!ibytes) return refuse(conn, m, "The input's ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", device.id);
+            signed = togetherText(text, inputText({ request: ireq.id, name: ireq.name ?? "", nonce: ireq.nonce, expires: ireq.expires, fingerprint: ireq.fingerprint ?? "", ciphertextHash: inputHash(ibytes) }));
+            together = { request: ireq.id, ciphertext: inp.ciphertext };
+          }
+          if (!verifySignature(device, signed, m.signature)) return refuse(conn, m, "The signature doesn't match this request.", device.id);
 
           // Opened before the request is taken: a key that isn't this request's wastes nothing.
           let unsealKey = "";
@@ -227,7 +241,9 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
               saveNames(names().filter((n) => n !== name));
             }
             settle(outcome);
-            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: true, ...(name && op !== "setup" && op !== "list" ? { name } : {}), ...out });
+            // Only a store that succeeded hands the typed value on; if the input lapsed meanwhile, `provided` stays off.
+            const provided = together ? broker.handOver(together.request, together.ciphertext, device.id) : false;
+            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: true, ...(name && op !== "setup" && op !== "list" ? { name } : {}), ...out, ...(provided ? { provided: true } : {}) });
           } catch (e: any) {
             // A VaultError's message is fixed text; anything else may carry a path or a value's neighbour: say nothing of it.
             const error = e instanceof VaultError ? e.message : "The vault failed.";

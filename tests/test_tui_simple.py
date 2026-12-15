@@ -29,9 +29,9 @@ def test_footers_are_short():
         assert {"enter", "n", "question_mark", "q"} <= set(footer_keys(cls))
 
 
-# every letter the screens bound before this change: still bound, to the same action
+# every letter the screens bound before this change: still bound, to the same action (X: prune, which the wrap-up replaced, GH-34)
 OLD_BOARD = {"q": "app.quit", "n": "app.new_work", "enter": "open", "o": "open_pr", "t": "open_ticket", "f": "finish",
-             "m": "model", "x": "remove", "X": "prune", "c": "park", "u": "nudge", "v": "serve", "w": "web", "p": "app.repos",
+             "m": "model", "x": "remove", "X": "wrap_up", "c": "park", "u": "nudge", "v": "serve", "w": "web", "p": "app.repos",
              "slash": "filter", "a": "needs_you", "R": "reviews", "P": "mine", "e": "epic", "E": "app.epics", "M": "machine",
              "question_mark": "help", "escape": "clear", "g": "group", "s": "sort", "r": "app.refresh", "l": "app.toggle_log",
              "j": "down", "k": "up"}
@@ -75,7 +75,7 @@ def test_space_lists_only_what_applies_to_the_row(sb, grove_mod, fakes, monkeypa
 
     drive(grove_mod, [go])
     rows = {k: v for k, v in seen.items() if k != "labels" and "open" in v}   # a repo's header line is no row
-    assert rows and all("remove" in v and "prune" in v for v in rows.values())
+    assert rows and all("remove" in v and "wrap_up" in v for v in rows.values())
     assert any("open_pr" in v for v in rows.values()) and any("open_pr" not in v for v in rows.values())
     assert seen["labels"] and "Remove" in seen["labels"]
 
@@ -173,6 +173,7 @@ def test_classic_bindings_are_edges_own():
         body = body[body.index("BINDINGS = ["):body.index("\n    ]\n")]
         old = [(k, a, d) for k, a, d in __import__("re").findall(r'Binding\("([^"]+)", "([^"]+)", "([^"]*)"', body)]
         mine = [(b.key, b.action, b.description) for b in new.BINDINGS if b.key not in ("tab", "shift+tab")]
+        old = [("X", "wrap_up", "wrap up") if b == ("X", "prune", "prune") else b for b in old]  # GH-34: in --classic too
         assert mine == old   # Screen's own tab keys were inherited before; spelled out now
 
 

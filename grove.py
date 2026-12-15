@@ -6142,7 +6142,7 @@ def ticket_statuses(keys: dict, hdr: dict | None) -> dict[tuple[str, ...], tuple
         return dict(zip(want, pool.map(lambda k: ticket_lookup(k, hdr), want)))
 
 
-PR_LIST_FIELDS = "number,title,state,isDraft,reviewDecision,headRefName,baseRefName,url,statusCheckRollup"
+PR_LIST_FIELDS = "number,title,state,isDraft,reviewDecision,headRefName,headRefOid,baseRefName,url,statusCheckRollup"
 
 
 def repo_slug(repo: str) -> str:
@@ -6151,7 +6151,7 @@ def repo_slug(repo: str) -> str:
     return f"{m.group(1)}/{m.group(2)}" if m else ""
 
 
-PR_GRAPHQL_FIELDS = """number title state isDraft reviewDecision mergeable headRefName baseRefName url
+PR_GRAPHQL_FIELDS = """number title state isDraft reviewDecision mergeable headRefName headRefOid baseRefName url
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
     __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }"""
 
@@ -6197,6 +6197,34 @@ def repo_prs(repo: str, branches: list[str] | None = None) -> tuple[dict[str, di
         have = out.get(pr["headRefName"])
         if have is None or (pr["state"] == "OPEN" and have["state"] != "OPEN"):
             out[pr["headRefName"]] = pr
+    return out, ""
+
+
+def open_ticket_prs(keys: list[str], owners: list[str]) -> tuple[dict[str, list[dict]], str]:
+    """The open PRs, anyone's, whose title names each Jira key, in the GitHub
+    owners' repos: ({key: [{repo (<owner>/<name>), number, isDraft}]}, "") from
+    one GraphQL request, or ({}, why) when gh cannot say. Only those owners: a
+    key such as PROJ-12 is in strangers' titles too."""
+    if not keys or not owners:
+        return {k: [] for k in keys}, ""
+    where = " ".join(f"user:{o}" for o in owners)
+    parts = []
+    for i, k in enumerate(keys):
+        search = json.dumps(f'is:pr is:open in:title "{k}" {where}')
+        parts.append(f"t{i}: search(type: ISSUE, first: 20, query: {search})"
+                     " { nodes { ... on PullRequest { number title isDraft repository { nameWithOwner } } } }")
+    data, why = gh_json(["api", "graphql", "-f", f"query=query {{ {' '.join(parts)} }}"])
+    if data is None:
+        return {}, why
+    out = {}
+    try:
+        for i, k in enumerate(keys):
+            # GitHub's search splits words its own way: only a title with the key itself counts (PROJ-1 is not PROJ-12).
+            named = re.compile(rf"(?<![A-Z0-9-]){re.escape(k)}(?![0-9])", re.I)
+            out[k] = [{"repo": n["repository"]["nameWithOwner"], "number": int(n["number"]), "isDraft": bool(n.get("isDraft"))}
+                      for n in data["data"][f"t{i}"]["nodes"] if n and named.search(n["title"])]
+    except (KeyError, TypeError, ValueError):
+        return {}, "unreadable gh output"
     return out, ""
 
 

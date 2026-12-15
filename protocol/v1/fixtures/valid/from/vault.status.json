@@ -2,5 +2,6 @@
   "t": "vault.status",
   "id": 20,
   "installed": true,
-  "setup": true
+  "setup": true,
+  "together": true
 }
