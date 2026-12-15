@@ -123,6 +123,20 @@
         "failing": false
       }
     ],
-    "notes": []
+    "notes": [],
+    "load": {
+      "version": 1,
+      "machine": "lab",
+      "freeMemoryMB": 4096,
+      "totalMemoryMB": 8192,
+      "agents": 1,
+      "agentsRead": true,
+      "cpuPercent": 12,
+      "cores": 4,
+      "maxAgents": null,
+      "minFreeMemory": null,
+      "room": true,
+      "why": ""
+    }
   }
 }

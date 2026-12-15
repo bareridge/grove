@@ -142,6 +142,21 @@ export interface GroveBoardDoc {
   reviewsRead?: boolean;
   /** A full read got my PRs (false when it couldn't, or on a local read). */
   mineRead?: boolean;
+  /** The machine's load (`grove load --json`: free memory, agents, room), for other machines' groves to
+   *  balance work; absent from a grove that doesn't send it. */
+  load?: MachineLoad;
+}
+
+/** What grove says of the machine's load, passed on as it is (only plain values; grove decides what they mean). */
+export type MachineLoad = Record<string, string | number | boolean | null>;
+
+export function slimLoad(v: unknown): MachineLoad | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out: MachineLoad = {};
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (x === null || typeof x === "string" || typeof x === "boolean" || (typeof x === "number" && Number.isFinite(x))) out[k] = x;
+  }
+  return out;
 }
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -324,6 +339,7 @@ export function slimBoard(doc: any): GroveBoardDoc {
     notes,
     reviewsRead: !!doc.remote_read && !str(doc.review_requests_why),
     mineRead: !!doc.remote_read && !str(doc.my_prs_why),
+    ...(slimLoad(doc.load) ? { load: slimLoad(doc.load) } : {}),
   };
 }
 

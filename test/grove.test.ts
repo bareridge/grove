@@ -156,3 +156,22 @@ describe("a row's modes", () => {
     for (const none of [undefined, [], "auto", {}, null]) expect("modes" in slimRow({ repo: "demo", path: "/p", modes: none })).toBe(false);
   });
 });
+
+describe("the machine's load", () => {
+  const LOAD = { version: 1, machine: "lab", freeMemoryMB: 4096, totalMemoryMB: 8192, agents: 1, room: true, why: "", maxAgents: null };
+  test("is passed on from grove's board, for other machines to balance work", () => {
+    expect(slimBoard({ ...GROVE_DOC, load: LOAD }).load).toEqual(LOAD);
+  });
+  test("keeps only plain values", () => {
+    expect(slimBoard({ ...GROVE_DOC, load: { ...LOAD, nested: { a: 1 }, list: [1] } }).load).toEqual(LOAD);
+  });
+  test("is absent from a grove that doesn't send it", () => {
+    expect("load" in slimBoard(GROVE_DOC)).toBe(false);
+    expect("load" in slimBoard({ ...GROVE_DOC, load: [1, 2] })).toBe(false);
+  });
+  test("stays the local read's, the freshest, over the last full read", () => {
+    const full = slimBoard({ ...GROVE_DOC, remote_read: true, load: { ...LOAD, freeMemoryMB: 1 } });
+    const local = slimBoard({ ...GROVE_DOC, remote_read: false, load: LOAD });
+    expect(overlay(local, full).load).toEqual(LOAD);
+  });
+});
