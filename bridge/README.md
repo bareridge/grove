@@ -381,7 +381,7 @@ It prints the https form (`https://<machine>.<tailnet>.ts.net/share/prompt?...`,
 [`python/`](../python/README.md) is `grove_bridge_client`: asyncio and `websockets`, Python 3.9 or newer. It connects to a bridge, checks it speaks v1, keeps its board, panes and groves current, streams pane output, types into panes and runs grove actions; `BridgeLink` keeps a bridge connected with backoff and a status. Install it from a release tag:
 
 ```sh
-uv add "grove-bridge-client @ git+https://github.com/bareridge/grove@bridge-v1.2.0#subdirectory=python"
+uv add "grove-bridge-client @ git+https://github.com/bareridge/grove@v1.2.0#subdirectory=python"
 ```
 
 ## Develop
@@ -399,11 +399,7 @@ Test data is made up, in the real shape (`test/*-fixture.ts`, `protocol/v1/fixtu
 
 ## Releases
 
-A release is a tag `bridge-vX.Y.Z` on `main`, and pins all three parts together: the daemon (a checkout at the tag), the protocol (`protocol/v1/` at the tag) and the Python client (`...@bridge-vX.Y.Z#subdirectory=python`). To cut one:
-
-1. In a PR, set the version in `package.json`, `python/pyproject.toml` and `python/grove_bridge_client/__init__.py` (`test/release.test.ts` fails unless all three agree). Semver: a new message or field is a minor version; a fix a patch. A breaking protocol change (a `v2`) is a major one.
-2. Once it is merged, tag that commit and push the tag: `git tag bridge-v1.1.0 && git push origin bridge-v1.1.0`. An edge pre-release is `bridge-vX.Y.Z-edge.N` (package.json `X.Y.Z-edge.N`, the Python client `X.Y.ZaN`), published as a GitHub pre-release.
-3. `.github/workflows/bridge-release.yml` runs the tests on it, checks the tag matches `package.json`, and makes the GitHub release with the Python client's wheel and sdist and notes from the PRs since the last tag.
+Grove and its bridge are one version and one release; see [Releases in the main README](../README.md#releases). The Python client install line pins a tag of it: `grove-bridge-client @ git+https://github.com/bareridge/grove@vX.Y.Z#subdirectory=python`.
 
 Downstream repos pin a tag, and move it in a PR of their own.
 
@@ -423,4 +419,4 @@ The bridge now lives in this repository, and the old grove-bridge repository (pr
 1. Clone this repository next to the old checkout: `git clone https://github.com/bareridge/grove`, then `bun install` in it.
 2. Stop the old bridge, and start this one the way you started that one (`bun start`, your service or the Windows task: re-run `scripts/windows/install-bridge-task.ps1` from the new clone, which replaces the `grove-bridge` task).
 3. Nothing else changes: the command is still `bun bridge/main.ts`, every `GM_` variable, the folders (`~/.cache/grove-mobile/`, `~/.config/grove-bridge/`, the vault folder), your paired devices, push subscriptions and secrets all stay where they are, and the protocol is the same, so phones and linked machines reconnect on their own.
-4. The Python client installs from here now: `grove-bridge-client @ git+https://github.com/bareridge/grove@bridge-vX.Y.Z#subdirectory=python`.
+4. The Python client installs from here now: `grove-bridge-client @ git+https://github.com/bareridge/grove@vX.Y.Z#subdirectory=python`.
