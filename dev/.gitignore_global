@@ -19,5 +19,9 @@ desktop.ini
 
 # Defensive: dated/backup copies of secret config files
 *config.json
+# ...but not the TypeScript/JavaScript project files, which are meant to be committed
+!tsconfig.json
+!tsconfig.*.json
+!jsconfig.json
 *config*.bak
 scheduler*.json
