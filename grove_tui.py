@@ -1417,6 +1417,7 @@ def set_columns(table: DataTable, columns: tuple) -> None:
 
 
 class BoardScreen(Screen):
+    classic = False
     # The footer shows the keys that open everything (show=True); every other key still works, listed in ? and
     # in the actions menu (space). Footer order is this order.
     BINDINGS = [
@@ -1631,7 +1632,7 @@ class BoardScreen(Screen):
         if t.machine is not None:
             notes.append(f"machine: {t.machine or here_name() + ' (here)'} only (M: the next)")
         if t.only_needs:
-            notes.append("view: needs you (tab, or a, to change)")
+            notes.append("showing only what needs you (a)" if self.classic else "view: needs you (tab, or a, to change)")
         if t.filter:
             notes.append(f"filter: {t.filter}")
         if not t.grouped or t.sort != "repo":
@@ -1954,7 +1955,7 @@ class BoardScreen(Screen):
 
     def action_help(self) -> None:
         nudge = self.tui.g.nudge_days()
-        self.app.notify(keys_help(BoardScreen) + BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)"),
+        self.app.notify(("" if self.classic else keys_help(type(self))) + BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)"),
                         title="grove tui", timeout=20)
 
     def action_down(self) -> None:
@@ -2080,6 +2081,7 @@ q           quit"""
 
 
 class ReposScreen(Screen):
+    classic = False
     # space keeps its old meaning here (on or off); the actions menu is "." on this screen.
     BINDINGS = [
         Binding("enter", "open", "open"),
@@ -2256,7 +2258,7 @@ class ReposScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(keys_help(ReposScreen) + REPOS_HELP, title="grove tui · repos", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + REPOS_HELP, title="grove tui · repos", timeout=20)
 
     def action_open(self) -> None:
         r = self.current()
@@ -2425,6 +2427,7 @@ def waits_cell(row: dict, closed: tuple[str, ...]) -> Text:
 
 
 class EpicScreen(Screen):
+    classic = False
     BINDINGS = [
         Binding("enter", "work", "open"),
         Binding("n", "add", "new"),
@@ -2716,7 +2719,7 @@ class EpicScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(keys_help(EpicScreen) + EPIC_HELP, title=f"grove tui · epic {self.epic}", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + EPIC_HELP, title=f"grove tui · epic {self.epic}", timeout=20)
 
     def action_down(self) -> None:
         self.query_one(DataTable).action_cursor_down()
@@ -3189,6 +3192,99 @@ class PaneScreen(Screen):
             self.app.notify(f"{self.link.peer.name}: {e}", severity="error", timeout=8)
 
 
+class ClassicBoardScreen(BoardScreen, inherit_bindings=False):
+    """--classic: today's board keys and footer, as they were before GH-24, kept as they were."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("n", "app.new_work", "new"),
+        Binding("enter", "open", "open", show=False),
+        Binding("o", "open_pr", "PR"),
+        Binding("t", "open_ticket", "ticket"),
+        Binding("f", "finish", "finish"),
+        Binding("m", "model", "model"),
+        Binding("x", "remove", "remove"),
+        Binding("X", "prune", "prune"),
+        Binding("c", "park", "park"),
+        Binding("u", "nudge", "nudge", show=False),
+        Binding("v", "serve", "serve"),
+        Binding("w", "web", "web"),
+        Binding("p", "app.repos", "repos"),
+        Binding("slash", "filter", "filter"),
+        Binding("a", "needs_you", "needs you"),
+        Binding("R", "reviews", "reviews"),
+        Binding("P", "mine", "my PRs"),
+        Binding("e", "epic", "epic"),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("M", "machine", "machine", show=False),
+        Binding("question_mark", "help", "help"),
+        Binding("escape", "clear", "clear", show=False),
+        Binding("g", "group", "group", show=False),
+        Binding("s", "sort", "sort", show=False),
+        Binding("r", "app.refresh", "refresh", show=False),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+
+class ClassicEpicScreen(EpicScreen, inherit_bindings=False):
+    """--classic: today's epic keys and footer, as they were before GH-24, kept as they were."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("b", "back", "board"),
+        Binding("escape", "back", "board", show=False),
+        Binding("enter", "work", "work on it", show=False),
+        Binding("a", "add", "add a step"),
+        Binding("m", "merge", "merge"),
+        Binding("d", "done", "done"),
+        Binding("s", "sort", "sort out"),
+        Binding("o", "open_pr", "PR"),
+        Binding("t", "open_ticket", "ticket"),
+        Binding("u", "nudge", "nudge", show=False),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("r", "reload", "refresh"),
+        Binding("question_mark", "help", "help"),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+
+class ClassicReposScreen(ReposScreen, inherit_bindings=False):
+    """--classic: today's repos keys and footer, as they were before GH-24, kept as they were."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("b", "back", "board"),
+        Binding("escape", "back", "board", show=False),
+        Binding("space", "toggle", "on/off here"),
+        Binding("e", "edit", "rules"),
+        Binding("u", "undo", "undo override", show=False),
+        Binding("a", "add", "add repo"),
+        Binding("c", "clone", "clone", show=False),
+        Binding("p", "pull", "pull"),
+        Binding("f", "fetch", "fetch"),
+        Binding("i", "install", "install", show=False),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("question_mark", "help", "help"),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("r", "reload", "reload", show=False),
+    ]
+
+
+def screen_classes(classic: bool) -> dict:
+    return ({"board": ClassicBoardScreen, "epic": ClassicEpicScreen, "repos": ClassicReposScreen} if classic else
+            {"board": BoardScreen, "epic": EpicScreen, "repos": ReposScreen})
+
+
 class GroveTui(App, inherit_bindings=False):
     TITLE = "grove"
     ENABLE_COMMAND_PALETTE = False
@@ -3233,16 +3329,17 @@ class GroveTui(App, inherit_bindings=False):
     .dialog Button { margin-right: 2; }
     """
 
-    def __init__(self, g, only: str | None = None, start: str = "board"):
+    def __init__(self, g, only: str | None = None, start: str = "board", classic: bool = False):
         super().__init__(ansi_color=True)
-        self.g, self.start = g, start
+        self.g, self.start, self.classic = g, start, classic
+        self.screens = screen_classes(classic)
         self.logo = load_logo(g)
         self.board = Board(g, only)
         self.grouped, self.only_needs, self.sort, self.filter = True, False, "repo", ""
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
-        self.board_screen = BoardScreen()
+        self.board_screen = self.screens["board"]()
         self.log_open = False
         # Linked machines (grove_peers): one link per enabled peer, run once mounted.
         self.machine: str | None = None   # M: None every machine, "" this one, else a peer's name
@@ -3299,7 +3396,7 @@ class GroveTui(App, inherit_bindings=False):
     def on_mount(self) -> None:
         self.board.auto = in_herdr()  # without herdr there is no claude to hand a review to
         if self.start == "repos":
-            self.push_screen(ReposScreen())
+            self.push_screen(self.screens["repos"]())
         self.set_interval(1, self.tick)
         self.set_interval(HERDR_EVERY, self.load_herdr)
         self.set_interval(GIT_EVERY, self.load_local)
@@ -3926,12 +4023,12 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
                 self.run_worker(link.send({"t": "grove.refresh"}), group="peer-refresh", exit_on_error=False)
 
     def action_repos(self) -> None:
-        self.push_screen(ReposScreen())
+        self.push_screen(self.screens["repos"]())
 
     # --- epics ------------------------------------------------------------------------
 
     def show_epic(self, epic: str, repo: str | None) -> None:
-        screen = EpicScreen(epic, repo)
+        screen = self.screens["epic"](epic, repo)
         if isinstance(self.screen, EpicScreen):
             self.switch_screen(screen)
         else:
@@ -5432,5 +5529,5 @@ Say in one line what you created and where it is."""
         screen.reload()
 
 
-def run(g, only: str | None = None, start: str = "board") -> None:
-    GroveTui(g, only, start).run()
+def run(g, only: str | None = None, start: str = "board", classic: bool = False) -> None:
+    GroveTui(g, only, start, classic).run()

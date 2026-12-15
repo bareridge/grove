@@ -8969,9 +8969,12 @@ def grove_module():
     return sys.modules.get(__name__) or types.SimpleNamespace(**globals())
 
 
+CLASSIC_HELP = "the board as it was before the short footer: its footer, keys and screens, unchanged"
+
+
 def cmd_tui(a) -> None:
     """grove tui: the board, live, full screen (grove_tui.py)."""
-    tui_module("tui").run(grove_module(), a.repo)
+    tui_module("tui").run(grove_module(), a.repo, classic=getattr(a, "classic", False))
 
 
 MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")  # claude --model's aliases for the latest of each
@@ -10919,7 +10922,7 @@ def cmd_ui(a) -> None:
             dim(f"(grove tui needs {e.name}; this is the line-by-line menu. Reinstall grove for the full screen: "
                 f'uv tool install --editable --reinstall "{ENGINE_HOME}")')
         else:
-            grove_tui.run(sys.modules[__name__], None, start="repos")
+            grove_tui.run(sys.modules[__name__], None, start="repos", classic=getattr(a, "classic", False))
             return
     try:
         ui_home()
@@ -11098,6 +11101,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="the plan as JSON (what grove tui's epic screen reads)")
     sp = add("tui", cmd_tui,"the board, live, for a person at a terminal: worktrees, agents, tickets, PRs; start, open, finish and remove work; repos")
     sp.add_argument("repo", nargs="?", help="only this repo")
+    sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
     sp = add("open", cmd_open, "switch to a worktree's herdr workspace, or open one there with claude (inside herdr)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
@@ -11218,7 +11222,8 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove"], help="add <address> (checks its bridge first), list (and whether each answers now), remove <name>")
     sp.add_argument("target", nargs="?", metavar="address|name", help="add: the address as pasted (host, host:port, https://host, wss://host/ws); remove: the machine's name")
     sp.add_argument("--name", metavar="<name>", help="add: what the board calls it (else the bridge's own name, else the host's first label)")
-    add("ui", cmd_ui, "interactive: repos, up to date?, settings")
+    sp = add("ui", cmd_ui, "interactive: repos, up to date?, settings")
+    sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)

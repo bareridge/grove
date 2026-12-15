@@ -108,7 +108,7 @@ def test_old_key_a_still_toggles_needs_you(sb, grove_mod, fakes, monkeypatch):
 
 def test_grove_ui_is_grove_tui_on_its_repos_screen(grove_mod, monkeypatch):
     calls = []
-    monkeypatch.setattr(grove_tui, "run", lambda g, repo, start="board": calls.append((repo, start)))
+    monkeypatch.setattr(grove_tui, "run", lambda g, repo, start="board", classic=False: calls.append((repo, start)))
     monkeypatch.setattr(grove_mod.sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(grove_mod.sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setitem(sys.modules, "grove_tui", grove_tui)
@@ -123,3 +123,71 @@ def test_grove_ui_piped_keeps_the_line_menu(grove_mod, monkeypatch):
     monkeypatch.setattr(grove_mod, "ui_home", lambda: ran.append("menu"))
     grove_mod.cmd_ui(None)
     assert ran == ["menu"]
+
+
+# --- --classic: today's tui, its own screens with the bindings as they were on edge --------
+
+def rendered_footer(app) -> list[str]:
+    """The keys the footer draws on the current screen."""
+    return [w.key for w in app.screen.query(grove_tui.Footer).first().query("FooterKey")]
+
+
+def test_classic_keeps_the_old_footer_and_the_default_has_the_new(sb, grove_mod, fakes, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    seen = {}
+
+    def run(classic):
+        async def go(app, pilot):
+            seen[classic] = (type(app.screen).__name__, rendered_footer(app))
+        ran = grove_tui.GroveTui(grove_mod, None, "board", classic)
+        return ran, go
+
+    import asyncio
+
+    async def both():
+        for classic in (False, True):
+            app, step = run(classic)
+            async with app.run_test(size=(140, 50)) as pilot:
+                await until(pilot, lambda: bool(app.shown), "the board", seconds=120)
+                await pilot.pause(0.2)
+                await step(app, pilot)
+    asyncio.run(both())
+    new, old = seen[False][1], seen[True][1]
+    assert seen[False][0] == "BoardScreen" and seen[True][0] == "ClassicBoardScreen"
+    assert new == ["enter", "n", "space", "slash", "question_mark", "q"] or len(new) <= 7
+    assert len(old) > 12 and {"f", "x", "m", "c", "v", "w"} <= set(old)   # today's eighteen
+    assert new != old and "space" in new and "space" not in old and "tab" not in old
+    assert old[:3] == ["q", "n", "o"]   # edge's footer, in edge's order
+
+
+def test_classic_bindings_are_edges_own():
+    import subprocess
+    src = subprocess.run(["git", "show", "origin/edge:grove_tui.py"], cwd=CHECKOUT, capture_output=True, text=True).stdout
+    if not src:
+        pytest.skip("origin/edge not fetched")
+    for cls, new in (("BoardScreen", grove_tui.ClassicBoardScreen), ("EpicScreen", grove_tui.ClassicEpicScreen),
+                     ("ReposScreen", grove_tui.ClassicReposScreen)):
+        body = src[src.index(f"class {cls}(Screen):"):]
+        body = body[body.index("BINDINGS = ["):body.index("\n    ]\n")]
+        old = [(k, a, d) for k, a, d in __import__("re").findall(r'Binding\("([^"]+)", "([^"]+)", "([^"]*)"', body)]
+        mine = [(b.key, b.action, b.description) for b in new.BINDINGS if b.key not in ("tab", "shift+tab")]
+        assert mine == old   # Screen's own tab keys were inherited before; spelled out now
+
+
+def test_classic_flag_reaches_the_tui(grove_mod, monkeypatch):
+    calls = []
+    monkeypatch.setattr(grove_tui, "run", lambda g, repo, start="board", classic=False: calls.append((repo, start, classic)))
+    monkeypatch.setitem(sys.modules, grove_mod.__name__, grove_mod)
+    monkeypatch.setattr(grove_mod, "tui_module", lambda name: grove_tui)
+    monkeypatch.setattr(grove_mod.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(grove_mod.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setitem(sys.modules, "grove_tui", grove_tui)
+    p = grove_mod.parser()
+    for argv in (["tui"], ["tui", "--classic"]):
+        a = p.parse_args(argv)
+        a.fn(a)
+    a = p.parse_args(["ui", "--classic"])
+    a.fn(a)
+    a = p.parse_args(["ui"])
+    a.fn(a)
+    assert calls == [(None, "board", False), (None, "board", True), (None, "repos", True), (None, "repos", False)]
