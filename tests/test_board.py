@@ -53,6 +53,8 @@ class Fakes:
         self.asked: list[dict] = []             # gh search prs --review-requested=@me, in gh's shape
         self.mine: list[dict] = []              # my open PRs (my_prs), in GraphQL's shape (mine_pr)
         self.gone: dict[str, dict] = {}         # my_prs' nodes(ids:): a PR no longer open, by id, in GraphQL's shape
+        self.naming: list[dict] = []            # anyone's open PRs, in GitHub's search (open_ticket_prs): {repo, number, title, isDraft}
+        self.naming_why = ""                    # why gh cannot search, when it cannot
         self.me = "me"
         self.issues: dict[str, dict] = {}
         self.jira: dict[str, tuple[str, str]] = {}
@@ -117,6 +119,14 @@ class Fakes:
                     return None, "Could not resolve to a node with the global id"
                 data["gone"] = [self.gone.get(i) or next(n for n in self.mine if n["id"] == i) for i in ids]
             return {"data": data}, ""
+        if args[:2] == ["api", "graphql"] and "search(" in args[3]:  # open_ticket_prs, matched as loosely as GitHub does
+            import re as _re
+            if self.naming_why:
+                return None, self.naming_why
+            return {"data": {alias: {"nodes": [
+                {"number": p["number"], "title": p["title"], "isDraft": p.get("isDraft", False), "repository": {"nameWithOwner": p["repo"]}}
+                for p in self.naming if key.split("-")[0] in p["title"]]}
+                for alias, key in _re.findall(r'(t\d+): search\(.*?in:title \\"([^"\\]+)\\"', args[3])}}, ""
         if args[:2] == ["api", "graphql"]:  # branch_prs: the PRs of just these branches, in GraphQL's shape
             import re as _re
             query = args[3]
