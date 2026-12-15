@@ -1,4 +1,4 @@
-"""grove tui's state column, its order and count, X (prune), the MODEL column
+"""grove tui's state column, its order and count, the MODEL column
 (each claude's model and context, from its session's transcript), tree_git's
 new fields (the one test here with real git), and herdr's commands that print
 nothing. The board's world is data (fake_board)."""
@@ -15,7 +15,7 @@ from conftest import CHECKOUT
 from fake_board import fake_board_world
 from test_board import fakes, grove_mod  # noqa: F401 (fixtures)
 from test_tui import table_rows
-from test_tui_actions import confirm, drive, herdr_env, typed, until  # noqa: F401 (fixture)
+from test_tui_actions import drive, until
 
 sys.path.insert(0, str(CHECKOUT))
 import grove_tui  # noqa: E402
@@ -115,47 +115,7 @@ def test_board_orders_by_state_dims_done_and_counts(sb, grove_mod, fakes, monkey
                      ("▾ tool (1)", ""), ("GH-3-Thing", "stale 12d")]
     assert any("dim" in str(s.style) for s in seen["dim"]["quick-Plain"])
     assert not any("dim" in str(s.style) for s in seen["dim"]["PROJ-9-Feature"])
-    assert "2 done  ·  1 reviewed  ·  1 stale  (X prunes)" in seen["info"]
-
-
-# --- X ---------------------------------------------------------------------------------------
-
-def test_prune_removes_only_done_rows_and_skips_a_refused_one(sb, grove_mod, fakes, herdr_env, monkeypatch):
-    prune_world(sb, grove_mod, fakes, monkeypatch)
-    monkeypatch.setattr(grove_mod, "jira_headers", lambda: None)
-    fakes.pr_lists["demo"][0]["state"] = "MERGED"  # PROJ-9-Feature merged too, its claude idle: done, its ticket to Done
-    fakes.panes[0]["agent_status"] = "idle"
-    fakes.panes.append({"pane_id": "w8:p1", "workspace_id": "w8", "tab_id": "w8:t1", "agent": "claude", "agent_status": "idle", "cwd": str(sb.dev)})
-    monkeypatch.chdir(sb.dev / "demo" / "review-PR7")  # grove tui runs inside the review: refused, listed
-    seen = {}
-
-    async def go(app, pilot):
-        app.run_blocking.answers[("remove", "demo", "quick-Plain")] = (1, "quick-Plain is held open by:\n  claude (pid 1)\n"
-                                                                         "Close them first, or re-run with --close-holders.\n")
-        await pilot.press("X")
-        seen["confirm"] = await confirm(app, pilot)
-        await until(pilot, lambda: typed(fakes), "the launcher's brief")
-
-    ran = drive(grove_mod, [go])
-    # Only the done rows, each as x would, never --force; the stale GH-3-Thing stays.
-    assert ran.argv == [["remove", "demo", "PROJ-9-Feature"], ["remove", "demo", "quick-Integration"], ["remove", "demo", "quick-Plain"]]
-    c = seen["confirm"]
-    assert "demo/PROJ-9-Feature: PR #10 merged; deletes branch PROJ-9-Feature; PROJ-9 to Done (by the launcher's claude)" in c
-    assert "demo/review-PR7: grove tui itself runs inside it" in c and "GH-3-Thing" not in c
-    (pane, text), = typed(fakes)  # one brief for the tickets that did not move
-    assert pane == "w8:p1"
-    assert "- PROJ-9: demo's worktree PROJ-9-Feature" in open(text[len("Read your brief at "):-len(" and follow it.")], encoding="utf-8").read()
-
-
-def test_prune_with_nothing_done_asks_nothing(sb, grove_mod, fakes, monkeypatch):
-    fake_board_world(sb, grove_mod, fakes, monkeypatch)
-
-    async def go(app, pilot):
-        await pilot.press("X")
-        await pilot.pause(0.2)
-        assert not isinstance(app.screen, grove_tui.Confirm)
-
-    assert drive(grove_mod, [go]).argv == []
+    assert "2 done  ·  1 reviewed  ·  1 stale  (X wraps up)" in seen["info"]
 
 
 # --- MODEL -------------------------------------------------------------------------------------
