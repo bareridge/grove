@@ -1,4 +1,5 @@
 board
+check-identity
 epic
 epic --add --after --done-when --label --what --why
 epic --done
