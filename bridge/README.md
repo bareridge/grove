@@ -58,6 +58,16 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 You need herdr 0.7 or newer (for `terminal session observe`), [Bun](https://bun.sh), grove, and Tailscale on the machine and on every client.
 
 ```sh
+grove bridge setup --allow you@example.com   # your Tailscale login; checks Bun and herdr, runs bun install, installs and starts the service
+grove bridge status                          # also: logs [-f], restart, uninstall
+tailscale serve --bg 7341
+```
+
+It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`; everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
+
+The manual way, from a clone of this repo:
+
+```sh
 git clone https://github.com/bareridge/grove && cd grove   # the bridge is grove's bridge/ folder; bun and its files are at the repo's root
 bun install
 GM_ALLOW_USERS=you@example.com bun start   # your Tailscale login
@@ -92,6 +102,7 @@ The bridge serves a web app only when told where it is: `GM_WEB_ROOT=/path/to/gr
 | `JIRA_SITE`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira's API, for Jira tickets on the Tickets page |
 | `GM_UPDATE_CHANNEL` | the checkout's branch: `edge` on `edge`, else `stable` | Which branch the bridge [updates itself](#automatic-updates) from |
 | `GM_AUTO_UPDATE`, `GM_UPDATE_MINUTES`, `GM_UPDATE_REQUIRE_CHECKS`, `GM_SUPERVISED` | on, `30`, off, off | [Automatic updates](#automatic-updates) |
+| `GM_MANAGED` | off | `1`: run by `grove bridge`, so no self-update (set by `grove bridge run`) |
 | `GM_MOBILE` | on | `0` runs the bridge without the mobile extension: no notifications or pairing, nothing of `bridge/mobile/` loaded |
 | `GM_PREVIEW` | off | `1` turns on [previews](#previews) of worktrees' dev servers |
 

@@ -10848,6 +10848,11 @@ def cmd_schedule(a) -> None:
     sibling_module("grove_schedule").main(grove_module(), a)
 
 
+def cmd_bridge(a) -> None:
+    """grove bridge setup|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
+    sibling_module("grove_bridge").main(grove_module(), a)
+
+
 def cmd_ui(a) -> None:
     """At a terminal, grove tui on its repos screen (the same, and more, full
     screen); with piped input, or without textual, the line-by-line menu."""
@@ -11151,6 +11156,12 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--share", action="store_true", help="add, remove: the pack's schedules.json (by PR) instead of schedules.local.json")
     sp.add_argument("--watch", action="store_true", help="tick: keep going (what add starts in the background)")
     sp.add_argument("--json", action="store_true", help="list, runs: as JSON, for a program such as grove-mobile (with the approvals waiting for you)")
+    sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, status, logs, restart, uninstall")
+    sp.add_argument("action", choices=["setup", "status", "logs", "restart", "uninstall", "run"],
+                    help="setup (check Bun and herdr, bun install, settings, install and start), status, logs, restart, uninstall; run is what the service runs")
+    sp.add_argument("--allow", metavar="<logins>", help="setup: the Tailscale login(s) allowed to connect, comma-separated (config.json's bridge.allow)")
+    sp.add_argument("--dry-run", action="store_true", help="setup: print the settings and the service it would install, change nothing")
+    sp.add_argument("-f", "--follow", action="store_true", help="logs: keep following")
     add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
