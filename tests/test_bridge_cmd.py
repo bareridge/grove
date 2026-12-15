@@ -2,6 +2,7 @@
 that a grove user who never runs it sees nothing of it."""
 from __future__ import annotations
 
+import os
 import json
 import subprocess
 import sys
@@ -41,10 +42,21 @@ def test_the_service_each_system_gets(monkeypatch, which, needle):
     assert needle in text and "grove.py" in text and "bridge" in text and "run" in text
 
 
+def free_port() -> int:
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 @pytest.fixture
 def bun(sb):
     sb._stub("bun", "exit 0")
     sb._stub("herdr", "exit 0")
+    # a port nothing listens on: a bridge on the machine running the tests must not count as one found here
+    sb.env["GM_PORT"] = str(free_port())
 
 
 def test_setup_dry_run_writes_nothing(sb, bun):
@@ -99,3 +111,72 @@ def test_grove_without_the_bridge_never_loads_it(sb):
     code = "import sys; sys.path.insert(0, %r); import grove; assert 'grove_bridge' not in sys.modules" % str(sb.tool)
     r = subprocess.run([sys.executable, "-c", code], env=sb.env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("which, needle", [("linux", 'Environment="PATH='), ("mac", "<key>PATH</key>")])
+def test_the_service_finds_bun_where_setup_found_it(monkeypatch, tmp_path, which, needle):
+    """systemd and launchd start a service with a minimal PATH, without ~/.bun/bin: the service gets the folder Bun is in."""
+    bin_dir = tmp_path / "bunhome" / "bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.setattr(gb, "kind", lambda: which)
+    monkeypatch.setattr(gb.shutil, "which", lambda t: str(bin_dir / t) if t == "bun" else None)
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
+    text = gb.service_text()
+    assert needle in text
+    assert gb.service_path().split(os.pathsep) == [str(bin_dir), "/usr/bin", "/bin"]
+
+
+def test_the_serve_hint_never_takes_over_443(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "https://box.example.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8085\n"})())
+    hint = gb.serve_hint(7341)
+    assert "--https=7341 7341" in hint and "serve --bg 7341" not in hint
+
+
+def test_the_serve_hint_when_the_port_is_served_already(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "https://box.example.ts.net:7341 (tailnet only)\n|-- / proxy http://127.0.0.1:7341\n"})())
+    assert "already serves the bridge" in gb.serve_hint(7341)
+
+
+def test_the_serve_hint_with_443_free(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "No serve config\n"})())
+    assert gb.serve_hint(7341).endswith("tailscale serve --bg 7341")
+
+
+class RealBridge(BaseHTTPRequestHandler):
+    """A real bridge refuses /healthz without the login tailscale serve adds."""
+    def do_GET(self):
+        self.send_response(401)
+        self.end_headers()
+        self.wfile.write(b"Open this through tailscale serve")
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def real_bridge():
+    srv = HTTPServer(("127.0.0.1", 0), RealBridge)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+def test_a_bridge_that_asks_for_a_login_is_running(real_bridge):
+    assert gb.healthy(real_bridge) == {}
+
+
+def test_nothing_on_the_port_is_not_running():
+    assert gb.healthy(free_port()) is None
+
+
+def test_setup_finds_a_real_bridge_started_another_way(sb, bun, real_bridge):
+    sb.env["GM_PORT"] = str(real_bridge)
+    r = sb.grove("bridge", "setup", "--allow", "me@example.com", ok=False)
+    assert "already running" in r.err and "To move over" in r.err
+    assert not (sb.tool / "config.json").exists()
+
+
+def test_status_of_a_real_bridge(sb, real_bridge):
+    (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": real_bridge}}), encoding="utf-8")
+    r = sb.grove("bridge", "status")
+    assert f"running on port {real_bridge}" in r.out
