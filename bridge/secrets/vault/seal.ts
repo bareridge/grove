@@ -110,3 +110,10 @@ export type VaultOp = "setup" | "store" | "read" | "list" | "forget";
 export function vaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; keyHash: string; valueHash: string; recipient: string }): string {
   return [VAULT_VERSION, a.request, a.op, a.name, a.nonce, String(a.expires), a.fingerprint, a.keyHash, a.valueHash, a.recipient].join("\n");
 }
+
+export const TOGETHER_VERSION = "grove-together-v1";
+
+/** What a device signs to remember a typed value and hand it to its asker in one go: the vault text and the input text, as each is built alone. */
+export function togetherText(vault: string, input: string): string {
+  return [TOGETHER_VERSION, vault, input].join("\n");
+}
