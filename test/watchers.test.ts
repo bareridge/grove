@@ -39,17 +39,21 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 describe("watchers store", () => {
   test("watchersPaths resolves env overrides and defaults", () => {
-    expect(watchersPaths({ HOME: "/home/alice" })).toEqual({
-      dir: "/home/alice/.config/grove-bridge/watchers",
-      monitorsFile: "/home/alice/.config/grove-bridge/watchers/monitors.json",
-      stateFile: "/home/alice/.config/grove-bridge/watchers/state.json",
+    const home = join("/home", "alice");
+    const defaultDir = join(home, ".config", "grove-bridge", "watchers");
+    expect(watchersPaths({ HOME: home })).toEqual({
+      dir: defaultDir,
+      monitorsFile: join(defaultDir, "monitors.json"),
+      stateFile: join(defaultDir, "state.json"),
     });
-    expect(watchersPaths({ GM_WATCHERS_DIR: "/var/lib/watchers" })).toEqual({
-      dir: "/var/lib/watchers",
-      monitorsFile: "/var/lib/watchers/monitors.json",
-      stateFile: "/var/lib/watchers/state.json",
+    const customDir = join("/var", "lib", "watchers");
+    expect(watchersPaths({ GM_WATCHERS_DIR: customDir })).toEqual({
+      dir: customDir,
+      monitorsFile: join(customDir, "monitors.json"),
+      stateFile: join(customDir, "state.json"),
     });
-    expect(watchersPaths({ GM_WATCHERS_FILE: "/etc/watchers/m.json" }).stateFile).toBe("/etc/watchers/state.json");
+    const etcDir = join("/etc", "watchers");
+    expect(watchersPaths({ GM_WATCHERS_FILE: join(etcDir, "m.json") }).stateFile).toBe(join(etcDir, "state.json"));
   });
 
   test("parseMonitor validates all 4 types and rejects malformed entries", () => {
