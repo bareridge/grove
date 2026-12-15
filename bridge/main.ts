@@ -63,6 +63,11 @@ if (/^(1|on|true|yes)$/i.test(env.GM_PREVIEW ?? "")) {
   const p = await import("./preview");
   extensions.push(p.preview(p.previewConfigFromEnv(env)));
 }
+// GM_DIFF=off is the kill switch for turn diffs (what an agent's turn changed, read from git): not even loaded.
+if (!/^(off|0|false|no)$/i.test(env.GM_DIFF ?? "")) {
+  const d = await import("./diff");
+  extensions.push(d.diff(d.diffConfigFromEnv(env)));
+}
 // GM_SHARE=off is the kill switch for prompt and watch links: not even loaded. Watch links are
 // off within it unless GM_SHARE_WATCH=on. A viewer's message to approve is told to phones like a secret request.
 if (!/^(off|0|false|no)$/i.test(env.GM_SHARE ?? "")) {

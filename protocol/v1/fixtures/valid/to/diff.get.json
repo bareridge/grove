@@ -1,0 +1,7 @@
+{
+  "t": "diff.get",
+  "id": "d1",
+  "pane": "w1:p1",
+  "base": "turn",
+  "maxFile": 20000
+}
