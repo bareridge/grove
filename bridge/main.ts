@@ -43,6 +43,11 @@ if (!/^(off|0|false|no)$/i.test(env.GM_SCHEDULES ?? "")) {
   const s = await import("./schedules");
   extensions.push(s.schedules({ ...s.schedulesConfigFromEnv(env), notify: (n) => announce?.(n) }));
 }
+// GM_WATCHERS=off is the kill switch for 24/7 watchers (GitHub PR/workflow/branch & HTTP health checks): not even loaded.
+if (!/^(off|0|false|no)$/i.test(env.GM_WATCHERS ?? "")) {
+  const w = await import("./watchers");
+  extensions.push(w.watchers({ ...w.watchersConfigFromEnv(env), notify: (n) => announce?.(n) }));
+}
 // GM_MCP=off is the kill switch for the MCP server (Streamable HTTP at /mcp): not even loaded.
 if (!/^(off|0|false|no)$/i.test(env.GM_MCP ?? "")) {
   const m = await import("./mcp");

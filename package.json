@@ -11,6 +11,7 @@
     "secrets:pair": "bun bridge/secrets/pair.ts",
     "share:prompt": "bun bridge/share/cli.ts",
     "vault:install": "bun bridge/secrets/vault/cli.ts install",
+    "watchers": "bun bridge/watchers/cli.ts",
     "dev": "GM_ALLOW_LOCAL=1 bun --watch bridge/main.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"

@@ -268,6 +268,39 @@ It fails safe: a grove without `grove schedule` is asked again only every 30 min
 | `GM_SCHEDULES` | on | `off` is the kill switch: no extension, nothing ticks |
 | `GM_SCHEDULES_SECONDS` | `120` | Seconds between looks (at least 15): also how often triggers are asked of GitHub |
 
+## Watchers
+
+The `watchers` extension runs 24/7 monitors (`github_pr`, `github_workflow`, `github_branch`, `http_ping`) on the bridge's machine and delivers state-change alerts through the mobile notifier (or `grove notify` from the CLI). It also ships a grove plugin (contract 1) so the phone can view monitor status and run `sub` / `unsub` / `list` / `check` / `add` / `remove` / `command`.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GM_WATCHERS` | on | `off` is the kill switch: no extension, nothing ticks |
+| `GM_WATCHERS_DIR` | `~/.config/grove-bridge/watchers` | Folder holding `monitors.json` and `state.json` |
+| `GM_WATCHERS_FILE` | `$GM_WATCHERS_DIR/monitors.json` | Path to the monitors file |
+| `GM_WATCHERS_STATE` | `$GM_WATCHERS_DIR/state.json` | Path to the persisted watcher state |
+| `GM_WATCHERS_SECONDS` | `900` | Seconds between checks (at least 30) |
+
+Example `monitors.json`:
+
+```json
+[
+  { "id": "api-pr42", "name": "API Fix PR #42", "type": "github_pr", "repo": "acme/app", "pr": 42, "enabled": true },
+  { "id": "ci-main", "type": "github_workflow", "repo": "acme/app", "workflow": "ci.yml", "branch": "main", "enabled": true },
+  { "id": "release-branch", "type": "github_branch", "repo": "acme/app", "branch": "release", "enabled": true },
+  { "id": "health", "type": "http_ping", "url": "https://status.example.test/health", "expected_status": 200, "enabled": true }
+]
+```
+
+To expose the watchers panel and `sub` / `unsub` / `list` actions in a grove pack's `pack.json`:
+
+```json
+{
+  "plugins": [
+    { "id": "watchers", "name": "Watchers", "command": ["bun", "/path/to/grove/bridge/watchers/cli.ts"], "contract": 1 }
+  ]
+}
+```
+
 ## Previews
 
 The `preview` extension lets you look at a worktree's dev server from the phone. An agent runs `npm run dev` in its worktree; the bridge finds the ports that worktree's processes listen on (from Linux's `/proc`) and proxies the one you pick, HTTP and websockets, so Vite's hot reload works on the phone too. It is **off unless the machine turns it on**, and reaches no further than the tailnet. The protocol is in [docs/bridge-protocol.md](../docs/bridge-protocol.md#previews).
