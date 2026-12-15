@@ -169,11 +169,13 @@ def setup(g, a) -> None:
     if a.allow:
         section["allow"] = [x.strip() for x in a.allow.split(",") if x.strip()]
     if not section.get("allow"):
-        if not sys.stdin.isatty():
-            raise Problem("Who may connect? Pass --allow you@example.com (your Tailscale login, comma-separated for more).")
-        section["allow"] = [x.strip() for x in input("Tailscale login(s) allowed to connect, comma-separated: ").split(",") if x.strip()]
+        try:  # Windows calls its null device a terminal: no answer is the same as no terminal
+            answer = input("Tailscale login(s) allowed to connect, comma-separated: ") if sys.stdin.isatty() else ""
+        except EOFError:
+            answer = ""
+        section["allow"] = [x.strip() for x in answer.split(",") if x.strip()]
         if not section["allow"]:
-            raise Problem("At least one login is needed.")
+            raise Problem("Who may connect? Pass --allow you@example.com (your Tailscale login, comma-separated for more).")
     bridge_env(section, {})  # refuses an unknown setting
     port = port_of(section, os.environ)
     found = old_way(port)
