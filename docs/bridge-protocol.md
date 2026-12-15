@@ -1286,6 +1286,19 @@ Uploads are kept for 7 days in `~/.cache/grove-mobile/uploads` (`GM_UPLOAD_DIR`;
 - `200`: `Content-Type: application/vnd.android.package-archive`, `Content-Disposition: attachment; filename="<assetName>"`, `Cache-Control: no-store`.
 - `404`: no matching release found; `502`: download failed.
 
+### `GET /file`
+
+*Provided by the `mobile` extension (`bridge.extensions` lists `"mobile"`).* Serves an image or HTML file an agent wrote to disk, from allowed roots only, so the phone can render screenshots, charts, and HTML inline.
+
+- Query: `path` (required; absolute path or relative to the pane's worktree), `pane` (optional pane id; required when serving a file inside a pane's worktree or a relative path).
+- Allowed roots: the named `pane`'s worktree (from `groves.worktree` for the pane's workspace) and the bridge's uploads folder (`GM_UPLOAD_DIR`, `~/.cache/grove-mobile/uploads`). Symlinks and `..` are resolved before checking; anything outside the allowed roots is refused.
+- Never served: `.env`, `.env.*`, `*.local.json`, anything inside `.git/`, or anything inside the secrets broker (`GM_SECRETS_DIR`), vault (`GM_VAULT_DIR`), service-account token (`GM_SECRETS_TOKEN_FILE`), notification state (`GM_NOTIFY_DIR`), or FCM key (`GM_FCM_KEY_FILE`) paths.
+- Allowed types: PNG, JPEG, GIF, WebP, BMP, SVG (`image/svg+xml`), and UTF-8 HTML (`.html`, `.htm`, `text/html; charset=utf-8`), sniffed by content and extension. Size cap: 10 MB (10,485,760 bytes).
+- Auth, Origin, and CORS: same Tailscale identity (`401`/`403`) and `Origin` checks (`403`) as `/upload`. Trusted origins (`GM_TRUSTED_ORIGINS`) receive CORS headers on `GET` and `204` on `OPTIONS /file`.
+- Audit: every file served logs one line with the user, resolved path, media type, byte count, and pane (never file content).
+- `200`: file bytes with `Content-Type`, `Content-Length`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and for HTML/SVG `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:` and `Referrer-Policy: no-referrer`.
+- Error JSON (`{"error": string}`): `400` (missing/invalid `path`, or relative `path` without `pane`), `403` (outside allowed roots, symlink escape, secrets/internal file, non-regular file), `404` (unknown `pane` or missing file inside an allowed root), `413` (over 10 MB), `415` (unsupported file type or empty file).
+
 ### `GET /` and every other path
 
 A web app's files, from the folder `GM_WEB_ROOT` names (`/` is `/index.html`), sent with `Cache-Control: no-cache`; `404`, `Not found` for anything else. A native client needs none of them. A bridge with no `GM_WEB_ROOT`, or started with `GM_SERVE_WEB=0`, is the API only: these paths are `404`, `This bridge serves the API only.`

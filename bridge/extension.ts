@@ -20,6 +20,8 @@ export interface BridgeHost {
   authorize(req: Request): { ok: true; user: string } | { ok: false; status: number };
   /** The update channel this bridge follows (stable or edge). */
   channel: Channel;
+  /** Where phone uploads are saved (default ~/.cache/grove-mobile/uploads). */
+  uploadDir: string;
   runGh?: RunGh;
   http?: Fetch;
   log: (line: string) => void;

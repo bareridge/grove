@@ -402,8 +402,9 @@ export interface Subscription {
 /** A subscription as clients see it: no target. */
 export const publicSub = (s: Subscription) => ({ id: s.id, delivery: s.delivery, label: s.label, prefs: s.prefs, created: s.created });
 
+let tmpSeq = 0;
 async function writeJson(path: string, data: unknown) {
-  const tmp = `${path}.${process.pid}.tmp`;
+  const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`;
   await writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
   await rename(tmp, path);
 }
@@ -643,7 +644,13 @@ export class Notifier {
     return ns.filter((n) => now - n.at < KEEP_MS).slice(-KEEP_MAX);
   }
 
-  private async saveKept() {
+  /** One save at a time (a rename over a file being renamed fails on Windows), each writing what is kept by then. */
+  private saving: Promise<void> = Promise.resolve();
+  private saveKept() {
+    this.saving = this.saving.then(() => this.writeKept());
+    return this.saving;
+  }
+  private async writeKept() {
     try {
       await mkdir(this.o.dir, { recursive: true, mode: 0o700 });
       await writeJson(join(this.o.dir, KEPT_FILE), this.kept);

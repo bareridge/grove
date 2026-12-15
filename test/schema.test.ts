@@ -28,6 +28,7 @@ const validator = (def: string) => {
 const toBridge = validator("ToBridge");
 const fromBridge = validator("FromBridge");
 const bridgeInfo = validator("BridgeInfo");
+const fileError = validator("FileError");
 const why = (v: ReturnType<typeof validator>) => ajv.errorsText(v.errors?.slice(0, 5));
 
 const defsOf = (dir: "to" | "from") => Object.keys(schema.$defs).filter((k) => k.startsWith(`${dir}.`)).map((k) => k.slice(dir.length + 1)).sort();
@@ -72,6 +73,10 @@ describe("protocol/v1 fixtures", () => {
 
   test("valid/info validates as GET /info's body", () => {
     for (const f of fixtures("valid/info")) expect({ ok: bridgeInfo(f.msg), why: why(bridgeInfo) }).toEqual({ ok: true, why: "No errors" });
+  });
+
+  test("valid/file-error validates as GET /file's error body", () => {
+    for (const f of fixtures("valid/file-error")) expect({ ok: fileError(f.msg), why: why(fileError) }).toEqual({ ok: true, why: "No errors" });
   });
 });
 

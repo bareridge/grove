@@ -12,6 +12,7 @@ import type { Channel } from "../update";
 import { AppReleaseProxy, toPublicRelease, type DownloadAsset } from "./app-release";
 import { AgentGate, agentNotice, cleanMessage, forwardedNotice, type Limits } from "./agent";
 import { FcmSender, fcmDelivery, readServiceAccount } from "./fcm";
+import { readAllowedFile, type FileAuditEntry } from "./files";
 import { forwardOnce, forwardTargets, type ForwardFn } from "./forward";
 import { Notifier, notifyDir, publicSub, type Delivery, type Notice } from "./notify";
 import { loadVapid, webPushDelivery, type VapidKeys } from "./webpush";
@@ -47,6 +48,10 @@ export interface MobileConfig {
   forwardFn?: ForwardFn;
   /** Tests give their own view of /proc. */
   peer?: typeof peerOf;
+  /** Maximum bytes served by GET /file (default 10 MB). */
+  maxFileBytes?: number;
+  /** Called with an audit entry whenever GET /file serves a file. */
+  auditFile?: (entry: FileAuditEntry) => void;
 }
 
 /** The agent-message socket's default: beside the secrets socket in the user's runtime folder, else in GM_NOTIFY_DIR. */
@@ -229,6 +234,59 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
           } catch (e: any) {
             return Response.json({ error: e?.message ?? "Could not download APK." }, { status: 502, headers: cors });
           }
+        },
+        "/file": async (req, { url, user, cors }) => {
+          if (req.method === "OPTIONS") {
+            return new Response(null, {
+              status: 204,
+              headers: Object.keys(cors).length ? { ...cors, "access-control-allow-methods": "GET, OPTIONS" } : {},
+            });
+          }
+          if (req.method !== "GET") return null;
+          const rawPath = url.searchParams.get("path");
+          const pane = url.searchParams.get("pane");
+          let worktree: string | null = null;
+          if (pane) {
+            const found = host.herdrs.pane(pane);
+            if (!found) return Response.json({ error: "No such pane." }, { status: 404, headers: { ...cors, "cache-control": "no-store" } });
+            const wt = await host.groves.worktree({ workspace: found.pane.workspace_id });
+            worktree = typeof wt === "string" ? null : wt.path;
+          }
+          const res = await readAllowedFile({
+            rawPath,
+            pane,
+            worktree,
+            uploadDir: host.uploadDir,
+            env: host.env,
+            notifyDir: dir,
+            maxBytes: cfg.maxFileBytes,
+          });
+          if (!res.ok) {
+            return Response.json({ error: res.error }, { status: res.status, headers: { ...cors, "cache-control": "no-store" } });
+          }
+          const entry: FileAuditEntry = {
+            at: Date.now(),
+            user,
+            path: res.path,
+            type: res.type,
+            bytes: res.bytes.byteLength,
+            ...(pane ? { pane } : {}),
+          };
+          host.log(`file: ${entry.user} served ${entry.path} (${entry.type}, ${entry.bytes} B${entry.pane ? `, pane ${entry.pane}` : ""})`);
+          cfg.auditFile?.(entry);
+          const headers: Record<string, string> = {
+            ...cors,
+            "content-type": res.type,
+            "content-length": String(res.bytes.byteLength),
+            "x-content-type-options": "nosniff",
+            "cache-control": "no-store",
+          };
+          if (res.isHtmlOrSvg) {
+            headers["content-security-policy"] =
+              "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:";
+            headers["referrer-policy"] = "no-referrer";
+          }
+          return new Response(res.bytes as BodyInit, { status: 200, headers });
         },
       },
       start: async () => {
