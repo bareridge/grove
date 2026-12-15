@@ -1,6 +1,6 @@
 // A release is one version: the daemon's (package.json), the Python client's
 // (python/pyproject.toml and grove_bridge_client.__version__), and the tag that releases
-// them (.github/workflows/bridge-release.yml checks it against package.json).
+// them (.github/workflows/release.yml checks it against package.json; edge-release.yml stamps it).
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

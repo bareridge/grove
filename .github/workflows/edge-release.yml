@@ -3,7 +3,7 @@ name: Edge release
 # Every push to `edge` publishes a vX.Y.Z-edge.N pre-release once tests pass,
 # without committing a version bump back to git. The base X.Y.Z comes from
 # package.json (where `edge` keeps X.Y.Z-edge.0), and N continues from
-# bridge-v1.2.0-edge.4 via run_number + 4.
+# the existing bridge-v1.2.0-edge.4 via run_number + 4. Stable releases are release.yml.
 on:
   push:
     branches: [edge]

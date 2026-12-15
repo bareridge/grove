@@ -732,6 +732,17 @@ The engine is a repo like any other under `<dev>`: `<dev>/grove/main` is its bas
 - `examples/pack` is a pack too: `GROVE_PACK=examples/pack uv run grove info --json` runs the engine against it.
 - A merged change reaches a pack when the pack bumps its pin: a one-line PR there (`git -C grove checkout <commit>`, commit `grove`). Tag a release when several packs should move together.
 
+## Releases
+
+One version names the whole distro: `pyproject.toml` (grove), `package.json` (the bridge), `python/pyproject.toml` and `grove_bridge_client.__version__` always carry the same release (`test/release.test.ts` fails unless they agree; semver in `package.json`, PEP 440 in the Python files: `1.2.0-edge.0` is `1.2.0a0`). There are two channels:
+
+- **Stable**: `main`, tagged `vX.Y.Z`. To cut one, set the version in a PR into `main` (promoting `edge`), then tag the merge commit: `git tag vX.Y.Z && git push origin vX.Y.Z`. `.github/workflows/release.yml` runs the tests, checks the tag is on `main` and matches `package.json`, and makes the GitHub release with grove and the Python client's wheel and sdist.
+- **Edge**: the `edge` branch, which carries the next stable version as build zero (`1.2.0-edge.0`). Every merge into it makes the pre-release `vX.Y.Z-edge.N` (`.github/workflows/edge-release.yml`), stamping the exact build only into what it builds; nothing is committed back.
+
+`grove --version` shows the exact build on edge (`1.2.0-edge.7`, from the tag) and the plain version on stable.
+
+A downstream (the phone app, a pack) pins a tag and moves it in a PR of its own: the grove checkout at `vX.Y.Z` (or `vX.Y.Z-edge.N`), its `protocol/v1/` and the Python client (`grove-bridge-client @ git+https://github.com/bareridge/grove@vX.Y.Z#subdirectory=python`). The old `bridge-v1.2.0-edge.4` tag and release stay for the build that pins it; there are no new `bridge-v*` tags.
+
 ## Tests
 
 `tests/` runs the real `grove.py` end to end, each test in its own scratch folder: a dev root, a bare repo standing in for GitHub, a fake home and git config, and a `gh` stub, so nothing reaches GitHub, Jira or herdr and no real repo or setting is touched. They run against a fixture pack, `tests/pack/` (a made-up team: `acme`, `PROJ`, `team-pack`, `jira.example.invalid`), laid beside the sandbox's `grove.py` as a checkout had it before the engine had its own repo, which keeps that layout tested; `tests/test_pack.py` also runs the engine as a pack's `grove/` submodule. Nothing in this repo names a real team: `test_names_no_team` scans every file. From a worktree of this repo:

@@ -7226,6 +7226,26 @@ def grove_version() -> str:
     return "+".join(x for x in (version, commit) if x)
 
 
+def grove_build_version() -> str:
+    """The build `grove --version` shows: the plain version on stable; on edge
+    (a pre-release, 1.2.0a0 in PEP 440) the exact build, "1.2.0-edge.7", from the
+    tag git describe finds, or from the stamped version of a built wheel."""
+    version = ""
+    try:
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (HERE / "pyproject.toml").read_text(encoding="utf-8"))
+        version = m.group(1) if m else ""
+    except OSError:
+        pass
+    pre = re.fullmatch(r"(\d+\.\d+\.\d+)a(\d+)", version)
+    if not pre:
+        return version or "unknown"
+    if (HERE / ".git").exists():
+        d = git_out("describe", "--tags", "--match", "v*-edge.*", cwd=HERE)
+        if d:
+            return d[1:]
+    return f"{pre.group(1)}-edge.{pre.group(2)}"
+
+
 def grove_features(herdr: tuple[bool, str] | None = None) -> dict:
     """What this grove can do here, read cheaply and never guessed: trackers,
     the trackers its repos (those with a base clone here) use, jira, github or
@@ -11164,6 +11184,9 @@ def main(argv: list[str] | None = None) -> int:
     p = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     RAW_ARGV[:] = raw
+    if raw == ["--version"]:
+        print(f"grove {grove_build_version()}")
+        return 0
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
