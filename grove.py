@@ -868,6 +868,147 @@ def save_config_value(key: str, value) -> None:
     write_config(CONFIG_PATH, data)
 
 
+# --- flags: opt-in changes (GH-39) ---------------------------------------------
+# New behaviour that changes an existing command or key is opt-in until a MAJOR
+# release. Each flag is boolean and off by default; a flag leaves this registry
+# when its behaviour becomes the default (config that still names it is ignored).
+# Oldest first; the screen lists the newest first.
+FLAGS: dict[str, dict] = {
+    "simpleTui": {
+        "title": "Simple TUI",
+        "what": "grove tui and grove ui get the short footer, the space actions menu and the tab views. "
+                "Off, they behave as in 1.1 (the classic keys and footer).",
+        "release": "1.2.0",
+        "where": "grove tui, grove ui",
+    },
+}
+
+
+def flag_check(key: str) -> str:
+    if key not in FLAGS:
+        raise KeyError(f"unknown flag {key!r}; the registry has: {', '.join(FLAGS)}")
+    return key
+
+
+def flags_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def flags_records(data: dict | None = None) -> dict:
+    """config.json's "flags": {key: {"on", "at", "by"}}. Keys the registry does not know stay as they are."""
+    recs = (config_data() if data is None else data).get("flags")
+    return recs if isinstance(recs, dict) else {}
+
+
+def flag_on(key: str) -> bool:
+    """Is this flag on? A key the registry does not know raises KeyError (a typo must not read as off)."""
+    flag_check(key)
+    rec = flags_records().get(key)
+    return isinstance(rec, dict) and rec.get("on") is True
+
+
+def flags_auto_on() -> bool:
+    return config_data().get("flagsAuto") is True
+
+
+def flags_apply_auto() -> list[str]:
+    """With "flagsAuto" on, turn on every registered flag config has never recorded (by "auto", now),
+    and queue it for the one-time notice. A flag turned off by hand has a record, so it stays off."""
+    data = config_data()
+    if data.get("flagsAuto") is not True:
+        return []
+    recs = dict(flags_records(data))
+    new = [k for k in FLAGS if k not in recs]
+    if not new:
+        return []
+    at = flags_now()
+    for k in new:
+        recs[k] = {"on": True, "at": at, "by": "auto"}
+    data["flags"] = recs
+    pending = data.get("flagsAnnounce")
+    data["flagsAnnounce"] = [k for k in (pending if isinstance(pending, list) else []) if k not in new] + new
+    write_config(CONFIG_PATH, data)
+    return new
+
+
+def flags_announce() -> None:
+    """The one-time "Turned on: ..." line for flags auto opt-in turned on since the last start."""
+    flags_apply_auto()
+    data = config_data()
+    pending = [k for k in data.get("flagsAnnounce", []) if k in FLAGS] if isinstance(data.get("flagsAnnounce"), list) else []
+    if "flagsAnnounce" in data:
+        save_config_value("flagsAnnounce", None)
+    if pending:
+        note(f"Turned on: {', '.join(FLAGS[k]['title'] for k in pending)}. grove flags to change.")
+
+
+def flag_set(key: str, on: bool, by: str = "you") -> None:
+    flag_check(key)
+    data = config_data()
+    recs = dict(flags_records(data))
+    recs[key] = {"on": on, "at": flags_now(), "by": by}
+    data["flags"] = recs
+    write_config(CONFIG_PATH, data)
+
+
+def flags_auto_set(on: bool) -> None:
+    """Turning it on changes no flag now; turning it off changes none either."""
+    save_config_value("flagsAuto", True if on else None)
+
+
+FLAGS_AUTO_WARNING = ("Every new opt-in change will be turned on for you as soon as your grove has it. "
+                      "You can turn any of them off here, one at a time.")
+
+
+def flags_list() -> list[dict]:
+    """Every registered flag as grove flags list --json shows it (version 1): key, on, at, by, release, where, title, what."""
+    recs = flags_records()
+    out = []
+    for k, f in FLAGS.items():
+        r = recs.get(k) if isinstance(recs.get(k), dict) else {}
+        out.append({"key": k, "on": r.get("on") is True, "at": r.get("at"), "by": r.get("by"),
+                    "release": f["release"], "where": f["where"], "title": f["title"], "what": f["what"]})
+    return out
+
+
+def cmd_flags(a) -> None:
+    """grove flags: the screen; list, on, off and auto for scripts."""
+    act = a.action
+    if act is None:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            flags_announce()
+            tui_module("flags").run_flags(grove_module())
+            return
+        act = "list"
+    if act == "list":
+        flags_announce()
+        rows = flags_list()
+        if getattr(a, "json", False):
+            print(json.dumps({"version": 1, "auto": flags_auto_on(), "flags": rows}, indent=2))
+            return
+        print(f"Opt in to new changes automatically: {'on' if flags_auto_on() else 'off'}")
+        for r in rows:
+            print(f"  {r['key']:<12} {'on ' if r['on'] else 'off'}  {r['at'] or '-':<26} {r['by'] or '-':<5} {r['release']:<7} {r['title']}")
+        return
+    if act in ("on", "off"):
+        if not a.target:
+            raise Fail(f"grove flags {act} needs a flag key: {', '.join(FLAGS)}")
+        if a.target not in FLAGS:
+            raise Fail(f"No flag {a.target}. The flags are: {', '.join(FLAGS)}.")
+        flag_set(a.target, act == "on")
+        ok(f"{FLAGS[a.target]['title']} ({a.target}) is {act}.")
+        return
+    if act == "auto":
+        if a.target not in ("on", "off"):
+            raise Fail("grove flags auto needs on or off.")
+        if a.target == "on":
+            warn(FLAGS_AUTO_WARNING)
+        flags_auto_set(a.target == "on")
+        ok(f"Opt in to new changes automatically: {a.target}.")
+        return
+    raise Fail(f"Unknown grove flags action {act}.")
+
+
 def config_items() -> list | None:
     """config.json's "repos" list (names, and old full entries), or None
     without one: no config.json, or one that only sets up worktrees."""
@@ -8969,12 +9110,23 @@ def grove_module():
     return sys.modules.get(__name__) or types.SimpleNamespace(**globals())
 
 
-CLASSIC_HELP = "the board as it was before the short footer: its footer, keys and screens, unchanged"
+CLASSIC_HELP = "the board as it was before the short footer: its footer, keys and screens, unchanged (what it is without the simpleTui flag)"
+SIMPLE_HELP = "the short footer and space menu, whatever the simpleTui flag says"
+
+
+def tui_classic(a) -> bool:
+    """--classic and --simple force the old or new TUI; otherwise the simpleTui flag decides (off: as in 1.1)."""
+    if getattr(a, "classic", False):
+        return True
+    if getattr(a, "simple", False):
+        return False
+    return not flag_on("simpleTui")
 
 
 def cmd_tui(a) -> None:
     """grove tui: the board, live, full screen (grove_tui.py)."""
-    tui_module("tui").run(grove_module(), a.repo, classic=getattr(a, "classic", False))
+    flags_announce()
+    tui_module("tui").run(grove_module(), a.repo, classic=tui_classic(a))
 
 
 MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")  # claude --model's aliases for the latest of each
@@ -10922,7 +11074,8 @@ def cmd_ui(a) -> None:
             dim(f"(grove tui needs {e.name}; this is the line-by-line menu. Reinstall grove for the full screen: "
                 f'uv tool install --editable --reinstall "{ENGINE_HOME}")')
         else:
-            grove_tui.run(sys.modules[__name__], None, start="repos", classic=getattr(a, "classic", False))
+            flags_announce()
+            grove_tui.run(sys.modules[__name__], None, start="repos", classic=tui_classic(a))
             return
     try:
         ui_home()
@@ -11102,6 +11255,11 @@ def parser() -> argparse.ArgumentParser:
     sp = add("tui", cmd_tui,"the board, live, for a person at a terminal: worktrees, agents, tickets, PRs; start, open, finish and remove work; repos")
     sp.add_argument("repo", nargs="?", help="only this repo")
     sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
+    sp.add_argument("--simple", action="store_true", help=SIMPLE_HELP)
+    sp = add("flags", cmd_flags, "opt-in changes: see, turn on and off (a screen; list, on, off, auto for scripts)")
+    sp.add_argument("action", nargs="?", choices=["list", "on", "off", "auto"], help="list (the default without a terminal), on <key>, off <key>, auto on|off")
+    sp.add_argument("target", nargs="?", metavar="key", help="on, off: the flag's key; auto: on or off")
+    sp.add_argument("--json", action="store_true", help="list: the flags as JSON (version 1)")
     sp = add("open", cmd_open, "switch to a worktree's herdr workspace, or open one there with claude (inside herdr)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
@@ -11224,6 +11382,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", metavar="<name>", help="add: what the board calls it (else the bridge's own name, else the host's first label)")
     sp = add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
+    sp.add_argument("--simple", action="store_true", help=SIMPLE_HELP)
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)

@@ -5532,3 +5532,135 @@ Say in one line what you created and where it is."""
 
 def run(g, only: str | None = None, start: str = "board", classic: bool = False) -> None:
     GroveTui(g, only, start, classic).run()
+
+
+# --- grove flags (GH-39): opt-in changes on one screen ---------------------------------
+
+class FlagsScreen(Screen):
+    """Opt in to new changes automatically (top), the flags that are off (New, newest first) and the flags
+    that are on (Recently opted in, newest first by when they were turned on). space toggles, Enter describes."""
+    BINDINGS = [
+        Binding("space", "toggle", "toggle"),
+        Binding("enter", "describe", "details"),
+        Binding("q", "app.quit", "quit"),
+        Binding("escape", "app.quit", "quit", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Static("grove flags: new changes are off until you opt in", id="flags-head")
+        yield OptionList(id="flags-list")
+        yield Static("", id="flags-detail")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#flags-list", OptionList).focus()
+        self.refresh_list()
+
+    def refresh_list(self, keep: str | None = None) -> None:
+        g = self.app.g
+        ol = self.query_one("#flags-list", OptionList)
+        rows = g.flags_list()
+        ol.clear_options()
+        auto = g.flags_auto_on()
+        ol.add_option(Option(f"[{'x' if auto else ' '}] Opt in to new changes automatically", id="auto"))
+        ol.add_option(Option("New", id="h-new", disabled=True))
+        off = [r for r in rows if not r["on"]][::-1]
+        for r in off:
+            ol.add_option(Option(f"  [ ] {r['title']}  ({r['release']}; {r['where']})  {r['what']}", id=f"flag:{r['key']}"))
+        if not off:
+            ol.add_option(Option("  nothing new", id="n-new", disabled=True))
+        ol.add_option(Option("Recently opted in", id="h-on", disabled=True))
+        on = sorted((r for r in rows if r["on"]), key=lambda r: r["at"] or "", reverse=True)
+        for r in on:
+            ol.add_option(Option(f"  [x] {r['title']}  {r['at'] or ''}  ({'auto' if r['by'] == 'auto' else 'you'})", id=f"flag:{r['key']}"))
+        if not on:
+            ol.add_option(Option("  nothing yet", id="n-on", disabled=True))
+        if keep:
+            try:
+                ol.highlighted = ol.get_option_index(keep)
+            except Exception:  # noqa: BLE001 - it moved to another list; stay where we are
+                ol.highlighted = 0
+        elif ol.highlighted is None:
+            ol.highlighted = 0
+
+    def current(self) -> str | None:
+        ol = self.query_one("#flags-list", OptionList)
+        if ol.highlighted is None:
+            return None
+        return ol.get_option_at_index(ol.highlighted).id
+
+    def action_down(self) -> None:
+        self.query_one("#flags-list", OptionList).action_cursor_down()
+
+    def action_up(self) -> None:
+        self.query_one("#flags-list", OptionList).action_cursor_up()
+
+    def action_describe(self) -> None:
+        cur = self.current()
+        g = self.app.g
+        if cur == "auto":
+            text = g.FLAGS_AUTO_WARNING
+        elif cur and cur.startswith("flag:"):
+            f = g.FLAGS[cur[5:]]
+            text = f"{f['title']} (added in {f['release']}; shows in {f['where']}): {f['what']}"
+        else:
+            return
+        self.query_one("#flags-detail", Static).update(text)
+
+    def action_toggle(self) -> None:
+        cur = self.current()
+        g = self.app.g
+        if cur == "auto":
+            if g.flags_auto_on():
+                g.flags_auto_set(False)
+                self.refresh_list(cur)
+                return
+
+            def done(yes: bool | None) -> None:
+                if yes:
+                    g.flags_auto_set(True)
+                    g.flags_apply_auto()
+                self.refresh_list(cur)
+
+            self.app.push_screen(Confirm("Opt in to new changes automatically", [g.FLAGS_AUTO_WARNING], yes="Turn on"), done)
+        elif cur and cur.startswith("flag:"):
+            key = cur[5:]
+            g.flag_set(key, not g.flag_on(key))
+            self.refresh_list(cur)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.action_describe()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.action_describe()
+
+
+class FlagsApp(App, inherit_bindings=False):
+    TITLE = "grove flags"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    Screen { background: ansi_default; }
+    #flags-head { height: 1; margin: 1 2 0 2; text-style: bold; }
+    #flags-list { height: 1fr; margin: 1 1 0 1; background: ansi_default; border: none; }
+    #flags-detail { height: auto; max-height: 6; margin: 0 2; border-top: solid #3468b2; }
+    Footer { background: ansi_default; }
+    ModalScreen { align: center middle; background: rgba(0, 0, 0, 0.6); }
+    .dialog { width: 88; max-width: 95%; height: auto; padding: 1 2; border: round #3468b2; background: #0d1420; }
+    .dialog .title { margin-bottom: 1; }
+    .dialog .note { margin-bottom: 1; }
+    .dialog .buttons { height: auto; margin-top: 1; }
+    .dialog Button { margin-right: 2; }
+    """
+
+    def __init__(self, g):
+        super().__init__(ansi_color=True)
+        self.g = g
+
+    def on_mount(self) -> None:
+        self.push_screen(FlagsScreen())
+
+
+def run_flags(g) -> None:
+    FlagsApp(g).run()
