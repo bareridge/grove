@@ -4670,6 +4670,18 @@
         "ok"
       ],
       "description": "secrets extension, with the vault on. How a vault.unseal went. Never a value: a setup's new unseal key comes sealed to the phone's key."
+    },
+    "FileError": {
+      "description": "JSON error body returned by GET /file when a request is refused.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ]
     }
   }
 }

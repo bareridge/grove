@@ -4,10 +4,11 @@ The machine-readable half of [Bridge Protocol v1](../../docs/bridge-protocol.md)
 
 | File | What it is |
 | --- | --- |
-| `bridge-protocol.schema.json` | JSON Schema (draft 2020-12). Validate against `#/$defs/ToBridge` (anything a client sends), `#/$defs/FromBridge` (anything the bridge sends) or `#/$defs/BridgeInfo` (`GET /info`'s body, and the `bridge` message's `bridge`). Each message is also its own definition: `#/$defs/to.watch`, `#/$defs/from.grove`, ... |
+| `bridge-protocol.schema.json` | JSON Schema (draft 2020-12). Validate against `#/$defs/ToBridge` (anything a client sends), `#/$defs/FromBridge` (anything the bridge sends), `#/$defs/BridgeInfo` (`GET /info`'s body, and the `bridge` message's `bridge`), or `#/$defs/FileError` (`GET /file` error JSON). Each message is also its own definition: `#/$defs/to.watch`, `#/$defs/from.grove`, ... |
 | `fixtures/valid/to/<t>.json` | One example of every message to the bridge, named for its `t`. Each validates against `ToBridge` |
 | `fixtures/valid/from/<t>.json` | One example of every message from the bridge. Each validates against `FromBridge` |
 | `fixtures/valid/info/*.json` | Examples of `GET /info`'s body |
+| `fixtures/valid/file-error/*.json` | Examples of `GET /file`'s JSON error body |
 | `fixtures/invalid/{to,from}/*.json` | Messages that must **not** validate: a client's validator should refuse each |
 
 All data in the fixtures is made up.

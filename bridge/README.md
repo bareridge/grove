@@ -40,7 +40,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/preview/` | The preview extension: `index.ts` (the messages), `ports.ts` (a worktree's listening ports, from `/proc`), `proxy.ts` (the preview listener) |
 | `bridge/mcp/` | The MCP extension: `index.ts` (Streamable HTTP at `/mcp`), `rpc.ts` (JSON-RPC), `tools.ts`, `events.ts`, `runtime.ts`, `stdio.ts` |
 | `bridge/share/` | The share extension: `prompt.ts` (signed prompt links), `links.ts` (watch links and their waiting messages), `page.ts` (the pages it serves), `cli.ts` (`bun run share:prompt`) |
-| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts` |
+| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts`, `files.ts` (`GET /file`) |
 | `bridge/peer.ts` | Who is asking on a local socket (`/proc`) and from which worktree and pane: shared by the secrets socket and the agent-message socket |
 | `bridge/herdr*.ts`, `state.ts`, `stream.ts`, `relay.ts`, `wsl-relay.py` | herdr: the client, the session view, the live view, WSL's herdr through a relay |
 | `bridge/grove*.ts`, `epic.ts`, `plugins.ts` | grove: boards, actions, epics, plugins |

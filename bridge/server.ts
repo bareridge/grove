@@ -229,9 +229,11 @@ export function startBridge(cfg: BridgeConfig) {
   });
 
   const env = cfg.env ?? process.env;
+  const uploads = cfg.uploadDir ?? uploadDir(env);
+  void pruneUploads(uploads);
   const usage = new Usage({ env });
   const extensions: BridgeExtension[] = (cfg.extensions ?? []).map((make) =>
-    make({ name, groves, herdrs, env, allowLocal: cfg.allowLocal, authorize: (req) => authorize(req, cfg), channel: cfg.channel ?? "stable", runGh: cfg.runGh, http: cfg.http, log: (l) => console.log(l) }),
+    make({ name, groves, herdrs, env, allowLocal: cfg.allowLocal, authorize: (req) => authorize(req, cfg), channel: cfg.channel ?? "stable", uploadDir: uploads, runGh: cfg.runGh, http: cfg.http, log: (l) => console.log(l) }),
   );
   /** Each message type an extension handles, to its handler. The core's own types come first. */
   const extHandlers = new Map(extensions.flatMap((x) => Object.entries(x.messages)));
@@ -576,9 +578,6 @@ export function startBridge(cfg: BridgeConfig) {
       send(ws, { t: "error", id: m.id, message: e?.message ?? String(e) });
     }
   }
-
-  const uploads = cfg.uploadDir ?? uploadDir(cfg.env ?? process.env);
-  void pruneUploads(uploads);
 
   const server = Bun.serve<WsData, {}>({
     hostname: cfg.host,
