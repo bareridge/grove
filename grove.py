@@ -11216,7 +11216,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("-f", "--follow", action="store_true", help="logs: keep following")
     sp = add("machine", cmd_machine, "link another machine's grove by its tailnet address: add, list, remove")
     sp.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove"], help="add <address> (checks its bridge first), list (and whether each answers now), remove <name>")
-    sp.add_argument("target", nargs="?", metavar="<address>|<name>", help="add: the address as pasted (host, host:port, https://host, wss://host/ws); remove: the machine's name")
+    sp.add_argument("target", nargs="?", metavar="address|name", help="add: the address as pasted (host, host:port, https://host, wss://host/ws); remove: the machine's name")
     sp.add_argument("--name", metavar="<name>", help="add: what the board calls it (else the bridge's own name, else the host's first label)")
     add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
