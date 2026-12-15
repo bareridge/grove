@@ -90,8 +90,10 @@ const onUpdated = (r: Extract<Awaited<ReturnType<typeof checkForUpdate>>, { upda
     process.exit(0);
   }, 1500);
 };
-(globalThis as any).__gmOnUpdate = onUpdated;
-if (env.GM_AUTO_UPDATE !== "0") {
+// GM_MANAGED=1 (grove bridge): grove's checkout moves it, and `grove bridge run` restarts this on the new code.
+const managed = env.GM_MANAGED === "1";
+if (!managed) (globalThis as any).__gmOnUpdate = onUpdated;
+if (!managed && env.GM_AUTO_UPDATE !== "0") {
   const every = Math.max(1, Number(env.GM_UPDATE_MINUTES) || 30) * 60000;
   const requireChecks = env.GM_UPDATE_REQUIRE_CHECKS === "1";
   let lastReason = "";
