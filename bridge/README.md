@@ -268,6 +268,14 @@ It fails safe: a grove without `grove schedule` is asked again only every 30 min
 | `GM_SCHEDULES` | on | `off` is the kill switch: no extension, nothing ticks |
 | `GM_SCHEDULES_SECONDS` | `120` | Seconds between looks (at least 15): also how often triggers are asked of GitHub |
 
+## Turn diffs
+
+The `diff` extension answers `diff.get` with what an agent's turn changed in its worktree, for review on the phone: a bounded unified diff per file, against the state when the turn began or against the repo's default branch. It notes a git tree of the worktree (a throwaway index; the repo's own index, refs and files are never touched) when a pane's agent starts working, and only ever reads the worktree of a pane on a grove's board. The messages are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#turn-diffs).
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GM_DIFF` | on | `off` is the kill switch: no extension, no notes, `diff.get` is unknown |
+
 ## Watchers
 
 The `watchers` extension runs 24/7 monitors (`github_pr`, `github_workflow`, `github_branch`, `http_ping`) on the bridge's machine and delivers state-change alerts through the mobile notifier (or `grove notify` from the CLI). It also ships a grove plugin (contract 1) so the phone can view monitor status and run `sub` / `unsub` / `list` / `check` / `add` / `remove` / `command`.

@@ -1,0 +1,45 @@
+{
+  "t": "diff",
+  "id": "d1",
+  "pane": "w1:p1",
+  "base": "turn",
+  "ref": "turn start",
+  "files": [
+    {
+      "path": "src/a.ts",
+      "status": "modified",
+      "added": 3,
+      "deleted": 1,
+      "binary": false,
+      "collapsed": false,
+      "cut": null,
+      "diff": "@@ -1,2 +1,4 @@\n a\n-b\n+c\n+d\n+e\n"
+    },
+    {
+      "path": "logo.png",
+      "status": "added",
+      "added": null,
+      "deleted": null,
+      "binary": true,
+      "collapsed": false,
+      "cut": null,
+      "diff": ""
+    },
+    {
+      "path": "bun.lock",
+      "status": "modified",
+      "added": 120,
+      "deleted": 80,
+      "binary": false,
+      "collapsed": true,
+      "cut": null,
+      "diff": ""
+    }
+  ],
+  "stats": {
+    "files": 3,
+    "added": 123,
+    "deleted": 81
+  },
+  "truncated": true
+}

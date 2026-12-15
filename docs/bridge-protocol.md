@@ -729,7 +729,7 @@ One bridge answers for its own machine only. A client with several bridges sends
 
 ## Extensions
 
-A bridge's core is everything above and below this section but [Notifications](#notifications), [Secrets](#secrets), [Schedules](#schedules), [Previews](#previews), [MCP](#mcp) and [Share links](#share-links): the Grove host API any client uses. Optional parts plug in as **extensions** (`bridge/extension.ts`); each one adds messages, and the bridge lists the ones it runs in `bridge.extensions`. A bridge without an extension answers its messages with `error` `unknown message <t>`, as for any type it doesn't know. An extension can't change a core message.
+A bridge's core is everything above and below this section but [Notifications](#notifications), [Secrets](#secrets), [Schedules](#schedules), [Previews](#previews), [MCP](#mcp), [Turn diffs](#turn-diffs) and [Share links](#share-links): the Grove host API any client uses. Optional parts plug in as **extensions** (`bridge/extension.ts`); each one adds messages, and the bridge lists the ones it runs in `bridge.extensions`. A bridge without an extension answers its messages with `error` `unknown message <t>`, as for any type it doesn't know. An extension can't change a core message.
 
 | Extension | Messages | On |
 | --- | --- | --- |
@@ -738,6 +738,7 @@ A bridge's core is everything above and below this section but [Notifications](#
 | `schedules` | [Schedules](#schedules): `schedules.*`, and `schedules`, `schedules.runs` back | unless the bridge runs with `GM_SCHEDULES=off` |
 | `preview` | [Previews](#previews): `preview.*`, and `preview.ports`, `preview` back; a listener of its own | only when the bridge runs with `GM_PREVIEW=1` |
 | `mcp` | [MCP](#mcp): no WebSocket messages; the HTTP endpoint `/mcp` | unless the bridge runs with `GM_MCP=off` |
+| `diff` | [Turn diffs](#turn-diffs): `diff.get`, and `diff` back | unless the bridge runs with `GM_DIFF=off` |
 | `share` | [Share links](#share-links): `share.*`, and `share.prompt`, `share.draft`, `share.link`, `share.links` back; the pages `/share/prompt` and `/share/watch` | unless the bridge runs with `GM_SHARE=off`; watch links only with `GM_SHARE_WATCH=on` |
 
 ## Notifications
@@ -1184,6 +1185,46 @@ The app reads either form by asking the bridge it names, `share.prompt.open`; th
 ### `share.decide` (to the bridge)
 
 `id`, `message: string` (a `SharedMessage`'s `id`), `decision: "approve" | "deny"`. Answered by `ok` once it was typed (or dropped), or `error`: the message isn't waiting, or no agent runs in that worktree now (the message stays waiting).
+
+## Turn diffs
+
+*Provided by the `diff` extension (`bridge.extensions` lists `"diff"`).* What an agent's turn changed in its worktree, so a phone can show it for review before the user replies. Read-only, and only the worktree of the pane asked about: a client names a pane, never a path. A bridge without the extension answers `unknown message diff.get`; a client shows the view only when `bridge.extensions` lists `diff`.
+
+The bridge notes a tree of the worktree (a throwaway git index: the repo's own index, refs and files are untouched; `.gitignore` is honored) when a pane's agent goes from not working to working. That is "the state before the turn". The notes are kept in memory, one per pane, so a bridge restart forgets them (and a pane that was already working then has none).
+
+### `diff.get` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed in the answer |
+| `pane` | `string` | The pane id |
+| `base` | `"turn" \| "branch"?` | `turn` (default): against the state when the pane's current turn began, or its last turn's when it is not working. `branch`: against the merge-base with the repo's default branch (`origin/HEAD`, else `main` or `master`), also what was committed before this turn |
+| `maxFile` | `number?` | Bytes of diff per file, 1,000 to 100,000 (default 20,000) |
+| `maxTotal` | `number?` | Bytes of diff per answer, 10,000 to 500,000 (default 200,000) |
+
+```json
+{"t":"diff.get","id":"d1","pane":"w1:p1","base":"turn"}
+```
+
+### `diff` (from the bridge)
+
+`id` (the request's, when it had one), `pane: string`, `base: "turn" | "branch"` (what the answer is against: `branch` also when `turn` was asked and there was no turn start, see `note`), and either `error: string` or:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `ref` | `string` | What it is against: `turn start`, `last turn`, or the branch's name (`origin/main`) |
+| `files` | `DiffFile[]` | The changed files by path, at most 500 |
+| `stats` | `{files, added, deleted}` | Totals over every changed file, also those cut or past the 500 |
+| `truncated` | `boolean` | Anything was cut: a file's diff, a file's content (collapsed), files past the answer's size or the 500 |
+| `note` | `string?` | Why the answer isn't what was asked, e.g. `No turn baseline yet: showing the branch diff.` |
+
+`DiffFile`: `path: string`, `oldPath: string?` (a rename's old path), `status: "added" | "modified" | "deleted" | "renamed"`, `added`, `deleted: number | null` (`null` for a binary file), `binary: boolean` (listed with no content), `collapsed: boolean` (a lock or generated file, or a secrets file such as `.env`: its counts only), `cut: "file" | "total" | null` (its diff stopped at the per-file size, or the answer's size was used up), `diff: string` (the unified diff from its first `@@`; `""` for a binary or collapsed file or one dropped for `total`).
+
+```json
+{"t":"diff","id":"d1","pane":"w1:p1","base":"turn","ref":"turn start","files":[{"path":"src/a.ts","status":"modified","added":3,"deleted":1,"binary":false,"collapsed":false,"cut":null,"diff":"@@ -1,2 +1,4 @@\n a\n-b\n+c\n+d\n+e\n"},{"path":"logo.png","status":"added","added":null,"deleted":null,"binary":true,"collapsed":false,"cut":null,"diff":""},{"path":"bun.lock","status":"modified","added":120,"deleted":80,"binary":false,"collapsed":true,"cut":null,"diff":""}],"stats":{"files":3,"added":123,"deleted":81},"truncated":true}
+```
+
+`error`: `no such pane`, `That pane isn't in a worktree.`, `Not a git worktree.`, `No base branch to compare with.`, `Could not read the worktree.`, `Could not read the changes.`
 
 ## Updates
 

@@ -3101,6 +3101,9 @@
         },
         {
           "$ref": "#/$defs/to.share.decide"
+        },
+        {
+          "$ref": "#/$defs/to.diff.get"
         }
       ]
     },
@@ -3211,6 +3214,9 @@
         },
         {
           "$ref": "#/$defs/from.share.links"
+        },
+        {
+          "$ref": "#/$defs/from.diff"
         }
       ]
     },
@@ -4682,6 +4688,165 @@
       "required": [
         "error"
       ]
+    },
+    "to.diff.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "diff.get"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "base": {
+          "enum": [
+            "turn",
+            "branch"
+          ]
+        },
+        "maxFile": {
+          "type": "number"
+        },
+        "maxTotal": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "t",
+        "pane"
+      ],
+      "description": "Asks what a pane's agent changed in its worktree."
+    },
+    "from.diff": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "diff"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "base": {
+          "enum": [
+            "turn",
+            "branch"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "oldPath": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "added",
+                  "modified",
+                  "deleted",
+                  "renamed"
+                ]
+              },
+              "added": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "deleted": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "binary": {
+                "type": "boolean"
+              },
+              "collapsed": {
+                "type": "boolean"
+              },
+              "cut": {
+                "enum": [
+                  "file",
+                  "total",
+                  null
+                ]
+              },
+              "diff": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "status",
+              "added",
+              "deleted",
+              "binary",
+              "collapsed",
+              "cut",
+              "diff"
+            ]
+          }
+        },
+        "stats": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "integer"
+            },
+            "added": {
+              "type": "integer"
+            },
+            "deleted": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "files",
+            "added",
+            "deleted"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "base"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "error"
+          ]
+        },
+        {
+          "required": [
+            "ref",
+            "files",
+            "stats",
+            "truncated"
+          ]
+        }
+      ],
+      "description": "What a pane's agent changed in its worktree."
     }
   }
 }
