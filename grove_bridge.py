@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -74,17 +76,32 @@ def command() -> list[str]:
     return [sys.executable, str(HERE / "grove.py"), "bridge", "run"]
 
 
+def service_path(environ=os.environ) -> str:
+    """PATH for the service: systemd and launchd start it with a minimal one, without ~/.bun/bin or
+    ~/.local/bin, where Bun and herdr usually are. So the folders they are in now come first, then this PATH."""
+    first = [str(Path(w).parent) for w in (shutil.which("bun"), shutil.which("herdr")) if w]
+    seen, out = set(), []
+    for d in first + environ.get("PATH", "").split(os.pathsep):
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return os.pathsep.join(out)
+
+
 def service_text() -> str:
     """The systemd user unit, the launchd agent, or the scheduled task's command, for this machine."""
     cmd = command()
     if kind() == "linux":
         quoted = " ".join('"' + c.replace('"', '\\"') + '"' for c in cmd)
+        path = service_path().replace('"', '\\"')
         return (f"[Unit]\nDescription=Grove bridge\nAfter=network-online.target\n\n[Service]\nExecStart={quoted}\n"
+                f'Environment="PATH={path}"\n'
                 f"Restart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n")
     if kind() == "mac":
         args = "".join(f"    <string>{c}</string>\n" for c in cmd)
         return ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n'
                 f"  <key>Label</key><string>com.bareridge.{NAME}</string>\n  <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n"
+                f"  <key>EnvironmentVariables</key>\n  <dict><key>PATH</key><string>{service_path()}</string></dict>\n"
                 "  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\n")
     # no console window: conhost --headless, as the old install script did
     return "conhost.exe --headless " + " ".join(f'"{c}"' for c in cmd)
@@ -140,9 +157,14 @@ def installed() -> bool:
 
 
 def healthy(port: int) -> dict | None:
+    """What the bridge on this port says about itself; {} when it answers but will not say (a bridge asks for
+    the Tailscale login that tailscale serve adds, so a call from this machine is refused with 401: it is
+    running all the same); None when nothing answers."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as r:
             return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {} if e.code in (401, 403) else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -151,11 +173,27 @@ def old_way(port: int) -> str:
     """What answers on the bridge's port, or is set up, that this service did not start."""
     if installed():
         return ""
-    if healthy(port):
+    if healthy(port) is not None:
         return f"a bridge is already running on port {port} (started another way: its own clone, a script, or the older Windows task)"
     if kind() == "windows" and (Path.home() / ".grove" / "grove-bridge.cmd").exists():
         return "the older Windows task's launcher, ~/.grove/grove-bridge.cmd, is there"
     return ""
+
+
+def serve_hint(port: int) -> str:
+    """How to reach the bridge over the tailnet. Only on its own port (--https=<port>), so it never takes over
+    443, which may already serve something else; nothing to do when the port is served already."""
+    try:
+        served = run(["tailscale", "serve", "status"], check=False).stdout
+    except OSError:
+        served = ""
+    if re.search(rf"127\.0\.0\.1:{port}\b|localhost:{port}\b", served):
+        return f"tailscale already serves the bridge (port {port}): phones and linked machines can reach it"
+    if re.search(r"^https://[^\s:/]+ \(", served, re.M):
+        # 443 already serves something else: give the bridge its own port rather than replace it
+        return (f"Then let your phone and other machines in (tailnet only): tailscale serve --bg --https={port} {port}"
+                f"   (port 443 already serves something else; the address is https://<this machine's tailnet name>:{port})")
+    return f"Then let your phone and other machines in (tailnet only): tailscale serve --bg {port}"
 
 
 def setup(g, a) -> None:
@@ -192,7 +230,7 @@ def setup(g, a) -> None:
     g.save_config_value("bridge", section)
     service("install")
     print(f"The bridge runs as the {NAME} service from {HERE}. Check it with: grove bridge status")
-    print(f"Then let your phone in: tailscale serve --bg {port}")
+    print(serve_hint(port))
 
 
 def status(g, a) -> None:
@@ -203,9 +241,10 @@ def status(g, a) -> None:
     port = port_of(section or {}, os.environ)
     h = healthy(port)
     print(f"service: {'installed' if installed() else 'not installed'}")
-    print(f"bridge:  {'running on port ' + str(port) + (', herdr connected' if h.get('herdr') else ', herdr not connected') if h else 'not answering on port ' + str(port)}")
+    herdr = "" if not h else ", herdr connected" if h.get("herdr") else ", herdr not connected"
+    print(f"bridge:  {'running on port ' + str(port) + herdr if h is not None else 'not answering on port ' + str(port)}")
     print(f"log:     {LOG}")
-    if not h:
+    if h is None:
         raise SystemExit(1)
 
 

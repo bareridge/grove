@@ -21,3 +21,6 @@ __pycache__/
 # The bridge (bridge/, README there): its dependencies and the Python client's build.
 node_modules/
 dist/
+
+# The bridge installs with Bun (bun.lock); npm install at the root would write this
+/package-lock.json

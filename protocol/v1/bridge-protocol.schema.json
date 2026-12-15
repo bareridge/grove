@@ -903,6 +903,18 @@
           "items": {
             "type": "string"
           }
+        },
+        "load": {
+          "type": "object",
+          "description": "The machine's load as grove reports it (grove load --json: freeMemoryMB, agents, room, ...), for other machines' groves to balance work; absent from a grove that doesn't send it.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          }
         }
       },
       "required": [

@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import sys
+import threading
 
 import pytest
 import websockets
@@ -419,3 +420,193 @@ def test_keys_on_a_remote_row_act_there(sb, grove_mod, fakes, monkeypatch):
     assert "on Lab" in seen["park"] and "on Lab" in seen["remove"]
     # Nothing ran on this machine: every one of them went to Lab's bridge.
     assert [a for a in ran.argv if a[0] != "browse"] == []
+
+
+# --- grove machine add / list / remove ------------------------------------------------
+
+class GatedBridge:
+    """A bridge's door: answers the upgrade with a status (401, 403) or sends one given first message."""
+
+    def __init__(self, status=None, first=None):
+        self.status, self.first, self.server = status, first, None
+
+    async def start(self):
+        async def gate(connection, request):
+            if self.status:
+                return connection.respond(self.status, "login not allowed: allow it with grove bridge setup --allow\n")
+        async def handle(ws):
+            if self.first is not None:
+                await ws.send(json.dumps(self.first))
+            await asyncio.sleep(1)
+        self.server = await websockets.serve(handle, "127.0.0.1", 0, process_request=gate)
+        return self
+
+    @property
+    def port(self) -> int:
+        return self.server.sockets[0].getsockname()[1]
+
+    @property
+    def url(self) -> str:
+        return f"ws://127.0.0.1:{self.port}/ws"
+
+    async def stop(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+def test_machine_add_reads_the_bridge_and_writes_the_entry_beside_the_others(tmp_path):
+    path = tmp_path / "peers.local.json"
+    original = {"peers": [{"name": "Desk", "url": "desk.example.ts.net:7341", "color": "#a07ce0", "note": "kept", "enabled": False}],
+                "other": [1, 2]}
+    path.write_text(json.dumps(original))
+
+    async def go():
+        bridge = await FakeBridge().start()
+        url, info = await gp.probe(bridge.url)
+        assert (url, info["name"], info["protocol"]) == (bridge.url, "Lab", 1)
+        peer = gp.add_machine(path, bridge.url, info, url)
+        await bridge.stop()
+        return peer
+    peer = asyncio.run(go())
+    data = json.loads(path.read_text())
+    assert data["other"] == [1, 2] and data["peers"][0] == original["peers"][0]       # nothing else touched, unknown keys too
+    assert data["peers"][1]["name"] == "Lab" and data["peers"][1]["url"].startswith("ws://127.0.0.1:")
+    assert data["peers"][1]["color"] in gp.PALETTE and data["peers"][1]["color"] != "#a07ce0" and data["peers"][1]["badge"] == "Lab"
+    assert peer.name == "Lab" and [p.name for p in gp.load_peers(path)[0]] == ["Desk", "Lab"]
+
+
+def test_machine_add_creates_the_file_and_names_the_machine(tmp_path):
+    path = tmp_path / "sub" / "peers.local.json"
+    gp.add_machine(path, "lab.example.ts.net", {}, "wss://lab.example.ts.net/ws")                       # the host's first label
+    gp.add_machine(path, "x.example.ts.net", {"name": "Bridge name"}, "wss://x.example.ts.net/ws")       # the bridge's name
+    gp.add_machine(path, "y.example.ts.net", {"name": "ignored"}, "wss://y.example.ts.net/ws", name="Mine")  # --name wins
+    assert [p["name"] for p in json.loads(path.read_text())["peers"]] == ["lab", "Bridge name", "Mine"]
+
+
+def test_machine_add_refuses_a_duplicate_and_leaves_the_file_alone(tmp_path):
+    path = tmp_path / "peers.local.json"
+    gp.add_machine(path, "lab.example.ts.net", {"name": "Lab"}, "wss://lab.example.ts.net/ws")
+    before = path.read_text()
+    with pytest.raises(gp.Refused, match="linked already"):
+        gp.add_machine(path, "other.example.ts.net", {"name": "lab"}, "wss://other.example.ts.net/ws")      # the name
+    with pytest.raises(gp.Refused, match="linked already"):
+        gp.add_machine(path, "https://lab.example.ts.net", {"name": "Else"}, "wss://lab.example.ts.net/ws")  # the address
+    path.write_text('{"nope": 1}')
+    with pytest.raises(gp.Refused, match="fix it first"):
+        gp.add_machine(path, "z.example.ts.net", {"name": "Z"}, "wss://z.example.ts.net/ws")
+    assert path.read_text() == '{"nope": 1}' and before.count("Lab") == 2
+
+
+def test_machine_add_says_what_is_wrong(monkeypatch):
+    async def go():
+        door = await GatedBridge(status=403).start()
+        with pytest.raises(gp.Refused, match=r"does not let this login in.*403.*allow"):
+            await gp.probe(door.url)
+        await door.stop()
+        old = await GatedBridge(first={"t": "bridge", "bridge": {"protocol": 0}}).start()
+        with pytest.raises(gp.Refused, match="too old"):
+            await gp.probe(old.url)
+        await old.stop()
+        notbridge = await GatedBridge(first={"t": "hello"}).start()
+        with pytest.raises(gp.Refused, match="not a grove bridge"):
+            await gp.probe(notbridge.url)
+        await notbridge.stop()
+        gone = await GatedBridge().start()
+        url = gone.url
+        await gone.stop()
+        with pytest.raises(gp.Refused, match=r"nothing answers at .*Is `grove bridge` running"):
+            await gp.probe(url)
+    asyncio.run(go())
+    with pytest.raises(gp.Refused, match="not an address"):
+        gp.address_candidates("not an address!")
+
+
+def test_machine_add_tries_the_bridge_port_when_the_address_has_none(monkeypatch):
+    assert gp.address_candidates("lab.example.ts.net") == ["wss://lab.example.ts.net/ws", "wss://lab.example.ts.net:7341/ws"]
+    assert gp.address_candidates("lab.example.ts.net:9000") == ["wss://lab.example.ts.net:9000/ws"]
+    async def go():
+        bridge = await FakeBridge().start()
+        port = bridge.server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(gp, "DEFAULT_PORT", port)
+        url, info = await gp.probe("ws://127.0.0.1")           # nothing answers on 80: the bridge's own port does
+        assert url == f"ws://127.0.0.1:{port}/ws" and info["name"] == "Lab"
+        await bridge.stop()
+    asyncio.run(go())
+
+
+def test_machine_remove_and_list_say_who_answers(tmp_path):
+    path = tmp_path / "peers.local.json"
+
+    async def go():
+        up = await FakeBridge().start()
+        path.write_text(json.dumps({"peers": [{"name": "Lab", "url": up.url, "extra": 1}, {"name": "Gone", "url": "ws://127.0.0.1:9/ws"},
+                                              {"name": "Off", "url": up.url, "enabled": False}]}))
+        peers = gp.load_peers(path)[0]
+        seen = await gp.reachable([p for p in peers if p.enabled])
+        await up.stop()
+        return seen
+    seen = asyncio.run(go())
+    assert seen["Lab"] == "" and "nothing answers" in seen["Gone"] and "Off" not in seen
+    assert gp.remove_machine(path, "gone") == "Gone"
+    assert json.loads(path.read_text())["peers"][0] == {"name": "Lab", "url": json.loads(path.read_text())["peers"][0]["url"], "extra": 1}
+    with pytest.raises(gp.Refused, match="linked: Lab, Off"):
+        gp.remove_machine(path, "Gone")
+
+
+def test_grove_machine_command(grove_mod, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "peers.local.json"
+    monkeypatch.setenv("GROVE_PEERS", str(path))
+    ready, stop = threading.Event(), threading.Event()
+    box = {}
+
+    def serve():  # a fake bridge in its own loop, so the command can run its own
+        async def go():
+            bridge = await FakeBridge().start()
+            box["url"] = bridge.url
+            ready.set()
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+            await bridge.stop()
+        asyncio.run(go())
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        assert ready.wait(10)
+        assert grove_mod.main(["machine", "list"]) == 0 and "No machine is linked" in capsys.readouterr().out
+        assert grove_mod.main(["machine", "add", box["url"], "--name", "Box"]) == 0
+        assert "Linked Box" in capsys.readouterr().out
+        assert grove_mod.main(["machine", "add", box["url"]]) != 0          # a duplicate
+        assert grove_mod.main(["machine", "list"]) == 0
+        assert "Box" in (listed := capsys.readouterr().out) and "reachable" in listed and "not reachable" not in listed
+        assert grove_mod.main(["machine", "remove", "Box"]) == 0
+    finally:
+        stop.set()
+        thread.join()
+    assert json.loads(path.read_text()) == {"peers": []}
+
+
+def test_m_with_no_machine_asks_for_an_address_and_links_it(sb, grove_mod, fakes, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    peers = sb.root / "no-peers.json"
+    monkeypatch.setenv("GROVE_PEERS", str(peers))
+    seen = {}
+
+    async def go():
+        bridge = await FakeBridge().start()
+        app = grove_tui.GroveTui(grove_mod)
+        try:
+            async with app.run_test(size=(160, 50)) as pilot:
+                await until(pilot, lambda: "remote" in app.board.when, "the first read", seconds=120)
+                assert not app.links
+                await pilot.press("M")
+                await until(pilot, lambda: isinstance(app.screen, grove_tui.Ask), "the prompt")
+                seen["title"] = str(app.screen.query_one(".title").render())
+                app.screen.query_one(grove_tui.Input).value = bridge.url
+                await pilot.press("enter")
+                await until(pilot, lambda: app.peer_rows and any(k.startswith("peer\0") for k, _ in app.shown), "Lab's rows")
+                seen["links"] = list(app.links)
+        finally:
+            await bridge.stop()
+    asyncio.run(go())
+    assert "tailnet address" in seen["title"] and seen["links"] == ["Lab"]
+    assert [p["name"] for p in json.loads(peers.read_text())["peers"]] == ["Lab"]

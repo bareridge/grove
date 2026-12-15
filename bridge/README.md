@@ -141,7 +141,7 @@ It writes `%USERPROFILE%\.grove\grove-bridge.cmd`, the launcher: it sets the bri
 
 A machine that ran grove-mobile's task (`grove-mobile bridge`) uninstalls that one first (`install-bridge-task.ps1 -Uninstall` from a grove-mobile checkout), then installs this one.
 
-`tailscale serve --bg 7341` only has to be run once: Tailscale keeps it across reboots.
+`tailscale serve --bg 7341` only has to be run once: Tailscale keeps it across reboots. It serves the bridge on 443 (`https://<machine>`); if 443 already serves something else, give the bridge its own port instead, `tailscale serve --bg --https=7341 7341` (`https://<machine>:7341`). `grove bridge setup` says which applies.
 
 ### First check on a real herdr
 

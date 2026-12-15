@@ -466,6 +466,7 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 | `reviews` | `{grove, repo, number, title, url, author, draft}[]` | PRs waiting for my review (each once, from the first grove that has it) |
 | `mine` | `{grove, repo, number, title, url, review, draft, failing}[]` | My open PRs (each once) |
 | `notes` | `string[]` | What couldn't be read, to show as is (`review requests not read: ...`), prefixed with the grove's name when there are several |
+| `load` | `object`, optional | The machine's load as grove reports it (`grove load --json`: `freeMemoryMB`, `agents`, `room`, ...), passed on unchanged for other machines' groves to balance work (`--machine auto`); from the first grove that sends one, absent when none does |
 
 `GroveRow`, one worktree:
 
