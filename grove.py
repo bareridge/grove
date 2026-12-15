@@ -10873,6 +10873,38 @@ def cmd_bridge(a) -> None:
     sibling_module("grove_bridge").main(grove_module(), a)
 
 
+def cmd_machine(a) -> None:
+    """grove machine add <address> [--name <n>] | list | remove <name>: the machines peers.local.json links."""
+    import asyncio
+    gp = peers_module()
+    path = gp.peers_path(grove_module())
+    try:
+        if a.action == "add":
+            if not a.target:
+                raise Fail("grove machine add <address>: paste the machine's tailnet address, e.g. lab.<tailnet>.ts.net")
+            url, info = asyncio.run(gp.probe(a.target))
+            peer = gp.add_machine(path, a.target, info, url, a.name)
+            ok(f"Linked {peer.name} ({peer.url}), bridge protocol {info.get('protocol')}.")
+            dim(f"  Saved in {path}; grove tui shows its rows.")
+        elif a.action == "remove":
+            if not a.target:
+                raise Fail("grove machine remove <name>")
+            ok(f"Unlinked {gp.remove_machine(path, a.target)}.")
+        else:
+            peers, errors = gp.load_peers(path)
+            for e in errors:
+                warn(e)
+            if not peers:
+                print("No machine is linked. grove machine add <address> links one.")
+                return
+            seen = asyncio.run(gp.reachable([p for p in peers if p.enabled]))
+            for p in peers:
+                state = "unlinked (enabled: false)" if not p.enabled else ("reachable" if not seen[p.name] else "not reachable: " + seen[p.name])
+                print(f"{p.name}  {p.url}  {state}")
+    except gp.Refused as e:
+        raise Fail(str(e)) from None
+
+
 def cmd_ui(a) -> None:
     """At a terminal, grove tui on its repos screen (the same, and more, full
     screen); with piped input, or without textual, the line-by-line menu."""
@@ -11182,6 +11214,10 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--allow", metavar="<logins>", help="setup: the Tailscale login(s) allowed to connect, comma-separated (config.json's bridge.allow)")
     sp.add_argument("--dry-run", action="store_true", help="setup: print the settings and the service it would install, change nothing")
     sp.add_argument("-f", "--follow", action="store_true", help="logs: keep following")
+    sp = add("machine", cmd_machine, "link another machine's grove by its tailnet address: add, list, remove")
+    sp.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove"], help="add <address> (checks its bridge first), list (and whether each answers now), remove <name>")
+    sp.add_argument("target", nargs="?", metavar="address|name", help="add: the address as pasted (host, host:port, https://host, wss://host/ws); remove: the machine's name")
+    sp.add_argument("--name", metavar="<name>", help="add: what the board calls it (else the bridge's own name, else the host's first label)")
     add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
