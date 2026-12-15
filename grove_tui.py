@@ -1367,6 +1367,7 @@ BASE        ↳ the branch a change was cut from, where its PR goes; `epic PROJ-
 E           pick one of the epics recorded in the repos here
 g · s · r   group by repo · sort (repo, attention, folder) · read everything now
 M           linked machines (peers.local.json): every machine, this one, then each other one; their rows have a MACHINE.
+            With none linked, M asks for a tailnet address and links it (as `grove machine add`); A does so any time
             On another machine's row: Enter shows its agent's pane here, live, to type into (or opens its workspace
             there first); o t f m c x and v (stop) do there what they do here, through that machine's grove bridge
 l           show or hide the log of what grove ran
@@ -1421,6 +1422,7 @@ class BoardScreen(Screen):
         Binding("e", "epic", "epic"),
         Binding("E", "app.epics", "epics", show=False),
         Binding("M", "machine", "machine", show=False),
+        Binding("A", "add_machine", "add a machine", show=False),
         Binding("question_mark", "help", "help"),
         Binding("escape", "clear", "clear", show=False),
         Binding("g", "group", "group", show=False),
@@ -1587,6 +1589,7 @@ class BoardScreen(Screen):
                 if t.machine == link.peer.name:
                     health.stylize("underline")
                 text.append_text(health)
+            text.append("  ·  A adds a machine", style=GRAY)
             text.append("\n")
         ages = [("herdr", "herdr"), ("git", "git"), ("GitHub", "remote")]
         text.append("  ·  ".join(f"{name} {ago(now - b.when[k]) if k in b.when else '…'}" for name, k in ages), style=GRAY)
@@ -1843,12 +1846,15 @@ class BoardScreen(Screen):
         """M: every machine, this one, then each linked one, in turn."""
         t = self.tui
         if not t.links:
-            self.app.notify("M picks a machine once another is linked: list it in peers.local.json "
-                            "(grove tui's help in the README: Linked machines).", timeout=10)
+            t.add_machine()
             return
         order = [None, ""] + list(t.links)
         t.machine = order[(order.index(t.machine) + 1) % len(order)] if t.machine in order else None
         self.show()
+
+    def action_add_machine(self) -> None:
+        """A: link another machine by pasting its tailnet address."""
+        self.tui.add_machine()
 
     def action_group(self) -> None:
         self.tui.grouped = not self.tui.grouped
@@ -3697,6 +3703,38 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
                                       [f"grove stop {row['repo']} {row['folder']}, on {link.peer.name}."], yes="Stop it")):
             return
         await self.peer_do(link, row, "stop", f"Stopped what ran in {row['folder']} on {link.peer.name}.", repo=row["repo"], folder=row["folder"])
+
+    def add_machine(self) -> None:
+        """M with no machine linked, A otherwise: ask for a tailnet address, then link it."""
+        self.run_worker(self.add_machine_flow(), group="add-machine", exit_on_error=False)
+
+    async def add_machine_flow(self) -> None:
+        """One line: the address as pasted. The same check as `grove machine add`; the machine's rows appear without a restart."""
+        gp = peers_module()
+        text = ""
+        while True:
+            text = await self.ask(Ask("Paste a machine's tailnet address",
+                                      "e.g. lab.<tailnet>.ts.net (it runs `grove bridge`). Added to peers.local.json.",
+                                      default=text, placeholder="lab.<tailnet>.ts.net"))
+            if not text:
+                return
+            self.notify(f"Looking for a bridge at {text}…", timeout=3)
+            try:
+                url, info = await gp.probe(text)
+                peer = gp.add_machine(gp.peers_path(self.g), text, info, url)
+            except gp.Refused as e:
+                self.notify(str(e), severity="error", timeout=15)
+                continue
+            except ImportError as e:
+                self.notify(f"Linking a machine needs {e.name}: uv tool install --editable --reinstall \"{self.g.ENGINE_HOME}\"",
+                            severity="error", timeout=15)
+                return
+            break
+        link = gp.PeerLink(peer, on_change=self.peer_changed)
+        self.links[peer.name] = link
+        self.run_worker(link.run(), group=f"peer-{peer.name}", exit_on_error=False)
+        self.notify(f"Linked {peer.name}: its rows appear as it answers.", timeout=6)
+        self.peer_changed()
 
     async def peer_new_work(self, link) -> None:
         """n, on another machine: a quick change, an existing ticket or a review, started there (grove.do)."""
