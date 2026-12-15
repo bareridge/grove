@@ -193,7 +193,8 @@ def test_classic_flag_reaches_the_tui(grove_mod, monkeypatch):
     a.fn(a)
     a = p.parse_args(["ui"])
     a.fn(a)
-    assert calls == [(None, "board", False), (None, "board", True), (None, "repos", True), (None, "repos", False)]
+    # GH-39: without the simpleTui flag the default is the classic tui; --simple forces the new one
+    assert calls == [(None, "board", True), (None, "board", True), (None, "repos", True), (None, "repos", True)]
 
 
 def test_add_a_machine_is_in_the_menu_not_the_footer():
