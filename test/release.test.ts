@@ -12,9 +12,10 @@ const read = (rel: string) => readFileSync(join(root, rel), "utf8");
 // where the same release reads 1.2.0a4. They are the same version in two spellings.
 const pep440 = (v: string) => v.replace(/-edge\.(\d+)$/, "a$1");
 
-test("package.json, pyproject.toml and __version__ name the same version", () => {
+test("package.json, pyproject.toml, python/pyproject.toml and __version__ name the same version", () => {
   const pkg = JSON.parse(read("package.json")).version;
   expect(pkg).toMatch(/^\d+\.\d+\.\d+(-edge\.\d+)?$/);
+  expect(/^version = "([^"]+)"/m.exec(read("pyproject.toml"))?.[1]).toBe(pep440(pkg));
   expect(/^version = "([^"]+)"/m.exec(read("python/pyproject.toml"))?.[1]).toBe(pep440(pkg));
   expect(/^__version__ = "([^"]+)"/m.exec(read("python/grove_bridge_client/__init__.py"))?.[1]).toBe(pep440(pkg));
 });

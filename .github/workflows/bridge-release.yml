@@ -9,7 +9,7 @@ name: bridge release
 # client spells an edge release 1.2.0a4, PEP 440's form of 1.2.0-edge.4).
 on:
   push:
-    tags: ["bridge-v[0-9]+.[0-9]+.[0-9]+", "bridge-v[0-9]+.[0-9]+.[0-9]+-edge.[0-9]+"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "bridge-v[0-9]+.[0-9]+.[0-9]+", "bridge-v[0-9]+.[0-9]+.[0-9]+-edge.[0-9]+"]
 
 permissions:
   contents: write
@@ -28,22 +28,26 @@ jobs:
       - name: The tag matches the version
         run: |
           want="${GITHUB_REF_NAME#bridge-v}"
+          want="${want#v}"
           have="$(jq -r .version package.json)"
           if [ "$want" != "$have" ]; then
             echo "::error::Tag $GITHUB_REF_NAME, but package.json says $have. Bump the version (README: Releases) and tag again."
             exit 1
           fi
       - uses: astral-sh/setup-uv@v6
-      - name: Build the Python client
-        working-directory: python
-        run: uv build --out-dir ../dist
+      - name: Build packages
+        run: |
+          uv build --out-dir dist
+          uv build --project python --out-dir dist
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prev="$(git describe --tags --abbrev=0 --match 'bridge-v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          pattern="v*"
+          case "$GITHUB_REF_NAME" in bridge-v*) pattern="bridge-v*";; esac
+          prev="$(git describe --tags --abbrev=0 --match "$pattern" "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "grove-bridge ${GITHUB_REF_NAME#bridge-}" \
+            --title "grove ${GITHUB_REF_NAME#bridge-}" \
             --generate-notes ${prev:+--notes-start-tag "$prev"} \
             --verify-tag \
             $(case "$GITHUB_REF_NAME" in *-edge.*) echo --prerelease;; esac)

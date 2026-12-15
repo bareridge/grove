@@ -16,8 +16,9 @@ on:
     types: [opened, synchronize, reopened, edited]
     paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   push:
-    branches: [main]
+    branches: [main, edge]
     paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
+  workflow_call:
 
 # A new push to a PR cancels the run it replaces (a description edit only its own gate run).
 concurrency:
