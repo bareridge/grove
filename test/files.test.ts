@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mobile } from "../bridge/mobile";
@@ -32,7 +33,7 @@ describe("GET /file", () => {
   const audits: FileAuditEntry[] = [];
 
   beforeAll(async () => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), "gm-files-")));
+    root = await realpath(mkdtempSync(join(tmpdir(), "gm-files-")));
     wt1 = join(root, "wt1");
     wt2 = join(root, "wt2");
     siblingEvil = join(root, "wt1-evil");
@@ -206,7 +207,7 @@ describe("GET /file", () => {
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({
       user: "local",
-      path: join(wt1, "charts", "report.html"),
+      path: await realpath(join(wt1, "charts", "report.html")),
       type: "text/html; charset=utf-8",
       bytes: HTML_TEXT.length,
       pane: "w1:p1",
@@ -267,7 +268,7 @@ describe("GET /file auth, Origin, CORS, and mobile toggle", () => {
   let fake: FakeHerdr;
 
   beforeAll(async () => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), "gm-files-auth-")));
+    root = await realpath(mkdtempSync(join(tmpdir(), "gm-files-auth-")));
     uploadDir = join(root, "uploads");
     mkdirSync(uploadDir, { recursive: true });
     writeFileSync(join(uploadDir, "shot.png"), PNG_BYTES);
