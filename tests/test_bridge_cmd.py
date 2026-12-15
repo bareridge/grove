@@ -2,6 +2,7 @@
 that a grove user who never runs it sees nothing of it."""
 from __future__ import annotations
 
+import os
 import json
 import subprocess
 import sys
@@ -99,3 +100,32 @@ def test_grove_without_the_bridge_never_loads_it(sb):
     code = "import sys; sys.path.insert(0, %r); import grove; assert 'grove_bridge' not in sys.modules" % str(sb.tool)
     r = subprocess.run([sys.executable, "-c", code], env=sb.env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("which, needle", [("linux", 'Environment="PATH='), ("mac", "<key>PATH</key>")])
+def test_the_service_finds_bun_where_setup_found_it(monkeypatch, tmp_path, which, needle):
+    """systemd and launchd start a service with a minimal PATH, without ~/.bun/bin: the service gets the folder Bun is in."""
+    bin_dir = tmp_path / "bunhome" / "bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.setattr(gb, "kind", lambda: which)
+    monkeypatch.setattr(gb.shutil, "which", lambda t: str(bin_dir / t) if t == "bun" else None)
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
+    text = gb.service_text()
+    assert needle in text
+    assert gb.service_path().split(os.pathsep) == [str(bin_dir), "/usr/bin", "/bin"]
+
+
+def test_the_serve_hint_never_takes_over_443(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "https://box.example.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8085\n"})())
+    hint = gb.serve_hint(7341)
+    assert "--https=7341 7341" in hint and "serve --bg 7341" not in hint
+
+
+def test_the_serve_hint_when_the_port_is_served_already(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "https://box.example.ts.net:7341 (tailnet only)\n|-- / proxy http://127.0.0.1:7341\n"})())
+    assert "already serves the bridge" in gb.serve_hint(7341)
+
+
+def test_the_serve_hint_with_443_free(monkeypatch):
+    monkeypatch.setattr(gb, "run", lambda args, check=True: type("R", (), {"stdout": "No serve config\n"})())
+    assert gb.serve_hint(7341).endswith("tailscale serve --bg 7341")
