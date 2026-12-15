@@ -149,7 +149,8 @@ def test_classic_keeps_the_old_footer_and_the_default_has_the_new(sb, grove_mod,
             app, step = run(classic)
             async with app.run_test(size=(140, 50)) as pilot:
                 await until(pilot, lambda: bool(app.shown), "the board", seconds=120)
-                await pilot.pause(0.2)
+                # the footer draws its keys a moment after the board: on a slow runner (Windows) 0.2 s was not enough
+                await until(pilot, lambda: bool(rendered_footer(app)), "the footer's keys", seconds=30)
                 await step(app, pilot)
     asyncio.run(both())
     new, old = seen[False][1], seen[True][1]
