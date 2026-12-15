@@ -355,6 +355,8 @@ export class Groves {
         reviews,
         mine,
         notes: docs.flatMap(({ e, doc }) => doc.notes.map((n) => label(e, n))),
+        // One machine, whatever groves it runs: the first grove that says what its load is.
+        ...(docs.find((d) => d.doc.load)?.doc.load ? { load: docs.find((d) => d.doc.load)!.doc.load } : {}),
       },
     };
   }
