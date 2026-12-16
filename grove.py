@@ -45,7 +45,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove model         [<model> [[<repo>] <folder>]] [--default <model>|none]   the model each claude runs; switch one; the default
   grove mode          [[<repo>] <folder>] [ask|edits|auto|full]   each agent's permission mode; switch one
   grove deps          [[<repo>] <folder>]     apply the worktree setup again: finish a .venv, copies, npm install
-  grove task          [<name> [args...]]      run one of this repo's tasks in the checkout it runs in; no name: list them
+  grove task          [--on <machine>] [<name> [args...]]   run one of this repo's tasks in the checkout it runs in (or on a linked machine); no name: list them
   grove serve         [args...]               start the checkout's app: its serve task, or the repo's own way to run
   grove stop          [[<repo>] <folder>] [--task <name>]   stop what grove task / serve runs there (Ctrl+C in its herdr pane)
 
@@ -5100,23 +5100,176 @@ def cmd_task(a) -> None:
             note(f"  running: {rec['task']}  {ports}  pid {rec['child']}, for {int(time.time() - rec['started'])} s"
                  f"{'  (herdr pane ' + rec['pane'] + ')' if rec.get('pane') else ''}: grove stop ends it")
         return
-    name = a.name.lower()
-    if name in tasks:
-        script, label = tasks[name]
-        argv, what = task_argv(script) + a.args, f"{script} ({label})"
-    elif name == "serve" and serve:
-        argv, what = serve[0] + a.args, serve[1]
-    else:
-        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
-        raise Fail(f"{repo} has no task '{a.name}' (its tasks: {have}; grove task lists them)."
-                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
-                      if name == "serve" else ""))
-    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
-    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    argv, what, name = task_command(repo, path, a.name, a.args)
+    if getattr(a, "on", None):
+        return task_on(a, repo, path, name)
+    env = task_env(repo, path, name)
     dim(f"grove task {name}: {what}, in {path}")
     code = run_foreground(argv, path, env, {"repo": repo, "checkout": str(path), "task": name, "what": what})
     if code:
         sys.exit(code)
+
+
+def task_command(repo: str, path: Path, task: str, args: list[str]) -> tuple[list[str], str, str]:
+    """(argv, what it is, the task's lowercase name) for one of the repo's tasks in a checkout."""
+    tasks = repo_tasks(repo)
+    serve = None if "serve" in tasks else convention_serve(path)
+    name = task.lower()
+    if name in tasks:
+        script, label = tasks[name]
+        argv, what = task_argv(script) + args, f"{script} ({label})"
+    elif name == "serve" and serve:
+        argv, what = serve[0] + args, serve[1]
+    else:
+        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
+        raise Fail(f"{repo} has no task '{task}' (its tasks: {have}; grove task lists them)."
+                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
+                      if name == "serve" else ""))
+    return argv, what, name
+
+
+def task_env(repo: str, path: Path, name: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    return env
+
+
+# --- grove task --on: a task on a linked machine ------------------------------------
+# A build the machine at hand is slow at (a kernel, a GPU driver) runs on a linked
+# machine with more cores (peers.local.json, through its bridge): the pushed commit
+# travels through origin, grove there keeps a checkout of it and runs the task, the
+# output streams back, and the files the task's sidecar names come back into main's
+# data folder. Opt-in: nothing here runs without --on.
+
+REMOTE_OUTPUT_CHUNK = 192 * 1024
+RESULT_MARK = "\x1e"  # starts a line grove remote-task prints for the bridge, not for a reader
+
+
+def task_outputs(script: Path) -> list[str]:
+    """The files a task makes, from the sidecar beside its script (<name>.json,
+    {"outputs": ["out/Image"]}): relative paths inside the checkout. [] without one."""
+    side = script.with_suffix(".json")
+    if not side.is_file():
+        return []
+    try:
+        outputs = read_json(side).get("outputs", [])
+    except (OSError, ValueError, AttributeError) as e:
+        raise Fail(f'{side}: could not be read ({e}); it should be {{"outputs": ["out/Image"]}}.')
+    if not (isinstance(outputs, list) and len(outputs) <= 32 and all(isinstance(x, str) and safe_output_path(x) for x in outputs)):
+        raise Fail(f'{side}: "outputs" is a list of up to 32 paths inside the checkout (relative, no "..", no drive or backslash).')
+    return outputs
+
+
+def safe_output_path(path: str) -> bool:
+    return bool(path) and len(path) <= 200 and not path.startswith("/") and not re.search(r"[\\:\0]", path) and ".." not in path.split("/")
+
+
+def task_on(a, repo: str, path: Path, name: str) -> None:
+    """grove task --on <machine> <name>: run the task in this checkout's commit on a linked machine."""
+    import asyncio
+    gp, peers = peers_of_machine()
+    want = a.on.strip()
+    peer = next((p for p in peers if p.name.lower() == want.lower()), None)
+    if peer is None:
+        raise Fail(f'No linked machine is called "{want}" ({", ".join(p.name for p in peers) or "none linked"}; peers.local.json links them).')
+    if git_out("status", "--porcelain", cwd=path):
+        raise Fail(f"{path} has uncommitted changes, which {peer.name} would not get. Commit and push them first.")
+    commit = git_out("rev-parse", "HEAD", cwd=path)
+    git("fetch", "origin", "--quiet", cwd=path)
+    if not git_out("branch", "-r", "--contains", commit, cwd=path):
+        raise Fail(f"HEAD ({commit[:10]}) is not on origin, which is where {peer.name} gets it: push it first (git push).")
+    script = repo_tasks(repo).get(name, (None, ""))[0]
+    outputs = task_outputs(script) if script else []
+    branch = git_out("branch", "--show-current", cwd=path)
+    fields = {"repo": repo, "commit": commit, "name": name, "args": list(a.args), **({"outputs": outputs} if outputs else {}),
+              **({"branch": branch} if branch else {})}
+    dest = repo_root(repo) / "main" / "data" / "remote" / path.name
+    dim(f"grove task {name}: on {peer.name}, at {commit[:10]}" + (f", copying back {', '.join(outputs)} to {dest}" if outputs else ""))
+
+    def out(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    try:
+        result = asyncio.run(gp.run_task(peer, fields, out, dest))
+    except gp.Refused as e:
+        raise Fail(str(e))
+    except KeyboardInterrupt:
+        raise Fail(f"Stopped: the connection to {peer.name} is closed, which stops the task there.")
+    if not result.ok:
+        why = result.message or (f"the task exited {result.code}" if result.code else "it failed")
+        raise Fail(f"{name} on {peer.name} did not succeed: {why}.")
+    ok(f"{name} ran on {peer.name}" + (f"; copied back to {dest}: {', '.join(result.files)}" if result.files else "") + ".")
+
+
+def remote_task_checkout(repo: str, commit: str, branch: str | None) -> Path:
+    """The checkout grove keeps here for tasks run for a linked machine: one per
+    branch (build-<branch>), detached at the commit, made on first use and reused,
+    so what the build left behind makes the next one incremental."""
+    base = repo_root(repo) / "main"
+    if not (base / ".git").exists():
+        raise Fail(f"{repo} has no base clone here ({base}).")
+    if not re.match(r"^[0-9a-f]{40}$", commit):
+        raise Fail("A commit is its full 40-character hash.")
+    if git("fetch", "origin", "--quiet", cwd=base, quiet=True) or not git_ok("cat-file", "-e", f"{commit}^{{commit}}", cwd=base):
+        raise Fail(f"{commit[:10]} is not on origin (or origin cannot be reached): push it first.")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch or commit[:8]).strip("-.")[:60] or commit[:8]
+    path = repo_root(repo) / f"build-{slug}"
+    if (path / ".git").exists():
+        git("checkout", "--quiet", "--detach", "--force", commit, cwd=path, check=True)
+    else:
+        git("worktree", "add", "--quiet", "--detach", str(path), commit, cwd=base, check=True)
+    return path
+
+
+def cmd_remote_task(a) -> None:
+    """grove remote-task [--output P]... [--branch B] <repo> <commit> <name> [-- args]: what a
+    linked machine's `grove task --on` runs here, through the bridge (bridge protocol: task.run):
+    the task in the commit's checkout, its output on stdout, then the outputs it was asked for and
+    a result, as lines that start with RESULT_MARK."""
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    path = remote_task_checkout(a.repo, a.commit, a.branch)
+    argv, what, name = task_command(a.repo, path, a.name, args)
+    env = task_env(a.repo, path, name)
+    for rel in a.output:
+        if not safe_output_path(rel):
+            raise Fail(f"{rel!r} is not a path inside the checkout.")
+    print(f"grove task {name}: {what}, in {path}", flush=True)
+    ctrl_c_on()
+    try:
+        child = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as e:
+        raise Fail(f"Could not start {argv[0]}: {e}")
+    if hasattr(signal, "SIGTERM"):  # the bridge ends us when the other machine hangs up: end the task with us
+        signal.signal(signal.SIGTERM, lambda *_: (child.terminate(), sys.exit(143)))
+    out = sys.stdout.buffer
+    tail = b"\n"
+    for chunk in iter(lambda: child.stdout.read1(65536), b""):
+        out.write(chunk)
+        out.flush()
+        tail = chunk[-1:]
+    code = child.wait()
+    if tail != b"\n":
+        out.write(b"\n")
+    missing = []
+    if code == 0:
+        root = path.resolve()
+        for rel in a.output:
+            f = (path / rel).resolve()
+            if root not in f.parents or not f.is_file():
+                missing.append(rel)
+                continue
+            size, offset = f.stat().st_size, 0
+            with open(f, "rb") as fh:
+                while True:
+                    piece = fh.read(REMOTE_OUTPUT_CHUNK)
+                    offset += len(piece)
+                    last = offset >= size
+                    msg = {"path": rel, "offset": offset - len(piece), "size": size, "data": base64.b64encode(piece).decode(), "last": last}
+                    out.write(f"{RESULT_MARK}grove-file {json.dumps(msg)}\n".encode())
+                    if last:
+                        break
+    out.write(f"{RESULT_MARK}grove-end {json.dumps({'code': code, 'missing': missing})}\n".encode())
+    out.flush()
 
 
 def cmd_serve(a) -> None:
@@ -11383,7 +11536,16 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
     sp = add("task", cmd_task, "run one of this repo's tasks in the checkout it runs in; with no name, list them")
+    sp.add_argument("--on", metavar="<machine>", help="run it on a linked machine (peers.local.json) at this checkout's pushed commit: its output streams back, "
+                                                     "and the files its sidecar <name>.json lists (\"outputs\") are copied into main's data/remote/<folder>/. Before the name")
     sp.add_argument("name", nargs="?", help="the task: a script <repo>/<name>.<ext> in config.json's \"tasks\" folders or the pack's tasks/")
+    sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
+    sp = add("remote-task", cmd_remote_task, "what a linked machine's grove task --on runs here, through the bridge: the task in a checkout of a pushed commit, output and files on stdout")
+    sp.add_argument("repo", help="the repo")
+    sp.add_argument("commit", help="the full 40-character hash")
+    sp.add_argument("name", help="the task")
+    sp.add_argument("--output", action="append", default=[], metavar="<path>", help="a file the task makes, sent back when it succeeds (repeatable)")
+    sp.add_argument("--branch", metavar="<branch>", help="names the checkout (build-<branch>)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
     sp = add("serve", cmd_serve, "start this checkout's app: its serve task, or the repo's own (.wp-env.json, compose file, package.json dev)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to it")
@@ -11494,6 +11656,10 @@ def main(argv: list[str] | None = None) -> int:
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
+    if keep == 2 and raw[1:2] == ["--on"]:
+        keep = 4  # task --on <machine> <name>
+    elif keep == 2 and raw[1:2] and raw[1].startswith("--on="):
+        keep = 3
     passthru = raw[keep:] if keep and len(raw) > keep and raw[1:2] not in (["-h"], ["--help"]) else []
     a = p.parse_args(raw[:keep] if passthru else raw)
     if passthru:

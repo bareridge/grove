@@ -1,0 +1,15 @@
+{
+  "t": "task.run",
+  "id": "b1",
+  "grove": "local",
+  "repo": "app",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "name": "build",
+  "args": [
+    "-j8"
+  ],
+  "outputs": [
+    "out/Image"
+  ],
+  "branch": "GH-12-Widget"
+}

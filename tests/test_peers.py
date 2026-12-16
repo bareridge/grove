@@ -113,7 +113,8 @@ class FakeBridge:
     """A grove bridge on 127.0.0.1, from data: bridge first, then session; grove
     on grove.watch; frame on watch; ok / grove.result for requests, recorded."""
 
-    def __init__(self, rows=None, panes=None, protocol=1, results=None, load=None):
+    def __init__(self, rows=None, panes=None, protocol=1, results=None, load=None, task=None):
+        self.task = task  # task.run: a function of the message, returning what to answer (a dict each, or "close"); None: unknown, as a bridge before tasks
         self.load = load  # the machine's load, in its board (grove load --json)
         self.rows = rows if rows is not None else [bridge_row()]
         self.panes = panes if panes is not None else [
@@ -164,11 +165,17 @@ class FakeBridge:
                                               "ok": ok, "out": out}))
                 elif t in ("send", "keys"):
                     await ws.send(json.dumps({"t": "ok", "id": msg["id"]}))
+                elif t == "task.run" and self.task:
+                    for reply in self.task(msg):
+                        if reply == "close":
+                            await ws.close()
+                            return
+                        await ws.send(json.dumps({"id": msg["id"], **reply}))
                 elif t == "repos.list":
                     await ws.send(json.dumps({"t": "repos", "repos": [{"grove": "local", "name": "app", "tracker": "github:me/app",
                                                                        "defaultChange": "ticket"}], "error": ""}))
                 else:
-                    await ws.send(json.dumps({"t": "error", "message": f"unknown message {t}"}))
+                    await ws.send(json.dumps({"t": "error", "id": msg.get("id"), "message": f"unknown message {t}"}))
         except websockets.ConnectionClosed:
             pass
         finally:

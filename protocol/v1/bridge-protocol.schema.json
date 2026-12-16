@@ -3116,6 +3116,9 @@
         },
         {
           "$ref": "#/$defs/to.diff.get"
+        },
+        {
+          "$ref": "#/$defs/to.task.run"
         }
       ]
     },
@@ -3229,6 +3232,15 @@
         },
         {
           "$ref": "#/$defs/from.diff"
+        },
+        {
+          "$ref": "#/$defs/from.task.out"
+        },
+        {
+          "$ref": "#/$defs/from.task.file"
+        },
+        {
+          "$ref": "#/$defs/from.task.end"
         }
       ]
     },
@@ -4880,6 +4892,139 @@
         }
       ],
       "description": "What a pane's agent changed in its worktree."
+    },
+    "to.task.run": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.run"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 32
+        },
+        "branch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "repo",
+        "commit",
+        "name"
+      ],
+      "description": "Runs a repo's task on a pushed commit, here, for a linked machine: streamed as `task.out` and `task.file`, ended by one `task.end`."
+    },
+    "from.task.out": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.out"
+        },
+        "id": {},
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "text"
+      ],
+      "description": "A piece of a running task's output (stdout and stderr together)."
+    },
+    "from.task.file": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.file"
+        },
+        "id": {},
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "data": {
+          "type": "string"
+        },
+        "last": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "path",
+        "data",
+        "last"
+      ],
+      "description": "A piece of a finished task's output file, base64, in order; `last` ends that file."
+    },
+    "from.task.end": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.end"
+        },
+        "id": {},
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "integer"
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "description": "A task run ended, or was refused: `ok` is true when the task exited 0 and made every output."
     }
   }
 }

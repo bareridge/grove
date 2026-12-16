@@ -33,6 +33,7 @@ Textual is not imported here: grove_tui runs the links in its own event loop.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -194,6 +195,7 @@ class PeerLink:
         self.ws = None
         self.waiting: dict[str, asyncio.Future] = {}
         self.expecting: dict[str, list[asyncio.Future]] = {}  # reads answered by a message of their own (repos.list: repos)
+        self.tasks: dict[str, asyncio.Queue] = {}  # runs under way (task.run): what the bridge says of each, by id
         self.next_id = 0
         self.pane_sink = None        # the open pane view's: called with each frame / closed message
         self.watching: tuple | None = None  # (pane, cols, rows): asked again after a reconnect
@@ -304,6 +306,10 @@ class PeerLink:
             for fut in self.expecting.pop(t):
                 if not fut.done():
                     fut.set_result(msg)
+        elif t in ("task.out", "task.file", "task.end", "error") and str(msg.get("id")) in self.tasks:
+            if t == "error":  # a bridge without tasks says "unknown message task.run"
+                msg = {"t": "task.end", "id": msg.get("id"), "ok": False, "message": str(msg.get("message", "refused"))}
+            self.tasks[str(msg.get("id"))].put_nowait(msg)
         elif t in ("grove.result", "ok", "error"):
             fut = self.waiting.pop(str(msg.get("id")), None) if msg.get("id") is not None else None
             if fut and not fut.done():
@@ -319,6 +325,8 @@ class PeerLink:
                 fut.set_exception(Refused(why))
         self.waiting.clear()
         self.expecting.clear()
+        for q in self.tasks.values():
+            q.put_nowait({"t": "task.lost", "message": why})
 
     # --- asking -----------------------------------------------------------------
 
@@ -357,6 +365,55 @@ class PeerLink:
         if answer.get("t") == "error":
             return False, str(answer.get("message", ""))
         return bool(answer.get("ok")), str(answer.get("out", ""))
+
+    async def task(self, fields: dict, out, dest: Path) -> "TaskResult":
+        """task.run on that machine: its output to out(text) as it comes, the files it
+        sends back kept beside their final place until the task ends well, then moved
+        into dest. Raises Refused when the connection is lost (the run stops there)."""
+        self.next_id += 1
+        rid = f"task-{self.next_id}"
+        queue: asyncio.Queue = asyncio.Queue()
+        self.tasks[rid] = queue
+        parts: dict[str, Path] = {}
+        try:
+            await self.send({"t": "task.run", "id": rid, **fields})
+            while True:
+                msg = await queue.get()
+                t = msg.get("t")
+                if t == "task.out":
+                    out(str(msg.get("text", "")))
+                elif t == "task.file":
+                    rel = str(msg.get("path", ""))
+                    if not safe_rel(rel):
+                        raise Refused(f"{self.peer.name} sent a file called {rel!r}: refused, nothing kept")
+                    part = Path(str(dest / rel) + ".grove-part")
+                    part.parent.mkdir(parents=True, exist_ok=True)
+                    first = rel not in parts or msg.get("offset") == 0
+                    try:
+                        chunk = base64.b64decode(str(msg.get("data", "")), validate=True)
+                    except ValueError:
+                        raise Refused(f"{self.peer.name} sent {rel} in a form that is not base64") from None
+                    with open(part, "wb" if first else "ab") as f:
+                        f.write(chunk)
+                    parts[rel] = part
+                elif t == "task.lost":
+                    raise Refused(f"{msg.get('message')}: the task there was stopped, and nothing was copied back")
+                elif t == "task.end":
+                    ok = bool(msg.get("ok"))
+                    done = []
+                    if ok:
+                        for rel, part in parts.items():
+                            final = dest / rel
+                            part.replace(final)
+                            done.append(rel)
+                        parts = {}
+                    return TaskResult(ok=ok, code=msg.get("code") if isinstance(msg.get("code"), int) else None,
+                                      message=str(msg.get("message", "")), files=done,
+                                      missing=[x for x in msg.get("missing") or [] if isinstance(x, str)])
+        finally:
+            self.tasks.pop(rid, None)
+            for part in parts.values():  # a run that did not end well leaves no half file
+                part.unlink(missing_ok=True)
 
     async def type_text(self, pane: str, text: str, submit: bool = False, clear: bool = False) -> None:
         msg = {"t": "send", "pane": pane, "text": text}
@@ -400,6 +457,20 @@ class PeerLink:
 
     def agent_pane(self, workspace: str | None) -> dict | None:
         return next((p for p in self.panes_of(workspace) if p.get("agent")), None)
+
+
+@dataclass
+class TaskResult:
+    ok: bool
+    code: int | None = None
+    message: str = ""
+    files: list[str] = field(default_factory=list)    # outputs copied back, as asked
+    missing: list[str] = field(default_factory=list)  # outputs the task did not make
+
+
+def safe_rel(path: str) -> bool:
+    """A file path inside a checkout: relative, with no .., drive or backslash."""
+    return bool(path) and not path.startswith("/") and not re.search(r'[\\:\0]', path) and ".." not in path.split("/")
 
 
 class TooOld(Exception):
@@ -531,6 +602,28 @@ async def start_where(peers: list[Peer], action: str, fields: dict, require_room
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run_task(peer: Peer, fields: dict, out, dest: Path, connect=None) -> TaskResult:
+    """fields as a task.run (repo, commit, name, args, outputs, branch) on that machine, its first
+    grove that answers. Raises Refused: not reachable, no grove there, the connection lost."""
+    link = PeerLink(peer, connect=connect)
+    run = asyncio.ensure_future(link.run())
+    try:
+        await read_board(link)
+        if link.state.status != "online":
+            raise Refused(f"{peer.name} is {link.state.status}" + (f" ({link.state.error})" if link.state.error else ""))
+        groves = [x for x in link.state.groves if not x.get("unsupported") and not x.get("error")]
+        if not groves:
+            raise Refused(f"{peer.name} has no grove that answers")
+        result = await link.task({**fields, "grove": groves[0]["id"]}, out, dest)
+        if not result.ok and result.message.startswith("unknown message"):
+            raise Refused(f"{peer.name}'s bridge is too old to run tasks for another machine: update grove-bridge there")
+        return result
+    finally:
+        link.stop()
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
 
 
 # --- grove machine add / list / remove ----------------------------------------------

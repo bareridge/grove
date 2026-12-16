@@ -652,6 +652,18 @@ The note has the ticket and how to read it (a quick change: none), what was done
 { "profile": "team", "tasks": ["C:/dev/my-tools/main/grove-tasks"] }
 ```
 
+**On a linked machine: `grove task --on <machine> <name> [<args>...]`** (`--on <machine>` goes before the task's name).
+A build the machine at hand is slow at (a kernel, a GPU driver) can run on a [linked machine](#grove-machine) with more cores. Opt-in: nothing changes without `--on` (before the task's name: after it, `--on` is the task's own argument, as ever). The checkout must be clean and its HEAD pushed, since the commit travels through origin, never as files; the repo and the task must exist on the other machine too (its own pack's, or tasks folder).
+
+- **There**, through its bridge ([`task.run`](docs/bridge-protocol.md#tasks-for-a-linked-machine)), `grove remote-task` keeps one checkout of the repo per branch, `<dev>/<repo>/build-<branch>`, detached at the commit: made the first time, reused after, so what a build leaves behind makes the next one incremental. It runs the task there as `grove task` would (same variables, in that checkout). It is never an agent's worktree, and nothing is installed into it: the task does what it needs.
+- **Back here**, the task's output streams to the terminal as it is made. Ctrl+C, or the connection dropping, stops the task there; a machine that is away, a bridge older than this, or a grove there without the task is said, and nothing is left half-copied.
+- **Outputs**: a task names the files it makes in a sidecar beside its script, `<name>.json` in the same folder (`{"outputs": ["out/Image", "out/dtb/board.dtb"]}`: up to 32 paths, relative to the checkout, no `..`). When the task exits 0 and has made every one of them, they are copied to `<repo>/main/data/remote/<folder>/<path>`: in the main clone's data folder (data lives once), never in the worktree, each kept apart until the whole run succeeded. A failed run copies nothing. `grove` exits with 0 when it all worked, 1 otherwise.
+
+The task's own sidecar is read here, from the task that this machine finds by the same name.
+
+### `grove remote-task`
+`grove remote-task [--output <path>]... [--branch <branch>] <repo> <commit> <name> [<args>...]`: what a linked machine's [`grove task --on`](#grove-task) runs here, through this machine's bridge (`task.run`); nothing a person types. It fetches the repo's origin, keeps one checkout `<dev>/<repo>/build-<branch>` (`--branch`, else the commit's first 8 characters) detached at `<commit>` (the full 40 characters, which must be on origin), runs the repo's task `<name>` in it with `<args>`, and prints its output on stdout, then, only when the task exited 0, each `--output <path>` it made (relative to the checkout) in base64 pieces, then its result, as lines starting with the control character `0x1e` (`grove-file`, `grove-end`) that the bridge relays. An output the task did not make is listed as missing in the result. Ending it (SIGTERM, as the bridge does when the connection closes) ends the task too.
+
 ### `grove serve`
 `grove serve [<args>...]`: start the checkout's app: the repo's task called `serve` (`grove task serve`), or, without one, the repo's own way to run itself, by its ecosystem's convention: `.wp-env.json` (`npx wp-env start`), a compose file (`docker compose up`), `package.json`'s `dev` or `start` script. `<args>` go to it.
 
