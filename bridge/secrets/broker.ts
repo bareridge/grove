@@ -50,7 +50,7 @@ export type Outcome = { ok: true; value: string } | { ok: true; ciphertext: stri
 /** One line of the audit trail. It never has a value. */
 export interface AuditEntry {
   at: number;
-  event: "requested" | "approved" | "provided" | "denied" | "expired" | "refused" | "granted" | "read-failed" | "cancelled" | "unsealed" | "vault-failed" | "paired" | "unpaired";
+  event: "requested" | "approved" | "provided" | "denied" | "expired" | "refused" | "granted" | "read-failed" | "cancelled" | "unsealed" | "revealed" | "vault-failed" | "paired" | "unpaired";
   request?: string;
   ref?: string;
   /** Input and vault requests: which variable or secret was asked for (never its value). */

@@ -535,6 +535,51 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
     }
   });
 
+  test("reveal: the value comes back only sealed to the phone's one-time key", async () => {
+    const h = await bridgeWith();
+    try {
+      expect(await h.call({ t: "vault.status" })).toMatchObject({ reveal: true });
+      const key = await setUp(h);
+      const store = (await h.call({ t: "vault.request", op: "store", name: "API_TOKEN" })).request;
+      await h.call({ t: "vault.unseal", ...h.p.unseal(store, { key, value: VALUE }) });
+      const refused = async (u: object, why: RegExp) => expect(await h.call({ t: "vault.unseal", ...u })).toMatchObject({ t: "error", message: expect.stringMatching(why) });
+
+      // Refused: unsigned or another key's signature, an unregistered device, no recipient, a bad name.
+      const r = (await h.call({ t: "vault.request", op: "reveal", name: "API_TOKEN" })).request;
+      expect(r).toMatchObject({ kind: "vault", op: "reveal", name: "API_TOKEN" });
+      await refused({ ...h.p.unseal(r, { key, recipient: true }), signature: undefined }, /signature/);
+      await refused(h.p.unseal(r, { key, recipient: true }, {}, phone().privateKey), /signature/);
+      await refused({ ...h.p.unseal(r, { key, recipient: true }), device: "nobody" }, /isn't registered/);
+      await refused(h.p.unseal(r, { key }), /takes key, recipient/);
+      expect(await h.call({ t: "vault.request", op: "reveal" })).toMatchObject({ t: "error" });
+
+      // Right: the value is in the answer only sealed, and only the phone's private half opens it.
+      const out = await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, recipient: true }) });
+      expect(out).toMatchObject({ t: "vault.result", op: "reveal", ok: true, name: "API_TOKEN" });
+      expect(typeof out.value).toBe("string");
+      expect(JSON.stringify(out)).not.toContain(VALUE);
+      expect(openFor(out.value, h.p.recipientPriv, h.p.recipientPub, r.id, r.nonce)!.toString()).toBe(VALUE);
+
+      // An unknown name gets the fixed error, with no value.
+      const u = (await h.call({ t: "vault.request", op: "reveal", name: "NOPE" })).request;
+      const miss = await h.call({ t: "vault.unseal", ...h.p.unseal(u, { key, recipient: true }) });
+      expect(miss).toMatchObject({ t: "vault.result", op: "reveal", ok: false, error: expect.stringContaining("no secret called") });
+      expect(miss.value).toBeUndefined();
+
+      // Audited as revealed, naming the device; the value is in no log, audit line, notice or frame.
+      const audit = readFileSync(join(h.sdir, "audit.log"), "utf8");
+      expect(audit.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.event === "revealed")).toMatchObject({ name: "API_TOKEN", device: "pixel" });
+      for (const s of [VALUE, UNSEAL_KEY]) {
+        expect(audit).not.toContain(s);
+        expect(h.logs.join("\n")).not.toContain(s);
+        expect(JSON.stringify(h.notices)).not.toContain(s);
+        expect(JSON.stringify(h.msgs)).not.toContain(s);
+      }
+    } finally {
+      h.close();
+    }
+  });
+
   test("remember and send with one signature: the store runs, then the typed value is handed over", async () => {
     const h = await bridgeWith();
     try {

@@ -7,6 +7,8 @@ A schedule is a trigger and what to do when it fires:
               --on review-requested            a PR asks the gh user's review (any repo cloned here, or --repo)
               --on issue-labeled:<label>       an open issue of --repo gets the label
               --on pr-checks-failed            one of the gh user's open PRs in --repo has failing checks
+              --on console                     a log stream (--file, --device or --cmd) sends a phone notification when a
+                                               --pattern matches or it falls silent (--silence): see "Console watchers"
     steps     --action quick|ticket|review|nudge    one step, or a recipe: --step quick --step wait-pr --step review ...
 
 A step is `do` or `do=text`:
@@ -26,25 +28,46 @@ Definitions live in the pack (schedules.json, shared by PR; --share) or locally
 carries on where it stopped; `grove schedule tick --watch` (started by `add`) fires
 what is due and advances the runs. A step that starts an agent waits for room on
 this machine (grove load: maxAgents, minFreeMemory) instead of piling on.
+
+Console watchers (opt-in: nothing reads a log until one is added). `--on console` takes no steps: each
+`--pattern 'REGEX[=title]'` that matches a line of the stream is a notification (grove notify) with the last
+`--lines` lines (default 20) as its body, cut to what a notification holds, and `--silence N` sends one when
+nothing was written for N minutes. Secrets are redacted from the lines it sends: `--redact REGEX` (repeatable)
+and, always, `password|token|secret|api key = value`. Read by `grove schedule tick --watch`, from now on:
+a file is followed from its end, a device is opened read-only, a command's output (stdout and stderr) is read
+and the command started again if it ends.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
+import select
+import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 START_STEPS = ("quick", "ticket", "review", "nudge")
 STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
-ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed")
+ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed", "console")
 FINAL = ("done", "failed", "declined")
 KEEP_RUNS = 200
 POLL = float(os.environ.get("GROVE_SCHEDULE_POLL") or 30.0)         # seconds between the watcher's looks
 EVENT_POLL = float(os.environ.get("GROVE_SCHEDULE_EVENT_POLL") or 120.0)  # seconds between asking GitHub
+CONSOLE_POLL = 5.0                                                 # seconds between the watcher's looks at a console, when one is watched
+CONSOLE_SOURCES = ("file", "device", "cmd")
+CONSOLE_LINES = 20                                                 # lines of context in a notification, by default
+CONSOLE_COOLDOWN = 60.0                                            # seconds before one pattern notifies again
+CONSOLE_PENDING = 2000                                            # lines waiting for a look, at most (a flood keeps the newest)
+CONSOLE_KEEP = 200                                                 # lines remembered per console
+BODY_MAX = 1000                                                    # what a notification body holds (grove_notify)
+DEFAULT_REDACT = (r"(?i)([\"']?[\w.-]*(?:pass(?:word|wd)?|token|secret|api[_ -]?key)\w*[\"']?\s*[=:]\s*)"
+                  r"(?:\"[^\"]*\"|'[^']*'|\S+)")                  # name = value, either one quoted, the value whole
 WAIT_PR_LIMIT = 7 * 86400                                          # a wait-pr that long fails the run
 
 
@@ -108,6 +131,8 @@ def validate(s, where: str) -> None:
         bad('"cron" and "on" together: choose one (neither: it runs by hand, grove schedule run)')
     if s.get("cron"):
         parse_cron(s["cron"])
+    elif s.get("on") == "console":
+        validate_console(s, bad)
     elif s.get("on"):
         kind, _, arg = str(s["on"]).partition(":")
         if kind not in ON_KINDS:
@@ -117,6 +142,8 @@ def validate(s, where: str) -> None:
         if kind != "review-requested" and not s.get("repo"):
             bad(f"{kind} needs a repo")
     steps = s.get("steps")
+    if s.get("on") == "console":
+        return
     if not isinstance(steps, list) or not steps:
         bad('"steps" is a list of steps')
     for st in steps:
@@ -126,6 +153,32 @@ def validate(s, where: str) -> None:
             bad("an ask step needs its question: ask=<question>")
     if any(st["do"] in ("quick", "ticket", "nudge") for st in steps) and not s.get("repo") and not (s.get("on") or "").startswith("review-requested"):
         bad("a step that starts work needs a repo")
+
+
+def validate_console(s: dict, bad) -> None:
+    c = s.get("console")
+    if not isinstance(c, dict):
+        bad('"console" is needed: a source (file, device or cmd), patterns and/or a silence')
+    src = c.get("source")
+    if not isinstance(src, dict) or len(src) != 1 or next(iter(src)) not in CONSOLE_SOURCES or not isinstance(next(iter(src.values())), str) \
+            or not next(iter(src.values())).strip():
+        bad(f"a console has one source: {', '.join('--' + k for k in CONSOLE_SOURCES)}")
+    pats = c.get("patterns", [])
+    if not isinstance(pats, list) or not all(isinstance(p, dict) and isinstance(p.get("match"), str) and p["match"] for p in pats):
+        bad('"patterns" is a list of {"match": regex, "title": text}')
+    for rx in [p["match"] for p in pats] + list(c.get("redact", [])):
+        try:
+            re.compile(rx)
+        except (re.error, TypeError) as e:
+            bad(f"{rx!r} is not a regular expression: {e}")
+    silence = c.get("silence")
+    if silence is not None and (isinstance(silence, bool) or not isinstance(silence, (int, float)) or silence <= 0):
+        bad('"silence" is a number of minutes')
+    lines = c.get("lines", CONSOLE_LINES)
+    if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= CONSOLE_KEEP:
+        bad(f'"lines" is 1 to {CONSOLE_KEEP}')
+    if not pats and silence is None:
+        bad("a console needs a --pattern or a --silence: otherwise it never says anything")
 
 
 # --- cron -------------------------------------------------------------------------
@@ -446,7 +499,7 @@ def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
                 state_write(g, state)
                 run = start_run(g, s, f"cron {s['cron']}", {})
                 out.append(f"{name}: fired (run #{run['id']})")
-        elif s.get("on") and (force_events or now - state["polled"].get(name, 0) >= EVENT_POLL):
+        elif s.get("on") and s["on"] != "console" and (force_events or now - state["polled"].get(name, 0) >= EVENT_POLL):
             state["polled"][name] = now
             for trigger, ctx in events(g, s, state, shared):
                 run = start_run(g, s, trigger, ctx)
@@ -458,6 +511,200 @@ def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
         if run["status"] in ("running", "waiting") and advance(g, run, now):
             persist(g, run)
             out.append(f"run #{run['id']} ({run['schedule']}): {run['status']}" + (f", {run['result']}" if run.get("result") else ""))
+    return out
+
+
+# --- console watchers ----------------------------------------------------------------------
+
+class Console:
+    """One log stream, read by a background thread. The stream is opened here, before the thread starts, so
+    "from now on" means from the moment of the watcher's look, and a source that cannot be opened is `error`."""
+
+    def __init__(self, source: dict, last: float | None = None):
+        self.kind, self.target = next(iter(source.items()))
+        self.fresh: collections.deque = collections.deque(maxlen=CONSOLE_PENDING)  # lines not looked at yet (the oldest go first)
+        self.history: collections.deque = collections.deque(maxlen=CONSOLE_KEEP)   # lines already looked at
+        self.count = 0                      # lines read, in all
+        self.last = time.time() if last is None else last   # when bytes last came (or it started)
+        self.error = ""
+        self.proc = None
+        self.fd = None
+        self.pos, self.ident = 0, (0, 0)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread = None
+        try:
+            self._open()
+        except (OSError, ValueError) as e:
+            self.error = f"{self.target}: {getattr(e, 'strerror', None) or e}"
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def alive(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def _open(self) -> None:
+        if self.kind == "file":
+            st = os.stat(self.target)                   # not held open: Windows would not let a logger rotate a file we hold
+            self.pos, self.ident = st.st_size, (st.st_ino, st.st_dev)
+        elif self.kind == "device":
+            self.fd = os.open(self.target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
+        else:
+            argv = self.target if os.name == "nt" else shlex.split(self.target)  # Windows takes the command line as written
+            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.fd = self.proc.stdout.fileno()
+
+    def _add(self, raw: bytes) -> None:
+        with self.lock:
+            self.fresh.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+            self.count += 1
+
+    def _read(self):
+        """Bytes, b"" at the end of a command's output, None when there is nothing yet (a file, a device)."""
+        if self.kind == "cmd":
+            return os.read(self.fd, 4096)
+        if self.kind == "device" and os.name != "nt":
+            if not select.select([self.fd], [], [], 0.2)[0]:
+                return None
+            try:
+                return os.read(self.fd, 4096) or None   # a serial line has no end
+            except BlockingIOError:
+                return None
+        if self.kind == "device":
+            return os.read(self.fd, 4096) or None       # Windows: blocks; a serial line has no end
+        try:
+            st = os.stat(self.target)
+            if st.st_ino and (st.st_ino, st.st_dev) != self.ident:
+                self.ident, self.pos = (st.st_ino, st.st_dev), 0   # a new file at the path (rotated in): all of it is new
+            elif st.st_size < self.pos:
+                self.pos = 0                            # truncated
+            if st.st_size > self.pos:
+                with open(self.target, "rb") as f:
+                    f.seek(self.pos)
+                    chunk = f.read(4096)
+                self.pos += len(chunk)
+                return chunk or None
+        except OSError:
+            pass                                        # gone for a moment: the new one is not there yet
+        self.stop.wait(0.2)
+        return None
+
+    def _run(self) -> None:
+        buf = b""
+        try:
+            while not self.stop.is_set():
+                chunk = self._read()
+                if chunk == b"":
+                    break
+                if chunk is None:
+                    continue
+                self.last = time.time()                  # progress without a newline is output too
+                *done, buf = (buf + chunk).split(b"\n")
+                for raw in done:
+                    self._add(raw)
+                buf = buf[-65536:]
+            if buf and not self.stop.is_set():
+                self._add(buf)
+            if not self.stop.is_set():
+                self.error = f"the command ended ({self.proc.wait()})" if self.proc else "the device closed"
+        except (OSError, ValueError) as e:
+            if not self.stop.is_set():
+                self.error = f"{self.target}: {getattr(e, 'strerror', None) or e}"
+        finally:
+            try:
+                if self.proc is None and self.fd is not None:
+                    os.close(self.fd)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """Stop reading, and wait for the reader to let go: a replacement must not share the stream."""
+        self.stop.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        if self.thread:
+            self.thread.join(2)
+
+    def take(self) -> tuple[list[str], list[str]]:
+        """(the lines read before this look, the lines new since the last one)."""
+        with self.lock:
+            fresh, self.fresh = list(self.fresh), collections.deque(maxlen=CONSOLE_PENDING)
+            before = list(self.history)
+            self.history.extend(fresh)
+            return before, fresh
+
+
+def redact(text: str, extra: list[str]) -> str:
+    text = re.sub(DEFAULT_REDACT, lambda m: f"{m.group(1)}[redacted]", text)
+    for rx in extra:
+        text = re.sub(rx, "[redacted]", text)
+    return text
+
+
+def console_body(lines: list[str], cfg: dict) -> str:
+    """The last lines, redacted, and cut from the front to what a notification holds."""
+    out = [redact(l, cfg.get("redact", [])) for l in lines[-cfg.get("lines", CONSOLE_LINES):]]
+    body = "\n".join(out).strip()
+    return body if len(body) <= BODY_MAX else "…" + body[-(BODY_MAX - 1):]
+
+
+def console_notify(title: str, body: str) -> str:
+    """Send it; an error line, or "" when sent. A watcher never stops for a missing bridge."""
+    import grove_notify
+    try:
+        grove_notify.send(grove_notify.build_message(title, body, "high"))
+        return ""
+    except Exception as e:  # noqa: BLE001 - not sent: said in the log, the watcher goes on
+        return str(e)[:200]
+
+
+def console_look(g, s: dict, c: Console, st: dict, now: float) -> list[str]:
+    """Look at what a console wrote since last time: the lines that say what happened."""
+    cfg, name, out = s["console"], s["name"], []
+    before, fresh = c.take()
+    pats = [(re.compile(p["match"]), p.get("title") or f"{name}: {p['match']}"[:120]) for p in cfg.get("patterns", [])]
+    seen = before + fresh
+    for i, line in enumerate(fresh):
+        for rx, title in pats:
+            if rx.search(line) and now - st["fired"].get(rx.pattern, 0) >= CONSOLE_COOLDOWN:
+                st["fired"][rx.pattern] = now
+                err = console_notify(title, console_body(seen[:len(before) + i + 1], cfg))  # the context ends at the matching line
+                out.append(f"{name}: {title}" + (f" (not sent: {err})" if err else ""))
+    silence = cfg.get("silence")
+    if silence and c.last > st.get("last", 0):
+        st["last"], st["quiet"] = c.last, False
+    elif silence and not st.get("quiet") and now - c.last >= silence * 60:
+        st["quiet"] = True                              # once, until output comes again
+        err = console_notify(f"{name}: no output for {silence:g} min", console_body(seen, cfg))
+        out.append(f"{name}: silent for {silence:g} min" + (f" (not sent: {err})" if err else ""))
+    return out
+
+
+def console_tick(g, consoles: dict, marks: dict, now: float | None = None) -> list[str]:
+    """One look at every console schedule (the watcher's): readers started, restarted or stopped to match the definitions."""
+    now = time.time() if now is None else now
+    state, out = state_read(g), []
+    wanted = {s["name"]: s for s, _ in all_defs(g) if s.get("on") == "console" and s["name"] not in state["paused"]}
+    for name in [n for n in consoles if n not in wanted or consoles[n][1] != wanted[n]]:
+        consoles.pop(name)[0].close()                  # removed, paused or changed
+        marks.pop(name, None)
+    for name, s in wanted.items():
+        if name not in consoles:
+            consoles[name] = (Console(s["console"]["source"]), s)
+            marks[name] = {"fired": {}, "quiet": False}
+        c, _ = consoles[name]
+        ended = not c.alive()                          # asked first: what it wrote before ending is still looked at below
+        out += console_look(g, s, c, marks[name], now)
+        if ended:                              # a command that ended, a device that closed, a file not there yet: again
+            c.close()
+            c = Console(s["console"]["source"], last=c.last)  # (what it wrote was looked at above; its silence counts on)
+            consoles[name] = (c, s)
+        if c.error != state["errors"].get(name, ""):
+            state["errors"][name] = c.error
+            if not c.error:
+                state["errors"].pop(name)
+            state_write(g, state)
     return out
 
 
@@ -495,15 +742,22 @@ def watch(g) -> None:
     pidfile = state_dir(g) / "runner.pid"
     pidfile.parent.mkdir(parents=True, exist_ok=True)
     pidfile.write_text(str(os.getpid()), encoding="utf-8")
+    consoles: dict = {}
+    marks: dict = {}
+    last_tick = 0.0
     while True:
         try:
-            for line in tick(g):
+            if time.time() - last_tick >= POLL:
+                last_tick = time.time()
+                for line in tick(g):
+                    print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
+            for line in console_tick(g, consoles, marks):
                 print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
         except ScheduleError as e:
             print(time.strftime("%Y-%m-%d %H:%M:%S"), f"error: {e}", flush=True)
         if not all_defs(g):
             return
-        time.sleep(POLL)
+        time.sleep(CONSOLE_POLL if consoles else POLL)
 
 
 # --- the command ----------------------------------------------------------------------------
@@ -514,6 +768,44 @@ def parse_step(text: str) -> dict:
     if do not in STEP_KINDS:
         raise ScheduleError(f"a step is one of {', '.join(STEP_KINDS)} (or do=text), not {text!r}")
     return {"do": do, **({"text": body.strip()} if eq and body.strip() else {})}
+
+
+def split_title(text: str) -> tuple[str, str]:
+    """'REGEX=title' at the first "=" that is not escaped or inside a [character class]."""
+    depth, i = 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 1
+        elif ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        elif ch == "=" and not depth:
+            return text[:i], text[i + 1:].strip()
+        i += 1
+    return text, ""
+
+
+def console_def(a) -> dict:
+    """The "console" of a schedule from add's flags."""
+    given = [(k, v) for k, v in (("file", a.file), ("device", a.device), ("cmd", a.cmd)) if v]
+    if len(given) != 1:
+        raise ScheduleError("--on console needs one source: --file <path>, --device <path> or --cmd <command>.")
+    c: dict = {"source": dict(given)}
+    pats = []
+    for text in a.pattern or []:
+        match, title = split_title(text)
+        pats.append({"match": match, **({"title": title} if title else {})})
+    if pats:
+        c["patterns"] = pats
+    if a.silence is not None:
+        c["silence"] = a.silence
+    if a.redact:
+        c["redact"] = list(a.redact)
+    if a.lines is not None:
+        c["lines"] = a.lines
+    return c
 
 
 def last_run(runs: list[dict], name: str) -> dict | None:
@@ -568,6 +860,8 @@ def run_action(g, a) -> None:
                     st["key"] = a.ticket
         s = {"name": a.name, **({"repo": a.repo} if a.repo else {}), **({"cron": a.cron} if a.cron else {}),
              **({"on": a.on} if a.on else {}), "steps": steps}
+        if a.on == "console":
+            s["console"] = console_def(a)
         validate(s, "new schedule")
         if a.repo and not g.find_repo(a.repo):
             raise ScheduleError(f"{a.repo} is not a repo here (grove add-repo).")
@@ -588,7 +882,7 @@ def run_action(g, a) -> None:
         for s, where in all_defs(g):
             run = last_run(data["runs"], s["name"])
             rows.append({"name": s["name"], "repo": s.get("repo", ""), "trigger": f"cron {s['cron']}" if s.get("cron") else f"on {s['on']}" if s.get("on") else "by hand",
-                         "steps": [st["do"] + (f"={st['text']}" if st.get("text") else "") for st in s["steps"]], "defined": where,
+                         "steps": [st["do"] + (f"={st['text']}" if st.get("text") else "") for st in s.get("steps", [])] or (["notify"] if s.get("on") == "console" else []), "defined": where,
                          "paused": s["name"] in state["paused"], "lastRun": run, "error": state["errors"].get(s["name"], ""),
                          "running": sum(1 for r in data["runs"] if r["schedule"] == s["name"] and r["status"] not in FINAL)})
         if a.json:
@@ -631,6 +925,8 @@ def run_action(g, a) -> None:
         g.ok(f'Schedule "{s["name"]}" removed.')
     elif action == "run":
         s, _ = find_def(g, a.name or "")
+        if s.get("on") == "console":
+            raise ScheduleError("a console watcher is not run: grove schedule tick --watch reads it.")
         ctx = {k: v for k, v in (("repo", a.repo), ("number", a.number), ("key", a.ticket)) if v}
         if s.get("on") and not ctx.get("number") and s["on"].startswith("review"):
             raise ScheduleError("a review-requested schedule run by hand needs the PR: --repo R --number N")

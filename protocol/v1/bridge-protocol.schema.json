@@ -4566,6 +4566,7 @@
           "enum": [
             "setup",
             "store",
+            "reveal",
             "list",
             "forget"
           ]
@@ -4578,7 +4579,7 @@
         "t",
         "op"
       ],
-      "description": "secrets extension, with the vault on. Opens a request for the phone to answer with vault.unseal: set the vault up, remember a secret, list the names, or forget one. A read is an agent's."
+      "description": "secrets extension, with the vault on. Opens a request for the phone to answer with vault.unseal: set the vault up, remember a secret, show one to the phone itself (reveal), list the names, or forget one. A read is an agent's."
     },
     "to.vault.unseal": {
       "type": "object",
@@ -4627,7 +4628,7 @@
         "device",
         "signature"
       ],
-      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
+      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup or a reveal, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
     },
     "from.vault.status": {
       "type": "object",
@@ -4644,6 +4645,9 @@
         },
         "together": {
           "type": "boolean"
+        },
+        "reveal": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4651,7 +4655,7 @@
         "installed",
         "setup"
       ],
-      "description": "secrets extension, with the vault on. Whether the vault's binary is installed and the vault is set up. together: the bridge takes a store's typed input in the same signed vault.unseal."
+      "description": "secrets extension, with the vault on. Whether the vault's binary is installed and the vault is set up. together: the bridge takes a store's typed input in the same signed vault.unseal. reveal: the bridge takes the reveal op."
     },
     "from.vault.requested": {
       "type": "object",
@@ -4685,6 +4689,7 @@
             "setup",
             "store",
             "read",
+            "reveal",
             "list",
             "forget"
           ]
@@ -4704,6 +4709,9 @@
         "key": {
           "type": "string"
         },
+        "value": {
+          "type": "string"
+        },
         "error": {
           "type": "string"
         },
@@ -4717,7 +4725,7 @@
         "op",
         "ok"
       ],
-      "description": "secrets extension, with the vault on. How a vault.unseal went. Never a value: a setup's new unseal key comes sealed to the phone's key."
+      "description": "secrets extension, with the vault on. How a vault.unseal went. Never a plain value: a setup's new unseal key and a reveal's value come sealed to the phone's key."
     },
     "FileError": {
       "description": "JSON error body returned by GET /file when a request is refused.",

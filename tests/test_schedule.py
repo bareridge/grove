@@ -197,3 +197,270 @@ def test_a_malformed_limit_does_not_hold_a_schedule(sb, gh_repo):
     sb.grove("schedule", "add", "typo", "--repo", "demo", "--cron", "0 2 * * *", "--action", "quick")
     sb.grove("schedule", "run", "typo")
     assert runs(sb)[0]["status"] == "done" and (sb.dev / "demo" / "quick-Typo-1").is_dir()
+
+
+# --- console watchers (GH-52): a log stream notifies on a pattern or on silence ------------
+
+def wait_for(cond, seconds=5.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    got = []
+    monkeypatch.setattr(gs, "console_notify", lambda title, body: got.append((title, body)) or "")
+    return got
+
+
+def watched(tmp_path, **cfg):
+    log = tmp_path / "console.log"
+    log.write_text("old line: a panic before the watch began\n", encoding="utf-8")
+    s = {"name": "bench", "on": "console", "steps": [], "console": {"source": {"file": str(log)}, **cfg}}
+    gs.validate(s, "test")
+    return log, s, gs.Console(s["console"]["source"]), {"fired": {}, "quiet": False}
+
+
+def append(log, text):
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def test_a_pattern_sends_the_lines_before_it_and_only_what_comes_from_now(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, patterns=[{"match": "Kernel panic", "title": "Board panicked"}], lines=3)
+    try:
+        append(log, "boot 1\nboot 2\nboot 3\nKernel panic - not syncing\nlater line\n")
+        assert wait_for(lambda: c.count >= 5)
+        out = gs.console_look(None, s, c, st, time.time())
+        assert out == ["bench: Board panicked"]
+        assert sent == [("Board panicked", "boot 2\nboot 3\nKernel panic - not syncing")]  # the last 3 up to the match, not the old line
+        assert gs.console_look(None, s, c, st, time.time()) == []                     # nothing new
+        append(log, "Kernel panic again\n")
+        assert wait_for(lambda: c.count >= 6)
+        assert gs.console_look(None, s, c, st, time.time()) == []                     # the same pattern waits out its cooldown
+        assert gs.console_look(None, s, c, st, time.time() + 1000) == [] and len(sent) == 1
+        append(log, "Kernel panic once more\n")
+        assert wait_for(lambda: c.count >= 7)
+        assert len(gs.console_look(None, s, c, st, time.time() + 1000)) == 1 and len(sent) == 2
+    finally:
+        c.close()
+
+
+def test_secrets_are_redacted_and_the_body_is_capped(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, patterns=[{"match": "FAIL"}], redact=[r"hunter\d"], lines=50)
+    try:
+        append(log, "login password=swordfish ok\nuser typed hunter2\n" + "x" * 80 + "\n" * 0 + "".join(f"pad {i} " + "y" * 40 + "\n" for i in range(40)) + "FAIL\n")
+        assert wait_for(lambda: c.count >= 43)
+        gs.console_look(None, s, c, st, time.time())
+        title, body = sent[0]
+        assert title.startswith("bench") and body.endswith("FAIL") and len(body) <= gs.BODY_MAX
+        whole = gs.console_body(["login password=swordfish ok", "token: abc123", "user typed hunter2"], s["console"])
+        assert "swordfish" not in whole and "abc123" not in whole and "hunter2" not in whole and whole.count("[redacted]") == 3
+    finally:
+        c.close()
+
+
+def test_silence_notifies_once_until_the_log_speaks_again(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, silence=5)
+    try:
+        now = time.time()
+        assert gs.console_look(None, s, c, st, now + 60) == []
+        out = gs.console_look(None, s, c, st, now + 301)
+        assert len(out) == 1 and "silent for 5 min" in out[0] and sent[0][0] == "bench: no output for 5 min"
+        assert gs.console_look(None, s, c, st, now + 900) == [] and len(sent) == 1
+        append(log, "alive\n")
+        assert wait_for(lambda: c.count)
+        assert gs.console_look(None, s, c, st, time.time()) == []                     # speaks: armed again
+        assert len(gs.console_look(None, s, c, st, time.time() + 301)) == 1 and len(sent) == 2
+    finally:
+        c.close()
+
+
+def test_a_command_is_read_and_a_truncated_file_is_followed(tmp_path, sent):
+    s = {"name": "cmd", "on": "console", "console": {"source": {"cmd": f"{sys.executable} -c \"print('hello'); print('PANIC now')\""},
+                                                    "patterns": [{"match": "PANIC"}]}}
+    gs.validate(s, "test")
+    c, st = gs.Console(s["console"]["source"]), {"fired": {}, "quiet": False}
+    assert wait_for(lambda: c.count == 2 and not c.alive())
+    assert gs.console_look(None, s, c, st, time.time()) and sent[0][1] == "hello\nPANIC now" and "ended" in c.error
+    log, s2, c2, _ = watched(tmp_path, silence=1)
+    try:
+        append(log, "a long first line of an old log\n")
+        assert wait_for(lambda: c2.count == 1)
+        log.write_text("new\n", encoding="utf-8")                                      # rotated: shorter than before
+        assert wait_for(lambda: c2.count == 2)
+    finally:
+        c2.close()
+
+
+def test_a_console_is_added_listed_and_refused_when_wrong(sb, tmp_path):
+    log = tmp_path / "bench.log"
+    log.write_text("", encoding="utf-8")
+    sb.grove("schedule", "add", "bench", "--on", "console", "--file", str(log), "--pattern", "Kernel panic=Board panicked",
+             "--pattern", "BUG:", "--silence", "10", "--redact", r"key=\S+")
+    row = listed(sb)["schedules"][0]
+    assert row["trigger"] == "on console" and row["steps"] == ["notify"]
+    saved = json.loads((sb.tool / "schedules.local.json").read_text(encoding="utf-8"))["schedules"][0]["console"]
+    assert saved["source"] == {"file": str(log)} and saved["silence"] == 10 and saved["patterns"][0] == {"match": "Kernel panic", "title": "Board panicked"}
+    assert "Nothing due" in sb.grove("schedule", "tick").text                          # the one-shot tick leaves a console to the watcher
+    assert "not run" in sb.grove("schedule", "run", "bench", ok=False).text
+    for args in (["x", "--on", "console", "--pattern", "a"],                           # no source
+                 ["x", "--on", "console", "--file", "f", "--cmd", "c", "--pattern", "a"],  # two
+                 ["x", "--on", "console", "--file", "f"],                             # says nothing ever
+                 ["x", "--on", "console", "--file", "f", "--pattern", "("],           # not a regex
+                 ["x", "--on", "console", "--file", "f", "--silence", "0"],
+                 ["x", "--on", "console", "--file", "f", "--pattern", "a", "--lines", "0"]):
+        assert sb.grove("schedule", "add", *args, ok=False).code == 1, args
+    assert len(listed(sb)["schedules"]) == 1
+
+
+def test_console_tick_starts_stops_and_restarts_readers(sb, tmp_path, sent):
+    sys.path.insert(0, str(CHECKOUT))
+    import grove as g
+    log = tmp_path / "bench.log"
+    log.write_text("", encoding="utf-8")
+    sb.grove("schedule", "add", "bench", "--on", "console", "--file", str(log), "--pattern", "BOOM")
+    # the sandbox's pack and state, as the grove process sees them
+    g.PACK_HOME, g.PACK_DIR, g.STATE_DIR = sb.tool, sb.tool, sb.home / ".grove"
+    consoles, marks = {}, {}
+    try:
+        assert gs.console_tick(g, consoles, marks) == [] and "bench" in consoles
+        append(log, "BOOM\n")
+        assert wait_for(lambda: consoles["bench"][0].count)
+        assert gs.console_tick(g, consoles, marks) == ["bench: bench: BOOM"]
+        sb.grove("schedule", "pause", "bench")
+        gs.console_tick(g, consoles, marks)
+        assert consoles == {}
+    finally:
+        for c, _ in consoles.values():
+            c.close()
+
+
+# --- Greptile's review of the first version ----------------------------------------------------
+
+def test_quoted_secrets_are_blanked_whole():
+    cfg = {}
+    for line, gone in (('password="first second" next', "second"), ('{"token": "abc 123", "n": 1}', "abc"), ("api_key='k 1' x", "k 1"),
+                       ("access_token=zzz9", "zzz9"), ("Password: hunter2", "hunter2")):
+        out = gs.console_body([line], cfg)
+        assert gone not in out and "[redacted]" in out, (line, out)
+    assert gs.console_body(['password="first second" next'], cfg) == 'password="first second" next'.replace('"first second"', "[redacted]")
+
+
+def test_context_is_right_when_a_burst_outgrows_the_ring(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, patterns=[{"match": "^MATCH"}], lines=2)
+    try:
+        append(log, "MATCH first\n" + "".join(f"later {i}\n" for i in range(250)))
+        assert wait_for(lambda: c.count >= 251)
+        gs.console_look(None, s, c, st, time.time())
+        assert sent == [(f"bench: ^MATCH", "MATCH first")]
+    finally:
+        c.close()
+
+
+def test_pending_lines_are_bounded(tmp_path):
+    log, s, c, st = watched(tmp_path, silence=1)
+    try:
+        append(log, "".join(f"n{i}\n" for i in range(gs.CONSOLE_PENDING + 500)))
+        assert wait_for(lambda: c.count >= gs.CONSOLE_PENDING + 500)
+        assert len(c.fresh) == gs.CONSOLE_PENDING and c.fresh[-1] == f"n{gs.CONSOLE_PENDING + 499}"
+    finally:
+        c.close()
+
+
+def test_a_log_renamed_and_made_again_is_followed(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, patterns=[{"match": "PANIC"}])
+    try:
+        append(log, "one\n")
+        assert wait_for(lambda: c.count == 1)
+        for _ in range(50):                                        # Windows: the reader has the file open for a moment
+            try:
+                log.rename(tmp_path / "console.log.1")
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        log.write_text("fresh log\nPANIC in the new one\n", encoding="utf-8")
+        assert wait_for(lambda: c.count == 3)
+        assert gs.console_look(None, s, c, st, time.time()) and sent[0][1].endswith("PANIC in the new one")
+    finally:
+        c.close()
+
+
+def test_the_stream_is_open_before_the_first_look(tmp_path, sent):
+    log = tmp_path / "early.log"
+    log.write_text("before\n", encoding="utf-8")
+    c = gs.Console({"file": str(log)})
+    try:
+        append(log, "straight after\n")                           # no wait: the reader has not necessarily started
+        assert wait_for(lambda: c.count == 1) and list(c.fresh) == ["straight after"]
+    finally:
+        c.close()
+
+
+def test_progress_without_a_newline_is_not_silence(tmp_path, sent):
+    log, s, c, st = watched(tmp_path, silence=5)
+    try:
+        now = time.time()
+        gs.console_look(None, s, c, st, now)
+        append(log, "....")
+        assert wait_for(lambda: c.last > now)
+        assert gs.console_look(None, s, c, st, c.last + 200) == []
+        assert len(gs.console_look(None, s, c, st, c.last + 400)) == 1
+    finally:
+        c.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a FIFO stands in for a quiet serial device")
+def test_a_quiet_device_reader_lets_go_when_closed(tmp_path):
+    import os
+    fifo = tmp_path / "tty"
+    os.mkfifo(fifo)
+    keep = os.open(fifo, os.O_RDWR)                                # a writer that says nothing
+    try:
+        c = gs.Console({"device": str(fifo)})
+        assert c.alive()
+        t = time.time()
+        c.close()
+        assert not c.alive() and time.time() - t < 2
+    finally:
+        os.close(keep)
+
+
+def test_a_command_that_ends_between_looks_is_still_read_and_a_missing_file_recovers(sb, tmp_path, sent):
+    sys.path.insert(0, str(CHECKOUT))
+    import grove as g
+    g.PACK_HOME, g.PACK_DIR, g.STATE_DIR = sb.tool, sb.tool, sb.home / ".grove"
+    code = tmp_path / "boom.py"
+    code.write_text("print('PANIC and out')\n", encoding="utf-8")
+    sb.grove("schedule", "add", "once", "--on", "console", "--cmd", f'"{sys.executable}" "{code}"', "--pattern", "PANIC")
+    later = tmp_path / "later.log"
+    sb.grove("schedule", "add", "late", "--on", "console", "--file", str(later), "--silence", "30")
+    consoles, marks = {}, {}
+    try:
+        gs.console_tick(g, consoles, marks)
+        assert wait_for(lambda: not consoles["once"][0].alive())      # it wrote and ended before the next look
+        out = gs.console_tick(g, consoles, marks)
+        assert "once: once: PANIC" in out and sent[0][1] == "PANIC and out"
+        errs = json.loads((sb.home / ".grove" / "schedule" / "state.json").read_text(encoding="utf-8"))["errors"]
+        assert "late" in errs
+        later.write_text("", encoding="utf-8")
+        gs.console_tick(g, consoles, marks)
+        assert wait_for(lambda: consoles["late"][0].alive()) and not consoles["late"][0].error
+        errs = json.loads((sb.home / ".grove" / "schedule" / "state.json").read_text(encoding="utf-8"))["errors"]
+        assert "late" not in errs
+    finally:
+        for c, _ in consoles.values():
+            c.close()
+
+
+def test_a_class_with_an_equals_sign_in_a_pattern_and_a_hand_written_definition(sb, tmp_path):
+    assert gs.split_title("status[=]ok=Ready") == ("status[=]ok", "Ready")
+    assert gs.split_title(r"a\=b=T") == (r"a\=b", "T") and gs.split_title("plain") == ("plain", "")
+    sb.grove("schedule", "add", "eq", "--on", "console", "--file", str(tmp_path / "x"), "--pattern", "status[=]ok=Ready")
+    (sb.tool / "schedules.local.json").write_text(json.dumps({"schedules": [
+        {"name": "hand", "on": "console", "console": {"source": {"file": "x"}, "patterns": [{"match": "a"}]}}]}), encoding="utf-8")
+    assert sb.grove("schedule", "list").code == 0 and listed(sb)["schedules"][0]["steps"] == ["notify"]

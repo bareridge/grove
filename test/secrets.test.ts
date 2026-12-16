@@ -13,7 +13,7 @@ import { approvalText, DeviceKeys } from "../bridge/secrets/keys";
 import { opReader } from "../bridge/secrets/op";
 import { startBridge } from "../bridge/server";
 import { secrets } from "../bridge/secrets";
-import { peerOf } from "../bridge/secrets/socket";
+import { listenSecrets, peerOf } from "../bridge/secrets/socket";
 import { startFakeHerdr } from "./fake-herdr";
 import { GROVE_DOC } from "./grove-fixture";
 
@@ -598,6 +598,29 @@ describe("secure input", () => {
       console.log = log;
       b.stop();
       fake.close();
+    }
+  });
+});
+
+describe("the request socket", () => {
+  test("an asker that goes away while its place is looked up leaves no request on the phone", async () => {
+    const s = await setup();
+    const sock = join(dir, "ask.sock");
+    let release!: () => void;
+    const slow = new Promise<void>((r) => (release = r));
+    const l = listenSecrets({ path: sock, broker: s.broker, keys: s.keys, peer: (pid) => ({ pid: pid as number, cwd: "/x", command: "c" }), locate: async () => (await slow, { worktree: "", agent: "" }) });
+    try {
+      const c = connect(sock);
+      await new Promise((r) => c.once("connect", r));
+      c.write(JSON.stringify({ op: "read", ref: REF, reason: "t", pid: process.pid, cwd: "/x" }) + "\n");
+      await Bun.sleep(50);
+      c.destroy(); // the command was stopped (ctrl-c) while the lookup waits
+      await Bun.sleep(50);
+      release();
+      await Bun.sleep(100);
+      expect(s.broker.pending()).toEqual([]);
+    } finally {
+      l.stop();
     }
   });
 });
