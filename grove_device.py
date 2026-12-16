@@ -71,7 +71,14 @@ def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for i in range(50):  # Windows refuses to replace a file a reader has open: it is a moment
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == 49:
+                raise
+            time.sleep(0.01)
 
 
 def write_devices(path: Path, devices: list[dict]) -> None:
@@ -212,7 +219,15 @@ def read_lease(g, name: str, now: float | None = None) -> dict | None:
     process is gone is no lease (the next taker replaces it). Only looks, never deletes."""
     now = now if now is not None else time.time()
     try:
-        lease = json.loads(lease_file(g, name).read_text(encoding="utf-8"))
+        for i in range(50):  # a replace in progress on Windows briefly denies a read
+            try:
+                text = lease_file(g, name).read_text(encoding="utf-8")
+                break
+            except PermissionError:
+                if i == 49:
+                    raise
+                time.sleep(0.01)
+        lease = json.loads(text)
         if float(lease["until"]) > now and alive(int(lease["pid"]), lease.get("started")):
             return lease
     except (OSError, ValueError, KeyError, TypeError):
