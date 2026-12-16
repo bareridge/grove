@@ -111,6 +111,19 @@ export class Herdrs {
     }
   }
 
+  /** The pids of a pane's shell and of what runs in front of it, on this machine; [] for another machine's herdr or when herdr can't say. */
+  async panePids(paneKey: string): Promise<number[]> {
+    const r = this.resolve(paneKey);
+    if (!r || r.host.id !== "") return [];
+    try {
+      const info = (await r.host.client.request<any>("pane.process_info", { pane_id: r.id }))?.process_info;
+      const pids = [info?.shell_pid, ...(Array.isArray(info?.foreground_processes) ? info.foreground_processes.map((x: any) => x?.pid) : [])];
+      return pids.filter((x): x is number => Number.isInteger(x) && x > 0);
+    } catch {
+      return [];
+    }
+  }
+
   /** The host a pane, workspace or tab key belongs to, and the id its herdr knows. */
   resolve(key: string): { host: HerdrHost; id: string } | null {
     const { host, id } = unscope(key);
