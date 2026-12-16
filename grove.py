@@ -2840,6 +2840,42 @@ def herdr_workspaces(label: str) -> list[dict]:
     return [w for w in herdr("workspace", "list")["workspaces"] if w.get("label") == label]
 
 
+def herdr_machines() -> list[str] | None:
+    """The labels of herdr's saved SSH machines (herdr machine list --json), or
+    None when there is no herdr or its herdr lacks `machine` (before 0.9.5)."""
+    exe = herdr_cli()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "machine", "list", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        data = json.loads(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("result", data)
+        data = data.get("machines") if isinstance(data, dict) else data
+    if not isinstance(data, list):
+        return None
+    return [str(m.get("label") or m.get("name")) for m in data if isinstance(m, dict) and (m.get("label") or m.get("name"))]
+
+
+def herdr_machine_of(name: str) -> str | None:
+    """The herdr machine label that is the linked machine `name` (same name,
+    case aside): grove keeps no second list, the label is the link."""
+    return next((m for m in herdr_machines() or [] if m.lower() == name.strip().lower()), None)
+
+
+def herdr_machine_open(label: str, repo: str, folder: str) -> bool:
+    """Switch herdr to a worktree's workspace on its saved machine: True when
+    one is open there and was focused, False when none is."""
+    want = herdr_label(repo, folder)
+    spaces = [w for w in herdr("--machine", label, "workspace", "list")["workspaces"] if w.get("label") == want]
+    if not spaces:
+        return False
+    herdr("--machine", label, "workspace", "focus", spaces[0]["workspace_id"])
+    return True
+
+
 def herdr_panes() -> list[dict]:
     """Every pane with its agent (if any) and the agent's session id (herdr's
     agent_session, for claude its session's id; None without one), its tab and
@@ -4625,6 +4661,21 @@ def cmd_open(a) -> None:
     one without switching to it, and leave one already open as it is."""
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
+    if getattr(a, "machine", None):
+        if not a.repo or not a.target:
+            raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
+        label = herdr_machine_of(a.machine)
+        if not label:
+            raise Fail(f'"{a.machine}" is not in herdr\'s sidebar (herdr machine add --label {a.machine} <ssh target>; '
+                       "grove machine add offers it).")
+        try:
+            if herdr_machine_open(label, a.repo, a.target):
+                ok(f'Focused "{herdr_label(a.repo, a.target)}" on {label}: select {label} in herdr\'s sidebar to see it.')
+                return
+        except HerdrError as e:
+            raise Fail(f"herdr could not reach {label}: {e}") from None
+        raise Fail(f'No workspace "{herdr_label(a.repo, a.target)}" is open on {label}: start it there '
+                   f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
@@ -7365,6 +7416,10 @@ def remote_start(gp, peers: list, a, kind: str, only: bool) -> bool:
     ok(f"Started on {where}.")
     for line in out.splitlines():
         print(f"  {line}")
+    if label := herdr_machine_of(where):
+        m = re.search(rf"[/\\]{re.escape(repo)}[/\\]((?:quick|review|[A-Za-z]+)-[^/\\\s]+)", out)
+        print(f'  In herdr: select the machine "{label}" in the sidebar'
+              + (f', workspace "{herdr_label(repo, m.group(1))}".' if m else "."))
     return True
 
 
@@ -11121,6 +11176,23 @@ def cmd_bridge(a) -> None:
     sibling_module("grove_bridge").main(grove_module(), a)
 
 
+def offer_herdr_machine(name: str, address: str) -> None:
+    """After linking: ask once whether herdr's sidebar gets the machine too
+    (herdr machine add, run here in the user's terminal: it may ask for SSH
+    authentication). Silent without herdr or its `machine` command."""
+    if herdr_machines() is None or herdr_machine_of(name):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        dim(f"  To show it in herdr's sidebar too: herdr machine add --label {name} <ssh target>")
+        return
+    host = re.sub(r"^\w+://", "", address.strip()).split("/")[0].split(":")[0]
+    if input(f"Also add {name} to herdr's sidebar (herdr machine add --label {name} {host}, over SSH)? [y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    code = subprocess.run([herdr_cli(), "machine", "add", "--label", name, host]).returncode
+    (ok if code == 0 else warn)(f"{name} is in herdr's sidebar." if code == 0 else
+                                f"herdr machine add failed (exit {code}); the bridge link is unaffected.")
+
+
 def cmd_machine(a) -> None:
     """grove machine add <address> [--name <n>] | list | remove <name>: the machines peers.local.json links."""
     import asyncio
@@ -11134,6 +11206,7 @@ def cmd_machine(a) -> None:
             peer = gp.add_machine(path, a.target, info, url, a.name)
             ok(f"Linked {peer.name} ({peer.url}), bridge protocol {info.get('protocol')}.")
             dim(f"  Saved in {path}; grove tui shows its rows.")
+            offer_herdr_machine(peer.name, a.target)
         elif a.action == "remove":
             if not a.target:
                 raise Fail("grove machine remove <name>")
@@ -11148,7 +11221,8 @@ def cmd_machine(a) -> None:
             seen = asyncio.run(gp.reachable([p for p in peers if p.enabled]))
             for p in peers:
                 state = "unlinked (enabled: false)" if not p.enabled else ("reachable" if not seen[p.name] else "not reachable: " + seen[p.name])
-                print(f"{p.name}  {p.url}  {state}")
+                sidebar = "" if herdr_machines() is None else ("  in herdr's sidebar" if herdr_machine_of(p.name) else "  not in herdr's sidebar")
+                print(f"{p.name}  {p.url}  {state}{sidebar}")
     except gp.Refused as e:
         raise Fail(str(e)) from None
 
@@ -11360,6 +11434,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
     sp.add_argument("number", type=int, help="the PR's number")
