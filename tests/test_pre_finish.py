@@ -79,3 +79,18 @@ def test_policy_sets_shows_and_drops_it(sb):
     sb.grove("policy", "mine", "--set", "preFinish=none")
     assert read(sb.tool / "repos.local.json")["repos"][0]["preFinish"] is None
     assert "PREFINISH" not in sb.grove("policy").out
+
+
+def test_a_check_that_edits_files_stops_the_push(sb):
+    """ruff --fix and the like: the fix would stay behind, so the old commit must not go out."""
+    base, wt, sha = quick_with_commit(sb, preFinish=PY + " -c \"open('t.txt', 'w').write('fixed')\"")
+    r = sb.grove("publish", "ws", "quick-Tiny", ok=False)
+    assert "changed the worktree" in r.err and "Nothing was pushed" in r.err
+    assert sb.git("rev-parse", "main", cwd=sb.origin / "ws.git") != sha
+    assert "changed the worktree" in sb.grove("pre-finish", str(wt), ok=False).err
+
+
+def test_a_check_leaving_the_tree_as_it_was_is_fine(sb):
+    base, wt, sha = quick_with_commit(sb, preFinish=PY + " -c \"print('ok')\"")
+    sb.grove("publish", "ws", "quick-Tiny")
+    assert sb.git("rev-parse", "HEAD", cwd=base) == sha

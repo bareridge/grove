@@ -5780,6 +5780,7 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
         warn(f"preFinish skipped (--skip-pre-finish): {command}")
         return f"preFinish check skipped (`{command}` was not run before this push)."
     step(f"preFinish: {command}")
+    before = git_out("status", "--porcelain", cwd=path)
     try:
         # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
         code = subprocess.run(command, shell=True, cwd=path).returncode
@@ -5791,6 +5792,9 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     if code:
         raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
                    f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if git_out("status", "--porcelain", cwd=path) != before:
+        raise Fail(f"preFinish changed the worktree ({command}): its edits are not in the commits, so they would stay behind. "
+                   f"Nothing was pushed. Review and commit them, then finish again.")
     ok("preFinish passed")
     return ""
 
