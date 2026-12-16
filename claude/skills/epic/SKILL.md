@@ -101,17 +101,17 @@ Writes the plan into the integration PR's body as a `## Plan` section (the epic,
 
 The branch ticket's work is committed here like any ticket's, but it is not finished with `/finish-ticket` until the epic is: that would move the branch ticket to the review status and open a ready PR. Instead, when the user asks to push it: `git push` (with `--force-with-lease` after a rebase), and if no PR exists yet, open it **as a draft** against main, titled `<KEY>: <summary>` with the branch ticket's key (and the keys of steps done on the branch itself, as `PROJ-11, PROJ-12: ...`), its body saying it is the integration branch of the epic, linking the epic, and ending with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`:
 ```
-gh pr create --draft --base main --head <branch> --title "<title>" --body-file <tmpfile>
+gh pr create --draft [-R <owner>/<name>] --base main --head <branch> --title "<title>" --body-file <tmpfile>
 ```
-Then `grove epic <EPIC> --sync-pr` writes the plan into its body. The branch ticket stays in the start status. Step PRs merging into the branch need no push from here: `grove epic --merge` pulls them into this worktree (or `git pull`).
+In a repo worked through a fork (`grove policy <repo>` says "PRs on `<owner>/<name>`, pushed through remote `<remote>`"), the branch is pushed to that remote and every `gh pr` here takes that `-R`; elsewhere the remote is `origin` and `-R` is left out. Then `grove epic <EPIC> --sync-pr` writes the plan into its body. The branch ticket stays in the start status. Step PRs merging into the branch need no push from here: `grove epic --merge` pulls them into this worktree (or `git pull`).
 
-Keep the branch current with main when it falls behind (`grove epic` says so): `git fetch origin`, `git rebase origin/main`, push with `--force-with-lease`; on conflicts, `git rebase --abort`, report the files, and stop. A rebase of the integration branch moves every open step's base: tell the user, and offer to rebase each open step onto it in its own tab.
+Keep the branch current with main when it falls behind (`grove epic` says so): `git fetch <remote>`, `git rebase <remote>/main`, push with `--force-with-lease`; on conflicts, `git rebase --abort`, report the files, and stop. A rebase of the integration branch moves every open step's base: tell the user, and offer to rebase each open step onto it in its own tab.
 
 ## Finish the epic (`finish`)
 
 Only when the user says the epic is ready.
 1. `grove epic`: every step other than the branch ticket is in the done (or declined) status, and no step PR into the branch is still open. If not, list what is open and stop unless the user says to go ahead anyway.
 2. The tree is clean; rebase on main as above, run the repo's tests if its CLAUDE.md/AGENTS.md names a suite, push with `--force-with-lease`.
-3. Mark the integration PR ready: `gh pr ready <number>`. Update its title to name the epic's keys done on the branch if they changed, and run `grove epic <EPIC> --sync-pr` last, so its body's Plan lists every step with its PR.
+3. Mark the integration PR ready: `gh pr ready <number>` (with the fork's `-R`, as above). Update its title to name the epic's keys done on the branch if they changed, and run `grove epic <EPIC> --sync-pr` last, so its body's Plan lists every step with its PR.
 4. The branch ticket -> **the review status** (`getTransitionsForJiraIssue`, the transition whose `to.name` is that name, `transitionJiraIssue`), with a comment linking the PR (the PR as a readable link). The epic stays as it is.
 5. Report the PR and its state, and that once it merges, `/remove` here moves the branch ticket to the done status; then offer to move the epic there too (`transitionJiraIssue`), which the user confirms.

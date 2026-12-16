@@ -35,6 +35,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove policy        [<repo>] [--init-local]   each repo's policy and worktree setup, defaults filled in
                       (--init-local: write repos.local.json from repos.example.json, or bring it up to date)
                       <repo> --set key=value [--share] | --reset | --here on|off   change it (repos.local.json, config.json, or a PR)
+  grove device        [add|list|remove|take|release] [<name>] [--for 30m] [--no-wait]   a test machine one agent holds at a time (opt-in)
   grove info          [--json] [--name <text>|none]   who this grove is: name, environment, machine, pack, version, features
   grove triage        [<text>] [--no-agent] [--json]   grove misbehaves: snapshot its state and logs, and start an
                       agent that finds the cause and drafts an issue (it asks before posting or changing anything)
@@ -1716,7 +1717,7 @@ def base_branch(base: Path, branch: str) -> str:
     return base_branches(base).get(branch) or "main"
 
 
-def resolve_base(base: Path, name: str, branch: str) -> str:
+def resolve_base(base: Path, name: str, branch: str, remote: str = "origin") -> str:
     """The start point for a worktree cut with --base <name>, after the base
     clone's pull fetched origin: origin/<name>, or a local branch of that
     name (an integration branch worked on in a worktree beside it, not pushed
@@ -1725,8 +1726,9 @@ def resolve_base(base: Path, name: str, branch: str) -> str:
         raise Fail(f"'{name}' is not a valid branch name.")
     if name == branch:
         raise Fail(f"{branch} cannot be its own base.")
-    if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=base):
-        return f"origin/{name}"
+    for rem in dict.fromkeys((remote, "origin")):  # the remote its PRs go through (a fork's) first
+        if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/{rem}/{name}", cwd=base):
+            return f"{rem}/{name}"
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=base):
         return name
     raise Fail(f"No branch {name} on origin or in {base}: --base takes an existing branch (push it first, or spell it as git has it).")
@@ -2131,7 +2133,10 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
     git("pull", "--ff-only", cwd=base, check=True)
     if base_name == "main":
         base_name = None
-    start = resolve_base(base, base_name, branch) if base_name else "main"
+    remote = pr_home(repo)[1] if base_name else "origin"
+    if remote != "origin":
+        git("fetch", "-q", remote, cwd=base, quiet=True)  # a fork's branches, as the pull fetched origin's
+    start = resolve_base(base, base_name, branch, remote) if base_name else "main"
     tag = f"   (base {base_name}{f', from epic {epic}' if epic else ''})" if base_name else ""
     if from_branch:
         continue_remote_branch(base, path, branch, steps, tag)
@@ -2956,6 +2961,44 @@ def herdr_label(repo: str, folder: str) -> str:
 
 def herdr_workspaces(label: str) -> list[dict]:
     return [w for w in herdr("workspace", "list")["workspaces"] if w.get("label") == label]
+
+
+def herdr_machines() -> list[str] | None:
+    """The labels of herdr's saved SSH machines (herdr machine list --json), or
+    None when there is no herdr or its herdr lacks `machine` (before 0.9.5)."""
+    exe = herdr_cli()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "machine", "list", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        data = json.loads(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("result", data)
+        data = data.get("machines") if isinstance(data, dict) else data
+    if not isinstance(data, list):
+        return None
+    return [str(m.get("label") or m.get("name")) for m in data if isinstance(m, dict) and (m.get("label") or m.get("name"))]
+
+
+def herdr_machine_of(name: str, labels: list[str] | None = None) -> str | None:
+    """The herdr machine label that is the linked machine `name` (same name,
+    case aside): grove keeps no second list, the label is the link. labels:
+    herdr_machines() already read, for a caller asking about several."""
+    labels = herdr_machines() if labels is None else labels
+    return next((m for m in labels or [] if m.lower() == name.strip().lower()), None)
+
+
+def herdr_machine_open(label: str, repo: str, folder: str) -> bool:
+    """Switch herdr to a worktree's workspace on its saved machine: True when
+    one is open there and was focused, False when none is."""
+    want = herdr_label(repo, folder)
+    spaces = [w for w in herdr("--machine", label, "workspace", "list")["workspaces"] if w.get("label") == want]
+    if not spaces:
+        return False
+    herdr("--machine", label, "workspace", "focus", spaces[0]["workspace_id"])
+    return True
 
 
 def herdr_panes() -> list[dict]:
@@ -3993,6 +4036,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
     the epic are issues, read with gh, and nothing needs moving."""
     key, epic = row["key"], epic_info["key"]
     folder = folder or key
+    remote = pr_home(repo)[1]  # the remote the integration branch's PRs go through (a fork's, not origin)
     if tracker and tracker["type"] == "github":
         slug, n, en = tracker["repo"], issue_number(key), issue_number(epic)
         eslug = epic_slug or slug
@@ -4011,7 +4055,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -4031,7 +4075,7 @@ The epic tab (the integration branch's own) is herdr workspace "{epic_label}", i
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -4743,6 +4787,26 @@ def cmd_open(a) -> None:
     one without switching to it, and leave one already open as it is."""
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
+    if getattr(a, "machine", None):
+        if not a.repo or not a.target:
+            raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
+        label = herdr_machine_of(a.machine)
+        if not label:
+            raise Fail(f'"{a.machine}" is not in herdr\'s sidebar (herdr machine add --label {a.machine} <ssh target>; '
+                       "grove machine add offers it).")
+        try:
+            if getattr(a, "no_focus", False):
+                spaces = herdr("--machine", label, "workspace", "list")["workspaces"]
+                if any(w.get("label") == herdr_label(a.repo, a.target) for w in spaces):
+                    ok(f'"{herdr_label(a.repo, a.target)}" is open on {label}; left as it is (--no-focus).')
+                    return
+            elif herdr_machine_open(label, a.repo, a.target):
+                ok(f'Focused "{herdr_label(a.repo, a.target)}" on {label}: select {label} in herdr\'s sidebar to see it.')
+                return
+        except HerdrError as e:
+            raise Fail(f"herdr could not reach {label}: {e}") from None
+        raise Fail(f'No workspace "{herdr_label(a.repo, a.target)}" is open on {label}: start it there '
+                   f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
@@ -5295,7 +5359,7 @@ def cmd_remove_ticket(a) -> None:
     prs = []
     gh = gh_exe()
     if gh:
-        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
+        r = subprocess.run([gh, "pr", "list", *pr_repo_args(repo), "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
                            cwd=base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         prs = r.stdout.split()
     merged = bool(prs)
@@ -5902,11 +5966,13 @@ def review_path(repo: str, n: str) -> Path:
     return repo_root(repo) / f"review-PR{n}"
 
 
-def gh_pr(base: Path, n: str) -> tuple[dict | None, str]:
+def gh_pr(base: Path, n: str, repo: str | None = None, slug: str = "") -> tuple[dict | None, str]:
     """(pr, "") with number, title, state (OPEN/CLOSED/MERGED), isDraft,
     reviewDecision, headRefOid, headRefName and url, or (None, why). gh finds
-    the repo from the base clone's origin."""
-    return gh_json(["pr", "view", n, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
+    the repo from the base clone's origin, unless repo's PRs are elsewhere
+    (pr_home: a fork) or slug names the GitHub repo the PR is on."""
+    where = ["-R", slug] if slug else pr_repo_args(repo)
+    return gh_json(["pr", "view", n, *where, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
 
 
 def pr_state(pr: dict) -> str:
@@ -5923,10 +5989,21 @@ def review_status(pr: dict, path: Path) -> str:
     return pr_state(pr) + (", new commits: grove new-review again" if moved else "")
 
 
-def fetch_pr_head(base: Path, n: str, pr: dict) -> str:
+def review_home(repo: str, base: Path, slug: str = "") -> tuple[str, str]:
+    """(GitHub repo, remote of the base clone) a PR to review is on: slug's, when
+    the request names one and a remote reaches it; else repo's PRs' (pr_home)."""
+    home_slug, home_remote = pr_home(repo)
+    if not slug or slug.lower() == home_slug.lower():
+        return home_slug, home_remote
+    slugs, _ = clone_remotes(base)
+    named = [r for r, sl in slugs.items() if sl.lower() == slug.lower()]
+    return slug, "origin" if "origin" in named or not named else named[0]
+
+
+def fetch_pr_head(base: Path, n: str, pr: dict, remote: str = "origin") -> str:
     """Fetch the PR's head (refs/pull/<N>/head, which works for a fork's PR too)
-    without making a local branch. Returns the commit."""
-    if git("fetch", "--quiet", "origin", f"refs/pull/{n}/head", cwd=base):
+    from the remote its repo is, without making a local branch. Returns the commit."""
+    if git("fetch", "--quiet", remote, f"refs/pull/{n}/head", cwd=base):
         raise Fail(f"git fetch of PR #{n}'s head failed.")
     sha = git_out("rev-parse", "FETCH_HEAD", cwd=base)
     if sha != pr["headRefOid"]:
@@ -5945,11 +6022,12 @@ def cmd_new_review(a) -> None:
     n = pr_number(a.pr)
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
-    pr, why = gh_pr(base, n)
+    where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
+    pr, why = gh_pr(base, n, slug=where)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
     if path.exists():
-        refresh_review(a.repo, base, path, n, pr)
+        refresh_review(a.repo, base, path, n, pr, remote)
         return
     if pr["state"] != "OPEN":
         warn(f"PR #{n} is {pr['state'].lower()}; checking it out anyway.")
@@ -5960,7 +6038,7 @@ def cmd_new_review(a) -> None:
     step(f"1/{steps} git pull  ({base})")
     git("pull", "--ff-only", cwd=base, check=True)
     step(f"2/{steps} fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"3/{steps} git worktree add --detach {path} {sha[:8]}   (no local branch)")
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
@@ -5973,7 +6051,7 @@ def cmd_new_review(a) -> None:
     review_ready_notes(a.repo, n, pr)
 
 
-def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
+def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin") -> None:
     """new-review for a checkout that exists: move it to the PR's current head,
     for a second look after the author pushed."""
     if not any(os.path.realpath(p) == os.path.realpath(path) for p, _ in open_worktrees(repo)):
@@ -5988,7 +6066,7 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
     if git_out("status", "--porcelain", "--untracked-files=no", cwd=path):
         raise Fail(f"{path} has changes to tracked files, and a review checkout is read-only. Look at them (git -C \"{path}\" status) and discard them first.")
     step(f"1/2 fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"2/2 move the checkout {head[:8]} -> {sha[:8]}")
     git("checkout", "--quiet", "--detach", sha, cwd=path, check=True)
     if git_ok("merge-base", "--is-ancestor", head, sha, cwd=path):
@@ -6332,7 +6410,7 @@ def cmd_tickets(a) -> None:
                 print(f"  {p.name}: base {target} (cut from it; its PR goes there)")
             m = REVIEW_RE.match(p.name)
             if m:
-                pr, why = gh_pr(base, m.group(1))
+                pr, why = gh_pr(base, m.group(1), r)
                 print(f"  {p.name}: " + (f"PR #{pr['number']} {review_status(pr, p)}: {pr['title']}" if pr else f"PR not read ({why})"))
 
 
@@ -6451,7 +6529,7 @@ def ticket_lookup(k: tuple[str, ...], hdr: dict | None) -> tuple[str, str]:
     """(status, summary) for one ticket_keys key: Jira by REST, a GitHub issue or a review's PR by gh."""
     kind = k[0]
     if kind == "pr":
-        pr, why = gh_pr(repo_root(k[1]) / "main", k[2])
+        pr, why = gh_pr(repo_root(k[1]) / "main", k[2], k[1])
         return (f"PR {review_status(pr, Path(k[3]))}", pr["title"]) if pr else (f"PR: {why}", "")
     if kind == "jira":
         return jira_status(k[2], hdr)
@@ -6474,10 +6552,69 @@ def ticket_statuses(keys: dict, hdr: dict | None) -> dict[tuple[str, ...], tuple
 PR_LIST_FIELDS = "number,title,state,isDraft,reviewDecision,headRefName,headRefOid,baseRefName,url,statusCheckRollup"
 
 
+def url_slug(url: str) -> str:
+    """<owner>/<name> of a GitHub URL; "" when it is not a GitHub one."""
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else ""
+
+
 def repo_slug(repo: str) -> str:
     """<owner>/<name> on GitHub, from the repo's URL; "" when it is not a GitHub one."""
-    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", (find_repo(repo) or {}).get("url", ""))
-    return f"{m.group(1)}/{m.group(2)}" if m else ""
+    return url_slug((find_repo(repo) or {}).get("url", ""))
+
+
+def clone_remotes(base: Path) -> tuple[dict[str, str], str]:
+    """A clone's remotes ({name: GitHub slug, "" when not GitHub}) and the one
+    gh resolves as base (remote.<name>.gh-resolved = base, which gh repo
+    set-default writes), "" for none: one git call."""
+    slugs, resolved = {}, ""
+    for line in git_out("config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$", cwd=base).splitlines():
+        key, _, value = line.partition(" ")
+        name, var = key[len("remote."):].rsplit(".", 1)
+        if var == "url":
+            slugs[name] = url_slug(value.strip())
+        elif value.strip() == "base":
+            resolved = name
+    return slugs, resolved
+
+
+def pr_home(repo: str) -> tuple[str, str]:
+    """Where repo's PRs live: (<owner>/<name>, the remote of its base clone that
+    reaches it). A repo worked through a fork has them on the fork, not on the
+    upstream its URL names: the tracker's GitHub repo when a remote points to it
+    (github:<owner>/<name>), else the remote gh resolves as base, else the URL,
+    pushed to through origin. ("", "origin") when none is on GitHub."""
+    base = repo_root(repo) / "main"
+    slugs, resolved = clone_remotes(base) if (base / ".git").exists() else ({}, "")
+    by_slug = {}
+    for name, slug in slugs.items():  # origin first, so it wins a tie
+        if slug and (slug.lower() not in by_slug or name == "origin"):
+            by_slug[slug.lower()] = name
+    tracked = (github_slug(repo) or "").lower()
+    if tracked in by_slug:
+        return slugs[by_slug[tracked]], by_slug[tracked]
+    if resolved and slugs.get(resolved):
+        return slugs[resolved], resolved
+    url = repo_slug(repo) or slugs.get("origin", "")
+    return url, by_slug.get(url.lower(), "origin")
+
+
+def pr_slug(repo: str) -> str:
+    """The GitHub repo (<owner>/<name>) of repo's PRs (pr_home), "" for none."""
+    return pr_home(repo)[0]
+
+
+def repo_slugs(repo: str) -> list[str]:
+    """The GitHub repos a PR of repo may be on: its PRs' (pr_home), then its
+    URL's when that differs (a fork's upstream). What maps a PR found by a
+    GitHub search back to the repo here."""
+    return list(dict.fromkeys(x for x in (pr_slug(repo), repo_slug(repo)) if x))
+
+
+def pr_repo_args(repo: str | None) -> list[str]:
+    """gh's -R for repo's PRs, or nothing (gh then finds the repo itself)."""
+    slug = pr_slug(repo) if repo else ""
+    return ["-R", slug] if slug else []
 
 
 PR_GRAPHQL_FIELDS = """number title state isDraft reviewDecision mergeable headRefName headRefOid baseRefName url
@@ -6514,11 +6651,12 @@ def repo_prs(repo: str, branches: list[str] | None = None) -> tuple[dict[str, di
     under a second, where listing the newest 200 PRs takes several. Otherwise,
     or for a repo not on GitHub, gh pr list's newest 200. An open PR wins over
     closed ones on the same branch, then the newest."""
-    slug = repo_slug(repo) if branches else ""
-    if slug:
+    slug = pr_slug(repo)
+    if slug and branches:
         prs, why = branch_prs(slug, branches)
     else:
-        prs, why = gh_json(["pr", "list", "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS], cwd=repo_root(repo) / "main")
+        prs, why = gh_json(["pr", "list", *(["-R", slug] if slug else []), "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS],
+                           cwd=repo_root(repo) / "main")
     if prs is None:
         return {}, why
     out: dict[str, dict] = {}
@@ -6608,8 +6746,8 @@ def auto_review_due(requests: list[dict]) -> list[tuple[str, dict]]:
     auto = {}
     for name in board_repos(None):
         entry = find_repo(name)
-        if entry and policy(entry)["autoReview"] and (slug := repo_slug(name)):
-            auto[slug.lower()] = name
+        if entry and policy(entry)["autoReview"]:
+            auto.update((slug.lower(), name) for slug in repo_slugs(name))
     return [(auto[p["repo"].lower()], p) for p in requests
             if not p.get("isDraft") and p["url"] not in seen and p["repo"].lower() in auto]
 
@@ -6910,7 +7048,7 @@ def cmd_nudge(a) -> None:
     a comment on my PR (gh pr comment) and record when, so grove tui's flag
     says "nudged" and waits reviewNudgeDays again before flagging it. grove
     tui drafts the message (nudge_text) and runs this once you confirm it."""
-    slug = a.repo if "/" in a.repo else repo_slug(a.repo)
+    slug = a.repo if "/" in a.repo else pr_slug(a.repo)
     if not slug:
         raise Fail(f"{a.repo} is not a GitHub repo known here: give <owner>/<name>.")
     text = (a.message or "").strip()
@@ -7115,6 +7253,7 @@ def cmd_board(a) -> None:
     trees = board_trees(board_repos(a.repo))
     if not trees:
         print("No open worktrees.")
+        show_devices()
         return
     spaces, panes, no_herdr = herdr_state()
     keys = ticket_keys(trees)
@@ -7130,10 +7269,26 @@ def cmd_board(a) -> None:
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
     table(["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"], rows)
+    show_devices()
     if panes is None:
         dim(f"No workspace or agent state ({no_herdr}).")
     if not hdr and any(k[0] == "jira" for k in keys.values()):
         dim(f"Jira status needs JIRA_EMAIL and JIRA_API_TOKEN: {JIRA_HINT}")
+
+
+def device_rows(with_status: bool = True) -> list[dict]:
+    """The devices added (grove device), none for most: a board with no device is as it was."""
+    try:
+        return sibling_module("grove_device").device_rows(grove_module(), with_status)
+    except Exception:  # noqa: BLE001 - a surprise in an optional part never stops the board
+        return []
+
+
+def show_devices() -> None:
+    if devs := device_rows():
+        gd = sibling_module("grove_device")
+        for r in devs:
+            dim("device " + gd.summary(r))
 
 
 def board_json(repo: str | None, local: bool) -> None:
@@ -7150,6 +7305,8 @@ def board_json(repo: str | None, local: bool) -> None:
         except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
             load = None
         doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
+        if devs := device_rows(not local):  # only where a device was added: the document is as it was otherwise
+            doc["devices"] = devs
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
     out.write(text + "\n")
     out.flush()
@@ -7501,6 +7658,10 @@ def remote_start(gp, peers: list, a, kind: str, only: bool) -> bool:
     ok(f"Started on {where}.")
     for line in out.splitlines():
         print(f"  {line}")
+    if label := herdr_machine_of(where):
+        m = re.search(rf"[/\\]{re.escape(repo)}[/\\]((?:quick|review|[A-Za-z]+)-[^/\\\s]+)", out)
+        print(f'  In herdr: select the machine "{label}" in the sidebar'
+              + (f', workspace "{herdr_label(repo, m.group(1))}".' if m else "."))
     return True
 
 
@@ -8366,7 +8527,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     GitHub), jira_why, tracker ("jira" or "github") and tracker_repo (the
     GitHub repo, owner/name, or ""). Its repo and
     integration branch: repo, branch, branch_key (the branch ticket),
-    branch_folder (that branch's worktree here), ahead / behind origin/main as
+    branch_folder (that branch's worktree here), ahead / behind <pr_remote>/main as
     last fetched, and the integration PR, pr (epic_pr's shape). rows: one per
     child in the epic's order (key, is_branch_ticket, status, summary,
     worktrees: [{repo, path, folder, branch, elsewhere, agent, pending}], pr,
@@ -8454,7 +8615,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         prs[r] = got
         into[r] = []
         if b:
-            listed, why_into = gh_json(["pr", "list", "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
+            listed, why_into = gh_json(["pr", "list", *pr_repo_args(r), "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
                                        cwd=ticket_base(r))
             into[r] = [pr for pr in listed or [] if pr.get("baseRefName") == b]
             why_of[r] = why_of[r] or why_into
@@ -8499,7 +8660,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     repos_out = []
     for r, b in branches.items():
         cloned = r == home or (repo_root(r) / "main" / ".git").exists()
-        ra, rbh = branch_counts(ticket_base(r), b) if b and cloned else (None, None)
+        ra, rbh = branch_counts(ticket_base(r), b, pr_home(r)[1]) if b and cloned else (None, None)
         repos_out.append({"repo": r, "slug": slugs.get(r, ""), "branch": b, "how": how.get(r, ""),
                           "branch_folder": next((p.name for r_, p, b_ in trees if r_ == r and b_ == b), b or ""),
                           "ahead": ra, "behind": rbh, "pr": epic_pr(prs[r].get(b), "main") if b else None,
@@ -8518,14 +8679,15 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         repos_out = None
         for r in rows:
             r.pop("repo"), r.pop("ref")
-    ahead, behind = branch_counts(base, branch) if branch else (None, None)
+    remote = pr_home(repo)[1] if repo else "origin"
+    ahead, behind = branch_counts(base, branch, remote) if branch else (None, None)
     steps = [c for c in children if c["key"] != branch_key]
     plan = {"epic": epic, "summary": info["summary"] if info else "", "status": info["status"] if info else "",
             "jira": bool(info), "jira_why": "" if info else jira_why,
             "tracker": kind, "tracker_repo": (github_slug(read_repo) or "") if kind == "github" else "",
             "repo": repo, "branch": branch, "branch_key": branch_key,
             "branch_folder": next((p.name for r, p, b in trees if r == repo and b == branch), branch or ""),
-            "ahead": ahead, "behind": behind, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
+            "ahead": ahead, "behind": behind, "pr_remote": remote, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
             "rows": rows, "steps": len(steps), "done": sum(c["status"].lower() in CLOSED_STATUSES for c in steps),
             "open": [c["key"] for c in steps if c["status"].lower() not in CLOSED_STATUSES],
             "branch_open": any(c["key"] == branch_key and c["status"].lower() not in CLOSED_STATUSES for c in children),
@@ -8535,11 +8697,13 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     return plan
 
 
-def branch_counts(base: Path, branch: str) -> tuple[int | None, int | None]:
-    """(ahead, behind) of an integration branch against origin/main as last
-    fetched: the local branch, else origin/<branch>; (None, None) for neither."""
-    for ref in (branch, f"origin/{branch}"):
-        counts = git_out("rev-list", "--left-right", "--count", f"origin/main...{ref}", cwd=base).split()
+def branch_counts(base: Path, branch: str, remote: str = "origin") -> tuple[int | None, int | None]:
+    """(ahead, behind) of an integration branch against the main its PR goes
+    to, as last fetched: <remote>/main, where remote is the one its PRs go
+    through (pr_home: a fork's, else origin). The local branch, else
+    <remote>/<branch>; (None, None) for neither."""
+    for ref in (branch, f"{remote}/{branch}"):
+        counts = git_out("rev-list", "--left-right", "--count", f"{remote}/main...{ref}", cwd=base).split()
         if len(counts) == 2:
             return int(counts[1]), int(counts[0])
     return None, None
@@ -8580,7 +8744,7 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
     if branch:
         line = f"integration branch  {branch} ({repo})"
         if plan["ahead"] is not None:
-            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind (origin/main as last fetched)"
+            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind ({plan.get('pr_remote') or 'origin'}/main as last fetched)"
         print(line)
         ipr, why = plan["pr"], plan["pr_why"]
         print("integration PR      " + (f"#{ipr['number']} {ipr['state']} -> {ipr['base']}  {ipr['url']}" if ipr
@@ -9131,7 +9295,7 @@ def epic_merge(epic: str, a) -> None:
         if (why := merge_refusal(pr, a.anyway)):
             raise Fail(why)
         step(f"1/4 merging #{n} into {branch} (a merge commit; its branch is kept)")
-        code, out = gh_run(["pr", "merge", str(n), "--merge"], cwd=base)
+        code, out = gh_run(["pr", "merge", str(n), *pr_repo_args(repo), "--merge"], cwd=base)
         if code:
             raise Fail(f"GitHub did not merge #{n}: {last_line(out) or f'gh exit {code}'}")
         print(f"  #{n} merged into {branch}: {pr['url']}")
@@ -9153,6 +9317,7 @@ def pull_integration(repo: str, branch: str) -> None:
     (fast-forward only) in its worktree, else its local branch fetched; said
     when it could not be, never forced."""
     base = ticket_base(repo)
+    remote = pr_home(repo)[1]
     path = next((p for r, p, b in board_trees([repo]) if b == branch), None)
     if path:
         if git("pull", "-q", "--ff-only", cwd=path, quiet=True):
@@ -9161,13 +9326,13 @@ def pull_integration(repo: str, branch: str) -> None:
             print(f"  {path.name} pulled")
         return
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=base):
-        if git("fetch", "-q", "origin", f"{branch}:{branch}", cwd=base, quiet=True):
-            warn(f"{branch} (no worktree here) did not fast-forward to origin/{branch}: update it by hand.")
+        if git("fetch", "-q", remote, f"{branch}:{branch}", cwd=base, quiet=True):
+            warn(f"{branch} (no worktree here) did not fast-forward to {remote}/{branch}: update it by hand.")
         else:
             print(f"  {branch} fetched (no worktree here)")
     else:
-        git("fetch", "-q", "origin", cwd=base, quiet=True)
-        print(f"  origin/{branch} fetched (no worktree or local branch here)")
+        git("fetch", "-q", remote, cwd=base, quiet=True)
+        print(f"  {remote}/{branch} fetched (no worktree or local branch here)")
 
 
 def sync_after(epic: str, repo: str | None) -> None:
@@ -9275,7 +9440,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if pr["gh_state"] != "OPEN":
         raise Fail(f"#{n} is {pr['state']}: its body is left as it is.")
     base = ticket_base(plan["repo"])
-    d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+    d, why = gh_json(["pr", "view", str(n), *pr_repo_args(plan["repo"]), "--json", "body"], cwd=base)
     if d is None:
         raise Fail(f"cannot read #{n}'s body ({why}).")
     body = d.get("body") or ""
@@ -9283,7 +9448,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if new.strip() == body.strip():
         print(f"  #{n}'s Plan is current")
         return
-    code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+    code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(plan["repo"]), "--body-file", "-"], cwd=base, input=new)
     if code:
         raise Fail(f"gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
     print(f"  #{n}'s Plan updated: {plan['done']} of {plan['steps']} steps done, {pr['url']}")
@@ -9308,7 +9473,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
             dim(f"  {o['repo']}: #{n} is {pr['state']}: its body is left as it is.")
             continue
         base = ticket_base(o["repo"])
-        d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+        d, why = gh_json(["pr", "view", str(n), *pr_repo_args(o["repo"]), "--json", "body"], cwd=base)
         if d is None:
             warn(f"{o['repo']}: cannot read #{n}'s body ({why}).")
             continue
@@ -9318,7 +9483,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
         if new.strip() == body.strip():
             print(f"  {o['repo']}: #{n}'s Plan is current")
             continue
-        code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+        code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(o["repo"]), "--body-file", "-"], cwd=base, input=new)
         if code:
             warn(f"{o['repo']}: gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
             continue
@@ -9785,6 +9950,13 @@ def cmd_policy(a) -> None:
         note(f"Overridden in {REPOS_LOCAL_PATH} (this environment only):")
         for r in over:
             print(f"  {r['name']}: " + "; ".join(override_notes(r)))
+    forks = [(r["name"], *pr_home(r["name"])) for r in repos]
+    forks = [(n, slug, remote) for n, slug, remote in forks if remote != "origin" or slug.lower() != repo_slug(n).lower()]
+    if forks:
+        print()
+        note("PRs not on the repo's URL (worked through a fork): /finish-ticket and /epic push there and pass gh -R:")
+        for n, slug, remote in forks:
+            print(f"  {n}: PRs on {slug}, pushed through remote {remote}" + (f" (the URL is {repo_slug(n)})" if repo_slug(n) else ""))
     if any((entry_tracker(r) or {}).get("type") == "jira" for r in repos):
         print()
         show_jira()
@@ -11253,7 +11425,9 @@ def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup}[a.action](a)
+            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
+            "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
     if code:
         raise SystemExit(code)
 
@@ -11263,9 +11437,36 @@ def cmd_schedule(a) -> None:
     sibling_module("grove_schedule").main(grove_module(), a)
 
 
+def cmd_device(a) -> None:
+    """grove device add|list|remove|take|release: one agent at a time holds a test machine (grove_device.py)."""
+    sibling_module("grove_device").main(grove_module(), a)
+
+
 def cmd_bridge(a) -> None:
     """grove bridge setup|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
     sibling_module("grove_bridge").main(grove_module(), a)
+
+
+def offer_herdr_machine(name: str, address: str) -> None:
+    """After linking: ask once whether herdr's sidebar gets the machine too
+    (herdr machine add, run here in the user's terminal: it may ask for SSH
+    authentication). Silent without herdr or its `machine` command."""
+    labels = herdr_machines()
+    if labels is None or herdr_machine_of(name, labels):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        dim(f"  To show it in herdr's sidebar too: herdr machine add --label {name} <ssh target>")
+        return
+    host = re.sub(r"^\w+://", "", address.strip()).split("/")[0].split(":")[0]
+    try:
+        answer = input(f"Also add {name} to herdr's sidebar (herdr machine add --label {name} {host}, over SSH)? [y/N] ")
+    except EOFError:
+        return
+    if answer.strip().lower() not in ("y", "yes"):
+        return
+    code = subprocess.run([herdr_cli(), "machine", "add", "--label", name, host]).returncode
+    (ok if code == 0 else warn)(f"{name} is in herdr's sidebar." if code == 0 else
+                                f"herdr machine add failed (exit {code}); the bridge link is unaffected.")
 
 
 def cmd_machine(a) -> None:
@@ -11281,6 +11482,7 @@ def cmd_machine(a) -> None:
             peer = gp.add_machine(path, a.target, info, url, a.name)
             ok(f"Linked {peer.name} ({peer.url}), bridge protocol {info.get('protocol')}.")
             dim(f"  Saved in {path}; grove tui shows its rows.")
+            offer_herdr_machine(peer.name, a.target)
         elif a.action == "remove":
             if not a.target:
                 raise Fail("grove machine remove <name>")
@@ -11293,9 +11495,11 @@ def cmd_machine(a) -> None:
                 print("No machine is linked. grove machine add <address> links one.")
                 return
             seen = asyncio.run(gp.reachable([p for p in peers if p.enabled]))
+            labels = herdr_machines()
             for p in peers:
                 state = "unlinked (enabled: false)" if not p.enabled else ("reachable" if not seen[p.name] else "not reachable: " + seen[p.name])
-                print(f"{p.name}  {p.url}  {state}")
+                sidebar = "" if labels is None else ("  in herdr's sidebar" if herdr_machine_of(p.name, labels) else "  not in herdr's sidebar")
+                print(f"{p.name}  {p.url}  {state}{sidebar}")
     except gp.Refused as e:
         raise Fail(str(e)) from None
 
@@ -11548,6 +11752,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
     sp = add("new-review", cmd_new_review, "check out someone else's PR to review it (again: move it to the PR's new head)")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
+    sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs' (a fork's, or its upstream)")
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
@@ -11630,6 +11835,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
     sp.add_argument("number", type=int, help="the PR's number")
@@ -11689,7 +11895,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -11705,6 +11911,10 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("list", allow_abbrev=False, help="the names the Grove vault remembers (never a value)")
     ssp = ssub.add_parser("forget", allow_abbrev=False, help="forget a remembered secret (the phone approves)")
     ssp.add_argument("name", metavar="NAME")
+    ssub.add_parser("pair-browser", allow_abbrev=False, help="print a one-time code to register a passkey in a desktop browser, which then approves typed secrets")
+    ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
+    ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
+    ssp.add_argument("id", metavar="ID")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
@@ -11740,6 +11950,13 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--share", action="store_true", help="add, remove: the pack's schedules.json (by PR) instead of schedules.local.json")
     sp.add_argument("--watch", action="store_true", help="tick: keep going (what add starts in the background)")
     sp.add_argument("--json", action="store_true", help="list, runs: as JSON, for a program such as grove-mobile (with the approvals waiting for you)")
+    sp = add("device", cmd_device, "a test machine one agent at a time holds (opt-in): add, list, remove, take [--for 30m], release")
+    sp.add_argument("action", nargs="?", choices=["list", "add", "remove", "take", "release"],
+                    help="list (default), add <name> [--status <cmd>], remove <name>, take <name> [--for 30m] [--no-wait], release <name>")
+    sp.add_argument("name", nargs="?", help="the device")
+    sp.add_argument("--status", metavar="<cmd>", help="add: a command whose output (JSON, or key: value lines) is shown beside the device")
+    sp.add_argument("--for", dest="duration", metavar="30m", help="take: how long the lease lasts (default 30m); the holder taking it again renews it")
+    sp.add_argument("--no-wait", action="store_true", help="take: exit 24 at once when another agent holds it, instead of waiting")
     sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, status, logs, restart, uninstall")
     sp.add_argument("action", choices=["setup", "status", "logs", "restart", "uninstall", "run"],
                     help="setup (check Bun and herdr, bun install, settings, install and start), status, logs, restart, uninstall; run is what the service runs")
