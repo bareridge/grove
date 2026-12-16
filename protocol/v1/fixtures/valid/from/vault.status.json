@@ -3,5 +3,6 @@
   "id": 20,
   "installed": true,
   "setup": true,
-  "together": true
+  "together": true,
+  "reveal": true
 }

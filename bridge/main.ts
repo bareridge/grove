@@ -35,7 +35,15 @@ if (!/^(off|0|false|no)$/i.test(env.GM_SECRETS ?? "")) {
   const s = await import("./secrets");
   // The vault (a sealed OpenBao for remembered secrets) is off unless this machine turns it on (GM_VAULT=on): its code isn't loaded otherwise.
   const v = /^(1|on|true|yes)$/i.test(env.GM_VAULT ?? "") ? await import("./secrets/vault") : null;
-  extensions.push(s.secrets({ ...s.secretsConfigFromEnv(env), sealed: v?.vault(v.vaultConfigFromEnv(env)), notify: (n) => (announce?.(n), announceMcp?.(n)) }));
+  // The address a typed request's link names: GM_PUBLIC_URL, tailscale serve's name, or this machine's tailnet name.
+  // Remembered for 30 seconds: finding it can run `tailscale`, and grove tui asks while a request waits.
+  let known: { url: string | null; at: number } | null = null;
+  const baseUrl = async () => {
+    if (known && Date.now() - known.at < 30_000) return known.url;
+    known = { url: (await (await import("./mobile/pairing")).bridgeAddress(cfg.port, env))?.url ?? null, at: Date.now() };
+    return known.url;
+  };
+  extensions.push(s.secrets({ ...s.secretsConfigFromEnv(env), baseUrl, sealed: v?.vault(v.vaultConfigFromEnv(env)), notify: (n) => (announce?.(n), announceMcp?.(n)) }));
 }
 // GM_SCHEDULES=off is the kill switch for firing grove's schedules and relaying their approvals: not even loaded.
 // A run waiting for an answer is told to phones through the mobile extension's notifier, like a secret request.

@@ -202,10 +202,10 @@ def test_the_plan_is_the_same_shape_for_github(sb, ghrepo, grove_mod, issues, gh
     assert plan["grove"]["features"]["epics"] == {"available": True, "why": ""}
     assert (plan["epic"], plan["tracker"], plan["tracker_repo"], plan["jira"]) == ("GH-1", "github", SLUG, True)
     assert (plan["branch"], plan["branch_key"], plan["steps"], plan["done"]) == ("GH-2-Branch", "GH-2", 4, 2)
-    # The Jira plan's fields, all still there (and tracker, tracker_repo new; repos, each repo's branch, new with GH-40).
+    # The Jira plan's fields, all still there (and tracker, tracker_repo, pr_remote new; repos, each repo's branch, new with GH-40).
     assert set(plan) - {"grove"} == {
         "epic", "summary", "status", "jira", "jira_why", "tracker", "tracker_repo", "repo", "branch", "branch_key", "branch_folder",
-        "ahead", "behind", "pr", "pr_why", "rows", "steps", "done", "open", "branch_open", "warnings", "herdr_why", "repos"}
+        "ahead", "behind", "pr_remote", "pr", "pr_why", "rows", "steps", "done", "open", "branch_open", "warnings", "herdr_why", "repos"}
     assert [(r["repo"], r["branch"], r["how"]) for r in plan["repos"]] == [("demo", "GH-2-Branch", "home")]
     by = {r["key"]: r for r in plan["rows"]}
     assert set(by["GH-3"]) == {"key", "is_branch_ticket", "status", "summary", "worktrees", "pr", "waits_on", "stray", "repo", "ref"}
@@ -394,3 +394,56 @@ def test_a_sub_issue_is_read_as_its_own_repos_issue(grove_mod, ghrepo, issues):
     # other/repo#9 is no issue of o/demo (and no repo grove knows): no step, not GH-9.
     assert [c["key"] for c in info["children"]][:2] == ["GH-4", "GH-2"] and "GH-9" not in [c["key"] for c in info["children"]]
     assert info["sub_issues"] is True
+
+
+def fork(sb, base, name="fork", slug=SLUG, resolved=False):
+    """A remote of the base clone on GitHub (<slug>), its URL rewritten to the
+    sandbox's bare origin so fetch and push still work, and, resolved, the one
+    gh resolves as base (gh repo set-default)."""
+    url = f"https://github.com/{slug}"
+    sb.git("remote", "add", name, url, cwd=base)
+    sb.git("config", f"url.{sb.origin / 'demo.git'}.insteadOf", url, cwd=base)
+    if resolved:
+        sb.git("config", f"remote.{name}.gh-resolved", "base", cwd=base)
+
+
+def test_pr_home_finds_a_fork(sb, grove_mod):
+    g = grove_mod
+    # Cloned from a repo not on GitHub, no other remote: nowhere, through origin, as before.
+    base = sb.add_repo("demo", tracker={"type": "github", "repo": SLUG})
+    assert g.pr_home("demo") == ("", "origin") and g.pr_repo_args("demo") == [] and g.repo_slugs("demo") == []
+    # The tracker's repo is a remote of the clone: the PRs are there.
+    fork(sb, base)
+    assert g.pr_home("demo") == (SLUG, "fork") and g.pr_repo_args("demo") == ["-R", SLUG] and g.repo_slugs("demo") == [SLUG]
+
+
+def test_pr_home_without_the_tracker_follows_gh_then_the_url(sb, grove_mod):
+    g = grove_mod
+    base = sb.add_repo("demo", tracker={"type": "github", "repo": "o/issues"})
+    entry = next(r for r in sb.repos if r["name"] == "demo")
+    entry["url"] = "https://github.com/up/demo.git"
+    sb.save_repos()
+    sb.git("remote", "set-url", "origin", "https://github.com/up/demo.git", cwd=base)
+    # Cloned straight from its own GitHub repo: its URL's, through origin.
+    assert g.pr_home("demo") == ("up/demo", "origin") and g.repo_slugs("demo") == ["up/demo"]
+    # A fork gh resolves as base (the tracker, o/issues, is no remote): the fork's.
+    fork(sb, base, "mine", "me/demo", resolved=True)
+    assert g.pr_home("demo") == ("me/demo", "mine") and g.repo_slugs("demo") == ["me/demo", "up/demo"]
+
+
+def test_an_epic_in_a_fork_reads_and_writes_its_prs_there(sb, ghrepo, grove_mod, issues, gh, capsys):
+    fork(sb, ghrepo)
+    integration(sb, grove_mod, capsys)
+    step_in_flight(sb, grove_mod, capsys, gh)
+    # starting a step cut from the branch fetched the fork (resolve_base), so fork/main is known
+    out = run(grove_mod, capsys, "epic", "GH-1")
+    assert "integration PR      #10 draft -> main" in out and "(fork/main as last fetched)" in out
+    assert gh.repos and set(gh.repos) == {SLUG}
+    gh.repos.clear()
+    run(grove_mod, capsys, "epic", "GH-1", "--merge", "#3")
+    assert gh.ran[0] == ["pr", "merge", "12", "-R", SLUG, "--merge"]
+    assert "Plan is current" in run(grove_mod, capsys, "epic", "GH-1", "--sync-pr")  # --merge synced it, through the fork
+    assert set(gh.repos) == {SLUG}
+    brief = grove_mod.step_brief("demo", {"key": "GH-1", "summary": "x"}, {"key": "GH-4"}, "GH-2-Branch", [], "GH-2-Branch (demo)",
+                                 folder="GH-4-Sessions", tracker={"type": "github", "repo": SLUG})
+    assert "git push -u fork GH-4-Sessions" in brief

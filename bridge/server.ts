@@ -240,6 +240,8 @@ export function startBridge(cfg: BridgeConfig) {
   const extHandlers = new Map(extensions.flatMap((x) => Object.entries(x.messages)));
   /** Each HTTP path an extension handles, to its handler. The core's own paths come first. */
   const extHttp = new Map(extensions.flatMap((x) => Object.entries(x.http ?? {})));
+  /** Each HTTP path prefix an extension serves (a page at /secret/<id>), to its handler. */
+  const extPrefix = extensions.flatMap((x) => Object.entries(x.httpPrefix ?? {}));
   /** Each HTTP path an extension serves to any tailnet login (a watch link's viewer), to its handler. */
   const extGuest = new Map(extensions.flatMap((x) => Object.entries(x.guestHttp ?? {})));
   const CORE_PATHS = new Set(["/ws", "/upload", "/healthz", "/info"]);
@@ -625,7 +627,7 @@ export function startBridge(cfg: BridgeConfig) {
       }
       if (url.pathname === "/healthz") return Response.json({ ok: true, herdr: herdrs.own.state.view.connected });
       if (url.pathname === "/info") return Response.json(info());
-      const extRoute = extHttp.get(url.pathname);
+      const extRoute = extHttp.get(url.pathname) ?? (CORE_PATHS.has(url.pathname) ? undefined : extPrefix.find(([p]) => url.pathname.startsWith(p))?.[1]);
       if (extRoute) {
         const res = await extRoute(req, { url, user: auth.user, cors, origin: requestOrigin(req) });
         if (res) return res;
