@@ -529,6 +529,7 @@ class Console:
         self.error = ""
         self.proc = None
         self.fd = None
+        self.pos, self.ident = 0, (0, 0)
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.thread = None
@@ -545,8 +546,8 @@ class Console:
 
     def _open(self) -> None:
         if self.kind == "file":
-            self.fd = os.open(self.target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-            os.lseek(self.fd, 0, os.SEEK_END)
+            st = os.stat(self.target)                   # not held open: Windows would not let a logger rotate a file we hold
+            self.pos, self.ident = st.st_size, (st.st_ino, st.st_dev)
         elif self.kind == "device":
             self.fd = os.open(self.target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
         else:
@@ -570,25 +571,24 @@ class Console:
                 return os.read(self.fd, 4096) or None   # a serial line has no end
             except BlockingIOError:
                 return None
-        chunk = os.read(self.fd, 4096)
-        if chunk:
-            return chunk
-        if self.kind == "file":
-            self._rotated()
+        if self.kind == "device":
+            return os.read(self.fd, 4096) or None       # Windows: blocks; a serial line has no end
+        try:
+            st = os.stat(self.target)
+            if st.st_ino and (st.st_ino, st.st_dev) != self.ident:
+                self.ident, self.pos = (st.st_ino, st.st_dev), 0   # a new file at the path (rotated in): all of it is new
+            elif st.st_size < self.pos:
+                self.pos = 0                            # truncated
+            if st.st_size > self.pos:
+                with open(self.target, "rb") as f:
+                    f.seek(self.pos)
+                    chunk = f.read(4096)
+                self.pos += len(chunk)
+                return chunk or None
+        except OSError:
+            pass                                        # gone for a moment: the new one is not there yet
         self.stop.wait(0.2)
         return None
-
-    def _rotated(self) -> None:
-        """At the end of a file: a shorter one was truncated, a different one at the path was rotated in."""
-        try:
-            now, mine = os.stat(self.target), os.fstat(self.fd)
-        except OSError:
-            return                                      # gone for a moment: the new one is not there yet
-        if (now.st_ino, now.st_dev) != (mine.st_ino, mine.st_dev) and now.st_ino:
-            fd, self.fd = self.fd, os.open(self.target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-            os.close(fd)                                # from the start: all of it is new
-        elif now.st_size < os.lseek(self.fd, 0, os.SEEK_CUR):
-            os.lseek(self.fd, 0, os.SEEK_SET)
 
     def _run(self) -> None:
         buf = b""

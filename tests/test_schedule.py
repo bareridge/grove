@@ -377,7 +377,12 @@ def test_a_log_renamed_and_made_again_is_followed(tmp_path, sent):
     try:
         append(log, "one\n")
         assert wait_for(lambda: c.count == 1)
-        log.rename(tmp_path / "console.log.1")
+        for _ in range(50):                                        # Windows: the reader has the file open for a moment
+            try:
+                log.rename(tmp_path / "console.log.1")
+                break
+            except PermissionError:
+                time.sleep(0.05)
         log.write_text("fresh log\nPANIC in the new one\n", encoding="utf-8")
         assert wait_for(lambda: c.count == 3)
         assert gs.console_look(None, s, c, st, time.time()) and sent[0][1].endswith("PANIC in the new one")
