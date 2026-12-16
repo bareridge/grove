@@ -87,6 +87,15 @@ describe("two groves behind one bridge", () => {
     expect(last.board!.rows.map((r) => r.id)).toEqual([`a\0${GROVE_DOC.rows[0].id}`, `b\0${GROVE_DOC.rows[0].id}`]);
   });
 
+  test("worktreePaths follows the background reads, with no phone watching", async () => {
+    const { groves } = two();
+    expect(groves.worktreePaths()).toBeNull(); // nothing read yet
+    const stop = groves.watch(() => {}, { fullMs: 10000, localMs: 0 });
+    for (let i = 0; i < 50 && !groves.worktreePaths(); i++) await Bun.sleep(10);
+    stop();
+    expect(groves.worktreePaths()).toEqual([...GROVE_DOC.rows, ...GROVE_DOC_B.rows].map((r) => r.path));
+  });
+
   test("a grove that can't be read shows as unavailable with its reason, and the other keeps working", async () => {
     const { groves, calls } = two({ failB: "wsl.exe: no distro" });
     const { last, stop } = await watch(groves);

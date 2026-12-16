@@ -248,7 +248,8 @@ describe("agent messages through a bridge", () => {
       herdrBin: fake.herdrBin,
       allowUsers: [],
       allowLocal: true,
-      runGrove: async () => JSON.stringify(GROVE_DOC),
+      // grove lists /home/me/api as a worktree, so the pane there names it.
+      runGrove: async () => JSON.stringify({ ...GROVE_DOC, rows: [{ ...GROVE_DOC.rows[0], path: "/home/me/api" }] }),
       extensions: [
         mobile({
           deliveries: { webpush: fakeDelivery(o.sent) },

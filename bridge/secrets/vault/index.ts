@@ -63,9 +63,9 @@ export interface VaultPart {
 
 export type VaultFactory = (ctx: { broker: Broker; log: (line: string) => void }) => VaultPart;
 
-const OPS: readonly VaultOp[] = ["setup", "store", "read", "list", "forget"];
-/** What a phone may start by itself. A read is an agent's: the value goes to the asking process, not to a phone. */
-const CLIENT_OPS: readonly VaultOp[] = ["setup", "store", "list", "forget"];
+const OPS: readonly VaultOp[] = ["setup", "store", "read", "reveal", "list", "forget"];
+/** What a phone may start by itself. A read is an agent's: the value goes to the asking process. A reveal is the phone's own: the value goes back to it, sealed. */
+const CLIENT_OPS: readonly VaultOp[] = ["setup", "store", "reveal", "list", "forget"];
 const UNSEAL_KEY = /^[A-Za-z0-9+/]{20,200}={0,2}$/;
 
 const oneLine = (s: unknown, n: number) => String(s ?? "").replace(/[\r\n]+/g, " ").slice(0, n);
@@ -103,7 +103,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     /** Why an operation can't even be asked for, or null. */
     const precheck = (op: string, name: unknown): string | null => {
       if (!OPS.includes(op as VaultOp)) return `op is one of ${OPS.join(", ")}.`;
-      if ((op === "store" || op === "read" || op === "forget") && (typeof name !== "string" || !NAME.test(name))) return "A secret's name is an environment variable's: letters, digits and _, not starting with a digit.";
+      if ((op === "store" || op === "read" || op === "reveal" || op === "forget") && (typeof name !== "string" || !NAME.test(name))) return "A secret's name is an environment variable's: letters, digits and _, not starting with a digit.";
       if (!bao.isInstalled) return "The vault isn't installed on this machine (run: bun run vault:install).";
       if (op === "setup" && bao.isSetUp) return "The vault is already set up.";
       if (op !== "setup" && !bao.isSetUp) return "The vault isn't set up yet: set it up from the phone first.";
@@ -150,7 +150,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     const part: VaultPart = {
       messages: {
         "vault.status": (conn, m) => {
-          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true });
+          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true, reveal: true });
         },
 
         "vault.request": async (conn, m) => {
@@ -178,7 +178,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           // What each operation takes: setup a key to seal the new unseal key to; store the unseal key and the value; the rest the unseal key.
           const wantKey = op !== "setup";
           const wantValue = op === "store";
-          const wantRecipient = op === "setup";
+          const wantRecipient = op === "setup" || op === "reveal";
           const keyBytes = sealedBytes(m.key);
           const valueBytes = sealedBytes(m.value);
           const recipient = rawKey(m.recipient);
@@ -232,6 +232,11 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
             } else if (op === "read") {
               const v = await bao.with(unsealKey, (a) => a.get(name));
               outcome = { ok: true, value: v };
+            } else if (op === "reveal") {
+              // The value leaves only sealed to the phone's one-time key; it is in no log, audit line or error.
+              const v = await bao.with(unsealKey, (a) => a.get(name));
+              out.value = sealTo(Buffer.from(v, "utf8"), recipient!, req.id, req.nonce);
+              broker.record({ event: "revealed", request: req.id, op, name, device: device.id });
             } else if (op === "list") {
               const list = await bao.with(unsealKey, (a) => a.list());
               out.names = list;

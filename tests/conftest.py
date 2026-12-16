@@ -80,6 +80,13 @@ print("gh stub: tests never reach GitHub", file=sys.stderr)
 sys.exit(1)
 '''
 
+# No herdr server, whatever runs on this machine: a test that wants one writes its own stub.
+HERDR_STUB = r'''
+import json, sys
+print(json.dumps({"error": {"code": "server_not_running", "message": "no server"}}), file=sys.stderr)
+sys.exit(1)
+'''
+
 NPM_STUB = r'''
 import pathlib, sys
 with open(pathlib.Path(__file__).resolve().parent / "npm-calls.log", "a", encoding="utf-8") as f:
@@ -120,6 +127,7 @@ class Sandbox:
         self.save_repos()
         self._stub("gh", GH_STUB)
         self._stub("npm", NPM_STUB)
+        self._stub("herdr", HERDR_STUB)
 
         env = {k: v for k, v in os.environ.items() if k not in DROP and not k.startswith(DROP_PREFIXES)}
         env.update({
