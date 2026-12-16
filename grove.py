@@ -2859,10 +2859,12 @@ def herdr_machines() -> list[str] | None:
     return [str(m.get("label") or m.get("name")) for m in data if isinstance(m, dict) and (m.get("label") or m.get("name"))]
 
 
-def herdr_machine_of(name: str) -> str | None:
+def herdr_machine_of(name: str, labels: list[str] | None = None) -> str | None:
     """The herdr machine label that is the linked machine `name` (same name,
-    case aside): grove keeps no second list, the label is the link."""
-    return next((m for m in herdr_machines() or [] if m.lower() == name.strip().lower()), None)
+    case aside): grove keeps no second list, the label is the link. labels:
+    herdr_machines() already read, for a caller asking about several."""
+    labels = herdr_machines() if labels is None else labels
+    return next((m for m in labels or [] if m.lower() == name.strip().lower()), None)
 
 
 def herdr_machine_open(label: str, repo: str, folder: str) -> bool:
@@ -4669,7 +4671,12 @@ def cmd_open(a) -> None:
             raise Fail(f'"{a.machine}" is not in herdr\'s sidebar (herdr machine add --label {a.machine} <ssh target>; '
                        "grove machine add offers it).")
         try:
-            if herdr_machine_open(label, a.repo, a.target):
+            if getattr(a, "no_focus", False):
+                spaces = herdr("--machine", label, "workspace", "list")["workspaces"]
+                if any(w.get("label") == herdr_label(a.repo, a.target) for w in spaces):
+                    ok(f'"{herdr_label(a.repo, a.target)}" is open on {label}; left as it is (--no-focus).')
+                    return
+            elif herdr_machine_open(label, a.repo, a.target):
                 ok(f'Focused "{herdr_label(a.repo, a.target)}" on {label}: select {label} in herdr\'s sidebar to see it.')
                 return
         except HerdrError as e:
@@ -11180,13 +11187,18 @@ def offer_herdr_machine(name: str, address: str) -> None:
     """After linking: ask once whether herdr's sidebar gets the machine too
     (herdr machine add, run here in the user's terminal: it may ask for SSH
     authentication). Silent without herdr or its `machine` command."""
-    if herdr_machines() is None or herdr_machine_of(name):
+    labels = herdr_machines()
+    if labels is None or herdr_machine_of(name, labels):
         return
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         dim(f"  To show it in herdr's sidebar too: herdr machine add --label {name} <ssh target>")
         return
     host = re.sub(r"^\w+://", "", address.strip()).split("/")[0].split(":")[0]
-    if input(f"Also add {name} to herdr's sidebar (herdr machine add --label {name} {host}, over SSH)? [y/N] ").strip().lower() not in ("y", "yes"):
+    try:
+        answer = input(f"Also add {name} to herdr's sidebar (herdr machine add --label {name} {host}, over SSH)? [y/N] ")
+    except EOFError:
+        return
+    if answer.strip().lower() not in ("y", "yes"):
         return
     code = subprocess.run([herdr_cli(), "machine", "add", "--label", name, host]).returncode
     (ok if code == 0 else warn)(f"{name} is in herdr's sidebar." if code == 0 else
@@ -11219,9 +11231,10 @@ def cmd_machine(a) -> None:
                 print("No machine is linked. grove machine add <address> links one.")
                 return
             seen = asyncio.run(gp.reachable([p for p in peers if p.enabled]))
+            labels = herdr_machines()
             for p in peers:
                 state = "unlinked (enabled: false)" if not p.enabled else ("reachable" if not seen[p.name] else "not reachable: " + seen[p.name])
-                sidebar = "" if herdr_machines() is None else ("  in herdr's sidebar" if herdr_machine_of(p.name) else "  not in herdr's sidebar")
+                sidebar = "" if labels is None else ("  in herdr's sidebar" if herdr_machine_of(p.name, labels) else "  not in herdr's sidebar")
                 print(f"{p.name}  {p.url}  {state}{sidebar}")
     except gp.Refused as e:
         raise Fail(str(e)) from None

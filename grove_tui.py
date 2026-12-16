@@ -4152,27 +4152,26 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             self.notify(f"{link.peer.name}: grove {action} failed" + (f": {last}" if last else ""), severity="error", timeout=15)
         return ok
 
-    def herdr_machine_focus(self, link, row: dict) -> bool:
+    def herdr_machine_focus(self, link, row: dict) -> str | None:
         """A machine saved in herdr's sidebar, with the worktree's workspace open there: focus it
-        (grove open --machine) instead of streaming its pane. False: go on as before."""
+        (grove open --machine) instead of streaming its pane, and return its label. None: go on as
+        before. Blocking (herdr over SSH): run in a thread, never on the UI's."""
         g = self.g
         if not g.herdr_bin():
-            return False
+            return None
         label = g.herdr_machine_of(link.peer.name)
         try:
-            if not label or not g.herdr_machine_open(label, row["repo"], row["folder"]):
-                return False
+            return label if label and g.herdr_machine_open(label, row["repo"], row["folder"]) else None
         except g.HerdrError:
-            return False
-        self.notify(f"{row['folder']} is open on {label}: select {label} in herdr's sidebar.", timeout=8)
-        return True
+            return None
 
     @work(exclusive=True, group="action")
     async def peer_open(self, link, row: dict) -> None:
         """Enter: the agent's pane, live, here; with no workspace open there, grove open first (after a yes)."""
         if not self.peer_ok(link, row):
             return
-        if row["workspace"] and self.herdr_machine_focus(link, row):
+        if row["workspace"] and (label := await asyncio.to_thread(self.herdr_machine_focus, link, row)):
+            self.notify(f"{row['folder']} is open on {label}: select {label} in herdr's sidebar.", timeout=8)
             return
         pane = link.agent_pane(row["workspace"]) or next(iter(link.panes_of(row["workspace"])), None)
         if not pane:

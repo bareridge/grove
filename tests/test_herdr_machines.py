@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+from test_board import grove_mod  # noqa: F401 (fixture)
+
 FAKE = r'''
 import json, os, sys
 a = sys.argv[1:]
@@ -60,3 +62,31 @@ def test_open_machine_says_what_is_missing(sb):
     assert "not in herdr's sidebar" in r.text
     r = sb.grove("open", "--machine", "Lab", "app", "GH-99-Other", ok=False)
     assert "No workspace" in r.text
+
+
+def test_open_machine_no_focus_leaves_the_workspace_as_it_is(sb):
+    setup(sb)
+    r = sb.grove("open", "--machine", "Lab", "app", "GH-12-Widget", "--no-focus")
+    assert "left as it is" in r.out
+    assert "focus" not in (sb.bin / "herdr-calls.log").read_text().replace("--no-focus", "")
+
+
+def test_machine_list_asks_herdr_for_its_machines_once(sb):
+    setup(sb)
+    sb.grove("machine", "list")
+    assert (sb.bin / "herdr-calls.log").read_text().count("machine list") == 1
+
+
+def test_closing_the_sidebar_prompt_is_a_no(grove_mod, monkeypatch):
+    class Tty:
+        def isatty(self):
+            return True
+
+    def eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr(grove_mod, "herdr_machines", lambda: [])
+    monkeypatch.setattr(grove_mod.sys, "stdin", Tty())
+    monkeypatch.setattr(grove_mod.sys, "stdout", Tty())
+    monkeypatch.setattr("builtins.input", eof)
+    grove_mod.offer_herdr_machine("Lab", "lab.example.invalid")  # returns, no traceback
