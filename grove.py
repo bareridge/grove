@@ -3689,6 +3689,53 @@ def herdr_close(repo: str, path: Path, spaces: list[dict], others: list[dict], s
         time.sleep(0.3)
 
 
+def proc_environ_value(pid: int, name: str, proc_root: str = "/proc") -> str | None:
+    """One variable of a process's environment, read from <proc_root>/<pid>/environ
+    (Linux only: None anywhere else, when it is not set, or when it cannot be read)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = (Path(proc_root) / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode(errors="replace")
+    return None
+
+
+def agent_leftovers(held: list[dict], workspace_ids, proc_root: str = "/proc") -> list[dict]:
+    """The holders that belong to a herdr workspace grove has closed: processes
+    the agent started there (an MCP server helper, say) that outlived it,
+    reparented to init with their working directory still in the worktree. Each
+    carries the closed workspace's id as HERDR_WORKSPACE_ID, exactly. Anything
+    without that marker, or whose environment cannot be read, is not one."""
+    ids = {i for i in workspace_ids if i}
+    return [h for h in held if not h["yours"] and ids and proc_environ_value(h["pid"], "HERDR_WORKSPACE_ID", proc_root) in ids]
+
+
+def stop_agent_leftovers(path: Path, workspace_ids, proc_root: str = "/proc", wait: float = 3) -> None:
+    """Stop what a closed herdr workspace's agent left holding the worktree:
+    SIGTERM, then SIGKILL for what is still there after a short wait."""
+    left = agent_leftovers(holders(path), workspace_ids, proc_root)
+    if not left:
+        return
+    for h in left:
+        print(f"  stopping {h['name']} ({h['pid']}): left behind by the agent in the closed herdr workspace")
+        try:
+            h["proc"].terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs([h["proc"] for h in left], timeout=wait)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(alive, timeout=wait)
+
+
 # --- no-code tickets ------------------------------------------------------------
 # A ticket whose work is configuration, investigation or admin rather than code
 # (checking a domain's DNS records, limiting an Entra app to its users). It is
@@ -5192,6 +5239,7 @@ def clear_holders(repo: str, path: Path, close_holders: bool, steps: int) -> dic
         # A reaper waiting for the folder goes first: freed, it would race this command to remove it.
         cancel_pending(repo, path)
         herdr_close(repo, path, scan[0], others, f"0/{steps}")
+        stop_agent_leftovers(path, [w["workspace_id"] for w in scan[0]])
         held = holders(path)
     if held:
         note(f"Processes holding {path} (their working directory, or a program they run, is inside it):")
@@ -5611,6 +5659,7 @@ def reap_herdr(job: dict, deadline: float) -> None:
     others = [p for p in panes if p["workspace_id"] not in own and p["pane_id"] != h["pane"]] if job["close_holders"] else []
     if spaces or others:
         herdr_close(job["repo"], path, spaces, others, "herdr:")
+        stop_agent_leftovers(path, [w["workspace_id"] for w in spaces])
 
 
 # --- commands: publish-quick --------------------------------------------------
