@@ -3668,15 +3668,18 @@ def herdr_check(spaces: list[dict], panes: list[dict], close_holders: bool) -> l
     return others
 
 
-def herdr_close(repo: str, path: Path, spaces: list[dict], others: list[dict], step_label: str) -> None:
+def herdr_close(repo: str, path: Path, spaces: list[dict], others: list[dict], step_label: str) -> list[str]:
     """Close grove's workspace for the worktree and the other herdr panes in it
     (herdr_check passed them), instead of stopping processes. What is left
-    (anything outside herdr) is the holder check's."""
+    (anything outside herdr) is the holder check's. Returns the ids of the
+    workspaces whose close succeeded (a failed close is only warned about)."""
     label = herdr_label(repo, path.name)
     step(f"{step_label} close the worktree's herdr workspace / panes")
+    closed = []
     try:
         for w in spaces:
             herdr("workspace", "close", w["workspace_id"])
+            closed.append(w["workspace_id"])
             print(f"  closed herdr workspace {w['workspace_id']} \"{label}\"")
         for p in others:
             herdr("pane", "close", p["pane_id"])
@@ -3687,6 +3690,66 @@ def herdr_close(repo: str, path: Path, spaces: list[dict], others: list[dict], s
     deadline = time.time() + 5
     while holders(path) and time.time() < deadline:
         time.sleep(0.3)
+    return closed
+
+
+def close_workspaces(repo: str, path: Path, spaces: list[dict], others: list[dict], step_label: str, saved_ids=()) -> None:
+    """herdr_close, then stop what the agent in a workspace that is now closed
+    left holding the worktree. Only a workspace known to be closed counts: one
+    herdr_close closed, or one in saved_ids (the ids from before anything was
+    closed) that the fresh scan no longer lists, because it closed on its own.
+    A close that failed stops nothing."""
+    closed = set(herdr_close(repo, path, spaces, others, step_label))
+    closed |= set(saved_ids) - {w["workspace_id"] for w in spaces}
+    if closed:
+        stop_agent_leftovers(path, closed)
+
+
+def proc_environ_value(pid: int, name: str, proc_root: str = "/proc") -> str | None:
+    """One variable of a process's environment, read from <proc_root>/<pid>/environ
+    (Linux only: None anywhere else, when it is not set, or when it cannot be read)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = (Path(proc_root) / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode(errors="replace")
+    return None
+
+
+def agent_leftovers(held: list[dict], workspace_ids, proc_root: str = "/proc") -> list[dict]:
+    """The holders that belong to a herdr workspace grove has closed: processes
+    the agent started there (an MCP server helper, say) that outlived it,
+    reparented to init with their working directory still in the worktree. Each
+    carries the closed workspace's id as HERDR_WORKSPACE_ID, exactly. Anything
+    without that marker, or whose environment cannot be read, is not one."""
+    ids = {i for i in workspace_ids if i}
+    return [h for h in held if not h["yours"] and ids and proc_environ_value(h["pid"], "HERDR_WORKSPACE_ID", proc_root) in ids]
+
+
+def stop_agent_leftovers(path: Path, workspace_ids, proc_root: str = "/proc", wait: float = 3) -> None:
+    """Stop what a closed herdr workspace's agent left holding the worktree:
+    SIGTERM, then SIGKILL for what is still there after a short wait."""
+    left = agent_leftovers(holders(path), workspace_ids, proc_root)
+    if not left:
+        return
+    for h in left:
+        print(f"  stopping {h['name']} ({h['pid']}): left behind by the agent in the closed herdr workspace")
+        try:
+            h["proc"].terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs([h["proc"] for h in left], timeout=wait)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(alive, timeout=wait)
 
 
 # --- no-code tickets ------------------------------------------------------------
@@ -5191,7 +5254,7 @@ def clear_holders(repo: str, path: Path, close_holders: bool, steps: int) -> dic
         others = herdr_check(*scan, close_holders)
         # A reaper waiting for the folder goes first: freed, it would race this command to remove it.
         cancel_pending(repo, path)
-        herdr_close(repo, path, scan[0], others, f"0/{steps}")
+        close_workspaces(repo, path, scan[0], others, f"0/{steps}")
         held = holders(path)
     if held:
         note(f"Processes holding {path} (their working directory, or a program they run, is inside it):")
@@ -5413,7 +5476,8 @@ def on_close_plan(repo: str, path: Path, held: list[dict], scan, close_holders: 
     if scan and (scan[0] or scan[1]):
         herdr_check(*scan, close_holders)
         herdr_plan = {"label": herdr_label(repo, path.name), "pane": os.environ.get("HERDR_PANE_ID", ""),
-                      "workspace": any(w["workspace_id"] == os.environ.get("HERDR_WORKSPACE_ID") for w in scan[0])}
+                      "workspace": any(w["workspace_id"] == os.environ.get("HERDR_WORKSPACE_ID") for w in scan[0]),
+                      "workspace_ids": [w["workspace_id"] for w in scan[0]]}
     rest = [h for h in held if not h["yours"]]
     if rest:
         note(f"Also in {path} (the removal waits for these to end too; most go when this tab closes):")
@@ -5609,8 +5673,9 @@ def reap_herdr(job: dict, deadline: float) -> None:
     spaces, panes = scan
     own = {w["workspace_id"] for w in spaces}
     others = [p for p in panes if p["workspace_id"] not in own and p["pane_id"] != h["pane"]] if job["close_holders"] else []
-    if spaces or others:
-        herdr_close(job["repo"], path, spaces, others, "herdr:")
+    saved = h.get("workspace_ids") or []
+    if spaces or others or saved:
+        close_workspaces(job["repo"], path, spaces, others, "herdr:", saved)
 
 
 # --- commands: publish-quick --------------------------------------------------
