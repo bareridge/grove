@@ -70,7 +70,14 @@ export class DeviceKeys {
       this.list = [];
     }
   }
-  private async save() {
+  /** The last write queued: writes share one temporary file, so each finishes before the next starts. */
+  private writing: Promise<unknown> = Promise.resolve();
+  private save(): Promise<void> {
+    const run = this.writing.then(() => this.write());
+    this.writing = run.catch(() => {});
+    return run;
+  }
+  private async write() {
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(this.list), { mode: 0o600 });

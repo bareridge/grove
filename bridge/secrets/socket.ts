@@ -52,11 +52,10 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
       return { ok: true, ...o.keys.newCode(), ...(base ? { url: `${base}/secret/pair` } : {}) };
     }
     if (m?.op === "pending") {
-      const base = await o.baseUrl?.().catch(() => null);
-      const requests = o.broker
-        .pending()
-        .filter((r) => r.kind === "input")
-        .map((r) => ({ id: r.id, name: r.name, label: r.label, worktree: r.worktree, agent: r.agent, expires: r.expires, ...(base ? { url: `${base}/secret/${r.id}` } : {}) }));
+      const waiting = o.broker.pending().filter((r) => r.kind === "input");
+      // grove tui asks every few seconds: the address is looked up only when something is waiting.
+      const base = waiting.length ? await o.baseUrl?.().catch(() => null) : null;
+      const requests = waiting.map((r) => ({ id: r.id, name: r.name, label: r.label, worktree: r.worktree, agent: r.agent, expires: r.expires, ...(base ? { url: `${base}/secret/${r.id}` } : {}) }));
       return { ok: true, requests };
     }
     if (m?.op === "passkeys") return { ok: true, passkeys: o.keys.passkeyList() };

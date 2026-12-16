@@ -108,6 +108,20 @@ describe("refusals", () => {
     await again.load();
     expect(again.passkeyByCredential(s.auth.credentialId)!.counter).toBe(9);
   });
+  test("overlapping saves of the device list never damage it", async () => {
+    const s = await setup();
+    const id = s.keys.passkeyByCredential(s.auth.credentialId)!.id;
+    const more = Array.from({ length: 8 }, (_, i) => authenticator());
+    await Promise.all([
+      ...Array.from({ length: 20 }, (_, i) => s.keys.setCounter(id, i + 1)),
+      ...more.map((m) => s.keys.addPasskey({ credentialId: m.credentialId, publicKey: m.publicKey, alg: -7, counter: 0 })),
+      s.keys.removePasskey("nope"),
+    ]);
+    const again = new DeviceKeys(join(dir, "devices.json"));
+    await again.load();
+    expect(again.list).toHaveLength(9);
+    expect(again.passkeyByCredential(s.auth.credentialId)!.counter).toBe(20);
+  });
   test("a lapsed request refuses", async () => {
     const s = await setup();
     const a = s.ask();

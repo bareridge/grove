@@ -1936,6 +1936,13 @@ class BoardScreen(Screen):
         row = t.row_by_key.get(t.selected or "")
         detail = self.query_one("#detail", Static)
         if not row:
+            if t.selected and t.selected.startswith("secret\0"):
+                req = next((r for r in t.secrets if r["id"] == t.selected.split("\0", 1)[1]), None)
+                if req:
+                    detail.update(Text(f"{req['name']} is waiting for a value" + (f" ({req['label']})" if req.get("label") and req["label"] != req["name"] else "")
+                                       + (f", asked in {req['worktree']}" if req.get("worktree") else "")
+                                       + ".\nEnter opens the page to type it in the browser and approve it with a passkey; the phone can answer it too.", style=YELLOW))
+                    return
             if t.selected and t.selected.startswith("peerrepo\0"):
                 _, peer, repo = t.selected.split("\0", 2)
                 n = sum(1 for r in t.peer_rows if r["peer"] == peer and r["repo"] == repo)

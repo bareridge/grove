@@ -30,6 +30,8 @@ def test_a_waiting_request_is_pinned_and_enter_opens_its_link(sb, grove_mod, fak
         assert "TOKEN" in text and "repo/GH-5-x" in text
         app.board_screen.query_one(grove_tui.DataTable).move_cursor(row=0, animate=False)
         await pilot.pause(0.1)
+        detail = str(app.board_screen.query_one("#detail").render())
+        assert "TOKEN is waiting for a value" in detail and "Nothing matches" not in detail and "No open worktrees" not in detail
         await pilot.press("enter")
         await pilot.pause(0.1)
         assert opened == [LINK]

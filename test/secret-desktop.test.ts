@@ -62,7 +62,7 @@ const lines = (path: string, msg: unknown, onLine?: (l: any) => void) =>
     c.on("error", reject);
   });
 
-async function bridge() {
+async function bridge(lookups: string[] = []) {
   const fake = await startFakeHerdr({ panes: [] });
   const socketPath = join(dir, "run", "secrets.sock");
   const log = console.log;
@@ -70,7 +70,7 @@ async function bridge() {
   const b = startBridge({
     host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true,
     runGrove: async () => JSON.stringify(GROVE_DOC),
-    extensions: [secrets({ dir, socketPath, baseUrl: async () => "https://box.example.ts.net", peer: (pid) => ({ pid: pid as number, cwd: join("home", "u", "dev", "repo", "GH-5-x"), command: "grove secret run" }) })],
+    extensions: [secrets({ dir, socketPath, baseUrl: async () => (lookups.push("lookup"), "https://box.example.ts.net"), peer: (pid) => ({ pid: pid as number, cwd: join("home", "u", "dev", "repo", "GH-5-x"), command: "grove secret run" }) })],
   });
   await b.ready;
   const origin = `http://127.0.0.1:${b.server.port}`;
@@ -175,13 +175,15 @@ describe("a desktop answers a typed request", () => {
   });
 
   test("the socket lists the waiting typed requests for grove tui, with their links and no key or value", async () => {
-    const h = await bridge();
+    const lookups: string[] = [];
+    const h = await bridge(lookups);
     try {
       const pair = (await lines(h.socketPath, { op: "pair-browser" }))[0];
       const auth = authenticator();
       const begin = await (await h.post("/secret/pair/begin", { code: pair.code })).json();
       await h.post("/secret/pair/finish", { code: pair.code, ...auth.register(begin.challenge, { origin: h.origin }) });
       expect((await lines(h.socketPath, { op: "pending" }))[0].requests).toEqual([]);
+      expect(lookups).toEqual(["lookup"]); // only the pair-browser call: an empty list looks up nothing
       const a = asker();
       let link: any;
       const waiting = lines(h.socketPath, { op: "ask", name: "TOKEN", label: "Token", pubkey: a.pubkey, pid: 4242, link: true }, (l) => l.pending && (link = l));
