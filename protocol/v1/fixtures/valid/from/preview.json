@@ -1,0 +1,12 @@
+{
+  "t": "preview",
+  "id": 31,
+  "grove": "local",
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "port": 5173,
+  "address": "::1",
+  "path": "/__grove/preview/0123456789abcdef0123456789abcdef",
+  "httpsPort": 8443,
+  "url": "https://box.example.test:8443/__grove/preview/0123456789abcdef0123456789abcdef"
+}

@@ -1,0 +1,11 @@
+{
+  "t": "plugin.do",
+  "id": "p1",
+  "grove": "local",
+  "plugin": "rooms",
+  "action": "post",
+  "row": "app/GH-12-Widget",
+  "args": {
+    "message": "Tests are green."
+  }
+}

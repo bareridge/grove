@@ -1,0 +1,53 @@
+name: Release
+
+# A tag vX.Y.Z on main makes the stable release of that commit, once its tests pass:
+# grove and the Python client (wheel and sdist) in one GitHub release. Edge pre-releases
+# (vX.Y.Z-edge.N) are made by edge-release.yml. The tag must match package.json
+# (test/release.test.ts keeps it, pyproject.toml, python/pyproject.toml and
+# grove_bridge_client.__version__ equal).
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+jobs:
+  tests:
+    uses: ./.github/workflows/test.yml
+
+  bridge-tests:
+    uses: ./.github/workflows/bridge-test.yml
+
+  release:
+    needs: [tests, bridge-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The tag is on main and matches the version
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main."
+            exit 1
+          fi
+          have="$(jq -r .version package.json)"
+          if [ "${GITHUB_REF_NAME#v}" != "$have" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but package.json says $have. Bump the version (README: Releases) and tag again."
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@v6
+      - name: Build packages
+        run: |
+          uv build --out-dir dist
+          uv build --project python --out-dir dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-edge.*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "grove $GITHUB_REF_NAME" \
+            --generate-notes ${prev:+--notes-start-tag "$prev"} \
+            --verify-tag

@@ -1,0 +1,32 @@
+board
+check-identity
+epic
+epic --add --after --done-when --label --what --why
+epic --done
+epic --json
+epic --link
+epic --link --repo
+epic --merge
+epic --start
+epic --sync-pr
+handoff
+info
+info --json
+new-quick --base
+new-review
+new-ticket
+new-ticket --base --no-code
+new-ticket --base --no-code --no-jira
+new-ticket --epic
+notify
+policy
+publish
+publish-quick
+remove
+remove --no-jira
+remove-review
+remove-ticket
+serve
+setup
+tickets
+tui

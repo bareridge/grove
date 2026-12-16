@@ -60,7 +60,8 @@ class Issues(GH):
             return [{k: v for k, v in i.items() if k != "body"} for i in self.issues.values()], ""
         if args[0] == "api":
             if m := re.match(rf"repos/{SLUG}/issues/(\d+)/sub_issues", args[1]):
-                return [{"number": n} for n in self.subs.get(int(m.group(1)), [])], ""
+                return [{"number": n} if isinstance(n, int) else {"number": n[1], "repository_url": f"https://api.github.com/repos/{n[0]}"}
+                        for n in self.subs.get(int(m.group(1)), [])], ""
             if m := re.match(rf"repos/{SLUG}/issues/(\d+)$", args[1]):
                 return {"id": 1000 + int(m.group(1)), "number": int(m.group(1))}, ""
         return super().json(args, cwd)
@@ -201,12 +202,14 @@ def test_the_plan_is_the_same_shape_for_github(sb, ghrepo, grove_mod, issues, gh
     assert plan["grove"]["features"]["epics"] == {"available": True, "why": ""}
     assert (plan["epic"], plan["tracker"], plan["tracker_repo"], plan["jira"]) == ("GH-1", "github", SLUG, True)
     assert (plan["branch"], plan["branch_key"], plan["steps"], plan["done"]) == ("GH-2-Branch", "GH-2", 4, 2)
-    # The Jira plan's fields, all still there (and tracker, tracker_repo new).
+    # The Jira plan's fields, all still there (and tracker, tracker_repo new; repos, each repo's branch, new with GH-40).
     assert set(plan) - {"grove"} == {
         "epic", "summary", "status", "jira", "jira_why", "tracker", "tracker_repo", "repo", "branch", "branch_key", "branch_folder",
-        "ahead", "behind", "pr", "pr_why", "rows", "steps", "done", "open", "branch_open", "warnings", "herdr_why"}
+        "ahead", "behind", "pr", "pr_why", "rows", "steps", "done", "open", "branch_open", "warnings", "herdr_why", "repos"}
+    assert [(r["repo"], r["branch"], r["how"]) for r in plan["repos"]] == [("demo", "GH-2-Branch", "home")]
     by = {r["key"]: r for r in plan["rows"]}
-    assert set(by["GH-3"]) == {"key", "is_branch_ticket", "status", "summary", "worktrees", "pr", "waits_on", "stray"}
+    assert set(by["GH-3"]) == {"key", "is_branch_ticket", "status", "summary", "worktrees", "pr", "waits_on", "stray", "repo", "ref"}
+    assert (by["GH-3"]["repo"], by["GH-3"]["ref"]) == ("demo", "o/demo#3")
     assert by["GH-2"]["is_branch_ticket"] and by["GH-3"]["pr"]["number"] == 12 and by["GH-3"]["waits_on"] == []
     assert [r["key"] for r in plan["rows"]] == ["GH-2", "GH-3", "GH-4", "GH-5", "GH-6"]
     # Without gh, what is known here, and the reason.
@@ -220,7 +223,7 @@ def test_start_cuts_the_step_from_the_branch_and_briefs_its_claude(sb, ghrepo, g
     opened = []
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setattr(grove_mod, "herdr_cli", lambda: "herdr")
-    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None:
+    monkeypatch.setattr(grove_mod, "herdr_open", lambda repo, path, label, focus=False, model=None, prompt=None, agent=None, mode=None:
                         opened.append((repo, path.name, focus, prompt)) or True)
     gh.heads = {"GH-5-Chat": gh_pr(11, "GH-5-Chat", "GH-2-Branch", state="MERGED")}
     out = run(grove_mod, capsys, "epic", "#1", "--start", "#4")
@@ -360,3 +363,34 @@ def test_link_and_unlink_take_a_github_epic(sb, ghrepo, grove_mod, issues, capsy
     assert sb.git("config", "--get", "branch.GH-2-Branch.grove-epic", cwd=sb.dev / "demo" / "main") == "GH-1"
     assert "GH-2-Branch (demo) is no longer GH-1's integration branch" in run(grove_mod, capsys, "epic", "GH-1", "--unlink", "--repo", "demo")
     assert "Invalid epic" in run(grove_mod, capsys, "epic", "PROJ-1", "--link", "GH-2", "--repo", "demo", ok=False)
+
+
+# Behaviours of a GitHub epic grove has had since GH-33, each pinned here; a
+# "userspace change" commit changes one (README: Epics across repos).
+
+def test_a_step_matches_only_its_own_repos_worktree_of_its_number(sb, ghrepo, grove_mod, issues, gh, capsys):
+    integration(sb, grove_mod, capsys)
+    sb.add_repo("other", tracker={"type": "github", "repo": "o/other"})
+    run(grove_mod, capsys, "new-ticket", "other", "GH-3", "Elsewhere")   # o/other#3: another issue altogether
+    row = next(r for r in grove_mod.epic_plan("GH-1", "demo")["rows"] if r["key"] == "GH-3")
+    assert row["worktrees"] == []
+    run(grove_mod, capsys, "new-ticket", "demo", "GH-3", "Push")
+    row = next(r for r in grove_mod.epic_plan("GH-1", "demo")["rows"] if r["key"] == "GH-3")
+    assert [(w["repo"], w["folder"], w["elsewhere"]) for w in row["worktrees"]] == [("demo", "GH-3-Push", False)]
+
+
+def test_an_own_repo_full_ref_in_the_task_list_is_a_step(grove_mod, ghrepo, issues):
+    assert grove_mod.task_list_refs("- [ ] o/demo#11 own\n- [ ] #12 a", SLUG, {"o/app"}) == [(SLUG, 11), (SLUG, 12)]
+    issues.add(11, "Own, by full ref")
+    issues.issues[1]["body"] += "- [ ] o/demo#11 Own, by full ref\n"
+    info, _ = grove_mod.github_epic(SLUG, "GH-1")
+    assert info["children"][-1]["key"] == "GH-11"   # its key is GH-11, like any of the repo's own steps'
+    assert grove_mod.task_list_numbers("- [ ] o/demo#11 own", SLUG) == []   # the old reader, kept as it was
+
+
+def test_a_sub_issue_is_read_as_its_own_repos_issue(grove_mod, ghrepo, issues):
+    issues.subs[1] = [("other/repo", 9), (SLUG, 4)]
+    info, _ = grove_mod.github_epic(SLUG, "GH-1")
+    # other/repo#9 is no issue of o/demo (and no repo grove knows): no step, not GH-9.
+    assert [c["key"] for c in info["children"]][:2] == ["GH-4", "GH-2"] and "GH-9" not in [c["key"] for c in info["children"]]
+    assert info["sub_issues"] is True

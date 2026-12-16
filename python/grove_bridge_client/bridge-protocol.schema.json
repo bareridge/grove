@@ -1,0 +1,4885 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/bareridge/grove/protocol/v1/bridge-protocol.schema.json",
+  "title": "Bridge Protocol v1",
+  "description": "Every WebSocket message of Bridge Protocol v1, and GET /info. Validate against #/$defs/ToBridge, #/$defs/FromBridge or #/$defs/BridgeInfo. Objects allow fields not listed: changes are additive, and a client ignores what it doesn't know. docs/bridge-protocol.md is the prose.",
+  "$defs": {
+    "Id": {
+      "description": "A request id: any JSON value, echoed in the reply."
+    },
+    "Availability": {
+      "type": "object",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "available",
+        "why"
+      ]
+    },
+    "GroveFeatures": {
+      "type": "object",
+      "properties": {
+        "trackers": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "epics": {
+          "$ref": "#/$defs/Availability"
+        },
+        "herdr": {
+          "$ref": "#/$defs/Availability"
+        },
+        "tasks": {
+          "$ref": "#/$defs/Availability"
+        },
+        "serve": {
+          "$ref": "#/$defs/Availability"
+        },
+        "handoff": {
+          "$ref": "#/$defs/Availability"
+        }
+      },
+      "description": "What a grove can do here. A feature it leaves out isn't available."
+    },
+    "PluginAction": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "row",
+            "panel",
+            "global"
+          ]
+        },
+        "confirm": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "string",
+                  "enum"
+                ]
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "label",
+              "type",
+              "options",
+              "required"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "scope",
+        "confirm",
+        "args"
+      ]
+    },
+    "PluginView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "why": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "panel": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "title": {
+                        "type": "string"
+                      },
+                      "subtitle": {
+                        "type": "string"
+                      },
+                      "url": {
+                        "type": "string"
+                      },
+                      "actions": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "title",
+                      "subtitle",
+                      "url",
+                      "actions"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "title",
+                "items"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PluginAction"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "available",
+        "why",
+        "error",
+        "read",
+        "panel",
+        "actions"
+      ]
+    },
+    "GroveInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string"
+        },
+        "herdr": {
+          "type": "boolean"
+        },
+        "herdrError": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "unsupported": {
+          "type": "boolean"
+        },
+        "features": {
+          "$ref": "#/$defs/GroveFeatures"
+        },
+        "version": {
+          "type": "string"
+        },
+        "contracts": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PluginView"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "color",
+        "herdr",
+        "herdrError",
+        "error",
+        "read",
+        "unsupported",
+        "features",
+        "version",
+        "contracts"
+      ]
+    },
+    "HerdrInfo": {
+      "type": "object",
+      "properties": {
+        "connected": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "connected",
+        "version",
+        "error"
+      ]
+    },
+    "BridgeInfo": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "herdr": {
+          "$ref": "#/$defs/HerdrInfo"
+        },
+        "groves": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroveInfo"
+          }
+        },
+        "channel": {
+          "enum": [
+            "stable",
+            "edge"
+          ]
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "protocol",
+        "name",
+        "machine",
+        "version",
+        "herdr",
+        "groves"
+      ],
+      "description": "Who a bridge is: the `bridge` message's `bridge`, and GET /info."
+    },
+    "PaneSession": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "id",
+            "path"
+          ]
+        },
+        "value": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ]
+    },
+    "PaneView": {
+      "type": "object",
+      "properties": {
+        "pane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workspace_id": {
+          "type": "string"
+        },
+        "tab_id": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "tab": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "blocked",
+            "done",
+            "working",
+            "idle",
+            "unknown"
+          ]
+        },
+        "agent": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "number"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PaneSession"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chat": {
+          "type": "boolean"
+        },
+        "herdr": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pane_id",
+        "workspace_id",
+        "tab_id",
+        "workspace",
+        "tab",
+        "name",
+        "status"
+      ]
+    },
+    "HerdrStatus": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "grove",
+        "connected"
+      ]
+    },
+    "SessionView": {
+      "type": "object",
+      "properties": {
+        "connected": {
+          "type": "boolean"
+        },
+        "panes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PaneView"
+          }
+        },
+        "error": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "herdrs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HerdrStatus"
+          }
+        }
+      },
+      "required": [
+        "connected",
+        "panes"
+      ]
+    },
+    "RowPlugin": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "badges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "tone": {
+                "enum": [
+                  "info",
+                  "attention",
+                  "warn"
+                ]
+              }
+            },
+            "required": [
+              "text",
+              "tone"
+            ]
+          }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "url"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "badges",
+        "links"
+      ]
+    },
+    "GroveRow": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "agentTop": {
+          "type": "string"
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ticket": {
+          "type": "string"
+        },
+        "ticketStatus": {
+          "type": "string"
+        },
+        "ticketUrl": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "number"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "draft": {
+                  "type": "boolean"
+                },
+                "decision": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "checks": {
+                  "type": "object",
+                  "properties": {
+                    "passed": {
+                      "type": "number"
+                    },
+                    "failed": {
+                      "type": "number"
+                    },
+                    "pending": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "passed",
+                    "failed",
+                    "pending"
+                  ]
+                }
+              },
+              "required": [
+                "number",
+                "state",
+                "draft",
+                "decision",
+                "url",
+                "title",
+                "checks"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ahead": {
+          "type": "number"
+        },
+        "behind": {
+          "type": "number"
+        },
+        "dirty": {
+          "type": "number"
+        },
+        "base": {
+          "type": "string"
+        },
+        "epic": {
+          "type": "string"
+        },
+        "epicBranch": {
+          "type": "boolean"
+        },
+        "needsYou": {
+          "type": "boolean"
+        },
+        "removing": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "nudge": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "number"
+                },
+                "reviewers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "waitingDays": {
+                  "type": "number"
+                },
+                "review": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "number",
+                "reviewers",
+                "waitingDays"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "native": {
+                "type": "string"
+              },
+              "from": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent",
+              "mode",
+              "native",
+              "from"
+            ]
+          }
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RowPlugin"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "grove",
+        "repo",
+        "folder",
+        "path",
+        "branch",
+        "kind",
+        "state",
+        "agent",
+        "agentTop",
+        "workspace",
+        "ticket",
+        "ticketStatus",
+        "ticketUrl",
+        "summary",
+        "pr",
+        "ahead",
+        "behind",
+        "dirty",
+        "base",
+        "epic",
+        "epicBranch",
+        "needsYou",
+        "removing",
+        "model",
+        "urls",
+        "running",
+        "nudge"
+      ]
+    },
+    "MergedBoard": {
+      "type": "object",
+      "properties": {
+        "groveName": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        },
+        "remote": {
+          "type": "boolean"
+        },
+        "herdr": {
+          "type": "boolean"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroveRow"
+          }
+        },
+        "reviews": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "number": {
+                "type": "number"
+              },
+              "title": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "author": {
+                "type": "string"
+              },
+              "draft": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "grove",
+              "repo",
+              "number",
+              "title",
+              "url"
+            ]
+          }
+        },
+        "mine": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "number": {
+                "type": "number"
+              },
+              "title": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "review": {
+                "type": "string"
+              },
+              "draft": {
+                "type": "boolean"
+              },
+              "failing": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "grove",
+              "repo",
+              "number",
+              "title",
+              "url"
+            ]
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "load": {
+          "type": "object",
+          "description": "The machine's load as grove reports it (grove load --json: freeMemoryMB, agents, room, ...), for other machines' groves to balance work; absent from a grove that doesn't send it.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "required": [
+        "groveName",
+        "at",
+        "remote",
+        "herdr",
+        "rows",
+        "reviews",
+        "mine",
+        "notes"
+      ]
+    },
+    "ChatCard": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A command's output drawn as its own element: usage, context or output. Unknown types may be shown as `text` or skipped."
+    },
+    "ChatItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "user",
+            "assistant",
+            "thinking",
+            "tool",
+            "system",
+            "card"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "text"
+          ]
+        },
+        "ts": {
+          "type": "string"
+        },
+        "card": {
+          "$ref": "#/$defs/ChatCard"
+        },
+        "queued": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ]
+    },
+    "ChatMeta": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "number"
+        },
+        "totals": {
+          "type": "object",
+          "properties": {
+            "input": {
+              "type": "number"
+            },
+            "output": {
+              "type": "number"
+            },
+            "cacheRead": {
+              "type": "number"
+            },
+            "cacheCreate": {
+              "type": "number"
+            },
+            "responses": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "input",
+            "output",
+            "cacheRead",
+            "cacheCreate",
+            "responses"
+          ]
+        },
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "context",
+        "totals"
+      ]
+    },
+    "ScreenPrompt": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "index": {
+                "type": "integer"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "index",
+              "label"
+            ]
+          }
+        },
+        "selected": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "context",
+        "options",
+        "selected"
+      ]
+    },
+    "LiveStatus": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "number"
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "fiveHour": {
+              "type": "object",
+              "properties": {
+                "pct": {
+                  "type": "number"
+                },
+                "resetsAt": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "pct"
+              ]
+            },
+            "sevenDay": {
+              "type": "object",
+              "properties": {
+                "pct": {
+                  "type": "number"
+                },
+                "resetsAt": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "pct"
+              ]
+            },
+            "spend": {
+              "type": "object",
+              "properties": {
+                "pct": {
+                  "type": "number"
+                },
+                "resetsAt": {
+                  "type": "number"
+                },
+                "usedUsd": {
+                  "type": "number"
+                },
+                "limitUsd": {
+                  "type": "number"
+                },
+                "period": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pct"
+              ]
+            }
+          }
+        },
+        "model": {
+          "type": "string"
+        },
+        "modelName": {
+          "type": "string"
+        },
+        "costUsd": {
+          "type": "number"
+        },
+        "context": {
+          "type": "object",
+          "properties": {
+            "size": {
+              "type": "number"
+            },
+            "pct": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "at",
+        "limits"
+      ]
+    },
+    "EpicPr": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "number"
+        },
+        "state": {
+          "type": "string"
+        },
+        "ghState": {
+          "type": "string"
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "review": {
+          "type": "string"
+        },
+        "mergeable": {},
+        "checks": {},
+        "base": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "elsewhere": {
+          "type": "boolean"
+        }
+      }
+    },
+    "EpicRow": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isBranchTicket": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "worktrees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string"
+              },
+              "folder": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "elsewhere": {
+                "type": "boolean"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "pending": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "repo",
+              "folder"
+            ]
+          }
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EpicPr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waitsOn": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "status"
+            ]
+          }
+        },
+        "stray": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "isBranchTicket",
+        "status",
+        "summary",
+        "worktrees",
+        "pr",
+        "waitsOn",
+        "stray"
+      ]
+    },
+    "EpicPlan": {
+      "type": "object",
+      "properties": {
+        "epic": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EpicRow"
+          }
+        },
+        "steps": {
+          "type": "number"
+        },
+        "done": {
+          "type": "number"
+        },
+        "open": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "jira": {
+          "type": "boolean"
+        },
+        "jiraWhy": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "branchKey": {
+          "type": "string"
+        },
+        "branchFolder": {
+          "type": "string"
+        },
+        "ahead": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "behind": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EpicPr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prWhy": {
+          "type": "string"
+        },
+        "branchOpen": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "herdrWhy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "epic",
+        "rows",
+        "steps",
+        "done",
+        "open"
+      ]
+    },
+    "HandoffDoc": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "behind": {
+          "type": "number"
+        },
+        "note": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "const": "grove"
+            },
+            {
+              "enum": [
+                "new-ticket",
+                "new-quick"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "repo",
+        "folder",
+        "branch",
+        "base",
+        "head",
+        "subject",
+        "behind",
+        "note",
+        "command"
+      ]
+    },
+    "TicketRow": {
+      "type": "object",
+      "properties": {
+        "grove": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "grove",
+        "source",
+        "repo",
+        "key",
+        "start",
+        "title",
+        "status",
+        "labels",
+        "url",
+        "updatedAt"
+      ]
+    },
+    "RepoRow": {
+      "type": "object",
+      "properties": {
+        "grove": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "tracker": {
+          "type": "string"
+        },
+        "defaultChange": {
+          "type": "string"
+        },
+        "directPush": {
+          "type": "boolean"
+        },
+        "autoReview": {
+          "type": "boolean"
+        },
+        "ticketsFolder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "grove",
+        "name"
+      ]
+    },
+    "Prefs": {
+      "type": "object",
+      "properties": {
+        "kinds": {
+          "type": "object",
+          "properties": {
+            "waiting": {
+              "type": "boolean"
+            },
+            "finished": {
+              "type": "boolean"
+            },
+            "pr": {
+              "type": "boolean"
+            },
+            "review": {
+              "type": "boolean"
+            },
+            "agent": {
+              "type": "boolean"
+            }
+          }
+        },
+        "groves": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "worktrees": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "quietHours": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "number"
+                },
+                "to": {
+                  "type": "number"
+                },
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "tz"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quiet": {
+          "type": "boolean"
+        }
+      }
+    },
+    "Subscription": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "delivery": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "prefs": {
+          "$ref": "#/$defs/Prefs"
+        },
+        "created": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "delivery",
+        "label",
+        "prefs",
+        "created"
+      ]
+    },
+    "Notice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "waiting",
+            "finished",
+            "pr",
+            "review",
+            "agent"
+          ]
+        },
+        "what": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "groveName": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "priority": {
+          "enum": [
+            "low",
+            "default",
+            "high",
+            "urgent"
+          ]
+        },
+        "machine": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "what",
+        "grove",
+        "groveName",
+        "title",
+        "body",
+        "tag",
+        "at"
+      ]
+    },
+    "Key": {
+      "type": "string",
+      "pattern": "^((ctrl|alt|shift)\\+)*([a-z0-9]|enter|esc|tab|up|down|left|right|backspace|delete|pageup|pagedown|home|end|space|f[0-9]{1,2})$"
+    },
+    "to.bridge.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "bridge.get"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Asks for `bridge`."
+    },
+    "to.refresh": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "refresh"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads every herdr now; answered with `session`."
+    },
+    "to.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "watch"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "t",
+        "pane"
+      ],
+      "description": "Streams a pane's screen as `frame`s."
+    },
+    "to.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "unwatch"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Stops the stream."
+    },
+    "to.send": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "send"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "submit": {
+          "type": "boolean"
+        },
+        "clear": {
+          "type": "boolean"
+        },
+        "once": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "pane"
+      ],
+      "description": "Types text into a pane."
+    },
+    "to.keys": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "keys"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Key"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "pane",
+        "keys"
+      ],
+      "description": "Presses keys in a pane."
+    },
+    "to.chat": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "chat"
+        },
+        "pane": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane"
+      ],
+      "description": "Opens a pane's chat."
+    },
+    "to.unchat": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "unchat"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Closes the chat."
+    },
+    "to.choose": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "choose"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "pane",
+        "index"
+      ],
+      "description": "Picks a dialog option."
+    },
+    "to.commands": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "commands"
+        },
+        "pane": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane"
+      ],
+      "description": "Asks for a pane's slash commands."
+    },
+    "to.space.create": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "space.create"
+        },
+        "id": {},
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "cwd": {
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "label"
+      ],
+      "description": "Opens a workspace in the bridge's own herdr."
+    },
+    "to.space.rename": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "space.rename"
+        },
+        "id": {},
+        "space": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "space",
+        "label"
+      ],
+      "description": "Renames a workspace."
+    },
+    "to.space.close": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "space.close"
+        },
+        "id": {},
+        "space": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "space"
+      ],
+      "description": "Closes a workspace."
+    },
+    "to.grove.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove.watch"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Subscribes to the board."
+    },
+    "to.grove.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove.unwatch"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Unsubscribes from the board."
+    },
+    "to.grove.refresh": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove.refresh"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads every grove's full board now."
+    },
+    "to.grove.do": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove.do"
+        },
+        "id": {},
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "action"
+      ],
+      "description": "Runs a grove action; answered with `grove.result`. The action's own fields are in docs/bridge-protocol.md."
+    },
+    "to.plugin.do": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "plugin.do"
+        },
+        "id": {},
+        "plugin": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "row": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "plugin",
+        "action"
+      ],
+      "description": "Runs a plugin action; answered with `plugin.result`."
+    },
+    "to.epic.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "epic.get"
+        },
+        "epic": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "epic"
+      ],
+      "description": "Reads an epic's plan."
+    },
+    "to.tickets.list": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "tickets.list"
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads the open tickets."
+    },
+    "to.repos.list": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "repos.list"
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads the repos and their policy."
+    },
+    "to.update.check": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "update.check"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Checks for, and applies, an update of the bridge."
+    },
+    "to.notify.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.get"
+        },
+        "id": {},
+        "delivery": {
+          "type": "string"
+        },
+        "target": {}
+      },
+      "required": [
+        "t",
+        "id"
+      ],
+      "description": "mobile extension. What a client needs to subscribe."
+    },
+    "to.notify.subscribe": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.subscribe"
+        },
+        "id": {},
+        "delivery": {
+          "type": "string"
+        },
+        "target": {
+          "type": "object"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "prefs": {
+          "$ref": "#/$defs/Prefs"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "delivery",
+        "target"
+      ],
+      "description": "mobile extension. Subscribes a device."
+    },
+    "to.notify.prefs": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.prefs"
+        },
+        "id": {},
+        "sub": {
+          "type": "string"
+        },
+        "prefs": {
+          "$ref": "#/$defs/Prefs"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "sub",
+        "prefs"
+      ],
+      "description": "mobile extension. Changes a subscription's switches."
+    },
+    "to.notify.unsubscribe": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.unsubscribe"
+        },
+        "id": {},
+        "sub": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "sub"
+      ],
+      "description": "mobile extension."
+    },
+    "to.notify.test": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.test"
+        },
+        "id": {},
+        "sub": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "sub"
+      ],
+      "description": "mobile extension. Sends a test notification."
+    },
+    "to.notices.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notices.watch"
+        },
+        "since": {
+          "type": "number"
+        },
+        "sub": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "mobile extension. Listens for notices."
+    },
+    "to.notices.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notices.unwatch"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "mobile extension."
+    },
+    "to.notices.history": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notices.history"
+        },
+        "id": {},
+        "kind": {
+          "type": "string"
+        },
+        "before": {
+          "type": "number"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [
+        "t",
+        "id"
+      ],
+      "description": "mobile extension. The notices the bridge keeps (agent messages for 7 days), oldest first; answered by ok with notices."
+    },
+    "to.notify.forward": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notify.forward"
+        },
+        "id": {},
+        "notice": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Notice"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "agent"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "notice"
+      ],
+      "description": "mobile extension. An agent message passed on by a linked bridge; answered by ok with duplicate."
+    },
+    "from.bridge": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "bridge"
+        },
+        "bridge": {
+          "$ref": "#/$defs/BridgeInfo"
+        }
+      },
+      "required": [
+        "t",
+        "bridge"
+      ],
+      "description": "Who the bridge is. Always the first message."
+    },
+    "from.session": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "session"
+        },
+        "view": {
+          "$ref": "#/$defs/SessionView"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "view"
+      ],
+      "description": "herdr's session view."
+    },
+    "from.frame": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "frame"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "full": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "bytes": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "full",
+        "width",
+        "height",
+        "bytes"
+      ],
+      "description": "A pane's screen, or a change to it."
+    },
+    "from.closed": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "closed"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "reason"
+      ],
+      "description": "A pane's stream ended."
+    },
+    "from.chat": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "chat"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "reset": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatItem"
+          }
+        },
+        "guessed": {
+          "type": "boolean"
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "meta": {
+          "$ref": "#/$defs/ChatMeta"
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "reset",
+        "items",
+        "guessed"
+      ],
+      "description": "Items of a pane's conversation."
+    },
+    "from.chat.unavailable": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "chat.unavailable"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "waiting": {
+          "const": true
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "reason"
+      ],
+      "description": "The chat can't be shown (yet)."
+    },
+    "from.prompt": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "prompt"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "prompt"
+      ],
+      "description": "The dialog on a blocked pane's screen."
+    },
+    "from.status": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "status"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "status"
+      ],
+      "description": "Claude Code's status line data for a chat."
+    },
+    "from.agy": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "agy"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "effort": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "model",
+            "effort"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "status"
+      ],
+      "description": "An agy chat's mode, model and effort."
+    },
+    "from.commands": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "commands"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "builtin",
+                  "command",
+                  "skill"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "description",
+              "kind"
+            ]
+          }
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "commands"
+      ],
+      "description": "A pane's slash commands."
+    },
+    "from.grove": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove"
+        },
+        "groves": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroveInfo"
+          }
+        },
+        "board": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergedBoard"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "groves",
+        "board"
+      ],
+      "description": "Every grove and their merged board."
+    },
+    "from.grove.result": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "grove.result"
+        },
+        "id": {},
+        "action": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "out": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "handoff": {
+          "$ref": "#/$defs/HandoffDoc"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "action",
+        "ok",
+        "out"
+      ],
+      "description": "A grove action's result."
+    },
+    "from.plugin.result": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "plugin.result"
+        },
+        "id": {},
+        "plugin": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "plugin",
+        "action",
+        "ok",
+        "message",
+        "url"
+      ],
+      "description": "A plugin action's result."
+    },
+    "from.epic": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "epic"
+        },
+        "epic": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "plan": {
+          "$ref": "#/$defs/EpicPlan"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "epic",
+        "grove"
+      ],
+      "description": "An epic's plan, or why not.",
+      "oneOf": [
+        {
+          "required": [
+            "plan"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "from.tickets": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "tickets"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "grove",
+              "name"
+            ]
+          }
+        },
+        "tickets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TicketRow"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "repos",
+        "tickets",
+        "errors"
+      ],
+      "description": "Open tickets."
+    },
+    "from.repos": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "repos"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RepoRow"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "repos",
+        "error"
+      ],
+      "description": "Repos and their policy."
+    },
+    "from.update": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "update"
+        },
+        "updated": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "restart": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "channel": {
+          "enum": [
+            "stable",
+            "edge"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "updated"
+      ],
+      "description": "The result of `update.check`.",
+      "oneOf": [
+        {
+          "properties": {
+            "updated": {
+              "const": false
+            }
+          },
+          "required": [
+            "reason",
+            "version"
+          ]
+        },
+        {
+          "properties": {
+            "updated": {
+              "const": true
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "restart",
+            "files"
+          ]
+        }
+      ]
+    },
+    "from.version": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "version"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "version"
+      ],
+      "description": "The bridge moved to a new build."
+    },
+    "from.ok": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "ok"
+        },
+        "id": {},
+        "duplicate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "id"
+      ],
+      "description": "A request succeeded. Some carry more fields (notify.*)."
+    },
+    "from.error": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "error"
+        },
+        "message": {
+          "type": "string"
+        },
+        "id": {}
+      },
+      "required": [
+        "t",
+        "message"
+      ],
+      "description": "A request failed, or a frame wasn't understood."
+    },
+    "from.notices": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "notices"
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Notice"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "notices"
+      ],
+      "description": "mobile extension. Notices seen together."
+    },
+    "ToBridge": {
+      "description": "Any message a client sends to the bridge.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/to.bridge.get"
+        },
+        {
+          "$ref": "#/$defs/to.refresh"
+        },
+        {
+          "$ref": "#/$defs/to.watch"
+        },
+        {
+          "$ref": "#/$defs/to.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.send"
+        },
+        {
+          "$ref": "#/$defs/to.keys"
+        },
+        {
+          "$ref": "#/$defs/to.chat"
+        },
+        {
+          "$ref": "#/$defs/to.unchat"
+        },
+        {
+          "$ref": "#/$defs/to.choose"
+        },
+        {
+          "$ref": "#/$defs/to.commands"
+        },
+        {
+          "$ref": "#/$defs/to.space.create"
+        },
+        {
+          "$ref": "#/$defs/to.space.rename"
+        },
+        {
+          "$ref": "#/$defs/to.space.close"
+        },
+        {
+          "$ref": "#/$defs/to.grove.watch"
+        },
+        {
+          "$ref": "#/$defs/to.grove.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.grove.refresh"
+        },
+        {
+          "$ref": "#/$defs/to.grove.do"
+        },
+        {
+          "$ref": "#/$defs/to.plugin.do"
+        },
+        {
+          "$ref": "#/$defs/to.epic.get"
+        },
+        {
+          "$ref": "#/$defs/to.tickets.list"
+        },
+        {
+          "$ref": "#/$defs/to.usage.summary"
+        },
+        {
+          "$ref": "#/$defs/to.repos.list"
+        },
+        {
+          "$ref": "#/$defs/to.update.check"
+        },
+        {
+          "$ref": "#/$defs/to.notify.get"
+        },
+        {
+          "$ref": "#/$defs/to.notify.subscribe"
+        },
+        {
+          "$ref": "#/$defs/to.notify.prefs"
+        },
+        {
+          "$ref": "#/$defs/to.notify.unsubscribe"
+        },
+        {
+          "$ref": "#/$defs/to.notify.test"
+        },
+        {
+          "$ref": "#/$defs/to.notices.watch"
+        },
+        {
+          "$ref": "#/$defs/to.notices.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.notices.history"
+        },
+        {
+          "$ref": "#/$defs/to.notify.forward"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.register"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.watch"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.decide"
+        },
+        {
+          "$ref": "#/$defs/to.schedules.list"
+        },
+        {
+          "$ref": "#/$defs/to.schedules.runs"
+        },
+        {
+          "$ref": "#/$defs/to.schedules.approve"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.provide"
+        },
+        {
+          "$ref": "#/$defs/to.vault.status"
+        },
+        {
+          "$ref": "#/$defs/to.vault.request"
+        },
+        {
+          "$ref": "#/$defs/to.vault.unseal"
+        },
+        {
+          "$ref": "#/$defs/to.files.upload"
+        },
+        {
+          "$ref": "#/$defs/to.preview.list"
+        },
+        {
+          "$ref": "#/$defs/to.preview.open"
+        },
+        {
+          "$ref": "#/$defs/to.preview.close"
+        },
+        {
+          "$ref": "#/$defs/to.share.prompt.create"
+        },
+        {
+          "$ref": "#/$defs/to.share.prompt.open"
+        },
+        {
+          "$ref": "#/$defs/to.share.link.create"
+        },
+        {
+          "$ref": "#/$defs/to.share.link.revoke"
+        },
+        {
+          "$ref": "#/$defs/to.share.watch"
+        },
+        {
+          "$ref": "#/$defs/to.share.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.share.decide"
+        },
+        {
+          "$ref": "#/$defs/to.diff.get"
+        }
+      ]
+    },
+    "FromBridge": {
+      "description": "Any message the bridge sends. A client ignores types it doesn't know: this lists the ones v1 defines.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/from.bridge"
+        },
+        {
+          "$ref": "#/$defs/from.session"
+        },
+        {
+          "$ref": "#/$defs/from.frame"
+        },
+        {
+          "$ref": "#/$defs/from.closed"
+        },
+        {
+          "$ref": "#/$defs/from.chat"
+        },
+        {
+          "$ref": "#/$defs/from.chat.unavailable"
+        },
+        {
+          "$ref": "#/$defs/from.prompt"
+        },
+        {
+          "$ref": "#/$defs/from.status"
+        },
+        {
+          "$ref": "#/$defs/from.agy"
+        },
+        {
+          "$ref": "#/$defs/from.commands"
+        },
+        {
+          "$ref": "#/$defs/from.grove"
+        },
+        {
+          "$ref": "#/$defs/from.grove.result"
+        },
+        {
+          "$ref": "#/$defs/from.plugin.result"
+        },
+        {
+          "$ref": "#/$defs/from.epic"
+        },
+        {
+          "$ref": "#/$defs/from.tickets"
+        },
+        {
+          "$ref": "#/$defs/from.repos"
+        },
+        {
+          "$ref": "#/$defs/from.usage"
+        },
+        {
+          "$ref": "#/$defs/from.update"
+        },
+        {
+          "$ref": "#/$defs/from.version"
+        },
+        {
+          "$ref": "#/$defs/from.ok"
+        },
+        {
+          "$ref": "#/$defs/from.error"
+        },
+        {
+          "$ref": "#/$defs/from.notices"
+        },
+        {
+          "$ref": "#/$defs/from.secrets.pending"
+        },
+        {
+          "$ref": "#/$defs/from.vault.status"
+        },
+        {
+          "$ref": "#/$defs/from.vault.requested"
+        },
+        {
+          "$ref": "#/$defs/from.vault.result"
+        },
+        {
+          "$ref": "#/$defs/from.schedules"
+        },
+        {
+          "$ref": "#/$defs/from.schedules.runs"
+        },
+        {
+          "$ref": "#/$defs/from.files.uploaded"
+        },
+        {
+          "$ref": "#/$defs/from.preview.ports"
+        },
+        {
+          "$ref": "#/$defs/from.preview"
+        },
+        {
+          "$ref": "#/$defs/from.share.prompt"
+        },
+        {
+          "$ref": "#/$defs/from.share.draft"
+        },
+        {
+          "$ref": "#/$defs/from.share.link"
+        },
+        {
+          "$ref": "#/$defs/from.share.links"
+        },
+        {
+          "$ref": "#/$defs/from.diff"
+        }
+      ]
+    },
+    "PendingSecretRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "read",
+            "input",
+            "vault"
+          ]
+        },
+        "ref": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "pubkey": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "number"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "vaultKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ref",
+        "reason",
+        "nonce",
+        "expires",
+        "machine",
+        "worktree",
+        "agent",
+        "command"
+      ],
+      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value."
+    },
+    "to.secrets.register": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.register"
+        },
+        "id": {},
+        "code": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "publicKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "code",
+        "device",
+        "publicKey"
+      ],
+      "description": "secrets extension. Registers a phone's Ed25519 public key, with a one-time code from the bridge's machine."
+    },
+    "to.secrets.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.watch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "secrets extension. Sends this connection the requests waiting, now and whenever they change."
+    },
+    "to.secrets.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.unwatch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "secrets extension. Stops secrets.pending."
+    },
+    "to.secrets.decide": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.decide"
+        },
+        "id": {},
+        "request": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "approve",
+            "deny"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "once",
+            "worktree"
+          ]
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "request",
+        "device",
+        "decision",
+        "signature"
+      ],
+      "description": "secrets extension. A phone's signed answer to a waiting request."
+    },
+    "to.secrets.provide": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.provide"
+        },
+        "id": {},
+        "request": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "ciphertext": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "request",
+        "device",
+        "ciphertext",
+        "signature"
+      ],
+      "description": "secrets extension. A phone's signed answer to an input request: the value sealed to the asker's key. The bridge can't open it."
+    },
+    "from.secrets.pending": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.pending"
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingSecretRequest"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "requests"
+      ],
+      "description": "secrets extension. Every request waiting for an answer."
+    },
+    "UsageBucket": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "number"
+        },
+        "output": {
+          "type": "number"
+        },
+        "cacheRead": {
+          "type": "number"
+        },
+        "cacheCreate": {
+          "type": "number"
+        },
+        "responses": {
+          "type": "number"
+        },
+        "costUsd": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cacheRead",
+        "cacheCreate",
+        "responses",
+        "costUsd"
+      ],
+      "description": "Additive counts: a client merges machines by summing each field."
+    },
+    "to.usage.summary": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "usage.summary"
+        },
+        "id": {
+          "type": "string"
+        },
+        "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads this machine's usage."
+    },
+    "to.files.upload": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "files.upload"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 13981020,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "data"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "pane"
+          ]
+        },
+        {
+          "required": [
+            "repo",
+            "folder"
+          ]
+        }
+      ],
+      "description": "Saves a file (base64, up to 10 MB) for an agent in its worktree's .grove/attachments/, named by its pane or its board row."
+    },
+    "from.usage": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "usage"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
+        },
+        "days": {
+          "type": "integer"
+        },
+        "since": {
+          "type": "string"
+        },
+        "today": {
+          "$ref": "#/$defs/UsageBucket"
+        },
+        "total": {
+          "$ref": "#/$defs/UsageBucket"
+        },
+        "byDay": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "day": {
+                "type": "string"
+              },
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheCreate": {
+                "type": "number"
+              },
+              "responses": {
+                "type": "number"
+              },
+              "costUsd": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "day",
+              "input",
+              "output",
+              "cacheRead",
+              "cacheCreate",
+              "responses",
+              "costUsd"
+            ]
+          }
+        },
+        "byAgent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheCreate": {
+                "type": "number"
+              },
+              "responses": {
+                "type": "number"
+              },
+              "costUsd": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "agent",
+              "input",
+              "output",
+              "cacheRead",
+              "cacheCreate",
+              "responses",
+              "costUsd"
+            ]
+          }
+        },
+        "byModel": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheCreate": {
+                "type": "number"
+              },
+              "responses": {
+                "type": "number"
+              },
+              "costUsd": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "model",
+              "input",
+              "output",
+              "cacheRead",
+              "cacheCreate",
+              "responses",
+              "costUsd"
+            ]
+          }
+        },
+        "byRepo": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string"
+              },
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheCreate": {
+                "type": "number"
+              },
+              "responses": {
+                "type": "number"
+              },
+              "costUsd": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "repo",
+              "input",
+              "output",
+              "cacheRead",
+              "cacheCreate",
+              "responses",
+              "costUsd"
+            ]
+          }
+        },
+        "byWorktree": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "worktree": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheCreate": {
+                "type": "number"
+              },
+              "responses": {
+                "type": "number"
+              },
+              "costUsd": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "worktree",
+              "input",
+              "output",
+              "cacheRead",
+              "cacheCreate",
+              "responses",
+              "costUsd"
+            ]
+          }
+        },
+        "unpriced": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limits": {
+          "type": "object",
+          "description": "Claude Code's plan limit windows, as its status line last reported them (fiveHour, sevenDay, spend: {pct, resetsAt?}), and when (`at`, ms)."
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "One machine's usage."
+    },
+    "from.files.uploaded": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "files.uploaded"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "relative": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "type": {
+          "type": "string"
+        },
+        "image": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "grove",
+        "repo",
+        "folder",
+        "path",
+        "relative",
+        "name",
+        "bytes",
+        "type",
+        "image"
+      ],
+      "description": "A files.upload was saved: where, as the agent's machine names it."
+    },
+    "to.schedules.list": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "schedules.list"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "schedules extension. Reads each grove's schedules (grove schedule list --json) and the approvals waiting."
+    },
+    "to.schedules.runs": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "schedules.runs"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "schedules extension. Reads the recorded runs of a grove (grove schedule runs --json), of one schedule if named."
+    },
+    "to.schedules.approve": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "schedules.approve"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "run": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decision": {
+          "enum": [
+            "approve",
+            "deny"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "run"
+      ],
+      "description": "schedules extension. Answers the question a run waits on (grove schedule approve|deny)."
+    },
+    "ScheduleApproval": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "type": "integer"
+        },
+        "schedule": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "since": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "description": "schedules extension. A run waiting for the user's answer, as grove says it. Fields not listed here may come too."
+    },
+    "from.schedules": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "schedules"
+        },
+        "id": {},
+        "groves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "supported": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              },
+              "runner": {
+                "type": "boolean"
+              },
+              "schedules": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "approvals": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/ScheduleApproval"
+                }
+              }
+            },
+            "required": [
+              "grove",
+              "supported",
+              "error",
+              "runner",
+              "schedules",
+              "approvals"
+            ]
+          }
+        }
+      },
+      "required": [
+        "t",
+        "groves"
+      ],
+      "description": "schedules extension. The answer to schedules.list: each grove's schedules, as grove lists them, and the approvals waiting."
+    },
+    "from.schedules.runs": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "schedules.runs"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduleApproval"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "grove",
+        "runs",
+        "approvals"
+      ],
+      "description": "schedules extension. The answer to schedules.runs: the recorded runs, as grove lists them."
+    },
+    "to.preview.list": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "preview.list"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "repo",
+        "folder"
+      ],
+      "description": "preview extension. Lists the ports a worktree's processes listen on (read from /proc)."
+    },
+    "to.preview.open": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "preview.open"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "t",
+        "repo",
+        "folder",
+        "port"
+      ],
+      "description": "preview extension. Opens a preview of one of a worktree's ports: answered by preview, with the link to open."
+    },
+    "to.preview.close": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "preview.close"
+        },
+        "id": {},
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "path"
+      ],
+      "description": "preview extension. Forgets a preview link (a preview's path)."
+    },
+    "PreviewPort": {
+      "type": "object",
+      "properties": {
+        "port": {
+          "type": "integer"
+        },
+        "address": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "command": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "port",
+        "address",
+        "pid",
+        "command"
+      ],
+      "description": "preview extension. A port one of a worktree's processes listens on."
+    },
+    "from.preview.ports": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "preview.ports"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PreviewPort"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "grove",
+        "repo",
+        "folder",
+        "ports"
+      ],
+      "description": "preview extension. The answer to preview.list."
+    },
+    "from.preview": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "preview"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "address": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/__grove/preview/[0-9a-f]+$"
+        },
+        "httpsPort": {
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "grove",
+        "repo",
+        "folder",
+        "port",
+        "address",
+        "path",
+        "httpsPort"
+      ],
+      "description": "preview extension. The answer to preview.open: the link to the preview listener (url, or https://<bridge host>:<httpsPort><path>)."
+    },
+    "WatchLink": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "viewer": {
+          "type": "string"
+        },
+        "created": {
+          "type": "number"
+        },
+        "expires": {
+          "type": "number"
+        },
+        "watching": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "grove",
+        "repo",
+        "folder",
+        "by",
+        "viewer",
+        "created",
+        "expires",
+        "watching"
+      ],
+      "description": "share extension. A watch link as its owner's clients see it: never its token."
+    },
+    "SharedMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "link": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "link",
+        "grove",
+        "repo",
+        "folder",
+        "from",
+        "text",
+        "at"
+      ],
+      "description": "share extension. A watch-link viewer's message, waiting for the owner's approval."
+    },
+    "to.share.prompt.create": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.prompt.create"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "folder": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 365
+        }
+      },
+      "required": [
+        "t",
+        "repo",
+        "text"
+      ],
+      "description": "share extension. Make a signed prompt link for a repo or a worktree."
+    },
+    "to.share.prompt.open": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.prompt.open"
+        },
+        "id": {},
+        "link": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "link"
+      ],
+      "description": "share extension. Read a prompt link back as a draft, if this bridge signed it. Sends nothing."
+    },
+    "to.share.link.create": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.link.create"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1440
+        },
+        "viewer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "repo",
+        "folder"
+      ],
+      "description": "share extension. Make a watch link to one worktree's chat."
+    },
+    "to.share.link.revoke": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.link.revoke"
+        },
+        "id": {},
+        "link": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "link"
+      ],
+      "description": "share extension. Take a watch link away; its viewers are cut off at once."
+    },
+    "to.share.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.watch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "share extension. Send this connection share.links now and on every change."
+    },
+    "to.share.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.unwatch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "share extension. Stop share.links."
+    },
+    "to.share.decide": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.decide"
+        },
+        "id": {},
+        "message": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "approve",
+            "deny"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "message",
+        "decision"
+      ],
+      "description": "share extension. Approve (type into the agent) or decline a viewer's message."
+    },
+    "from.share.prompt": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.prompt"
+        },
+        "id": {},
+        "link": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "t",
+        "link",
+        "url",
+        "expires"
+      ],
+      "description": "share extension. A signed prompt link, in the app's form and as the bridge's https page."
+    },
+    "from.share.draft": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.draft"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "t",
+        "grove",
+        "repo",
+        "folder",
+        "text",
+        "expires"
+      ],
+      "description": "share extension. A prompt link this bridge signed, read back: the draft to show."
+    },
+    "from.share.link": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.link"
+        },
+        "id": {},
+        "link": {
+          "$ref": "#/$defs/WatchLink"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "link",
+        "url"
+      ],
+      "description": "share extension. A new watch link, with its URL (the only time the token is sent)."
+    },
+    "from.share.links": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "share.links"
+        },
+        "watch": {
+          "type": "boolean"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WatchLink"
+          }
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SharedMessage"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "watch",
+        "links",
+        "messages"
+      ],
+      "description": "share extension. Every open watch link and every viewer message waiting."
+    },
+    "to.vault.status": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.status"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "secrets extension, with the vault on. Asks whether the vault is installed and set up here."
+    },
+    "to.vault.request": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.request"
+        },
+        "id": {},
+        "op": {
+          "enum": [
+            "setup",
+            "store",
+            "list",
+            "forget"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "op"
+      ],
+      "description": "secrets extension, with the vault on. Opens a request for the phone to answer with vault.unseal: set the vault up, remember a secret, list the names, or forget one. A read is an agent's."
+    },
+    "to.vault.unseal": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.unseal"
+        },
+        "id": {},
+        "request": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "recipient": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object",
+          "properties": {
+            "request": {
+              "type": "string"
+            },
+            "ciphertext": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "ciphertext"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "request",
+        "device",
+        "signature"
+      ],
+      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
+    },
+    "from.vault.status": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.status"
+        },
+        "id": {},
+        "installed": {
+          "type": "boolean"
+        },
+        "setup": {
+          "type": "boolean"
+        },
+        "together": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "installed",
+        "setup"
+      ],
+      "description": "secrets extension, with the vault on. Whether the vault's binary is installed and the vault is set up. together: the bridge takes a store's typed input in the same signed vault.unseal."
+    },
+    "from.vault.requested": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.requested"
+        },
+        "id": {},
+        "request": {
+          "$ref": "#/$defs/PendingSecretRequest"
+        }
+      },
+      "required": [
+        "t",
+        "request"
+      ],
+      "description": "secrets extension, with the vault on. The request vault.request opened."
+    },
+    "from.vault.result": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "vault.result"
+        },
+        "id": {},
+        "request": {
+          "type": "string"
+        },
+        "op": {
+          "enum": [
+            "setup",
+            "store",
+            "read",
+            "list",
+            "forget"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "provided": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "request",
+        "op",
+        "ok"
+      ],
+      "description": "secrets extension, with the vault on. How a vault.unseal went. Never a value: a setup's new unseal key comes sealed to the phone's key."
+    },
+    "FileError": {
+      "description": "JSON error body returned by GET /file when a request is refused.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ]
+    },
+    "to.diff.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "diff.get"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "base": {
+          "enum": [
+            "turn",
+            "branch"
+          ]
+        },
+        "maxFile": {
+          "type": "number"
+        },
+        "maxTotal": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "t",
+        "pane"
+      ],
+      "description": "Asks what a pane's agent changed in its worktree."
+    },
+    "from.diff": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "diff"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "base": {
+          "enum": [
+            "turn",
+            "branch"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "oldPath": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "added",
+                  "modified",
+                  "deleted",
+                  "renamed"
+                ]
+              },
+              "added": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "deleted": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "binary": {
+                "type": "boolean"
+              },
+              "collapsed": {
+                "type": "boolean"
+              },
+              "cut": {
+                "enum": [
+                  "file",
+                  "total",
+                  null
+                ]
+              },
+              "diff": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "status",
+              "added",
+              "deleted",
+              "binary",
+              "collapsed",
+              "cut",
+              "diff"
+            ]
+          }
+        },
+        "stats": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "integer"
+            },
+            "added": {
+              "type": "integer"
+            },
+            "deleted": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "files",
+            "added",
+            "deleted"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "pane",
+        "base"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "error"
+          ]
+        },
+        {
+          "required": [
+            "ref",
+            "files",
+            "stats",
+            "truncated"
+          ]
+        }
+      ],
+      "description": "What a pane's agent changed in its worktree."
+    }
+  }
+}

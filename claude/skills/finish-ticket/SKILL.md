@@ -36,7 +36,7 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
    ```
    grove publish-quick <repo> <ShortName>
    ```
-   It rebases on `origin/<base>`, pushes to `<base>` (main, or the recorded base), and pulls `main`. Then report what was pushed, offer to remove the worktree (here: it goes once this tab closes; or from the launcher), and stop. In any other repo review is never skipped (a `protected` repo, whatever its `directPush` says; grove refuses there too): say so and open the PR. A code ticket always goes through a PR.
+   It checks the commit identity like step 4 (`--anyway` only when the user says so), rebases on `origin/<base>`, pushes to `<base>` (main, or the recorded base), and pulls `main`. Then report what was pushed, offer to remove the worktree (here: it goes once this tab closes; or from the launcher), and stop. In any other repo review is never skipped (a `protected` repo, whatever its `directPush` says; grove refuses there too): say so and open the PR. A code ticket always goes through a PR.
 
    **No-code ticket.** A ticket whose worktree has `<ticketsFolder>/<branch>/` (`grove policy <repo>` shows the repo's `ticketsFolder`) is a no-code ticket: its change is its notes. Before finishing, check the notes are current: the README's Status and Log say where the work stands, its Confluence line has the page's URL when there is one, and the ticket has a comment with the result. In a repo that may skip the PR (`directPush`, not `protected`) it skips the PR **by default** (a PR only when the user asks for one); elsewhere it takes steps 4-6 like any ticket. To skip it:
    ```
@@ -47,7 +47,7 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
    - **waiting on someone** (a vendor, an approval, a user to test): **the review status**.
    Add a comment with the result and the link to the notes on main, `https://github.com/<owner>/<repo>/tree/main/<ticketsFolder>/<branch>`. Report what was pushed and the ticket's status, and offer to remove the worktree.
 
-4. **Push.** `git push -u origin <branch>`; after a rebase of an already-pushed branch use `--force-with-lease`. Never push to `main` or to the base branch.
+4. **Check the commit identity, then push.** Run `grove check-identity` in the worktree first: when `config.json` has `identities` for this repo, it refuses a branch with a commit whose author or committer email is not the repo's, and names the commits. Stop on a refusal and tell the user which commits (and that `grove setup install` sets the identity in the clone); push past it with `--anyway` only when the user says so. With no identity configured it checks nothing. Then `git push -u origin <branch>`; after a rebase of an already-pushed branch use `--force-with-lease`. Never push to `main` or to the base branch.
 
 5. **Open the PR, against the base.** Body: what changed and why, how it was tested, ending with the line `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. When the base is not main, the body's first paragraph says so (`Part of <base>: merges into that integration branch, not main.`), so a reviewer does not expect it on main.
    - Jira ticket: title `<KEY>: <summary>`, where the summary is the Jira summary (`getJiraIssue`) tightened to one line, or what the user said the ticket does. The body links the ticket, `https://<site>/browse/<KEY>` with the site grove printed (without a site, the key alone).

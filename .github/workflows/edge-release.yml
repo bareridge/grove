@@ -1,0 +1,80 @@
+name: Edge release
+
+# Every push to `edge` publishes a vX.Y.Z-edge.N pre-release once tests pass,
+# without committing a version bump back to git. The base X.Y.Z comes from
+# package.json (where `edge` keeps X.Y.Z-edge.0), and N continues from
+# the existing bridge-v1.2.0-edge.4 via run_number + 4. Stable releases are release.yml.
+on:
+  push:
+    branches: [edge]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: edge-release
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/test.yml
+
+  bridge-tests:
+    uses: ./.github/workflows/bridge-test.yml
+
+  release:
+    needs: [tests, bridge-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Compute edge version
+        run: |
+          base="$(jq -r .version package.json | sed 's/-edge\.[0-9]*$//')"
+          build=$(( ${{ github.run_number }} + 4 ))
+          version="${base}-edge.${build}"
+          py_version="${base}a${build}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "PY_VERSION=$py_version" >> "$GITHUB_ENV"
+          echo "TAG=v${version}" >> "$GITHUB_ENV"
+          echo "Edge release v${version} (Python ${py_version})"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Stamp build versions and build packages
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          py_ver = os.environ["PY_VERSION"]
+          for path, pat, rep in [
+              ("pyproject.toml", r'^version = "[^"]+"', f'version = "{py_ver}"'),
+              ("python/pyproject.toml", r'^version = "[^"]+"', f'version = "{py_ver}"'),
+              ("python/grove_bridge_client/__init__.py", r'^__version__ = "[^"]+"', f'__version__ = "{py_ver}"'),
+          ]:
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              new_text, n = re.subn(pat, rep, text, count=1, flags=re.M)
+              assert n == 1, f"Failed to update version in {path}"
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(new_text)
+          EOF
+          uv build --out-dir dist
+          uv build --project python --out-dir dist
+
+      - name: Tag and publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG"
+          git push -f origin "refs/tags/$TAG"
+          prev="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || git describe --tags --abbrev=0 --match 'bridge-v*' "${TAG}^" 2>/dev/null || true)"
+          gh release create "$TAG" dist/* \
+            --title "grove $TAG" \
+            --generate-notes ${prev:+--notes-start-tag "$prev"} \
+            --verify-tag \
+            --prerelease

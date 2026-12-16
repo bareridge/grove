@@ -1,0 +1,186 @@
+// The secrets extension: a 1Password secret broker. An agent asks on a local socket for a
+// reference, the bridge tells paired phones (no secret in it), and only a phone's signed
+// approval releases the value, to the asking process alone. See docs/bridge-protocol.md
+// ("Secrets") for the messages and the README for setting it up.
+// Nothing in the core imports this folder; bridge/main.ts adds it unless GM_SECRETS=off.
+import { appendFileSync, mkdirSync } from "node:fs";
+import { hostname, homedir } from "node:os";
+import { join } from "node:path";
+import type { BridgeExtension, Conn, ExtensionFactory } from "../extension";
+import { Broker, type AuditEntry, type PendingRequest } from "./broker";
+import { DeviceKeys } from "./keys";
+import { opReader, tokenFile, type RunOp, runOp } from "./op";
+import { locateOnHost, worktreeName, type Where } from "../peer";
+import { listenSecrets } from "./socket";
+import type { VaultFactory } from "./vault";
+
+/** What a phone's push needs to know of a request: the shape of a mobile `Notice`, with no secret in it. */
+export interface SecretNotice {
+  id: string;
+  kind: "waiting";
+  what: "secret requested";
+  grove: string;
+  groveName: string;
+  title: string;
+  body: string;
+  tag: string;
+  pane?: string;
+  at: number;
+}
+
+export interface SecretsConfig {
+  /** `GM_SECRETS=off` turns it all off. */
+  enabled?: boolean;
+  /** Where the paired devices' public keys and the audit trail are kept (GM_SECRETS_DIR). */
+  dir?: string;
+  /** The request socket (GM_SECRETS_SOCKET). */
+  socketPath?: string;
+  /** The one vault that may be asked of (GM_SECRETS_VAULT, default "Grove"). */
+  vault?: string;
+  /** The 1Password source (`GM_SECRETS_OP=on`): off unless set. Typed input needs no 1Password. */
+  op?: boolean;
+  /** The service account's token file (GM_SECRETS_TOKEN_FILE). */
+  tokenFile?: string;
+  /** Tests give their own `op`. */
+  runOp?: RunOp;
+  /** Tests give a reader that doesn't need a token file. */
+  readSecret?: (ref: string) => Promise<string>;
+  /** How a notice reaches paired devices: the mobile extension's notifier, given by main.ts. */
+  notify?: (n: SecretNotice) => void;
+  ttlMs?: number;
+  inputTtlMs?: number;
+  grantMs?: number;
+  /** The vault (bridge/secrets/vault/), given by main.ts only when GM_VAULT=on: absent, none of its code is loaded. */
+  sealed?: VaultFactory;
+  /** Tests give their own view of /proc. */
+  peer?: Parameters<typeof listenSecrets>[0]["peer"];
+}
+
+const defaultDir = (env: Record<string, string | undefined>) => env.GM_SECRETS_DIR || join(env.HOME || homedir(), ".config", "grove-bridge", "secrets");
+
+export function secretsConfigFromEnv(env: Record<string, string | undefined> = process.env): SecretsConfig {
+  const dir = defaultDir(env);
+  return {
+    enabled: !/^(off|0|false|no)$/i.test(env.GM_SECRETS ?? ""),
+    dir,
+    socketPath: env.GM_SECRETS_SOCKET || (env.XDG_RUNTIME_DIR ? join(env.XDG_RUNTIME_DIR, "grove-bridge", "secrets.sock") : join(dir, "secrets.sock")),
+    vault: env.GM_SECRETS_VAULT || "Grove",
+    op: /^(on|1|true|yes)$/i.test(env.GM_SECRETS_OP ?? ""),
+    tokenFile: tokenFile(env),
+  };
+}
+
+export interface SecretsExtension extends BridgeExtension {
+  broker: Broker;
+  keys: DeviceKeys;
+  socketPath: string;
+}
+
+/** "repo/folder": the last two parts of a path, which names a worktree (`<dev>/<repo>/<folder>`). */
+export { worktreeName };
+
+export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
+  return (host): SecretsExtension => {
+    const dir = cfg.dir ?? defaultDir(host.env);
+    const socketPath = cfg.socketPath ?? join(dir, "secrets.sock");
+    const keys = new DeviceKeys(join(dir, "devices.json"));
+    const watchers = new Set<Conn>();
+    const audit = (e: AuditEntry) => {
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        appendFileSync(join(dir, "audit.log"), JSON.stringify(e) + "\n", { mode: 0o600 });
+      } catch (err: any) {
+        host.log(`secrets: couldn't write the audit trail: ${err?.message ?? err}`);
+      }
+    };
+    const onChange = (pending: PendingRequest[], added?: PendingRequest) => {
+      for (const c of watchers) c.send({ t: "secrets.pending", requests: pending });
+      if (added)
+        cfg.notify?.({
+          id: `secret:${added.id}`,
+          kind: "waiting",
+          what: "secret requested",
+          grove: "",
+          groveName: "",
+          // Where and who and which reference: never a value, and not the agent's own reason text.
+          title: `Secret requested: ${added.worktree || "an agent"}`,
+          body: `${added.agent || "An agent"} wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`,
+          tag: `secret:${added.id}`,
+          at: Date.now(),
+        });
+    };
+    const broker = new Broker({
+      keys,
+      machine: host.env.GM_NAME || hostname(),
+      readSecret: cfg.readSecret ?? opReader(cfg.tokenFile ?? tokenFile(host.env), cfg.runOp ?? runOp),
+      audit,
+      onChange,
+      vault: cfg.vault ?? host.env.GM_SECRETS_VAULT ?? "Grove",
+      op: () => cfg.op ?? /^(on|1|true|yes)$/i.test(host.env.GM_SECRETS_OP ?? ""),
+      inputTtlMs: cfg.inputTtlMs,
+      ttlMs: cfg.ttlMs,
+      grantMs: cfg.grantMs,
+      enabled: () => cfg.enabled !== false,
+    });
+    /** The worktree and agent for a process: the agent pane that holds it (the one running it, when several share a directory). */
+    const locate = async (peer: { pid: number; cwd: string }): Promise<Where> => {
+      const { worktree, agent } = await locateOnHost(host, peer);
+      return { worktree, agent };
+    };
+    // The vault is a part of this extension (it shares the paired devices, the pending list and the audit trail), and it is
+    // contained: whatever it does wrong, the rest of this extension and the bridge go on.
+    let vaultPart: ReturnType<VaultFactory> | null = null;
+    try {
+      vaultPart = cfg.sealed?.({ broker, log: host.log }) ?? null;
+    } catch (e: any) {
+      host.log(`vault: not started: ${String(e?.message ?? e).slice(0, 100)}`);
+    }
+    let socket: { stop(): void } | null = null;
+    const stopWatching = (conn: Conn) => void watchers.delete(conn);
+
+    return {
+      name: "secrets",
+      broker,
+      keys,
+      socketPath,
+      // The messages are described in docs/bridge-protocol.md ("Secrets").
+      messages: {
+        ...vaultPart?.messages,
+        "secrets.register": async (conn, m) => {
+          const err = await keys.register(m);
+          conn.send(err ? { t: "error", id: m.id, message: err } : { t: "ok", id: m.id });
+        },
+        "secrets.watch": (conn, m) => {
+          watchers.add(conn);
+          conn.send({ t: "secrets.pending", requests: broker.pending() });
+          conn.send({ t: "ok", id: m.id });
+        },
+        "secrets.unwatch": (conn, m) => {
+          stopWatching(conn);
+          conn.send({ t: "ok", id: m.id });
+        },
+        "secrets.provide": (conn, m) => {
+          const err = broker.provide(m);
+          conn.send(err ? { t: "error", id: m.id, message: err } : { t: "ok", id: m.id });
+        },
+        "secrets.decide": async (conn, m) => {
+          const err = await broker.decide(m);
+          conn.send(err ? { t: "error", id: m.id, message: err } : { t: "ok", id: m.id });
+        },
+      },
+      start: async () => {
+        if (cfg.enabled === false) return;
+        await keys.load();
+        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, log: host.log });
+        host.log(`secrets: asking on ${socketPath}; ${keys.list.length} paired device${keys.list.length === 1 ? "" : "s"}`);
+      },
+      stop: () => {
+        broker.stop();
+        vaultPart?.stop();
+        socket?.stop();
+        socket = null;
+      },
+      close: stopWatching,
+    };
+  };
+}

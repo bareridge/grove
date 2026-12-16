@@ -1,0 +1,20 @@
+{
+  "t": "vault.requested",
+  "id": 21,
+  "request": {
+    "id": "9b3f6c1e-2d4a-4e7b-8c5d-1a0f3e6b7c82",
+    "kind": "vault",
+    "ref": "",
+    "op": "store",
+    "name": "API_TOKEN",
+    "vaultKey": "c2FtcGxlLW9uZS10aW1lLXZhdWx0LWtleS0zMmJ5dGVzIQ==",
+    "fingerprint": "A1B2-C3D4-E5F6-0789",
+    "reason": "",
+    "nonce": "5e0c7a44-6d1b-4c52-9f3e-2b8a1d7c9e60",
+    "expires": 1797270000000,
+    "machine": "build-box",
+    "worktree": "",
+    "agent": "",
+    "command": ""
+  }
+}

@@ -1,0 +1,211 @@
+{
+ "object": {
+  "at": "number",
+  "default_model": "null",
+  "grove": {
+   "object": {
+    "commands": {
+     "array": "string"
+    },
+    "contracts": {
+     "object": {
+      "board": "number",
+      "epic": "number",
+      "handoff": "number",
+      "info": "number",
+      "plugins": "number"
+     }
+    },
+    "dev_root": "string",
+    "environment": "string",
+    "features": {
+     "object": {
+      "agents": {
+       "object": {
+        "available": "boolean",
+        "default": "string",
+        "kinds": {
+         "array": {
+          "object": {
+           "installed": "boolean",
+           "kind": "string",
+           "name": "string"
+          }
+         }
+        },
+        "why": "string"
+       }
+      },
+      "epics": {
+       "object": {
+        "available": "boolean",
+        "why": "string"
+       }
+      },
+      "handoff": {
+       "object": {
+        "available": "boolean",
+        "why": "string"
+       }
+      },
+      "herdr": {
+       "object": {
+        "available": "boolean",
+        "why": "string"
+       }
+      },
+      "plugins": "array",
+      "serve": {
+       "object": {
+        "available": "boolean",
+        "repos": "array",
+        "why": "string"
+       }
+      },
+      "tasks": {
+       "object": {
+        "available": "boolean",
+        "repos": {
+         "object": {}
+        },
+        "why": "string"
+       }
+      },
+      "trackers": {
+       "array": "string"
+      }
+     }
+    },
+    "grove_version": "string",
+    "host": "string",
+    "jira": {
+     "object": {
+      "cloudId": "string",
+      "mcp": "string",
+      "site": "string",
+      "statuses": {
+       "object": {
+        "declined": "string",
+        "done": "string",
+        "review": "string",
+        "start": "string"
+       }
+      }
+     }
+    },
+    "name": "string",
+    "pack": "string",
+    "pack_path": "string",
+    "version": "number"
+   }
+  },
+  "herdr": {
+   "object": {
+    "read": "boolean",
+    "why": "string"
+   }
+  },
+  "jira": {
+   "object": {
+    "read": "boolean",
+    "why": "string"
+   }
+  },
+  "load": {
+   "object": {
+    "agents": "number",
+    "agentsRead": "boolean",
+    "at": "number",
+    "cores": "number",
+    "cpuPercent": [
+     "null",
+     "number"
+    ],
+    "freeMemoryMB": "number",
+    "machine": "string",
+    "maxAgents": "null",
+    "minFreeMemory": "null",
+    "room": "boolean",
+    "totalMemoryMB": "number",
+    "version": "number",
+    "why": "string"
+   }
+  },
+  "my_prs": "array",
+  "my_prs_why": "string",
+  "pr_errors": {
+   "object": {}
+  },
+  "remote_read": "boolean",
+  "review_requests": "array",
+  "review_requests_why": "string",
+  "rows": {
+   "array": {
+    "object": {
+     "agent": "string",
+     "agent_top": "string",
+     "agents": {
+      "array": "string"
+     },
+     "base": "string",
+     "branch": "string",
+     "elsewhere": "boolean",
+     "epic": "string",
+     "epic_branch": "boolean",
+     "folder": "string",
+     "git": {
+      "object": {
+       "age": "string",
+       "ahead": "number",
+       "base": "string",
+       "behind": "number",
+       "committed": "number",
+       "dirty": "number",
+       "fetched": "number",
+       "sha": "string",
+       "subject": "string",
+       "touched": "null",
+       "unpushed": [
+        "null",
+        "number"
+       ]
+      }
+     },
+     "herdr_read": "boolean",
+     "id": "string",
+     "kind": "string",
+     "mine": "null",
+     "models": "array",
+     "needs_you": "boolean",
+     "path": "string",
+     "pending": "boolean",
+     "pending_why": "string",
+     "pr": [
+      "null",
+      {
+       "object": {
+        "number": "number",
+        "review": "string"
+       }
+      }
+     ],
+     "repo": "string",
+     "running": "array",
+     "state": "string",
+     "status": "string",
+     "summary": "string",
+     "ticket": "string",
+     "ticket_summary": "string",
+     "tracker": "string",
+     "tracker_repo": "string",
+     "where": "string",
+     "workspace": [
+      "null",
+      "string"
+     ]
+    }
+   }
+  },
+  "version": "number"
+ }
+}

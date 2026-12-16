@@ -14,7 +14,8 @@ read or written:
   gitconfig    GIT_CONFIG_GLOBAL (system config off): this machine's or the
                runner's own git config is never read or changed
   bin/         first on PATH: a gh stub that answers `gh pr view` from
-               bin/prs.json and refuses everything else, so no test reaches
+               bin/prs.json, and `gh search prs`, `gh issue list` and `gh pr list`
+               from bin/search.json, issues.json and pr-list.json, and refuses everything else, so no test reaches
                GitHub, and an npm stub that only logs its arguments, so no
                test reaches the registry; Jira and herdr stay off (their
                variables are unset, and GROVE_USER_ENV=0 keeps grove from
@@ -70,7 +71,19 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
         sys.exit(0)
     print(f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", file=sys.stderr)
     sys.exit(1)
+lists = {"search prs": "search.json", "issue list": "issues.json", "pr list": "pr-list.json"}
+key = " ".join(args[:2])
+if key in lists and (here / lists[key]).exists():
+    print((here / lists[key]).read_text(encoding="utf-8"))
+    sys.exit(0)
 print("gh stub: tests never reach GitHub", file=sys.stderr)
+sys.exit(1)
+'''
+
+# No herdr server, whatever runs on this machine: a test that wants one writes its own stub.
+HERDR_STUB = r'''
+import json, sys
+print(json.dumps({"error": {"code": "server_not_running", "message": "no server"}}), file=sys.stderr)
 sys.exit(1)
 '''
 
@@ -100,6 +113,10 @@ class Sandbox:
         self.gitconfig.write_text("[user]\n\tname = grove tests\n\temail = tests@example.invalid\n"
                                   "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
+        shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
+        shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
+        shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
+        shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,
@@ -110,6 +127,7 @@ class Sandbox:
         self.save_repos()
         self._stub("gh", GH_STUB)
         self._stub("npm", NPM_STUB)
+        self._stub("herdr", HERDR_STUB)
 
         env = {k: v for k, v in os.environ.items() if k not in DROP and not k.startswith(DROP_PREFIXES)}
         env.update({
@@ -156,10 +174,11 @@ class Sandbox:
 
     # --- running things -------------------------------------------------------
 
-    def grove(self, *args: str, ok: bool | None = True, cwd: Path | None = None) -> Run:
+    def grove(self, *args: str, ok: bool | None = True, cwd: Path | None = None, input: str | None = None) -> Run:
         """grove <args> from the sandbox root (or cwd). ok=True asserts exit 0, False exit 1."""
         r = Run(subprocess.run([sys.executable, str(self.tool / "grove.py"), *args], cwd=cwd or self.root, env=self.env,
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               stdin=subprocess.DEVNULL if input is None else None, input=input,
+                               capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=180))
         if ok is not None:
             assert r.code == (0 if ok else 1), r

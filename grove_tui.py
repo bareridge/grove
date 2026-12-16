@@ -17,7 +17,12 @@ requested, comments, checks failing, merged, closed) is a toast; c parks a row
 in review (grove close: its herdr workspace closed); a review with something
 to answer (changes requested, comments, an approval with comments) is handed
 to the claude of the PR's worktree, its workspace reopened first if parked.
-Reading never writes, but for those records of the requests and PRs last seen.
+A merge of mine moves its Jira ticket to Done as config.json's "doneOnMerge"
+says (done_on_merge): after a dialog, on its own when nothing speaks against
+it (Board.ticket_doubts), or not until X, the wrap-up screen (WrapUp), which
+lists everything finished and does what is ticked in one go.
+Reading never writes, but for those records of the requests and PRs last seen,
+and of the tickets whose PR merged and that have not moved yet.
 Each row gets a state (row_state: active, in review, parked, stale, done,
 reviewed), and each claude in it
 its model and context, read from the end of its session's transcript
@@ -56,6 +61,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import importlib.util
+import json
 import os
 import platform
 import re
@@ -239,6 +245,13 @@ class Board:
         self.stale_days = stale_days(g)
         self.epics: dict[str, dict[str, str]] = {}  # per repo, integration branch -> its epic (epic_links)
         self.record = True                   # keep the record of my PRs seen (my_pr_read); grove board --json only reads
+        self.done_mode = done_on_merge(g)
+        self.unmoved: dict[str, dict] = {}   # Jira key -> its merged PR: tickets not moved to Done since (keep_unmoved)
+        self.unmoved_read = False
+        self.unmoved_lock = threading.Lock()
+        self.open_prs: dict[str, list[dict]] = {}  # Jira key -> anyone's open PRs naming it (open_ticket_prs)
+        self.open_why = ""
+        self.slug_of: dict[str, str] = {}    # repo here -> <owner>/<name>, lower case
 
     def read_trees(self) -> None:
         g = self.g
@@ -250,6 +263,7 @@ class Board:
         self.pending = set(jobs)
         self.pending_why = {k: g.pending_why(job) for k, job in jobs.items()}
         self.stale_days = stale_days(g)
+        self.done_mode = done_on_merge(g)
         try:
             self.default_model = g.default_model()
         except g.Fail:
@@ -327,6 +341,9 @@ class Board:
         self.status = status
         self.prs = {repo: prs for repo, (prs, _) in zip(repos, listed)}
         self.pr_errors = {repo: why for repo, (_, why) in zip(repos, listed) if why}
+        self.slug_of = {r: slug for slug, r in here.items()}
+        if self.record:
+            self.read_unmoved()
         # A request that was not there at the last read is new; the first read announces
         # nothing (the header shows the count), and a read gh failed changes nothing.
         if not self.reviews_why:
@@ -352,6 +369,101 @@ class Board:
         if not why:
             self.mine = prs
             self.mine_changes += changes
+
+    # --- merged, and the ticket not moved yet ---
+
+    def keep_unmoved(self, add: dict[str, dict] | None = None, drop: list[str] | tuple = ()) -> None:
+        """Add tickets whose PR merged to the record of those not moved to Done
+        yet, or drop ones that moved; kept across runs (UNMOVED_FILE), so one
+        with no worktree here is still in the wrap-up screen tomorrow."""
+        path = self.g.STATE_DIR / UNMOVED_FILE
+        with self.unmoved_lock:
+            if not self.unmoved_read:
+                self.unmoved_read = True
+                try:
+                    kept = self.g.read_json(path)["tickets"]
+                    self.unmoved = {k: pr for k, pr in kept.items() if pr["repo"] and pr["number"]}
+                except Exception:  # noqa: BLE001 - none yet, or unreadable: start over
+                    self.unmoved = {}
+            now = {**self.unmoved, **{k: {f: pr.get(f) or "" for f in ("repo", "number", "title", "url", "branch")}
+                                      for k, pr in (add or {}).items()}}
+            now = {k: pr for k, pr in now.items() if k not in drop}
+            if now == self.unmoved:
+                return
+            self.unmoved = now
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"tickets": now}, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass  # kept for this run at least
+
+    def read_unmoved(self) -> None:
+        """The tickets whose PR merged and that are not Done: the record, less
+        those that moved since, and which other PRs of each are open (one
+        GraphQL request, only while there is such a ticket)."""
+        g = self.g
+        here = {slug: r for r, slug in self.slug_of.items()}
+        self.keep_unmoved(add=dict(merged_tickets(g, here, list(self.mine_changes))))
+        keys = {k: ("jira", "", k) for k in self.unmoved}
+        if missing := {k: key for k, key in keys.items() if key not in self.status}:
+            self.status = {**self.status, **g.ticket_statuses(missing, self.hdr)}
+        self.keep_unmoved(drop=[k for k, key in keys.items() if self.settled(key)])
+        owners = {s.split("/")[0] for s in here} | {pr["repo"].split("/")[0].lower() for pr in self.unmoved.values()}
+        self.open_prs, self.open_why = g.open_ticket_prs(sorted({k[2] for k in self.owed()}), sorted(owners))
+
+    def settled(self, key: tuple) -> bool:
+        """The ticket is done, declined or closed, as last read."""
+        return self.status.get(key, ("", ""))[0].lower() in (*self.g.CLOSED_STATUSES, "closed")
+
+    def owed(self) -> set[tuple]:
+        """The Jira tickets with a merged PR that are not Done: those in the
+        record, and those of a worktree here whose PR merged."""
+        rows = {key for r, p, b in self.trees if (key := self.keys.get((r, p))) and key[0] == "jira" and (r, p) not in self.pending
+                and (self.prs.get(r, {}).get(b) or {}).get("state") == "MERGED"}
+        return {key for key in rows | {("jira", "", k) for k in self.unmoved} if not self.settled(key)}
+
+    def ticket_doubts(self, key: tuple) -> list[str]:
+        """Why a ticket whose PR merged may not be finished, [] for the plain
+        case: another PR of it is open (mine, a worktree's here, or anyone's
+        that names it), another worktree of it has not merged, or its merged
+        worktree holds work the merge does not have."""
+        merged = {(pr["repo"].lower(), pr["number"]) for pr in self.unmoved.values()}
+        others: dict[tuple, str] = {}
+        says = []
+
+        def is_open(repo: str, name: str, pr: dict) -> None:
+            others.setdefault((repo.lower(), pr["number"]), f"{name} #{pr['number']}" + (" (draft)" if pr.get("isDraft") else ""))
+        for r, p, b in self.trees:
+            if self.keys.get((r, p)) != key or (r, p) in self.pending:
+                continue
+            pr = self.prs.get(r, {}).get(b)
+            ident = (self.slug_of.get(r, r), pr["number"]) if pr else None
+            if pr and (pr["state"] == "MERGED" or ident in merged):
+                merged.add(ident)
+                if left := work_left(self.git.get((r, p), {}), pr):
+                    says.append(f"{p.name} has {left}")
+            elif pr and pr["state"] == "OPEN":
+                is_open(ident[0], r, pr)
+            else:
+                says.append(f"its worktree {p.name} has not merged")
+        for pr in self.mine:
+            if self.mine_keys.get(pr["url"]) == key:
+                is_open(pr["repo"], pr["repo"].rsplit("/", 1)[-1], pr)
+        if key[0] == "jira":
+            for pr in self.open_prs.get(key[2], []):
+                is_open(pr["repo"], pr["repo"].rsplit("/", 1)[-1], pr)
+        # One that just merged can still be listed as open by a reader a moment behind.
+        if still := [name for ident, name in others.items() if ident not in merged]:
+            says.insert(0, f"another PR of it is open: {', '.join(still)}")
+        elif key[0] == "jira" and self.open_why:
+            says.insert(0, f"GitHub did not say whether another PR of it is open ({self.open_why})")
+        return says
+
+    def undecided(self) -> dict[tuple, list[str]]:
+        """With doneOnMerge auto, the tickets that did not move on their own, each with why."""
+        if self.done_mode != "auto" or "remote" not in self.when:
+            return {}
+        return {key: why for key in self.owed() if (why := self.ticket_doubts(key))}
 
     def slugs(self) -> dict[str, str]:
         """{<owner>/<name>, lower case: repo} of the repos cloned here."""
@@ -395,6 +507,8 @@ class Board:
                 "id": f"{r}\0{p}", "repo": r, "path": p, "folder": folder, "elsewhere": elsewhere, "branch": branch, "kind": kind,
                 "where": where, "workspace": own[0] if own else None, "agent": agent, "agent_top": agent.split(" ")[0],
                 "agents": g.tree_agents(r, p, self.spaces, self.panes),
+                "modes": [{k: m[k] for k in ("agent", "mode", "native", "from")}
+                          for m in g.tree_modes(r, p, self.spaces, self.panes, self.sessions)],
                 "ticket": key[2] if key and key[0] in ("jira", "github") else "", "tracker": key[0] if key else "",
                 "tracker_repo": key[1] if key else "", "status": status, "ticket_summary": summary if kind != "review" else "",
                 "summary": summary or (pr or {}).get("title", ""), "pr": pr, "git": gs, "base": gs.get("base", ""),
@@ -410,7 +524,7 @@ class Board:
 BOARD_JSON_VERSION = 1
 
 
-def board_doc(g, only: str | None, local: bool = False) -> dict:
+def board_doc(g, only: str | None, local: bool = False, keep: dict | None = None) -> dict:
     """grove board --json: the board as one document: the rows Board.rows makes
     (each with needs_you), the PRs asking for my review and my own open PRs,
     read once, herdr and git at the same time. local: only what this machine
@@ -427,6 +541,8 @@ def board_doc(g, only: str | None, local: bool = False) -> dict:
         herdr, git = pool.submit(b.read_herdr), pool.submit(b.read_git, False)
         herdr.result(), git.result()
     b.read_models()  # after both: the panes herdr showed, on git's clock
+    if keep is not None:
+        keep["panes"] = b.panes  # board --json's load counts its agents from these: no second herdr read
     remote_why = ""
     if not local:
         try:
@@ -652,11 +768,12 @@ def finished(row: dict, remote_read: bool) -> str:
 # --- each row's state ---------------------------------------------------------
 
 STALE_DAYS = 7  # config.json's "staleDays" overrides it
-# The board's order within a repo: live work on top, what X prunes at the bottom.
+# The board's order within a repo: live work on top, what X wraps up at the bottom.
 STATE_ORDER = {"": 0, "active": 0, "in review": 1, "parked": 2, "stale": 3, "done": 4, "reviewed": 4, "removing": 5}
 STATE_LOOK = {"active": BLUE, "in review": SKY, "parked": GRAY, "stale": YELLOW, "done": PURPLE, "reviewed": PURPLE, "removing": GRAY}
-PRUNED = ("done", "reviewed")  # what X removes
-DIMMED = PRUNED + ("parked",)
+FINISHED = ("done", "reviewed")  # what X removes
+UNMOVED_FILE = "merged-tickets.json"  # in ~/.grove: the tickets whose PR merged, not moved to Done yet
+DIMMED = FINISHED + ("parked",)
 
 
 def stale_days(g) -> float:
@@ -666,6 +783,80 @@ def stale_days(g) -> float:
     except Exception:  # noqa: BLE001 - a config.json grove cannot read: the board says nothing of it, grove does
         return STALE_DAYS
     return days if isinstance(days, (int, float)) and not isinstance(days, bool) and days > 0 else STALE_DAYS
+
+
+def done_on_merge(g) -> str:
+    """config.json's "doneOnMerge": what a merge of mine does to its Jira ticket.
+    "ask" (the default, as for anything unknown): a dialog on the board;
+    "auto": moved to Done on its own unless Board.ticket_doubts has a reason
+    not to; "off" (or false): nothing, until X."""
+    try:
+        v = g.config_data().get("doneOnMerge", "ask")
+    except Exception:  # noqa: BLE001 - a config.json grove cannot read: the default
+        return "ask"
+    v = "off" if v is False else v.strip().lower() if isinstance(v, str) else "ask"
+    return v if v in ("auto", "off") else "ask"
+
+
+def work_left(gs: dict, pr: dict | None) -> str:
+    """What a worktree whose PR merged holds that the merge does not: "" for
+    nothing. tree_git's unpushed alone does not say: once the merged branch is
+    deleted on GitHub it counts from main, where a squash merge left none of
+    the branch's commits; so its last commit is compared with the PR's."""
+    left = []
+    if n := gs.get("dirty"):
+        left.append(f"{n} uncommitted file{'s' if n != 1 else ''}")
+    head = (pr or {}).get("headRefOid") or ""
+    if gs.get("unpushed") and not (gs.get("sha") and head.startswith(gs["sha"])):
+        left.append(f"a last commit that is not the one PR #{(pr or {}).get('number')} merged (not pushed?)")
+    return " and ".join(left)
+
+
+def wrap_rows(b: Board, rows: list[dict]) -> list[dict]:
+    """The wrap-up screen's rows: each change here whose PR merged, each review
+    that is over, and each ticket whose PR merged with no worktree here. Each:
+    row (None without a worktree), ticket (its Jira key when it is still to
+    move, else ""), pr, name, reasons (why it starts unticked), keep (its
+    worktree stays: there is something in it to lose, or grove cannot remove
+    it; ticked, only its ticket moves), does (what ticking it does) and can
+    (there is something to do)."""
+    g, out, listed = b.g, [], set()
+    to_done = f"→ {g.STATUS['done']}" + ("" if b.hdr else " (by the launcher's claude)")
+    for row in rows:
+        review, pr = row["kind"] == "review", row["pr"] or {}
+        key = b.keys.get((row["repo"], row["path"])) if row["ticket"] else None  # a review's is its PR, not a ticket
+        if row["pending"]:
+            listed.add(key)  # its removal was asked for, and moved its ticket then
+            continue
+        if not (row["state"] == "reviewed" if review else pr.get("state") == "MERGED"):
+            continue
+        listed.add(key)
+        owed = bool(key) and not b.settled(key)
+        jira = owed and row["tracker"] == "jira"
+        if left := work_left(row["git"], pr):
+            keep = f"{row['path'].name} has {left}"
+        elif not row["git"]:
+            keep = "its git state is not read yet"
+        elif row["agent_top"] in ("working", "blocked"):
+            keep = f"its agent is {row['agent_top']}"
+        else:
+            keep = removable(row, True)
+        does = [f"{row['ticket']} {to_done}"] if jira else []
+        if not keep:
+            does += [f"issue {row['ticket']} closed"] if owed and not jira else []
+            does += ["workspace closed"] if row["workspace"] else []
+            does += ["worktree removed"] if review else ["worktree and branch removed", "main pulled"]
+        elif does:
+            does.append("the worktree stays")
+        reasons = list(dict.fromkeys((b.ticket_doubts(key) if owed else []) + ([keep] if keep else [])))
+        out.append({"id": row["id"], "row": row, "ticket": row["ticket"] if jira else "", "pr": pr,
+                    "name": f"{row['repo']}/{row['path'].name}", "reasons": reasons, "keep": bool(keep), "does": does, "can": bool(does)})
+    for k, pr in b.unmoved.items():
+        key = ("jira", "", k)
+        if key not in listed and not b.settled(key):
+            out.append({"id": f"ticket\0{k}", "row": None, "ticket": k, "pr": pr, "name": k, "reasons": b.ticket_doubts(key),
+                        "keep": True, "does": [f"{k} {to_done}"], "can": True})
+    return out
 
 
 def touched(row: dict) -> float | None:
@@ -730,6 +921,8 @@ def state_cell(row: dict, read: bool, now: float) -> Text:
     if state in ("in review", "parked") and (flag := nudge_flag(row.get("mine"))):
         text.append(" ")
         text.append_text(flag)
+    if row.get("decide"):
+        text.append(" to decide", style=f"bold {YELLOW}")
     return text
 
 
@@ -783,6 +976,7 @@ class Sessions:
         self.home = home
         self.paths: dict[str, Path] = {}
         self.seen: dict[str, tuple[tuple, dict | None]] = {}
+        self.modes: dict[str, tuple[tuple, str | None, float]] = {}
 
     def find(self, session: str) -> Path | None:
         path = self.paths.get(session)
@@ -813,7 +1007,35 @@ class Sessions:
             return None
         found = parse_tail(tail, st.st_size > TAIL)
         self.seen[session] = (stamp, found)
+        self.modes[session] = (stamp, parse_mode(tail), st.st_mtime)
         return found
+
+    def mode(self, session: str | None) -> tuple[str, float] | None:
+        """(the claude's permission mode, as its transcript last records it, the
+        transcript's mtime), or None when it records none yet."""
+        if not session or not SESSION_RE.match(session):
+            return None
+        path = self.find(session)
+        try:
+            st = path.stat() if path else None
+        except OSError:
+            return None
+        if st is None:
+            return None
+        if (st.st_mtime_ns, st.st_size) != (self.modes.get(session) or ((),))[0]:
+            self.seen.pop(session, None)
+            self.read(session)
+        got = self.modes.get(session)
+        return (got[1], got[2]) if got and got[1] else None
+
+
+def parse_mode(tail: bytes) -> str | None:
+    """The newest permission mode a transcript's last bytes record (Claude Code
+    writes {"type": "permission-mode", "permissionMode": ...} lines, and a
+    "permissionMode" on each prompt): "auto", "acceptEdits", ..., or None."""
+    import re
+    found = re.findall(rb'"permissionMode"\s*:\s*"([A-Za-z]+)"', tail)
+    return found[-1].decode() if found else None
 
 
 def parse_tail(tail: bytes, cut: bool) -> dict | None:
@@ -1016,6 +1238,11 @@ def open_url(url: str) -> bool:
         return False
 
 
+def last_line(out: str) -> str:
+    """A command's last line that says something: its error, when it failed."""
+    return next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
+
+
 def grove_argv(g, args: list[str]) -> list[str]:
     """grove <args>, run by this Python from the grove.py this TUI was given."""
     return [sys.executable, str(Path(g.__file__).resolve()), *args]
@@ -1117,8 +1344,8 @@ CHANGE_SAYS = {  # what: (title, herdr sound)
 }
 
 
-def change_text(change: dict) -> tuple[str, str]:
-    """(title, body) of the notice for one change on my PRs."""
+def change_text(change: dict, done_mode: str = "ask") -> tuple[str, str]:
+    """(title, body) of the notice for one change on my PRs (done_mode: done_on_merge's)."""
     pr, what = change["pr"], change["what"]
     where = f"{pr['repo'].rsplit('/', 1)[-1]} #{pr['number']}"
     body = pr["title"]
@@ -1133,7 +1360,8 @@ def change_text(change: dict) -> tuple[str, str]:
         body += (f" · {change['n']} working day{'s' if change['n'] != 1 else ''}, no review"
                  + (f" from {change['by']} · u nudges" if change["by"] else " · no reviewer asked"))
     elif what == "merged":
-        body += " · its ticket to Done? (asked on the board)"
+        # auto: a toast of its own says the ticket moved, or the board that it waits.
+        body += {"ask": " · its ticket to Done? (asked on the board)", "off": " · X wraps it up"}.get(done_mode, "")
     return f"{CHANGE_SAYS[what][0]}: {where}", body
 
 
@@ -1169,6 +1397,83 @@ class MyPrs(ModalScreen):
         table = self.query_one(DataTable)
         if table.cursor_row is not None and table.row_count:
             self.dismiss(("nudge", table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value))
+
+    def action_back(self) -> None:
+        self.dismiss(None)
+
+
+class WrapUp(ModalScreen):
+    """X: everything finished (wrap_rows), the plain ones ticked; Space (or a
+    click) ticks or unticks, Enter takes the ticked ones (their ids), Esc goes
+    back (None)."""
+    # Enter before the table gets it: there, a click on the row under the cursor selects too, and must not start it all.
+    BINDINGS = [Binding("escape", "back", "back"), Binding("space", "tick", "tick"), Binding("enter", "go", "go", priority=True)]
+
+    def __init__(self, rows: list[dict]):
+        super().__init__()
+        self.rows = {w["id"]: w for w in rows}
+        self.ticked = {w["id"] for w in rows if w["can"] and not w["reasons"]}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog full"):
+            yield Static("", classes="title")
+            yield Static(Text("One after another, as x does (grove remove, never --force). One still held open is left as it is: "
+                              "x it alone to close what holds it.", style=GRAY), classes="note")
+            yield DataTable(id="wrap", cursor_type="row", zebra_stripes=False)
+            yield Static("", id="wrap-detail")
+            yield Static(Text("↑↓ move · Space tick or untick · Enter do what is ticked · Esc back", style=GRAY), classes="keys")
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        for label, key in (("", "tick"), ("WHAT", "what"), ("PR", "pr"), ("WHAT HAPPENS", "does")):
+            table.add_column(label, key=key)
+        for w in self.rows.values():
+            repo = w["row"]["repo"] if w["row"] else w["pr"]["repo"].rsplit("/", 1)[-1]
+            table.add_row(self.box(w), Text(w["name"], style="bold"), Text(f"{repo} #{w['pr']['number']}"), self.says(w), key=w["id"])
+        self.show_title()
+        table.focus()
+
+    def box(self, w: dict) -> Text:
+        if not w["can"]:
+            return Text(" - ", style=GRAY)
+        return Text("[x]", style=f"bold {GREEN}") if w["id"] in self.ticked else Text("[ ]", style=GRAY)
+
+    def says(self, w: dict) -> Text:
+        """Why it starts unticked, then what ticking it does."""
+        text = Text("; ".join(w["reasons"]), style=YELLOW if w["reasons"] else "")
+        if w["does"]:
+            text.append(("  ·  if ticked: " if w["reasons"] else "") + ", ".join(w["does"]), style=GRAY if w["reasons"] else "")
+        return text
+
+    def show_title(self) -> None:
+        self.query_one(".title", Static).update(Text(f"Wrap up · {len(self.ticked)} of {len(self.rows)} ticked", style=f"bold {BLUE}"))
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        """The whole of a row the table cuts short."""
+        event.stop()
+        if w := self.rows.get(event.row_key.value if event.row_key else ""):
+            detail = Text(f"“{w['pr']['title']}”\n" if w["pr"].get("title") else "")
+            self.query_one("#wrap-detail", Static).update(detail.append_text(self.says(w)))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        self.action_tick()
+
+    def action_tick(self) -> None:
+        table = self.query_one(DataTable)
+        w = self.rows[table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value]
+        if not w["can"]:
+            self.app.notify(f"{w['name']}: nothing X can do: {'; '.join(w['reasons'])}.", severity="warning")
+            return
+        self.ticked ^= {w["id"]}
+        table.update_cell(w["id"], "tick", self.box(w))
+        self.show_title()
+
+    def action_go(self) -> None:
+        if not self.ticked:
+            self.app.notify("Nothing is ticked: Space ticks a row, Esc goes back.", severity="warning")
+            return
+        self.dismiss([i for i in self.rows if i in self.ticked])
 
     def action_back(self) -> None:
         self.dismiss(None)
@@ -1304,6 +1609,23 @@ class Confirm(ModalScreen):
         self.dismiss(False)
 
 
+def keys_help(screen_cls) -> str:
+    """The KEYS block of ?: every binding of the screen as it is bound, so help cannot drift from the keys."""
+    names = {"slash": "/", "question_mark": "?", "full_stop": ".", "escape": "Esc", "enter": "Enter", "space": "space", "tab": "Tab"}
+    seen, lines = set(), []
+    for b in screen_cls.BINDINGS:
+        if b.description and (b.key, b.description) not in seen:
+            seen.add((b.key, b.description))
+            lines.append(f"{names.get(b.key, b.key):<10}  {b.description}" + ("" if b.show else "   (not in the footer)"))
+    return "KEYS (the footer shows the first six: space lists what applies to the row)\n" + "\n".join(lines) + "\n\n"
+
+
+async def run_menu(screen, title: str, items: list[tuple[str, str, str]], note: str) -> None:
+    pick = await screen.app.ask(Choose(title, list(items), note))
+    if pick:
+        await screen.run_action(pick)
+
+
 # --- the board ------------------------------------------------------------------
 
 BOARD_HELP = """\
@@ -1315,7 +1637,9 @@ m           model: switch its claude's model (/model, typed into it once idle), 
 c           park it: close its herdr workspace while its PR waits on review (in review, its claude idle); Enter reopens it
 u           nudge: a reminder for its PR's reviewers, drafted as a PR comment for you to edit and post (or not)
 x           remove it: merged and clean only (a review: any time); on a removal pending, close what holds it
-X           prune: remove every done and reviewed row at once, after one confirmation
+X           wrap up: everything finished on one screen, ticked: its ticket to Done, its workspace closed, its worktree
+            removed, main pulled; Enter does it all. One with something against it (another PR of its ticket open,
+            uncommitted files, commits not pushed) is listed unticked, with why; Space ticks or unticks
 v           serve: start the app (grove serve) in a "serve" tab of its herdr workspace; on one running, stop it
 w           open the web server it runs in the browser (the first, if several); a click on a link in the pane does too
 p           repos: on or off here, rules, add a repo, up to date?
@@ -1326,7 +1650,8 @@ R           the PRs asking for your review, every repo: open one in the browser,
 P           my open PRs, every repo: waiting how long, asked whom, reviewed?, checks, ticket; go to its worktree or open it
             (approved, changes requested, new comments, checks failing, merged, closed: a toast; inside herdr, a review
             with something to answer goes to its worktree's claude, a parked one's workspace reopened (autoAddress);
-            merged: it asks to move the ticket to Done now, its worktree left for X;
+            merged: config.json's doneOnMerge, here "{done}": ask (move its ticket to Done now? its worktree left for
+            X), auto (the ticket moves on its own; with something against it, it waits: "to decide") or off (until X);
             waiting {nudge} working days with no review: flagged "waiting Nd", a toast once; u nudges)
 e           its epic, live: on an integration branch or a step cut from one (grove epic); Enter there starts the next step
 BASE        ↳ the branch a change was cut from, where its PR goes; `epic PROJ-10138` on an epic's integration branch,
@@ -1334,6 +1659,7 @@ BASE        ↳ the branch a change was cut from, where its PR goes; `epic PROJ-
 E           pick one of the epics recorded in the repos here
 g · s · r   group by repo · sort (repo, attention, folder) · read everything now
 M           linked machines (peers.local.json): every machine, this one, then each other one; their rows have a MACHINE.
+            With none linked, M asks for a tailnet address and links it (as `grove machine add`); A does so any time
             On another machine's row: Enter shows its agent's pane here, live, to type into (or opens its workspace
             there first); o t f m c x and v (stop) do there what they do here, through that machine's grove bridge
 l           show or hide the log of what grove ran
@@ -1342,7 +1668,8 @@ STATE       active: an agent working or blocked, uncommitted or unpushed work, o
             in review: its PR is open · parked: in review, its workspace closed (c), dimmed below in review
             stale: no PR (or closed unmerged), untouched {days} days
             done: PR merged, nothing uncommitted · reviewed: a review whose PR merged or closed
-            (done and reviewed: dimmed, at the bottom, what X removes; stale is never removed in bulk)
+            (done and reviewed: dimmed, at the bottom, what X wraps up; stale is never removed in bulk)
+            to decide (doneOnMerge auto): its PR merged, its ticket not moved; the pane below says why, X lists it
 MODEL       the model of each claude in it and the context its last reply was sent; one not the default stands out
 RUNNING     what grove task / grove serve runs in it, and the ports it listens on (every 2s): localhost:5051 is a web server
 herdr every 2s, git and models every 15s, GitHub and Jira every 60s; a new review request, or a change on one of
@@ -1366,29 +1693,35 @@ def set_columns(table: DataTable, columns: tuple) -> None:
 
 
 class BoardScreen(Screen):
+    classic = False
+    # The footer shows the keys that open everything (show=True); every other key still works, listed in ? and
+    # in the actions menu (space). Footer order is this order.
     BINDINGS = [
-        Binding("q", "app.quit", "quit"),
+        Binding("enter", "open", "open"),
         Binding("n", "app.new_work", "new"),
-        Binding("enter", "open", "open", show=False),
-        Binding("o", "open_pr", "PR"),
-        Binding("t", "open_ticket", "ticket"),
-        Binding("f", "finish", "finish"),
-        Binding("m", "model", "model"),
-        Binding("x", "remove", "remove"),
-        Binding("X", "prune", "prune"),
-        Binding("c", "park", "park"),
-        Binding("u", "nudge", "nudge", show=False),
-        Binding("v", "serve", "serve"),
-        Binding("w", "web", "web"),
-        Binding("p", "app.repos", "repos"),
+        Binding("space", "actions", "actions"),
         Binding("slash", "filter", "filter"),
-        Binding("a", "needs_you", "needs you"),
-        Binding("R", "reviews", "reviews"),
-        Binding("P", "mine", "my PRs"),
-        Binding("e", "epic", "epic"),
+        Binding("question_mark", "help", "help"),
+        Binding("q", "app.quit", "quit"),
+        Binding("tab", "views", "views", show=False),
+        Binding("o", "open_pr", "PR", show=False),
+        Binding("t", "open_ticket", "ticket", show=False),
+        Binding("f", "finish", "finish", show=False),
+        Binding("m", "model", "model", show=False),
+        Binding("x", "remove", "remove", show=False),
+        Binding("X", "wrap_up", "wrap up", show=False),
+        Binding("c", "park", "park", show=False),
+        Binding("u", "nudge", "nudge", show=False),
+        Binding("v", "serve", "serve", show=False),
+        Binding("w", "web", "web", show=False),
+        Binding("p", "app.repos", "repos", show=False),
+        Binding("a", "needs_you", "needs you", show=False),
+        Binding("R", "reviews", "reviews", show=False),
+        Binding("P", "mine", "my PRs", show=False),
+        Binding("e", "epic", "epic", show=False),
         Binding("E", "app.epics", "epics", show=False),
         Binding("M", "machine", "machine", show=False),
-        Binding("question_mark", "help", "help"),
+        Binding("A", "add_machine", "add a machine", show=False),
         Binding("escape", "clear", "clear", show=False),
         Binding("g", "group", "group", show=False),
         Binding("s", "sort", "sort", show=False),
@@ -1542,8 +1875,11 @@ class BoardScreen(Screen):
             if n := states.count(state):
                 text.append("  ·  ", style=GRAY)
                 text.append(f"{n} {state}", style=STATE_LOOK[state])
-        if any(r["state"] in PRUNED and not r.get("peer") for r in rows):
-            text.append("  (X prunes)", style=GRAY)
+        if t.undecided:
+            text.append("  ·  ", style=GRAY)
+            text.append(f"{len(t.undecided)} to decide", style=f"bold {YELLOW}")
+        if t.undecided or b.unmoved or any(r["state"] in FINISHED and not r.get("peer") for r in rows):
+            text.append("  (X wraps up)", style=GRAY)
         text.append("\n")
         if t.links:
             text.append("machines  ", style=GRAY)
@@ -1554,6 +1890,7 @@ class BoardScreen(Screen):
                 if t.machine == link.peer.name:
                     health.stylize("underline")
                 text.append_text(health)
+            text.append("  ·  A adds a machine", style=GRAY)
             text.append("\n")
         ages = [("herdr", "herdr"), ("git", "git"), ("GitHub", "remote")]
         text.append("  ·  ".join(f"{name} {ago(now - b.when[k]) if k in b.when else '…'}" for name, k in ages), style=GRAY)
@@ -1574,7 +1911,7 @@ class BoardScreen(Screen):
         if t.machine is not None:
             notes.append(f"machine: {t.machine or here_name() + ' (here)'} only (M: the next)")
         if t.only_needs:
-            notes.append("showing only what needs you (a)")
+            notes.append("showing only what needs you (a)" if self.classic else "view: needs you (tab, or a, to change)")
         if t.filter:
             notes.append(f"filter: {t.filter}")
         if not t.grouped or t.sort != "repo":
@@ -1621,8 +1958,8 @@ class BoardScreen(Screen):
         elif row["state"]:
             text.append("  ")
             text.append_text(state_cell(row, True, time.time()))
-            if row["state"] in PRUNED:
-                text.append(": x removes it, X every done row", style=GRAY)
+            if row["state"] in FINISHED:
+                text.append(": x removes it, X wraps up everything finished", style=GRAY)
             elif row["state"] == "in review" and row["kind"] in ("ticket", "quick"):
                 text.append(": c parks it (closes its workspace) while it waits", style=GRAY)
             elif row["state"] == "parked":
@@ -1635,6 +1972,8 @@ class BoardScreen(Screen):
                 if touched(row) and time.time() - touched(row) > b.stale_days * 86400:
                     why += f", nothing changed in {b.stale_days:g} days"
                 text.append(f": {why} (flagged only: nothing removes it in bulk)", style=GRAY)
+        if row.get("decide"):
+            text.append(f"\n{row['ticket']} was not moved to {g.STATUS['done']}: {row['decide']} (X lists it)", style=YELLOW)
 
         def line(label: str) -> None:
             text.append(f"\n{label:<8}", style=GRAY)
@@ -1751,6 +2090,72 @@ class BoardScreen(Screen):
 
     # --- keys --------------------------------------------------------------------
 
+    # --- the actions menu and the views ------------------------------------------
+
+    def menu_items(self) -> list[tuple[str, str, str]]:
+        """(action, label, key) for what applies to the row under the cursor, then the board's own."""
+        row = self.current()
+        items: list[tuple[str, str, str]] = []
+        if row:
+            local = not row.get("peer") and not row.get("elsewhere") and row["kind"] != "other"
+            work = row["kind"] in ("ticket", "quick") and not row.get("elsewhere")
+            items.append(("open", "Open its workspace", "enter"))
+            if row["pr"]:
+                items.append(("open_pr", "Open the PR", "o"))
+            if row["ticket"]:
+                items.append(("open_ticket", "Open the ticket", "t"))
+            if work:
+                items.append(("finish", "Finish", "f"))
+            if local or row.get("peer"):
+                items.append(("model", "Model", "m"))
+            if work and row["state"] == "in review":
+                items.append(("park", "Park", "c"))
+            if row["pr"] and not row.get("peer"):
+                items.append(("nudge", "Nudge reviewers", "u"))
+            if local or row.get("peer"):
+                items.append(("serve", "Serve (start or stop)", "v"))
+            if row_urls(row) or row.get("urls"):
+                items.append(("web", "Open the web page", "w"))
+            if row["kind"] != "review" and row["branch"] != "(detached)":
+                items.append(("epic", "Epic", "e"))
+            items.append(("remove", "Remove", "x"))
+        items += [("wrap_up", "Wrap up everything finished", "X"),
+                  ("reviews", "PRs asking for my review", "R"),
+                  ("mine", "My open PRs", "P"),
+                  ("app.repos", "Repos", "p"),
+                  ("app.epics", "Epics recorded here", "E"),
+                  ("group", "Group by repo (toggle)", "g"),
+                  ("sort", "Sort (next order)", "s"),
+                  ("app.refresh", "Read everything now", "r"),
+                  ("app.toggle_log", "Show or hide the log", "l")]
+        if self.tui.links:
+            items.append(("machine", "Machine (next)", "M"))
+        items.append(("add_machine", "Add a machine", "A"))
+        return items
+
+    @work(exclusive=True, group="menu")
+    async def action_actions(self) -> None:
+        """space: what applies to this row, each with its key."""
+        row = self.current()
+        await run_menu(self, row["folder"] if row else "grove tui", self.menu_items(), "Each key also works on the board by itself.")
+
+    VIEWS = (("all", "All", "every worktree"), ("needs", "Needs you", "an agent blocked or done, failing checks, changes requested"),
+             ("reviews", "Reviews", "the PRs asking for your review"), ("mine", "My PRs", "my open PRs, every repo"))
+
+    @work(exclusive=True, group="menu")
+    async def action_views(self) -> None:
+        """tab: All, Needs you, Reviews, My PRs."""
+        t = self.tui
+        pick = await self.app.ask(Choose("View", [(v, label, hint) for v, label, hint in self.VIEWS],
+                                         start="needs" if t.only_needs else "all"))
+        if pick == "all" or pick == "needs":
+            t.only_needs = pick == "needs"
+            self.show()
+        elif pick == "reviews":
+            t.show_reviews()
+        elif pick == "mine":
+            t.show_mine()
+
     def action_filter(self) -> None:
         box = self.query_one("#filter", Input)
         box.add_class("on")
@@ -1810,12 +2215,15 @@ class BoardScreen(Screen):
         """M: every machine, this one, then each linked one, in turn."""
         t = self.tui
         if not t.links:
-            self.app.notify("M picks a machine once another is linked: list it in peers.local.json "
-                            "(grove tui's help in the README: Linked machines).", timeout=10)
+            t.add_machine()
             return
         order = [None, ""] + list(t.links)
         t.machine = order[(order.index(t.machine) + 1) % len(order)] if t.machine in order else None
         self.show()
+
+    def action_add_machine(self) -> None:
+        """A: link another machine by pasting its tailnet address."""
+        self.tui.add_machine()
 
     def action_group(self) -> None:
         self.tui.grouped = not self.tui.grouped
@@ -1828,7 +2236,9 @@ class BoardScreen(Screen):
 
     def action_help(self) -> None:
         nudge = self.tui.g.nudge_days()
-        self.app.notify(BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)"),
+        self.app.notify(("" if self.classic else keys_help(type(self)))
+                        + BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)",
+                                            done=self.tui.board.done_mode),
                         title="grove tui", timeout=20)
 
     def action_down(self) -> None:
@@ -1887,8 +2297,8 @@ class BoardScreen(Screen):
         elif row:
             self.tui.remove(row)
 
-    def action_prune(self) -> None:
-        self.tui.prune()
+    def action_wrap_up(self) -> None:
+        self.tui.wrap_up()
 
     def action_serve(self) -> None:
         row = self.current()
@@ -1954,20 +2364,25 @@ q           quit"""
 
 
 class ReposScreen(Screen):
+    classic = False
+    # space keeps its old meaning here (on or off); the actions menu is "." on this screen.
     BINDINGS = [
+        Binding("enter", "open", "open"),
+        Binding("n", "add", "new"),
+        Binding("space", "toggle", "on/off"),
+        Binding("full_stop", "actions", "actions"),
+        Binding("question_mark", "help", "help"),
         Binding("q", "app.quit", "quit"),
-        Binding("b", "back", "board"),
-        Binding("escape", "back", "board", show=False),
-        Binding("space", "toggle", "on/off here"),
-        Binding("e", "edit", "rules"),
+        Binding("escape", "back", "back"),
+        Binding("b", "back", "board", show=False),
+        Binding("e", "edit", "rules", show=False),
         Binding("u", "undo", "undo override", show=False),
-        Binding("a", "add", "add repo"),
+        Binding("a", "add", "add repo", show=False),
         Binding("c", "clone", "clone", show=False),
-        Binding("p", "pull", "pull"),
-        Binding("f", "fetch", "fetch"),
+        Binding("p", "pull", "pull", show=False),
+        Binding("f", "fetch", "fetch", show=False),
         Binding("i", "install", "install", show=False),
         Binding("E", "app.epics", "epics", show=False),
-        Binding("question_mark", "help", "help"),
         Binding("l", "app.toggle_log", "log", show=False),
         Binding("r", "reload", "reload", show=False),
     ]
@@ -2126,7 +2541,28 @@ class ReposScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(REPOS_HELP, title="grove tui · repos", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + REPOS_HELP, title="grove tui · repos", timeout=20)
+
+    def action_open(self) -> None:
+        r = self.current()
+        if r:
+            self.app.board_filter(r["repo"])
+
+    @work(exclusive=True, group="menu")
+    async def action_actions(self) -> None:
+        r = self.current()
+        items = []
+        if r:
+            items.append(("toggle", "On or off in this environment", "space"))
+            items.append(("edit", "Edit its rules", "e"))
+            if r["from"] == self.g.FROM_OVERRIDDEN:
+                items.append(("undo", "Undo this environment's override", "u"))
+            if r["state"] != "cloned":
+                items.append(("clone", "Clone it", "c"))
+        items += [("add", "Add a repo", "n"), ("pull", "Pull every base clone that is behind", "p"),
+                  ("fetch", "Fetch every base clone", "f"), ("install", "Install the managed files and git config", "i"),
+                  ("reload", "Read again", "r")]
+        await run_menu(self, "repos", items, "Each key also works by itself.")
 
     def action_toggle(self) -> None:
         r = self.current()
@@ -2274,21 +2710,24 @@ def waits_cell(row: dict, closed: tuple[str, ...]) -> Text:
 
 
 class EpicScreen(Screen):
+    classic = False
     BINDINGS = [
+        Binding("enter", "work", "open"),
+        Binding("n", "add", "new"),
+        Binding("space", "actions", "actions"),
+        Binding("question_mark", "help", "help"),
         Binding("q", "app.quit", "quit"),
-        Binding("b", "back", "board"),
-        Binding("escape", "back", "board", show=False),
-        Binding("enter", "work", "work on it", show=False),
-        Binding("a", "add", "add a step"),
-        Binding("m", "merge", "merge"),
-        Binding("d", "done", "done"),
-        Binding("s", "sort", "sort out"),
-        Binding("o", "open_pr", "PR"),
-        Binding("t", "open_ticket", "ticket"),
+        Binding("escape", "back", "back"),
+        Binding("b", "back", "board", show=False),
+        Binding("a", "add", "add a step", show=False),
+        Binding("m", "merge", "merge", show=False),
+        Binding("d", "done", "done", show=False),
+        Binding("s", "sort", "sort out", show=False),
+        Binding("o", "open_pr", "PR", show=False),
+        Binding("t", "open_ticket", "ticket", show=False),
         Binding("u", "nudge", "nudge", show=False),
         Binding("E", "app.epics", "epics", show=False),
-        Binding("r", "reload", "refresh"),
-        Binding("question_mark", "help", "help"),
+        Binding("r", "reload", "refresh", show=False),
         Binding("l", "app.toggle_log", "log", show=False),
         Binding("j", "down", "down", show=False),
         Binding("k", "up", "up", show=False),
@@ -2563,13 +3002,27 @@ class EpicScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(EPIC_HELP, title=f"grove tui · epic {self.epic}", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + EPIC_HELP, title=f"grove tui · epic {self.epic}", timeout=20)
 
     def action_down(self) -> None:
         self.query_one(DataTable).action_cursor_down()
 
     def action_up(self) -> None:
         self.query_one(DataTable).action_cursor_up()
+
+    @work(exclusive=True, group="menu")
+    async def action_actions(self) -> None:
+        r = self.current()
+        items = []
+        if r and self.plan:
+            items.append(("work", "Work on it (start, or open its workspace)", "enter"))
+            if r["pr"]:
+                items += [("open_pr", "Open the PR", "o"), ("merge", "Merge the PR into the branch", "m"), ("nudge", "Nudge reviewers", "u")]
+            if r["key"]:
+                items.append(("open_ticket", "Open the ticket", "t"))
+            items += [("done", "Mark Done", "d"), ("sort", "Sort out", "s")]
+        items += [("add", "Add a step", "n"), ("reload", "Read the plan again", "r"), ("app.epics", "Another epic", "E"), ("back", "Back to the board", "Esc")]
+        await run_menu(self, f"epic {self.epic}", items, "Each key also works by itself.")
 
     def action_work(self) -> None:
         if self.selected_key() == ADD_ROW:
@@ -3022,6 +3475,101 @@ class PaneScreen(Screen):
             self.app.notify(f"{self.link.peer.name}: {e}", severity="error", timeout=8)
 
 
+class ClassicBoardScreen(BoardScreen, inherit_bindings=False):
+    """--classic: today's board keys and footer, as they were before GH-24, kept as they were
+    (but X, which wraps up here too: the prune it replaces is gone)."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("n", "app.new_work", "new"),
+        Binding("enter", "open", "open", show=False),
+        Binding("o", "open_pr", "PR"),
+        Binding("t", "open_ticket", "ticket"),
+        Binding("f", "finish", "finish"),
+        Binding("m", "model", "model"),
+        Binding("x", "remove", "remove"),
+        Binding("X", "wrap_up", "wrap up"),
+        Binding("c", "park", "park"),
+        Binding("u", "nudge", "nudge", show=False),
+        Binding("v", "serve", "serve"),
+        Binding("w", "web", "web"),
+        Binding("p", "app.repos", "repos"),
+        Binding("slash", "filter", "filter"),
+        Binding("a", "needs_you", "needs you"),
+        Binding("R", "reviews", "reviews"),
+        Binding("P", "mine", "my PRs"),
+        Binding("e", "epic", "epic"),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("M", "machine", "machine", show=False),
+        Binding("A", "add_machine", "add a machine", show=False),
+        Binding("question_mark", "help", "help"),
+        Binding("escape", "clear", "clear", show=False),
+        Binding("g", "group", "group", show=False),
+        Binding("s", "sort", "sort", show=False),
+        Binding("r", "app.refresh", "refresh", show=False),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+
+class ClassicEpicScreen(EpicScreen, inherit_bindings=False):
+    """--classic: today's epic keys and footer, as they were before GH-24, kept as they were."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("b", "back", "board"),
+        Binding("escape", "back", "board", show=False),
+        Binding("enter", "work", "work on it", show=False),
+        Binding("a", "add", "add a step"),
+        Binding("m", "merge", "merge"),
+        Binding("d", "done", "done"),
+        Binding("s", "sort", "sort out"),
+        Binding("o", "open_pr", "PR"),
+        Binding("t", "open_ticket", "ticket"),
+        Binding("u", "nudge", "nudge", show=False),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("r", "reload", "refresh"),
+        Binding("question_mark", "help", "help"),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+
+class ClassicReposScreen(ReposScreen, inherit_bindings=False):
+    """--classic: today's repos keys and footer, as they were before GH-24, kept as they were."""
+    classic = True
+    BINDINGS = [
+        Binding("tab", "app.focus_next", "next", show=False),
+        Binding("shift+tab", "app.focus_previous", "previous", show=False),
+        Binding("q", "app.quit", "quit"),
+        Binding("b", "back", "board"),
+        Binding("escape", "back", "board", show=False),
+        Binding("space", "toggle", "on/off here"),
+        Binding("e", "edit", "rules"),
+        Binding("u", "undo", "undo override", show=False),
+        Binding("a", "add", "add repo"),
+        Binding("c", "clone", "clone", show=False),
+        Binding("p", "pull", "pull"),
+        Binding("f", "fetch", "fetch"),
+        Binding("i", "install", "install", show=False),
+        Binding("E", "app.epics", "epics", show=False),
+        Binding("question_mark", "help", "help"),
+        Binding("l", "app.toggle_log", "log", show=False),
+        Binding("r", "reload", "reload", show=False),
+    ]
+
+
+def screen_classes(classic: bool) -> dict:
+    return ({"board": ClassicBoardScreen, "epic": ClassicEpicScreen, "repos": ClassicReposScreen} if classic else
+            {"board": BoardScreen, "epic": EpicScreen, "repos": ReposScreen})
+
+
 class GroveTui(App, inherit_bindings=False):
     TITLE = "grove"
     ENABLE_COMMAND_PALETTE = False
@@ -3053,7 +3601,8 @@ class GroveTui(App, inherit_bindings=False):
     .dialog { width: 88; max-width: 95%; height: auto; max-height: 90%; padding: 1 2; border: round #3468b2; background: #0d1420; }
     .dialog.wide { width: 100; }
     .dialog.full { width: 100%; max-width: 100%; }
-    .dialog #mine { height: auto; max-height: 20; margin: 0; background: #0d1420; }
+    .dialog #mine, .dialog #wrap { height: auto; max-height: 20; margin: 0; background: #0d1420; }
+    .dialog #wrap-detail { height: auto; min-height: 2; margin-top: 1; }
     .dialog .title { margin-bottom: 1; }
     .dialog .note { margin-bottom: 1; }
     .dialog OptionList { height: auto; max-height: 18; border: none; background: #0d1420; }
@@ -3066,17 +3615,20 @@ class GroveTui(App, inherit_bindings=False):
     .dialog Button { margin-right: 2; }
     """
 
-    def __init__(self, g, only: str | None = None, start: str = "board"):
+    def __init__(self, g, only: str | None = None, start: str = "board", classic: bool = False):
         super().__init__(ansi_color=True)
-        self.g, self.start = g, start
+        self.g, self.start, self.classic = g, start, classic
+        self.screens = screen_classes(classic)
         self.logo = load_logo(g)
         self.board = Board(g, only)
         self.grouped, self.only_needs, self.sort, self.filter = True, False, "repo", ""
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
-        self.board_screen = BoardScreen()
+        self.board_screen = self.screens["board"]()
         self.log_open = False
+        self.undecided: dict[tuple, list[str]] = {}  # Board.undecided, as of the last show
+        self.wrapping = False  # a wrap-up is running: one at a time
         # Linked machines (grove_peers): one link per enabled peer, run once mounted.
         self.machine: str | None = None   # M: None every machine, "" this one, else a peer's name
         self.peer_rows: list[dict] = []
@@ -3132,7 +3684,7 @@ class GroveTui(App, inherit_bindings=False):
     def on_mount(self) -> None:
         self.board.auto = in_herdr()  # without herdr there is no claude to hand a review to
         if self.start == "repos":
-            self.push_screen(ReposScreen())
+            self.push_screen(self.screens["repos"]())
         self.set_interval(1, self.tick)
         self.set_interval(HERDR_EVERY, self.load_herdr)
         self.set_interval(GIT_EVERY, self.load_local)
@@ -3312,7 +3864,7 @@ class GroveTui(App, inherit_bindings=False):
                 pick[change["pr"]["url"]] = change
         notices = []
         for change in changes:
-            title, body = change_text(change)
+            title, body = change_text(change, b.done_mode)
             if pick.get(change["pr"]["url"]) is change:
                 tree = b.tree_of(change["pr"], here)
                 row = rows.get(tree) if tree else None
@@ -3325,7 +3877,11 @@ class GroveTui(App, inherit_bindings=False):
                     self.review_to_claude(row, change, mode, reopened=False)
             notices.append((title, body, CHANGE_SAYS[change["what"]][1]))
         if merged := merged_tickets(g, here, changes):
-            self.offer_done(merged)
+            b.keep_unmoved(add=dict(merged))
+            if b.done_mode == "ask":
+                self.offer_done(merged)
+            elif b.done_mode == "auto":
+                self.done_on_its_own(merged)
         self.notify("\n".join(f"{t}  {bd}" for t, bd, _ in notices), title="Your PRs  ·  P lists them", timeout=20)
         if not in_herdr():
             return
@@ -3344,36 +3900,83 @@ class GroveTui(App, inherit_bindings=False):
     async def offer_done(self, merged: list[tuple[str, dict]]) -> None:
         """My PRs just merged: their Jira tickets to Done now, after one
         confirmation (grove done; without a token, the launcher's claude), not
-        when their worktrees are pruned. One Done already is left out; asked
-        once the board is the screen in front, so it never lands on another
-        dialog. Declined, X still moves each when it prunes its worktree."""
+        when their worktrees are removed (doneOnMerge "ask"). One Done already is
+        left out; asked once the board is the screen in front, so it never lands
+        on another dialog. Declined, X lists each."""
         g, b = self.g, self.board
         if b.hdr:
             now = await asyncio.to_thread(lambda: {k: g.jira_status(k, b.hdr)[0] for k, _ in merged})
-            merged = [(k, pr) for k, pr in merged if now[k].lower() != "done"]
+            merged = [(k, pr) for k, pr in merged if now[k].lower() != g.STATUS["done"].lower()]
         if not merged:
             return
         while self.screen is not self.board_screen:
             await asyncio.sleep(1)
         keys = [k for k, _ in merged]
         lines = [f"{k}: {pr['repo'].rsplit('/', 1)[-1]} PR #{pr['number']} merged, “{pr['title']}”" for k, pr in merged]
-        lines.append("Moved to Done now; any worktree stays as it is (X prunes it, and finds the ticket Done)."
+        lines.append("Moved to Done now; any worktree stays as it is (X wraps it up, and finds the ticket Done)."
                      + ("" if b.hdr else " No Jira token here: the launcher's claude moves them."))
         if not await self.ask(Confirm(f"Merged: move {', '.join(keys)} to Done?", lines, yes="Move to Done")):
-            self.notify("Left as they are: X moves each to Done when it prunes its worktree.", timeout=8)
+            self.notify("Left as they are: X lists them when you wrap up.", timeout=8)
             return
         if b.hdr:
             code, out = await self.grove(["done", *keys], f"grove done {' '.join(keys)}")
+            if code == 0:
+                b.keep_unmoved(drop=keys)
             self.after(code, out, f"{', '.join(keys)} → Done.", "grove done failed")
             return
-        listed = "\n".join(f"- {k}: {pr['repo']} PR #{pr['number']} merged ({pr['url']})" for k, pr in merged)
+        self.done_by_launcher(merged)
+
+    def done_by_launcher(self, merged: list[tuple[str, dict]]) -> None:
+        """No Jira token here: one brief for the launcher's claude to move these
+        tickets, [(key, its merged PR: repo, number)], through the Jira MCP."""
+        g, keys = self.g, [k for k, _ in merged]
+        listed = "\n".join(f"- {k}: {pr['repo']} PR #{pr['number']} merged" + (f" ({pr['url']})" if pr.get("url") else "") for k, pr in merged)
         brief = write_brief(g, "done-" + "-".join(keys), f"""# Move {', '.join(keys)} to {g.STATUS['done']}, from grove tui
 
 These tickets' PRs merged. This machine has no Jira token, so grove tui could not move them:
 {listed}
 
 Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there already, and say so in one line. Nothing else.""")
+        self.board.keep_unmoved(drop=keys)
         self.to_launcher(brief, f"{', '.join(keys)} → {g.STATUS['done']}")
+
+    async def move_to_done(self, key: str) -> str:
+        """grove done for one ticket, and its line in the log: "" when it moved, else why not."""
+        code, out = await self.grove(["done", key], f"grove done {key}")
+        if code:
+            return last_line(out) or f"grove done: exit {code}"
+        self.board.keep_unmoved(drop=[key])
+        self.log_write(Text(f"{key} → {self.g.STATUS['done']}", style=GREEN))
+        return ""
+
+    @work(group="merged-done")
+    async def done_on_its_own(self, merged: list[tuple[str, dict]]) -> None:
+        """My PRs just merged: their tickets to Done with a toast and a log line,
+        no question (doneOnMerge "auto"). One with a reason not to
+        (Board.ticket_doubts) is left, marked on the board, for X."""
+        g, b = self.g, self.board
+        if not b.open_why and any(k not in b.open_prs for k, _ in merged):
+            await asyncio.to_thread(b.read_unmoved)  # merged after the read that asked about the others
+        if b.hdr:
+            now = await asyncio.to_thread(lambda: {k: g.jira_status(k, b.hdr)[0] for k, _ in merged})
+            merged = [(k, pr) for k, pr in merged if now[k].lower() not in g.CLOSED_STATUSES]
+        go = []
+        for k, pr in merged:
+            if why := b.ticket_doubts(("jira", "", k)):
+                self.log_write(Text(f"{k} waits for you (X): {'; '.join(why)}", style=YELLOW))
+            else:
+                go.append((k, pr))
+        if not go:
+            return
+        if not b.hdr:
+            self.done_by_launcher(go)
+            return
+        failed = {k: why for k, _ in go if (why := await self.move_to_done(k))}
+        if moved := [k for k, _ in go if k not in failed]:
+            self.notify("\n".join(f"{k} → {g.STATUS['done']}" for k in moved), title="Merged", timeout=8)
+        for k, why in failed.items():
+            self.notify(f"{k} did not move: {why} (X lists it)", severity="error", timeout=15)
+        self.load_all()
 
     @work(group="auto-address")
     async def reopen_for_review(self, row: dict, change: dict, mode: bool | str) -> None:
@@ -3476,7 +4079,10 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
 
     def show(self) -> None:
         self.row_by_key = {row["id"]: row for row in self.board.rows()}
+        self.undecided = self.board.undecided()
         for row in self.row_by_key.values():
+            if (row["pr"] or {}).get("state") == "MERGED" and row["ticket"]:
+                row["decide"] = "; ".join(self.undecided.get(self.board.keys.get((row["repo"], row["path"])), []))
             if row["pr"] and "statusCheckRollup" in row["pr"]:
                 row["pr"].setdefault("_checks", self.g.pr_checks(row["pr"]))
         gp = sys.modules.get("grove_peers")
@@ -3665,6 +4271,38 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             return
         await self.peer_do(link, row, "stop", f"Stopped what ran in {row['folder']} on {link.peer.name}.", repo=row["repo"], folder=row["folder"])
 
+    def add_machine(self) -> None:
+        """M with no machine linked, A otherwise: ask for a tailnet address, then link it."""
+        self.run_worker(self.add_machine_flow(), group="add-machine", exit_on_error=False)
+
+    async def add_machine_flow(self) -> None:
+        """One line: the address as pasted. The same check as `grove machine add`; the machine's rows appear without a restart."""
+        gp = peers_module()
+        text = ""
+        while True:
+            text = await self.ask(Ask("Paste a machine's tailnet address",
+                                      "e.g. lab.<tailnet>.ts.net (it runs `grove bridge`). Added to peers.local.json.",
+                                      default=text, placeholder="lab.<tailnet>.ts.net"))
+            if not text:
+                return
+            self.notify(f"Looking for a bridge at {text}…", timeout=3)
+            try:
+                url, info = await gp.probe(text)
+                peer = gp.add_machine(gp.peers_path(self.g), text, info, url)
+            except gp.Refused as e:
+                self.notify(str(e), severity="error", timeout=15)
+                continue
+            except ImportError as e:
+                self.notify(f"Linking a machine needs {e.name}: uv tool install --editable --reinstall \"{self.g.ENGINE_HOME}\"",
+                            severity="error", timeout=15)
+                return
+            break
+        link = gp.PeerLink(peer, on_change=self.peer_changed)
+        self.links[peer.name] = link
+        self.run_worker(link.run(), group=f"peer-{peer.name}", exit_on_error=False)
+        self.notify(f"Linked {peer.name}: its rows appear as it answers.", timeout=6)
+        self.peer_changed()
+
     async def peer_new_work(self, link) -> None:
         """n, on another machine: a quick change, an existing ticket or a review, started there (grove.do)."""
         gp = peers_module()
@@ -3727,12 +4365,12 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
                 self.run_worker(link.send({"t": "grove.refresh"}), group="peer-refresh", exit_on_error=False)
 
     def action_repos(self) -> None:
-        self.push_screen(ReposScreen())
+        self.push_screen(self.screens["repos"]())
 
     # --- epics ------------------------------------------------------------------------
 
     def show_epic(self, epic: str, repo: str | None) -> None:
-        screen = EpicScreen(epic, repo)
+        screen = self.screens["epic"](epic, repo)
         if isinstance(self.screen, EpicScreen):
             self.switch_screen(screen)
         else:
@@ -3796,6 +4434,14 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             self.notify(f"{epic} has no integration branch recorded: a step is cut from it. grove epic {epic} --link <branch> records one.",
                         severity="warning", timeout=10)
             return
+        home_repo, step_arg = repo, key
+        if r.get("repo") and r["repo"] != repo:  # a step of another repo (GH-40): its own GH-n, cut from that repo's branch
+            theirs = next((o for o in plan.get("repos") or [] if o["repo"] == r["repo"]), None)
+            if not theirs or not theirs["branch"]:
+                self.notify(f"{r['repo']} has no integration branch for {epic}: see the notes below the plan.", severity="warning", timeout=10)
+                return
+            repo, branch = r["repo"], theirs["branch"]
+            key = f"{g.GH_PREFIX}-{g.split_ref(key)[1]}" if g.split_ref(key) else key
         short = await self.ask(Ask(f"{key} · ShortName", f"{key}: {r['status']} · “{r['summary']}”\n"
                                    f"2-4 PascalCase words: the folder is {key}-<ShortName>.",
                                    default=g.shortname_from_title(r["summary"]),
@@ -3812,7 +4458,7 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             lines.insert(0, f"! {key} waits on {', '.join(f'{k} ({s})' for k, s in waits)}: not Done yet. Start it anyway?")
         if not await self.ask(Confirm(f"Start {key}, a step of {epic}", lines, yes="Start it anyway" if waits else "Start it")):
             return
-        args = ["epic", epic, "--start", key, short, "--repo", repo] + (["--anyway"] if waits else [])
+        args = ["epic", epic, "--start", step_arg, short, "--repo", home_repo] + (["--anyway"] if waits else [])
         code, out = await self.grove(args, "grove " + " ".join(args))
         self.after(code, out, f"{folder} started: its claude has the step's brief.", f"Starting {key} failed")
         screen.reload()
@@ -4166,7 +4812,7 @@ Why, What, Done when ending “Merged into {branch}.”). Flesh it out with me:
         if code == 0:
             self.notify(done, timeout=6)
         else:
-            last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
+            last = last_line(out)
             self.notify(f"{failed}: {last}" if last else failed, severity="error", timeout=15)
         self.load_all()
 
@@ -4453,6 +5099,8 @@ Why, What, Done when ending “Merged into {branch}.”). Flesh it out with me:
                 lines.append(f"Makes sure issue {row['ticket']} is closed.")
         if row["workspace"]:
             lines.append(f"Closes its herdr workspace {row['workspace']} (its claude must be idle).")
+        # What X leaves it unticked for: said, and yours to decide.
+        lines += [f"! {why}" for w in wrap_rows(b, [row]) if w["row"] for why in w["reasons"]]
         if not await self.ask(Confirm(f"Remove {name}", lines, yes="Remove it")):
             return
         code, out = await self.grove(["remove", row["repo"], name], f"grove remove {row['repo']} {name}")
@@ -4464,6 +5112,7 @@ Why, What, Done when ending “Merged into {branch}.”). Flesh it out with me:
                                              f"grove remove {row['repo']} {name} --close-holders")
         self.after(code, out, f"Removed {name}.", f"grove remove {name} failed")
         if code == 0 and row["tracker"] == "jira" and not b.hdr:
+            b.keep_unmoved(drop=[row["ticket"]])
             brief = write_brief(g, f"done-{row['ticket']}", f"""# Move {row['ticket']} to {g.STATUS['done']}, from grove tui
 
 grove tui removed {row['repo']}'s worktree {name} (its PR #{row['pr']['number']} merged). This machine has no Jira
@@ -4488,72 +5137,77 @@ and say so in one line. Nothing else.""")
                                      f"grove remove {row['repo']} {name} --close-holders")
         self.after(code, out, f"Removed {name}.", f"grove remove {name} failed")
 
-    def prune(self) -> None:
-        """X: every done and reviewed row, removed one by one as x would."""
+    def wrap_up(self) -> None:
+        """X: everything finished, on one screen (WrapUp); Enter does what is ticked."""
         if "remote" not in self.board.when:
             self.notify("X waits for the PRs to be read: a moment.", severity="warning")
             return
-        rows = [r for r in self.board.rows() if r["state"] in PRUNED]
-        if not rows:
-            self.notify("Nothing is done: no merged, clean worktree and no finished review.", timeout=6)
+        if self.wrapping:
+            self.notify("The last wrap-up is still running: l shows its log.", severity="warning")
             return
-        self.prune_rows(rows)
+        rows = wrap_rows(self.board, self.board.rows())
+        if not rows:
+            self.notify("Nothing is finished: no merged PR with a worktree or a ticket left, and no finished review.", timeout=6)
+            return
+        self.ask_wrap_up(rows)
 
     @work(exclusive=True, group="action")
-    async def prune_rows(self, rows: list[dict]) -> None:
+    async def ask_wrap_up(self, rows: list[dict]) -> None:
+        picked = await self.ask(WrapUp(rows))
+        if picked:
+            self.wrapping = True
+            self.do_wrap_up([w for w in rows if w["id"] in picked])
+
+    @work(group="wrap-up")  # a group of its own: another key's action must not cancel it halfway
+    async def do_wrap_up(self, rows: list[dict]) -> None:
+        """Each ticked row, one after another: grove remove (which moves its
+        ticket), or grove done where the worktree stays or there is none. Then
+        a line per row in the log, what it did and what it could not, and one
+        toast. Without a Jira token, one brief takes the tickets to Done."""
         g, b = self.g, self.board
-        go, skipped = [], []
-        for row in rows:
-            why = removable(row, True)
-            (skipped.append((row, why)) if why else go.append(row))
-        if not go:
-            self.notify("X removes nothing: " + "; ".join(f"{r['path'].name}: {why}" for r, why in skipped) + ".",
-                        severity="warning", timeout=15)
-            return
-        lines = [f"Removes {len(go)} worktree{'s' if len(go) != 1 else ''}, one at a time, as x does (grove remove, never --force):"]
-        for row in go:
-            if row["kind"] == "review":
-                what = f"the review of PR #{row['pr']['number']}"
-            else:
-                what = f"PR #{row['pr']['number']} merged; deletes branch {row['branch']}"
-                if row["tracker"] == "jira":
-                    what += f"; {row['ticket']} to Done" + ("" if b.hdr else " (by the launcher's claude)")
-                elif row["tracker"] == "github":
-                    what += f"; issue {row['ticket']} closed"
-            if row["workspace"]:
-                what += f"; closes workspace {row['workspace']}"
-            lines.append(f"  {row['repo']}/{row['path'].name}: {what}")
-        lines.append("Then pulls main. One still held open is skipped: x it alone to close what holds it.")
-        if skipped:
-            lines.append("! Skipped:")
-            lines += [f"!   {r['repo']}/{r['path'].name}: {why}" for r, why in skipped]
-        if not await self.ask(Confirm(f"Prune {len(go)} done worktree{'s' if len(go) != 1 else ''}", lines, yes="Remove them")):
-            return
-        removed = []
-        for row in go:
-            name = row["path"].name
-            code, out = await self.grove(["remove", row["repo"], name], f"grove remove {row['repo']} {name}")
-            if code == 0:
-                removed.append(row)
-                continue
-            last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), f"exit {code}")
-            skipped.append((row, "held open: x it alone to close what holds it" if "--close-holders" in out else last))
-        said = f"Removed {len(removed)}" + (": " + ", ".join(r["path"].name for r in removed) if removed else "")
-        if skipped:
-            said += " · skipped " + "; ".join(f"{r['path'].name} ({why})" for r, why in skipped)
-        self.notify(said + ".", severity="warning" if skipped else "information", timeout=20 if skipped else 8)
+        done, report, by_launcher = g.STATUS["done"], [], {}
+        try:
+            for w in rows:
+                did, could_not = [], ""
+                row, ticket = w["row"], w["ticket"]
+                if not w["keep"]:
+                    name = row["path"].name
+                    code, out = await self.grove(["remove", row["repo"], name], f"grove remove {row['repo']} {name}")
+                    if code == 0:
+                        did.append("removed")
+                    elif "--close-holders" in out:
+                        could_not = "not removed: held open, x it alone to close what holds it"
+                    else:
+                        could_not = f"not removed: {last_line(out) or f'exit {code}'}"
+                if ticket and not could_not:
+                    if not b.hdr:
+                        by_launcher[ticket] = {"repo": row["repo"] if row else w["pr"]["repo"], "number": w["pr"]["number"],
+                                               "url": w["pr"].get("url")}
+                        did.append(f"{ticket} → {done} by the launcher's claude")
+                    elif w["keep"]:
+                        could_not = await self.move_to_done(ticket)
+                    else:  # grove remove moved it, but exits 0 when Jira would not: ask Jira
+                        status = (await asyncio.to_thread(g.jira_status, ticket, b.hdr))[0]
+                        if status.lower() == done.lower():
+                            b.keep_unmoved(drop=[ticket])
+                        else:
+                            could_not = f"{ticket} did not move to {done}: it is {status}"
+                            # Its worktree is gone: on record, so X still lists it.
+                            b.keep_unmoved(add={ticket: {**w["pr"], "repo": b.slug_of.get(row["repo"], row["repo"]), "branch": row["branch"]}})
+                    if b.hdr and not could_not:
+                        did.append(f"{ticket} → {done}")
+                report.append((w["name"], did, could_not))
+        finally:
+            self.wrapping = False
+        for name, did, could_not in report:
+            said = "; ".join(did + ([could_not] if could_not else []))
+            self.log_write(Text(f"{'✗' if could_not else '✓'} {name}: {said}", style=RED if could_not else GREEN))
+        failed = [f"{name}: {could_not}" for name, _, could_not in report if could_not]
+        self.notify("\n".join([f"Wrapped up {len(report) - len(failed)} of {len(report)}; the log says what each did."] + failed),
+                    severity="warning" if failed else "information", timeout=20 if failed else 8)
         self.load_all()
-        tickets = [r for r in removed if r["tracker"] == "jira"]
-        if tickets and not b.hdr:
-            keys = ", ".join(r["ticket"] for r in tickets)
-            listed = "\n".join(f"- {r['ticket']}: {r['repo']}'s worktree {r['path'].name}, PR #{r['pr']['number']} merged" for r in tickets)
-            brief = write_brief(g, "done-" + "-".join(r["ticket"] for r in tickets), f"""# Move {keys} to {g.STATUS['done']}, from grove tui
-
-grove tui pruned these merged worktrees. This machine has no Jira token, so their tickets did not move:
-{listed}
-
-Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there already, and say so in one line. Nothing else.""")
-            self.to_launcher(brief, f"{keys} → {g.STATUS['done']}")
+        if by_launcher:
+            self.done_by_launcher(list(by_launcher.items()))
 
     # --- serve: start or stop a worktree's app --------------------------------------------
 
@@ -5225,5 +5879,137 @@ Say in one line what you created and where it is."""
         screen.reload()
 
 
-def run(g, only: str | None = None, start: str = "board") -> None:
-    GroveTui(g, only, start).run()
+def run(g, only: str | None = None, start: str = "board", classic: bool = False) -> None:
+    GroveTui(g, only, start, classic).run()
+
+
+# --- grove flags (GH-39): opt-in changes on one screen ---------------------------------
+
+class FlagsScreen(Screen):
+    """Opt in to new changes automatically (top), the flags that are off (New, newest first) and the flags
+    that are on (Recently opted in, newest first by when they were turned on). space toggles, Enter describes."""
+    BINDINGS = [
+        Binding("space", "toggle", "toggle"),
+        Binding("enter", "describe", "details"),
+        Binding("q", "app.quit", "quit"),
+        Binding("escape", "app.quit", "quit", show=False),
+        Binding("j", "down", "down", show=False),
+        Binding("k", "up", "up", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Static("grove flags: new changes are off until you opt in", id="flags-head")
+        yield OptionList(id="flags-list")
+        yield Static("", id="flags-detail")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#flags-list", OptionList).focus()
+        self.refresh_list()
+
+    def refresh_list(self, keep: str | None = None) -> None:
+        g = self.app.g
+        ol = self.query_one("#flags-list", OptionList)
+        rows = g.flags_list()
+        ol.clear_options()
+        auto = g.flags_auto_on()
+        ol.add_option(Option(f"[{'x' if auto else ' '}] Opt in to new changes automatically", id="auto"))
+        ol.add_option(Option("New", id="h-new", disabled=True))
+        off = [r for r in rows if not r["on"]][::-1]
+        for r in off:
+            ol.add_option(Option(f"  [ ] {r['title']}  ({r['release']}; {r['where']})  {r['what']}", id=f"flag:{r['key']}"))
+        if not off:
+            ol.add_option(Option("  nothing new", id="n-new", disabled=True))
+        ol.add_option(Option("Recently opted in", id="h-on", disabled=True))
+        on = sorted((r for r in rows if r["on"]), key=lambda r: r["at"] or "", reverse=True)
+        for r in on:
+            ol.add_option(Option(f"  [x] {r['title']}  {r['at'] or ''}  ({'auto' if r['by'] == 'auto' else 'you'})", id=f"flag:{r['key']}"))
+        if not on:
+            ol.add_option(Option("  nothing yet", id="n-on", disabled=True))
+        if keep:
+            try:
+                ol.highlighted = ol.get_option_index(keep)
+            except Exception:  # noqa: BLE001 - it moved to another list; stay where we are
+                ol.highlighted = 0
+        elif ol.highlighted is None:
+            ol.highlighted = 0
+
+    def current(self) -> str | None:
+        ol = self.query_one("#flags-list", OptionList)
+        if ol.highlighted is None:
+            return None
+        return ol.get_option_at_index(ol.highlighted).id
+
+    def action_down(self) -> None:
+        self.query_one("#flags-list", OptionList).action_cursor_down()
+
+    def action_up(self) -> None:
+        self.query_one("#flags-list", OptionList).action_cursor_up()
+
+    def action_describe(self) -> None:
+        cur = self.current()
+        g = self.app.g
+        if cur == "auto":
+            text = g.FLAGS_AUTO_WARNING
+        elif cur and cur.startswith("flag:"):
+            f = g.FLAGS[cur[5:]]
+            text = f"{f['title']} (added in {f['release']}; shows in {f['where']}): {f['what']}"
+        else:
+            return
+        self.query_one("#flags-detail", Static).update(text)
+
+    def action_toggle(self) -> None:
+        cur = self.current()
+        g = self.app.g
+        if cur == "auto":
+            if g.flags_auto_on():
+                g.flags_auto_set(False)
+                self.refresh_list(cur)
+                return
+
+            def done(yes: bool | None) -> None:
+                if yes:
+                    g.flags_auto_set(True)
+                    g.flags_apply_auto()
+                self.refresh_list(cur)
+
+            self.app.push_screen(Confirm("Opt in to new changes automatically", [g.FLAGS_AUTO_WARNING], yes="Turn on"), done)
+        elif cur and cur.startswith("flag:"):
+            key = cur[5:]
+            g.flag_set(key, not g.flag_on(key))
+            self.refresh_list(cur)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.action_describe()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.action_describe()
+
+
+class FlagsApp(App, inherit_bindings=False):
+    TITLE = "grove flags"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    Screen { background: ansi_default; }
+    #flags-head { height: 1; margin: 1 2 0 2; text-style: bold; }
+    #flags-list { height: 1fr; margin: 1 1 0 1; background: ansi_default; border: none; }
+    #flags-detail { height: auto; max-height: 6; margin: 0 2; border-top: solid #3468b2; }
+    Footer { background: ansi_default; }
+    ModalScreen { align: center middle; background: rgba(0, 0, 0, 0.6); }
+    .dialog { width: 88; max-width: 95%; height: auto; padding: 1 2; border: round #3468b2; background: #0d1420; }
+    .dialog .title { margin-bottom: 1; }
+    .dialog .note { margin-bottom: 1; }
+    .dialog .buttons { height: auto; margin-top: 1; }
+    .dialog Button { margin-right: 2; }
+    """
+
+    def __init__(self, g):
+        super().__init__(ansi_color=True)
+        self.g = g
+
+    def on_mount(self) -> None:
+        self.push_screen(FlagsScreen())
+
+
+def run_flags(g) -> None:
+    FlagsApp(g).run()

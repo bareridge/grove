@@ -1,0 +1,125 @@
+add-repo
+add-repo --default-change
+add-repo --direct-push
+add-repo --no-tracker
+add-repo --scope
+add-repo --share
+add-repo --tracker
+board
+board --json
+board --local
+close
+deps
+done
+epic
+epic --add
+epic --after
+epic --agent
+epic --anyway
+epic --done
+epic --done-when
+epic --json
+epic --label
+epic --link
+epic --merge
+epic --model
+epic --no-jira
+epic --repo
+epic --start
+epic --sync-pr
+epic --unlink
+epic --what
+epic --why
+handoff
+handoff --json
+handoff --note
+holders
+info
+info --json
+info --name
+load
+load --json
+model
+model --default
+new-quick
+new-quick --agent
+new-quick --base
+new-quick --from-branch
+new-quick --machine
+new-quick --model
+new-quick --note
+new-quick --now
+new-quick --prompt
+new-review
+new-review --agent
+new-review --model
+new-ticket
+new-ticket --agent
+new-ticket --base
+new-ticket --epic
+new-ticket --from-branch
+new-ticket --machine
+new-ticket --model
+new-ticket --no-code
+new-ticket --no-jira
+new-ticket --note
+new-ticket --now
+new-ticket --prompt
+notify
+notify --hook
+notify --link
+notify --priority
+notify --strict
+notify --tag
+nudge
+nudge --message
+open
+open --agent
+open --model
+open --no-focus
+policy
+policy --here
+policy --init-local
+policy --reset
+policy --set
+policy --share
+publish
+publish-quick
+queue
+queue --json
+queue --watch
+remove
+remove --close-holders
+remove --force
+remove --no-jira
+remove-quick
+remove-quick --close-holders
+remove-quick --force
+remove-review
+remove-review --close-holders
+remove-review --force
+remove-ticket
+remove-ticket --close-holders
+remove-ticket --force
+remove-ticket --no-jira
+schedule
+schedule --action
+schedule --cron
+schedule --json
+schedule --number
+schedule --on
+schedule --prompt
+schedule --repo
+schedule --share
+schedule --step
+schedule --ticket
+schedule --watch
+secret
+serve
+setup
+stop
+stop --task
+task
+tickets
+tui
+ui

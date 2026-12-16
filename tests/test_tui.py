@@ -25,6 +25,7 @@ def drive(g, steps, size=(140, 50)):
         app = grove_tui.GroveTui(g)
         async with app.run_test(size=size) as pilot:
             await wait_for(pilot, lambda: "remote" in app.board.when, "the first read")
+            await wait_for(pilot, lambda: app.query_one(grove_tui.DataTable).row_count > 0, "the board's rows")
             await pilot.pause(0.1)
             for step in steps:
                 await step(app, pilot)
@@ -70,7 +71,7 @@ def test_tui_shows_what_runs_and_v_asks_before_stopping_it(sb, grove_mod, fakes,
         seen["rows"] = {cells[0].strip(): cells for cells in table_rows(app)}
         ids = [k.value for k in app.query_one(grove_tui.DataTable).rows]
         app.query_one(grove_tui.DataTable).move_cursor(row=ids.index(f"demo\0{feature}"), animate=False)
-        await pilot.pause(0.1)
+        await wait_for(pilot, lambda: "http://localhost:5051/" in str(app.query_one("#detail").render()), "the detail pane")
         seen["detail"] = str(app.query_one("#detail").render())
         await pilot.press("w")
         await wait_for(pilot, lambda: opened, "w to open the URL")

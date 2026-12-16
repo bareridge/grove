@@ -178,6 +178,7 @@ class PeerState:
     remote: bool = False          # the board's PRs and tickets have been read there
     notes: list[str] = field(default_factory=list)
     board_error: str = ""
+    load: dict = field(default_factory=dict)          # the machine's load (grove load --json), from the board
 
 
 class PeerLink:
@@ -291,6 +292,7 @@ class PeerLink:
                 s.board_read = True
                 s.remote = bool(board.get("remote"))
                 s.notes = [n for n in board.get("notes") or [] if isinstance(n, str)]
+                s.load = board["load"] if isinstance(board.get("load"), dict) else {}
                 s.rows = [r for r in board.get("rows") or [] if isinstance(r, dict) and self.shows(r.get("grove"))]
             else:
                 s.rows = []
@@ -468,3 +470,200 @@ def peer_row(link: PeerLink, r: dict) -> dict:
         "mine": None, "running": [], "urls": [u for u in r.get("urls") or [] if isinstance(u, str)],
         "is_running": bool(r.get("running")), "needs": bool(r.get("needsYou")), "state": str(r.get("state", "")),
     }
+
+
+# --- starting work on the machine with room ----------------------------------------
+
+READ_TIMEOUT = 10.0  # seconds for each machine to answer with its board
+
+
+def has_room(load: dict) -> bool:
+    """Whether a machine's reported load says one more agent may start: its own
+    verdict ("room"), else true when it reports none (a grove from before load)."""
+    return bool(load.get("room", True)) if load else True
+
+
+def free_memory(load: dict) -> int:
+    return int(load.get("freeMemoryMB") or 0) if load else 0
+
+
+async def read_board(link: PeerLink, timeout: float = READ_TIMEOUT) -> None:
+    """Wait until the link has its machine's board (or says it cannot)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if link.state.board_read or link.state.status in ("refused", "too old"):
+            return
+        await asyncio.sleep(0.05)
+
+
+async def start_where(peers: list[Peer], action: str, fields: dict, require_room: bool = True,
+                      connect=None) -> tuple[str | None, str]:
+    """Start new-quick / new-ticket (grove.do) on the first of peers that is
+    online and has room, the one with most memory available first (require_room
+    False: the first online, whatever it has: it queues the start itself).
+    (name, what grove there printed), or (None, why none could)."""
+    links = [PeerLink(p, connect=connect) for p in peers]
+    tasks = [asyncio.ensure_future(link.run()) for link in links]
+    try:
+        await asyncio.gather(*(read_board(link) for link in links))
+        online = [link for link in links if link.state.status == "online" and link.state.board_read]
+        full = [link.peer.name for link in online if not has_room(link.state.load)]
+        usable = [link for link in online if not require_room or has_room(link.state.load)]
+        usable.sort(key=lambda link: -free_memory(link.state.load))
+        if not usable:
+            away = [f"{link.peer.name} {link.state.status}" + (f" ({link.state.error})" if link.state.error else "")
+                    for link in links if link not in online]
+            why = ", ".join([*(f"{n} is full" for n in full), *away])
+            return None, why or "no linked machine"
+        link = usable[0]
+        groves = [x for x in link.state.groves if not x.get("unsupported") and not x.get("error")]
+        if not groves:
+            return None, f"{link.peer.name} has no grove that answers"
+        ok, out = await link.grove_do(action, groves[0]["id"], **fields)
+        if not ok:
+            return None, f"{link.peer.name}: {out or 'it refused'}"
+        return link.peer.name, out
+    except Refused as e:
+        return None, str(e)
+    finally:
+        for link in links:
+            link.stop()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# --- grove machine add / list / remove ----------------------------------------------
+# Linking a machine without writing peers.local.json by hand: the address as it is
+# pasted, tried against the bridge first, then added to the file as one more entry.
+
+DEFAULT_PORT = 7341  # grove bridge's own port, tried when the address has none and 443 does not answer
+
+
+def address_candidates(text: str) -> list[str]:
+    """The bridge urls an address may mean, in the order to try: as written, then
+    the same host on the bridge's own port when the address names none."""
+    url = bridge_url(text)
+    if not url:
+        raise Refused(f'"{text.strip()}" is not an address: paste the machine\'s tailnet name, '
+                      "e.g. lab.<tailnet>.ts.net or lab.<tailnet>.ts.net:7341")
+    m = re.match(r"^(wss?)://([^/]+)(/.*)$", url)
+    scheme, host, path = m.groups()
+    return [url] if ":" in host else [url, f"{scheme}://{host}:{DEFAULT_PORT}{path}"]
+
+
+def default_connect():
+    import websockets  # only here: every other grove command runs without it
+    return lambda url: websockets.connect(url, open_timeout=OPEN_TIMEOUT, close_timeout=2)
+
+
+async def read_bridge(url: str, connect=None) -> dict:
+    """The `bridge` info the bridge at url sends first. Raises Refused (with what
+    is wrong, said plainly) when it does not answer, will not let this login in,
+    or is older than protocol 1."""
+    connect = connect or default_connect()
+    try:
+        async with connect(url) as ws:
+            first = json.loads(await asyncio.wait_for(ws.recv(), OPEN_TIMEOUT))
+    except Exception as e:  # noqa: BLE001 - every failure to reach it is said, not raised
+        status, why = refusal(e)
+        if status == "refused":
+            raise Refused(f"{url} does not let this login in ({why}). Its bridge allows only the logins in its `allow` "
+                          "setting, and only through tailscale serve: run `grove bridge setup --allow <login>` there.") from None
+        raise Refused(f"nothing answers at {url} ({why}).") from None
+    info = first.get("bridge") if isinstance(first, dict) and first.get("t") == "bridge" else None
+    if not isinstance(info, dict):
+        raise Refused(f"{url} answers, but is not a grove bridge of protocol {PROTOCOL} (an older one: update grove-bridge there).")
+    if not isinstance(info.get("protocol"), int) or info["protocol"] < PROTOCOL:
+        raise Refused(f"the bridge at {url} speaks protocol {info.get('protocol')!r}, too old for {PROTOCOL}: update grove-bridge there.")
+    return info
+
+
+async def probe(address: str, connect=None) -> tuple[str, dict]:
+    """(url, bridge info) of the bridge an address means: as written, else on port 7341."""
+    problems = []
+    for url in address_candidates(address):
+        try:
+            return url, await read_bridge(url, connect)
+        except Refused as e:
+            # A bridge that answered and said no is the answer; only silence tries the next port.
+            if not str(e).startswith("nothing answers"):
+                raise
+            problems.append(str(e))
+    raise Refused(" ".join(problems) + " Is `grove bridge` running there, and is this machine on the same tailnet?")
+
+
+def machine_name(address: str, info: dict, name: str | None = None) -> str:
+    """--name, else the bridge's own name, else the host's first label."""
+    chosen = (name or info.get("name") or "").strip()
+    if not chosen:
+        host = re.sub(r"^\w+://", "", address.strip()).split("/")[0].split(":")[0]
+        chosen = host.split(".")[0]
+    if not NAME_RE.match(chosen):
+        raise Refused(f'"{chosen}" is not a name: 1 to 24 characters (--name gives one).')
+    return chosen
+
+
+def read_entries(path: Path) -> tuple[object, list]:
+    """The file's JSON as it is, and its list of entries ([] without the file)."""
+    if not path.is_file():
+        data = {"peers": []}
+        return data, data["peers"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Refused(f"{path} could not be read: {e}") from None
+    items = data.get("peers") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise Refused(f'{path}: it should be {{"peers": [...]}}; fix it first, nothing was changed.')
+    return data, items
+
+
+def write_entries(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def add_machine(path: Path, address: str, info: dict, url: str, name: str | None = None) -> Peer:
+    """Add the machine to the peers file: one entry at the end, the others as they were.
+    Refuses a name or a url that is listed already."""
+    data, items = read_entries(path)
+    chosen = machine_name(address, info, name)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("name", "")).strip().lower() == chosen.lower():
+            raise Refused(f'A machine called "{chosen}" is linked already ({path.name}); give this one another name with --name.')
+        if isinstance(item.get("url"), str) and bridge_url(item["url"]) == url:
+            raise Refused(f'{url} is linked already, as "{item.get("name", "?")}".')
+    used = {i.get("color") for i in items if isinstance(i, dict)}
+    color = next((c for c in PALETTE if c not in used), PALETTE[len(items) % len(PALETTE)])
+    entry = {"name": chosen, "url": url, "color": color, "badge": chosen[:12]}
+    items.append(entry)
+    write_entries(path, data)
+    return Peer(name=chosen, url=url, color=color, badge=entry["badge"])
+
+
+def remove_machine(path: Path, name: str) -> str:
+    """Take the machine called name out of the file, the others as they were; its name as listed."""
+    data, items = read_entries(path)
+    for i, item in enumerate(items):
+        if isinstance(item, dict) and str(item.get("name", "")).strip().lower() == name.strip().lower():
+            del items[i]
+            write_entries(path, data)
+            return str(item["name"])
+    listed = ", ".join(str(i.get("name")) for i in items if isinstance(i, dict)) or "none"
+    raise Refused(f'No linked machine is called "{name}" (linked: {listed}).')
+
+
+async def reachable(peers: list[Peer], connect=None) -> dict[str, str]:
+    """Each peer's name -> "" when its bridge answers now, else why not."""
+    async def one(p: Peer) -> tuple[str, str]:
+        try:
+            await read_bridge(p.url, connect)
+            return p.name, ""
+        except Refused as e:
+            return p.name, str(e)
+    return dict(await asyncio.gather(*(one(p) for p in peers)))

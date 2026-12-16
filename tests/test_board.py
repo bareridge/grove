@@ -53,6 +53,8 @@ class Fakes:
         self.asked: list[dict] = []             # gh search prs --review-requested=@me, in gh's shape
         self.mine: list[dict] = []              # my open PRs (my_prs), in GraphQL's shape (mine_pr)
         self.gone: dict[str, dict] = {}         # my_prs' nodes(ids:): a PR no longer open, by id, in GraphQL's shape
+        self.naming: list[dict] = []            # anyone's open PRs, in GitHub's search (open_ticket_prs): {repo, number, title, isDraft}
+        self.naming_why = ""                    # why gh cannot search, when it cannot
         self.me = "me"
         self.issues: dict[str, dict] = {}
         self.jira: dict[str, tuple[str, str]] = {}
@@ -67,7 +69,7 @@ class Fakes:
             return {"snapshot": {"workspaces": self.workspaces, "tabs": [{"tab_id": p["tab_id"], "label": p.get("tab", "1")} for p in self.panes],
                                  "agents": [], "panes": self.panes}}
         # The writes grove open and grove tui make: a workspace, claude in it, switching to it, typing into it.
-        if args[:2] in (("pane", "send-text"), ("pane", "send-keys"), ("workspace", "focus")):
+        if args[:2] in (("pane", "send-text"), ("pane", "send-keys"), ("pane", "run"), ("workspace", "focus")):
             return {}
         if args[:2] == ("workspace", "create"):
             wid = f"w{len(self.workspaces) + 10}"
@@ -80,6 +82,16 @@ class Fakes:
             self.workspaces = [w for w in self.workspaces if w["workspace_id"] != args[2]]
             self.panes = [p for p in self.panes if p["workspace_id"] != args[2]]
             return {}
+        if args[:2] == ("pane", "split"):  # grove switch-agent: a pane beside the old agent's, in its workspace
+            near = next(p for p in self.panes if p["pane_id"] == args[2])
+            n = sum(p["workspace_id"] == near["workspace_id"] for p in self.panes) + 1
+            pane = {"pane_id": f"{near['workspace_id']}:p{n}", "workspace_id": near["workspace_id"], "tab_id": near["tab_id"],
+                    "agent": None, "agent_status": "unknown", "cwd": args[args.index("--cwd") + 1]}
+            self.panes.append(pane)
+            return {"pane": {"pane_id": pane["pane_id"]}}
+        if args[:2] == ("pane", "close"):
+            self.panes = [p for p in self.panes if p["pane_id"] != args[2]]
+            return {"type": "ok"}
         if args[:2] == ("agent", "list"):
             return {"agents": [{"name": p["agent"]} for p in self.panes if p.get("agent")]}
         if args[:2] == ("agent", "start"):
@@ -107,6 +119,14 @@ class Fakes:
                     return None, "Could not resolve to a node with the global id"
                 data["gone"] = [self.gone.get(i) or next(n for n in self.mine if n["id"] == i) for i in ids]
             return {"data": data}, ""
+        if args[:2] == ["api", "graphql"] and "search(" in args[3]:  # open_ticket_prs, matched as loosely as GitHub does
+            import re as _re
+            if self.naming_why:
+                return None, self.naming_why
+            return {"data": {alias: {"nodes": [
+                {"number": p["number"], "title": p["title"], "isDraft": p.get("isDraft", False), "repository": {"nameWithOwner": p["repo"]}}
+                for p in self.naming if key.split("-")[0] in p["title"]]}
+                for alias, key in _re.findall(r'(t\d+): search\(.*?in:title \\"([^"\\]+)\\"', args[3])}}, ""
         if args[:2] == ["api", "graphql"]:  # branch_prs: the PRs of just these branches, in GraphQL's shape
             import re as _re
             query = args[3]
@@ -596,7 +616,7 @@ def test_info_features_say_what_is_missing(sb, repo, grove_mod, fakes, monkeypat
 def test_board_json_carries_the_grove_and_is_otherwise_unchanged(sb, repo, grove_mod, fakes, capsys):
     board_world(sb, repo, fakes)
     doc = board_json(grove_mod, capsys, local=True)
-    assert list(doc)[0] == "grove" and set(doc) == BOARD_KEYS | {"grove"} and doc["version"] == 1
+    assert list(doc)[0] == "grove" and set(doc) == BOARD_KEYS | {"grove", "load"} and doc["version"] == 1
     assert doc["grove"] == grove_mod.grove_info()  # the same object grove info --json prints
     assert doc["grove"]["features"]["herdr"]["available"] == doc["herdr"]["read"]
     assert not any(c[0] in ("gh", "jira") for c in fakes.calls)

@@ -1,0 +1,20 @@
+{
+  "t": "notify.forward",
+  "id": "fwd",
+  "notice": {
+    "id": "msg:5b0c3a1e-7f2d-4c11-9a8e-1f2e3d4c5b6a",
+    "kind": "waiting",
+    "what": "message",
+    "grove": "",
+    "groveName": "",
+    "title": "Tests pass",
+    "body": "42 of 42",
+    "tag": "msg:desk:api/GH-7-Example:ci",
+    "url": "https://example.test/run/1",
+    "at": 1764322260000,
+    "priority": "high",
+    "machine": "desk",
+    "worktree": "api/GH-7-Example",
+    "agent": "claude"
+  }
+}

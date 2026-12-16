@@ -1,0 +1,374 @@
+// The secret broker: an agent asks for a 1Password reference, a paired phone approves with a
+// signed answer, and the value goes back to the asking process only.
+//
+// What it never does: put a value in a log, the audit trail, a message to a client or a
+// notification, or keep one longer than it takes to hand it over. Only the reference (a
+// path like op://Grove/item/field), never what it holds, appears anywhere but the reply
+// to the requester.
+import { fingerprint, hashOf, inputText, NAME, rawRequesterKey, sealedBytes } from "./input";
+import { approvalText, verifySignature, type DeviceKeys } from "./keys";
+
+export type Scope = "once" | "worktree";
+
+/** What a client is told of a request waiting for an answer: no value, and none exists yet. */
+export interface PendingRequest {
+  id: string;
+  /** What is asked for: absent (a bridge before secure input) or `read` for a 1Password reference, `input` for a value the phone's user types. */
+  kind?: "read" | "input" | "vault";
+  /** The 1Password reference (`""` for an input or vault request). */
+  ref: string;
+  /** Input: the environment variable's name, and what to call it on the phone. Vault: the secret's name (`grove/<name>`), when the operation has one. */
+  name?: string;
+  label?: string;
+  /** Input only: the asker's X25519 public key (base64) and its fingerprint, which the asker prints too. */
+  pubkey?: string;
+  /** Input: the asker's key's fingerprint. Vault: the fingerprint of `vaultKey`. */
+  fingerprint?: string;
+  /** Vault only: what is asked (`setup`, `store`, `read`, `list`, `forget`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
+  op?: string;
+  vaultKey?: string;
+  reason: string;
+  /** What the phone must sign back, with the id and ref. */
+  nonce: string;
+  /** When it lapses unanswered, which is a denial (ms). */
+  expires: number;
+  machine: string;
+  /** The worktree folder the asking process works in ("" when none is known). */
+  worktree: string;
+  /** The agent pane's agent and the process's command line, as far as they could be found. */
+  agent: string;
+  command: string;
+}
+
+/**
+ * What the asker is told: the value (1Password), the ciphertext only the asker can open
+ * (input), or why not.
+ */
+export type Outcome = { ok: true; value: string } | { ok: true; ciphertext: string; fingerprint: string; device: string; request: string; nonce: string } | { ok: false; error: string };
+
+/** One line of the audit trail. It never has a value. */
+export interface AuditEntry {
+  at: number;
+  event: "requested" | "approved" | "provided" | "denied" | "expired" | "refused" | "granted" | "read-failed" | "cancelled" | "unsealed" | "vault-failed";
+  request?: string;
+  ref?: string;
+  /** Input and vault requests: which variable or secret was asked for (never its value). */
+  name?: string;
+  /** Vault requests: what was done (`setup`, `store`, `read`, `list`, `forget`). */
+  op?: string;
+  worktree?: string;
+  agent?: string;
+  command?: string;
+  reason?: string;
+  device?: string;
+  scope?: Scope;
+  note?: string;
+}
+
+export interface Asker {
+  ref: string;
+  reason: string;
+  worktree: string;
+  agent: string;
+  command: string;
+}
+
+/** An agent's request for a value the phone's user types. */
+export interface InputAsker {
+  name: string;
+  label: string;
+  reason: string;
+  /** The asker's X25519 public key, base64. */
+  pubkey: string;
+  worktree: string;
+  agent: string;
+  command: string;
+}
+
+export interface BrokerOptions {
+  keys: DeviceKeys;
+  machine: string;
+  /** Reads one reference (`op read`). Its result goes to the requester and nowhere else. */
+  readSecret: (ref: string) => Promise<string>;
+  audit: (e: AuditEntry) => void;
+  /** Told whenever the set of waiting requests changes. */
+  onChange: (pending: PendingRequest[], added?: PendingRequest) => void;
+  /** Only this vault's references may be asked for. */
+  vault: string;
+  /** A request waits this long for an answer (default 2 minutes). */
+  ttlMs?: number;
+  /** A worktree-scope approval lasts this long (default 30 minutes). */
+  grantMs?: number;
+  now?: () => number;
+  enabled?: () => boolean;
+  /** Whether the 1Password source answers (`GM_SECRETS_OP`). Absent: it does. */
+  op?: () => boolean;
+  /** An input request waits this long (default 5 minutes). */
+  inputTtlMs?: number;
+}
+
+interface Waiting {
+  req: PendingRequest;
+  worktree: string;
+  settle: (o: Outcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const REF = /^op:\/\/([^/\s]{1,100})\/([^/\s]{1,100})(\/[^/\s]{1,100}){1,2}$/;
+
+export class Broker {
+  private waiting = new Map<string, Waiting>();
+  /** `ref\0worktree` to when the approval for it runs out. Holds no value: a grant lets a fresh read through. */
+  private grants = new Map<string, number>();
+  private ttl: number;
+  private inputTtl: number;
+  private grantMs: number;
+  private now: () => number;
+
+  constructor(private o: BrokerOptions) {
+    this.ttl = o.ttlMs ?? 120000;
+    this.inputTtl = o.inputTtlMs ?? 300000;
+    this.grantMs = o.grantMs ?? 30 * 60000;
+    this.now = o.now ?? Date.now;
+  }
+
+  pending(): PendingRequest[] {
+    return [...this.waiting.values()].map((w) => w.req);
+  }
+
+  /** Checks a reference: this vault only, item and field named. Returns the reason it's refused, or null. */
+  refError(ref: unknown): string | null {
+    if (typeof ref !== "string") return "No reference given.";
+    const m = REF.exec(ref);
+    if (!m) return "A reference looks like op://<vault>/<item>/<field>.";
+    if (m[1] !== this.o.vault) return `This bridge only gives out secrets from the ${this.o.vault} vault.`;
+    return null;
+  }
+
+  /**
+   * An agent asks. Resolves with the value once approved, or an error: denied, expired,
+   * refused, or cancelled. `cancel` (the asker went away) drops it from the phone's list.
+   */
+  request(a: Asker): { id: string; done: Promise<Outcome>; cancel: () => void } {
+    const none = (error: string) => this.none(error, a);
+    if (this.o.enabled && !this.o.enabled()) return none("Secrets are switched off on this bridge.");
+    if (this.o.op && !this.o.op()) return none("The 1Password source is off on this bridge (GM_SECRETS_OP=on turns it on). Ask for a typed value instead: grove secret run.");
+    const bad = this.refError(a.ref);
+    if (bad) return none(bad);
+    if (!this.o.keys.list.length) return none("No phone is paired to approve secrets on this bridge.");
+
+    const key = `${a.ref}\0${a.worktree}`;
+    const granted = a.worktree && (this.grants.get(key) ?? 0) > this.now();
+    if (a.worktree && !granted) this.grants.delete(key);
+    if (granted) {
+      this.o.audit({ at: this.now(), event: "granted", ref: a.ref, worktree: a.worktree, agent: a.agent, command: a.command, reason: a.reason, scope: "worktree", note: "an earlier approval for this worktree still holds" });
+      return { id: "", done: this.read(a.ref, undefined), cancel() {} };
+    }
+    return this.enqueue({ kind: "read", ref: a.ref, reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command }, this.ttl);
+  }
+
+  /**
+   * An agent asks for a value the phone's user will type. Resolves with the ciphertext (only
+   * the asker's private key opens it), or an error: denied, expired, refused or cancelled.
+   */
+  ask(a: InputAsker): { id: string; done: Promise<Outcome>; cancel: () => void } {
+    const none = (error: string) => this.none(error, { ...a, ref: "" });
+    if (this.o.enabled && !this.o.enabled()) return none("Secrets are switched off on this bridge.");
+    if (typeof a.name !== "string" || !NAME.test(a.name)) return none("The name is an environment variable's: letters, digits and _, not starting with a digit.");
+    const raw = rawRequesterKey(a.pubkey);
+    if (!raw) return none("The public key is an X25519 key: 32 raw bytes, base64.");
+    if (!this.o.keys.list.length) return none("No phone is paired to approve secrets on this bridge.");
+    return this.enqueue(
+      { kind: "input", ref: "", name: a.name, label: (typeof a.label === "string" && a.label.trim() ? a.label : a.name).slice(0, 60), pubkey: a.pubkey, fingerprint: fingerprint(raw), reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command },
+      this.inputTtl,
+    );
+  }
+
+  private none(error: string, a: { ref?: unknown; name?: string; worktree: string; agent: string; command: string; reason: string }) {
+    this.o.audit({ at: this.now(), event: "refused", ref: typeof a.ref === "string" && a.ref ? a.ref : undefined, name: typeof a.name === "string" ? a.name.slice(0, 64) : undefined, worktree: a.worktree, agent: a.agent, command: a.command, reason: a.reason, note: error });
+    return { id: "", done: Promise.resolve<Outcome>({ ok: false, error }), cancel() {} };
+  }
+
+  /** Opens a pending request for the phones to answer. */
+  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "op" | "vaultKey" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
+    const id = crypto.randomUUID();
+    const req: PendingRequest = {
+      id,
+      ...b,
+      reason: b.reason.slice(0, 300),
+      nonce: crypto.randomUUID(),
+      expires: this.now() + ttl,
+      machine: this.o.machine,
+      agent: b.agent.slice(0, 80),
+      command: b.command.slice(0, 200),
+    };
+    let settle!: (o: Outcome) => void;
+    const done = new Promise<Outcome>((r) => (settle = r));
+    const timer = setTimeout(() => {
+      if (!this.waiting.has(id)) return;
+      this.drop(id);
+      this.o.audit({ at: this.now(), event: "expired", request: id, ref: req.ref || undefined, name: req.name, worktree: req.worktree });
+      settle({ ok: false, error: "Nobody approved it in time." });
+    }, ttl);
+    this.waiting.set(id, { req, worktree: b.worktree, settle, timer });
+    this.o.audit({ at: this.now(), event: "requested", request: id, ref: req.ref || undefined, name: req.name, op: req.op, worktree: req.worktree, agent: req.agent, command: req.command, reason: req.reason });
+    this.o.onChange(this.pending(), tell ? req : undefined);
+    return {
+      id,
+      done,
+      cancel: () => {
+        const w = this.waiting.get(id);
+        if (!w) return;
+        this.drop(id);
+        this.o.audit({ at: this.now(), event: "cancelled", request: id, ref: req.ref || undefined, name: req.name, worktree: req.worktree });
+        w.settle({ ok: false, error: "The request was cancelled." });
+      },
+    };
+  }
+
+  private drop(id: string) {
+    const w = this.waiting.get(id);
+    if (!w) return;
+    clearTimeout(w.timer);
+    this.waiting.delete(id);
+    this.o.onChange(this.pending());
+  }
+
+  private async read(ref: string, request: string | undefined): Promise<Outcome> {
+    try {
+      return { ok: true, value: await this.o.readSecret(ref) };
+    } catch (e: any) {
+      // The reason may name the reference; it never has a value.
+      const note = String(e?.message ?? "read failed").slice(0, 200);
+      this.o.audit({ at: this.now(), event: "read-failed", request, ref, note });
+      return { ok: false, error: `1Password couldn't read that: ${note}` };
+    }
+  }
+
+  /**
+   * A phone's answer. It counts only if a registered device signed (request id, ref, nonce,
+   * expiry, decision, scope) as this request states them; an answer for an unknown, spent
+   * or lapsed request, or with any of that changed, is refused. Returns the refusal, or null.
+   */
+  async decide(m: { request?: unknown; device?: unknown; decision?: unknown; scope?: unknown; signature?: unknown }): Promise<string | null> {
+    const refuse = (why: string, w?: Waiting, device?: string) => {
+      this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, ref: w?.req.ref, device, note: why });
+      return why;
+    };
+    const w = typeof m.request === "string" ? this.waiting.get(m.request) : undefined;
+    if (!w) return refuse("That request isn't waiting: it was answered, has lapsed, or never existed.");
+    if (w.req.expires <= this.now()) return refuse("That request has lapsed.", w);
+    const device = this.o.keys.get(m.device);
+    if (!device) return refuse("That device isn't registered.", w);
+    if (m.decision !== "approve" && m.decision !== "deny") return refuse("The decision is approve or deny.", w, device.id);
+    const scope: Scope = m.scope === "worktree" ? "worktree" : m.scope === "once" || m.scope === undefined ? "once" : ("bad" as Scope);
+    if ((scope as string) === "bad") return refuse("The scope is once or worktree.", w, device.id);
+    const text = approvalText({ request: w.req.id, ref: w.req.ref, nonce: w.req.nonce, expires: w.req.expires, decision: m.decision, scope });
+    if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
+    if (m.decision === "approve" && w.req.kind === "input") return refuse("That request wants a typed value: answer it with secrets.provide.", w, device.id);
+    if (m.decision === "approve" && w.req.kind === "vault") return refuse("That request unseals the vault: answer it with vault.unseal.", w, device.id);
+    if (m.decision === "approve" && scope === "worktree" && !w.worktree) return refuse("This request has no worktree to scope an approval to.", w, device.id);
+
+    this.drop(w.req.id);
+    if (m.decision === "deny") {
+      this.o.audit({ at: this.now(), event: "denied", request: w.req.id, ref: w.req.ref || undefined, name: w.req.name, worktree: w.worktree, device: device.id });
+      w.settle({ ok: false, error: "Denied." });
+      return null;
+    }
+    this.o.audit({ at: this.now(), event: "approved", request: w.req.id, ref: w.req.ref, worktree: w.worktree, device: device.id, scope });
+    if (scope === "worktree") this.grants.set(`${w.req.ref}\0${w.worktree}`, this.now() + this.grantMs);
+    w.settle(await this.read(w.req.ref, w.req.id));
+    return null;
+  }
+
+  /**
+   * A phone provides the value it sealed to the asker. It counts only if a registered device
+   * signed (request id, name, nonce, expiry, the asker's key fingerprint, the ciphertext's
+   * hash) as this request states them. The ciphertext goes to the asker as it came: the
+   * bridge can't open it and keeps nothing of it. Returns the refusal, or null.
+   */
+  provide(m: { request?: unknown; device?: unknown; ciphertext?: unknown; signature?: unknown }): string | null {
+    const refuse = (why: string, w?: Waiting, device?: string) => {
+      this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, name: w?.req.name, device, note: why });
+      return why;
+    };
+    const w = typeof m.request === "string" ? this.waiting.get(m.request) : undefined;
+    if (!w) return refuse("That request isn't waiting: it was answered, has lapsed, or never existed.");
+    if (w.req.kind !== "input") return refuse("That request is for a 1Password reference: answer it with secrets.decide.", w);
+    if (w.req.expires <= this.now()) return refuse("That request has lapsed.", w);
+    const device = this.o.keys.get(m.device);
+    if (!device) return refuse("That device isn't registered.", w);
+    const bytes = sealedBytes(m.ciphertext);
+    if (!bytes) return refuse("The ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", w, device.id);
+    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes) });
+    if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
+
+    this.drop(w.req.id);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id });
+    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce });
+    return null;
+  }
+
+  /**
+   * The vault part's way in: opens a request of kind `vault`, which only a signed `vault.unseal`
+   * (checked by the vault part, which holds the one-time key) or a signed denial answers.
+   * `tell: false` for a request the phone itself made: no push for what it just did.
+   */
+  openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
+    if (this.o.enabled && !this.o.enabled()) return this.none("Secrets are switched off on this bridge.", { ...b, ref: "" });
+    if (!this.o.keys.list.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
+    return this.enqueue({ kind: "vault", ref: "", ...b }, ttl, tell);
+  }
+
+  /** A waiting request, as the vault part checks it (null once answered, lapsed or unknown). */
+  waitingVault(id: unknown): PendingRequest | null {
+    const w = typeof id === "string" ? this.waiting.get(id) : undefined;
+    return w && w.req.kind === "vault" && w.req.expires > this.now() ? w.req : null;
+  }
+
+  /** Takes a waiting vault request out of the list, so nothing else can answer it; `settle` gives the asker its outcome. */
+  takeVault(id: string): ((o: Outcome) => void) | null {
+    const w = this.waiting.get(id);
+    if (!w || w.req.kind !== "vault") return null;
+    this.drop(id);
+    return w.settle;
+  }
+
+  /** A waiting typed-input request, as the vault part checks it for a together `store` (null once answered, lapsed or unknown). */
+  waitingInput(id: unknown): PendingRequest | null {
+    const w = typeof id === "string" ? this.waiting.get(id) : undefined;
+    return w && w.req.kind === "input" && w.req.expires > this.now() ? w.req : null;
+  }
+
+  /**
+   * Hands a sealed value to the asker of a waiting input request, as `provide` does, once the
+   * vault part has checked the device's signature over it. False when it is no longer waiting.
+   */
+  handOver(id: string, ciphertext: string, device: string): boolean {
+    const w = this.waiting.get(id);
+    if (!w || w.req.kind !== "input" || w.req.expires <= this.now()) return false;
+    this.drop(id);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device });
+    w.settle({ ok: true, ciphertext, fingerprint: w.req.fingerprint ?? "", device, request: w.req.id, nonce: w.req.nonce });
+    return true;
+  }
+
+  /** The audit trail, for the vault part (it too never has a value). */
+  record(e: Omit<AuditEntry, "at">) {
+    this.o.audit({ at: this.now(), ...e });
+  }
+
+  /** The devices' signatures are checked by the vault part with these. */
+  get keys() {
+    return this.o.keys;
+  }
+
+  /** Denies everything waiting and forgets every grant (the kill switch, shutdown). */
+  stop() {
+    for (const w of [...this.waiting.values()]) {
+      this.drop(w.req.id);
+      w.settle({ ok: false, error: "The bridge is stopping." });
+    }
+    this.grants.clear();
+  }
+}

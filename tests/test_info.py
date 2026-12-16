@@ -66,7 +66,8 @@ def test_tickets_lists_worktrees(sb, repo):
     sb.add_repo("other")
     out = sb.grove("new-quick", "demo", "One").out
     # The path on a line of its own, then what to do there: no shell-specific cd line.
-    assert f"  {sb.dev / 'demo' / 'quick-One'}\n" in out and "run claude there" in out and "cd " not in out
+    assert f"  {sb.dev / 'demo' / 'quick-One'}\n" in out and "run claude there" in out
+    assert not any(line.strip().startswith("cd ") or "&& claude" in line for line in out.splitlines())
     sb.grove("new-ticket", "other", "PROJ-5", "Two", "--no-jira")
     out = sb.grove("tickets").out
     assert "== demo" in out and "== other" in out
@@ -183,3 +184,11 @@ def test_setup_capture_copies_a_live_edit_back(sb):
     sb.grove("setup", "capture")
     assert (sb.tool / "dev" / "CLAUDE.md").read_bytes().replace(b"\r", b"").endswith(b"\nA live edit.\n")
     assert parse_table(sb.grove("setup", "status").out, "STATE", "REPO", "MACHINE")["dev/CLAUDE.md"]["STATE"] == "same"
+
+
+def test_version(sb):
+    """grove --version needs no pack: the plain version on stable, the edge build (1.2.0-edge.0) on edge."""
+    import re
+    shutil.copy2(CHECKOUT / "pyproject.toml", sb.tool / "pyproject.toml")
+    version = re.search(r'(?m)^version = "([^"]+)"', (CHECKOUT / "pyproject.toml").read_text(encoding="utf-8")).group(1)
+    assert sb.grove("--version").out.strip() == "grove " + re.sub(r"a(\d+)$", r"-edge.\1", version)

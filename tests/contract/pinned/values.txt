@@ -1,0 +1,4 @@
+agent kind agy
+agent kind claude
+agent kind opencode
+tracker jira

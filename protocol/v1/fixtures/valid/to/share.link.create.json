@@ -1,0 +1,8 @@
+{
+  "t": "share.link.create",
+  "id": 32,
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "minutes": 60,
+  "viewer": "friend@example.com"
+}

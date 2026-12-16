@@ -253,6 +253,7 @@ def test_u_drafts_a_nudge_and_posts_only_on_confirmation(sb, grove_mod, fakes, h
         seen["board"] = {cells[0].strip(): cells[1] for cells in table_rows(app)}
         app.board_screen.query_one(grove_tui.DataTable).move_cursor(row=next(
             i for i, (k, _) in enumerate(app.shown) if k.endswith("PROJ-9-Feature")))
+        await until(pilot, lambda: "working days with no review from kim" in str(app.query_one("#detail").render()), "the detail pane")
         seen["detail"] = str(app.query_one("#detail").render())
 
     async def nudge_from_board(app, pilot):

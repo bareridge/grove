@@ -1,0 +1,13 @@
+{
+  "t": "files.uploaded",
+  "id": "a1",
+  "grove": "local",
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "path": "/home/me/dev/demo/quick-Thing/.grove/attachments/20261213093000-1a2b-screenshot.png",
+  "relative": ".grove/attachments/20261213093000-1a2b-screenshot.png",
+  "name": "20261213093000-1a2b-screenshot.png",
+  "bytes": 70,
+  "type": "image/png",
+  "image": true
+}

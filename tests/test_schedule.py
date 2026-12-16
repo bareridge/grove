@@ -1,0 +1,199 @@
+"""grove schedule: cron, events (a review request, an issue label), recipes with a wait and an approval,
+the machine's room, and the record each run leaves. The gh stub answers gh search prs / issue list / pr list
+from bin/search.json, issues.json and pr-list.json."""
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+import pytest
+
+from conftest import CHECKOUT
+
+sys.path.insert(0, str(CHECKOUT))
+import grove_schedule as gs  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_runner(sb):
+    sb.env["GROVE_SCHEDULE_NO_RUNNER"] = "1"
+    sb.env["GROVE_QUEUE_NO_RUNNER"] = "1"
+
+
+@pytest.fixture
+def gh_repo(sb, repo):
+    """demo, on GitHub as acme/demo (only its slug: git still uses the local origin)."""
+    sb.repos[0]["url"] = "https://github.com/acme/demo.git"
+    sb.save_repos()
+    return repo
+
+
+def answer(sb, name: str, data) -> None:
+    (sb.bin / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+def runs(sb) -> list[dict]:
+    return json.loads(sb.grove("schedule", "runs", "--json").out)["runs"]
+
+
+def listed(sb) -> dict:
+    return json.loads(sb.grove("schedule", "list", "--json").out)
+
+
+def rewind(sb, name: str, seconds: int) -> None:
+    path = sb.home / ".grove" / "schedule" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["fired"][name] = time.time() - seconds
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_cron_lines_parse_and_say_when_they_fired():
+    base = time.mktime((2026, 12, 13, 1, 59, 30, 0, 0, -1))  # Sunday
+    assert gs.cron_due("0 2 * * *", base, base + 60)
+    assert not gs.cron_due("0 2 * * *", base + 60, base + 3600)
+    assert gs.cron_due("*/15 * * * *", base, base + 20 * 60)
+    assert gs.cron_due("0 2 * * 0", base, base + 60) and not gs.cron_due("0 2 * * 1", base, base + 60)
+    assert gs.cron_due("0 2 13 * 1", base, base + 60)  # day of month OR weekday when both are given
+    assert gs.cron_due("0 2 * * 7", base, base + 60)  # 7 is Sunday too
+    for bad in ("0 2 * *", "61 * * * *", "a b c d e", "*/0 * * * *"):
+        with pytest.raises(gs.ScheduleError):
+            gs.parse_cron(bad)
+
+
+def test_a_nightly_prompt_fires_on_its_own_and_shows_its_last_result(sb, gh_repo):
+    sb.grove("schedule", "add", "nightly", "--cron", "0 2 * * *", "--repo", "demo", "--action", "quick",
+             "--prompt", "Tidy the README for {schedule}")
+    assert "never" in sb.grove("schedule", "list").out
+    assert "Nothing due" in sb.grove("schedule", "tick").text  # armed at add: no catch-up for the time before
+    rewind(sb, "nightly", 2 * 86400)
+    assert "nightly: fired (run #1)" in sb.grove("schedule", "tick").out
+    assert (sb.dev / "demo" / "quick-Nightly-1").is_dir()
+    run = runs(sb)[0]
+    assert run["status"] == "done" and run["steps"][0]["status"] == "done" and run["trigger"] == "cron 0 2 * * *"
+    assert "#1 done" in sb.grove("schedule", "list").out
+    assert "Nothing due" in sb.grove("schedule", "tick").text  # fired once, not again
+    sb.grove("schedule", "run", "nightly")  # by hand
+    assert (sb.dev / "demo" / "quick-Nightly-2").is_dir()
+
+
+def test_a_review_request_starts_a_review_once(sb, gh_repo):
+    author = sb.root / "author"
+    sb.git("clone", "-q", str(sb.origin / "demo.git"), str(author), cwd=sb.root)
+    sha = sb.commit(author, {"feature.txt": "one\n"})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    sb.set_pr(12, title="Add a feature", headRefOid=sha)
+    pr = {"repository": {"nameWithOwner": "acme/demo"}, "number": 12, "title": "Add a feature", "isDraft": False,
+          "url": "https://github.com/acme/demo/pull/12", "updatedAt": "2026-12-13T10:00:00Z", "author": {"login": "someone"}}
+    answer(sb, "search.json", [{**pr, "number": 5, "url": "https://github.com/acme/demo/pull/5"}])  # asking before it was added
+    sb.grove("schedule", "add", "reviews", "--on", "review-requested", "--action", "review")
+    assert "Nothing due" in sb.grove("schedule", "tick").text and not runs(sb)  # the first look only records
+    answer(sb, "search.json", [{**pr, "number": 5, "url": "https://github.com/acme/demo/pull/5"}, pr,
+                              {**pr, "number": 7, "isDraft": True, "url": "https://github.com/acme/demo/pull/7"},
+                              {**pr, "number": 8, "repository": {"nameWithOwner": "acme/other"}, "url": "https://github.com/acme/other/pull/8"}])
+    assert "review of acme/demo#12 requested (run #1)" in sb.grove("schedule", "tick").out
+    assert (sb.dev / "demo" / "review-PR12").is_dir()
+    assert "Nothing due" in sb.grove("schedule", "tick").text and len(runs(sb)) == 1
+    row = listed(sb)["schedules"][0]
+    assert row["trigger"] == "on review-requested" and row["lastRun"]["status"] == "done"
+
+
+def test_an_issue_label_starts_a_run_with_the_issue_in_its_prompt(sb, gh_repo):
+    answer(sb, "issues.json", [{"number": 3, "title": "Old", "url": "https://github.com/acme/demo/issues/3"}])
+    sb.grove("schedule", "add", "triage", "--on", "issue-labeled:agent", "--repo", "demo", "--action", "quick",
+             "--prompt", "Look at #{number}: {title}")
+    sb.grove("schedule", "tick")
+    answer(sb, "issues.json", [{"number": 3, "title": "Old", "url": "u3"}, {"number": 9, "title": "Slow board", "url": "u9"}])
+    assert "issue #9 labeled agent" in sb.grove("schedule", "tick").out
+    assert "label agent" in " ".join(sb.gh_calls()) or "--label agent" in " ".join(sb.gh_calls())
+    assert runs(sb)[0]["ctx"]["title"] == "Slow board" and (sb.dev / "demo" / "quick-Triage-1").is_dir()
+
+
+def test_a_recipe_waits_for_the_pr_then_for_the_users_answer(sb, gh_repo):
+    sb.grove("schedule", "add", "fix", "--repo", "demo", "--step", "quick=Fix the typo", "--step", "wait-pr",
+             "--step", "ask=Finish {branch}?", "--step", "nudge=Please look")
+    sb.grove("schedule", "run", "fix")
+    assert (sb.dev / "demo" / "quick-Fix-1").is_dir()
+    run = runs(sb)[0]
+    assert run["status"] == "running" and [s["status"] for s in run["steps"]] == ["done", "waiting", "pending", "pending"]
+    sb.grove("schedule", "tick")
+    assert runs(sb)[0]["note"] == "waiting for the change's PR"
+    answer(sb, "pr-list.json", [{"number": 21, "url": "https://github.com/acme/demo/pull/21", "state": "OPEN"}])
+    sb.grove("schedule", "tick")
+    run = runs(sb)[0]
+    assert run["status"] == "waiting" and run["ctx"]["pr"] == 21
+    asks = listed(sb)["approvals"]
+    assert asks[0]["run"] == 1 and asks[0]["question"] == "Finish quick-Fix-1?"
+    assert "Waiting for you" in sb.grove("schedule", "list").out
+    assert "not waiting" in sb.grove("schedule", "approve", "9", ok=False).text
+    sb.grove("schedule", "approve", "1")  # the nudge comment is gh's, which the stub refuses: the run says so
+    run = runs(sb)[0]
+    assert [s["status"] for s in run["steps"]] == ["done", "done", "done", "failed"] and run["status"] == "failed"
+    assert any("--head quick-Fix-1" in c for c in sb.gh_calls())
+
+
+def test_denying_ends_the_run(sb, gh_repo):
+    sb.grove("schedule", "add", "ask", "--repo", "demo", "--step", "ask=Go?", "--step", "quick")
+    sb.grove("schedule", "run", "ask")
+    assert runs(sb)[0]["status"] == "waiting"
+    sb.grove("schedule", "deny", "1")
+    run = runs(sb)[0]
+    assert run["status"] == "declined" and not (sb.dev / "demo" / "quick-Ask-1").exists()
+    assert "declined" in sb.grove("schedule", "list").out
+
+
+def test_a_full_machine_holds_the_start_until_there_is_room(sb, gh_repo):
+    (sb.tool / "config.json").write_text(json.dumps({"maxAgents": 0}), encoding="utf-8")
+    sb.grove("schedule", "add", "busy", "--repo", "demo", "--cron", "0 2 * * *", "--action", "quick")
+    sb.grove("schedule", "run", "busy")
+    run = runs(sb)[0]
+    assert run["status"] == "running" and "waiting for room" in run["note"] and not (sb.dev / "demo" / "quick-Busy-1").exists()
+    (sb.tool / "config.json").write_text(json.dumps({"maxAgents": 5}), encoding="utf-8")
+    sb.grove("schedule", "tick")
+    assert runs(sb)[0]["status"] == "done" and (sb.dev / "demo" / "quick-Busy-1").is_dir()
+
+
+def test_pause_resume_remove_and_the_shared_file(sb, gh_repo):
+    sb.grove("schedule", "add", "a", "--cron", "0 2 * * *", "--repo", "demo", "--action", "quick")
+    sb.grove("schedule", "add", "b", "--cron", "0 3 * * *", "--repo", "demo", "--action", "quick", "--share")
+    assert (sb.tool / "schedules.json").is_file() and (sb.home.parent / "tool" / "schedules.local.json").is_file()
+    rewind(sb, "a", 2 * 86400)
+    sb.grove("schedule", "pause", "a")
+    assert "paused" in sb.grove("schedule", "list").out and "Nothing due" in sb.grove("schedule", "tick").text
+    sb.grove("schedule", "resume", "a")
+    assert "exists" in sb.grove("schedule", "add", "a", "--cron", "* * * * *", "--repo", "demo", "--action", "quick", ok=False).text
+    assert "--share" in sb.grove("schedule", "remove", "b", ok=False).text
+    sb.grove("schedule", "remove", "b", "--share")
+    sb.grove("schedule", "remove", "a")
+    assert listed(sb)["schedules"] == []
+    assert "No schedule is called" in sb.grove("schedule", "remove", "a", ok=False).text
+
+
+def test_a_bad_definition_is_refused(sb, gh_repo):
+    for args in (["x", "--cron", "0 2 * * *", "--on", "review-requested", "--action", "review"],
+                 ["x", "--repo", "demo"],
+                 ["x", "--cron", "0 2 * * *", "--action", "quick"], ["x", "--on", "issue-labeled", "--repo", "demo", "--action", "quick"],
+                 ["x", "--on", "pr-checks-failed", "--action", "nudge"], ["bad name", "--cron", "0 2 * * *", "--repo", "demo", "--action", "quick"],
+                 ["x", "--cron", "0 2 * * *", "--repo", "nope", "--action", "quick"]):
+        assert sb.grove("schedule", "add", *args, ok=False).code == 1, args
+    assert listed(sb)["schedules"] == []
+
+
+# --- fail-safe (GH-47): a schedule never stalls on psutil or a typo'd limit -----------------
+
+def test_a_schedule_starts_without_psutil_with_and_without_limits(sb, gh_repo):
+    from test_balance import hide_psutil
+    hide_psutil(sb)
+    sb.grove("schedule", "add", "plain", "--repo", "demo", "--cron", "0 2 * * *", "--action", "quick")
+    sb.grove("schedule", "run", "plain")
+    assert runs(sb)[0]["status"] == "done" and (sb.dev / "demo" / "quick-Plain-1").is_dir()
+    (sb.tool / "config.json").write_text(json.dumps({"maxAgents": 0}), encoding="utf-8")
+    sb.grove("schedule", "run", "plain")  # not measured: starts, as grove's own start does
+    assert (sb.dev / "demo" / "quick-Plain-2").is_dir()
+
+
+def test_a_malformed_limit_does_not_hold_a_schedule(sb, gh_repo):
+    (sb.tool / "config.json").write_text(json.dumps({"maxAgents": "many"}), encoding="utf-8")
+    sb.grove("schedule", "add", "typo", "--repo", "demo", "--cron", "0 2 * * *", "--action", "quick")
+    sb.grove("schedule", "run", "typo")
+    assert runs(sb)[0]["status"] == "done" and (sb.dev / "demo" / "quick-Typo-1").is_dir()

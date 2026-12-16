@@ -1,0 +1,21 @@
+{
+  "t": "preview.ports",
+  "id": 30,
+  "grove": "local",
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "ports": [
+    {
+      "port": 5173,
+      "address": "::1",
+      "pid": 4242,
+      "command": "node vite"
+    },
+    {
+      "port": 8080,
+      "address": "0.0.0.0",
+      "pid": 4300,
+      "command": "python3 manage.py"
+    }
+  ]
+}

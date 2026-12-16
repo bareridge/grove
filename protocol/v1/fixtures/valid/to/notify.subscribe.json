@@ -1,0 +1,12 @@
+{
+  "t": "notify.subscribe",
+  "id": 2,
+  "delivery": "fcm",
+  "target": {
+    "token": "made-up-token"
+  },
+  "label": "Android",
+  "prefs": {
+    "quiet": true
+  }
+}

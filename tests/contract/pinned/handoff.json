@@ -1,0 +1,18 @@
+{
+ "object": {
+  "agent": "null",
+  "base": "string",
+  "behind": "number",
+  "branch": "string",
+  "command": {
+   "array": "string"
+  },
+  "folder": "string",
+  "head": "string",
+  "note": "string",
+  "ok": "boolean",
+  "repo": "string",
+  "subject": "string",
+  "version": "number"
+ }
+}

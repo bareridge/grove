@@ -1,0 +1,40 @@
+{
+  "t": "chat",
+  "pane": "w1:p1",
+  "reset": false,
+  "guessed": false,
+  "items": [
+    {
+      "id": "a1:0",
+      "kind": "tool",
+      "tool": "Bash",
+      "summary": "bun test",
+      "detail": "bun test",
+      "result": {
+        "ok": true,
+        "text": "12 pass"
+      },
+      "ts": "2026-11-28T09:30:00Z"
+    },
+    {
+      "id": "a1:1",
+      "kind": "card",
+      "card": {
+        "type": "output",
+        "command": "/cost",
+        "text": "Total cost: $0.12"
+      }
+    }
+  ],
+  "meta": {
+    "model": "made-up-model",
+    "context": 12000,
+    "totals": {
+      "input": 100,
+      "output": 200,
+      "cacheRead": 0,
+      "cacheCreate": 0,
+      "responses": 2
+    }
+  }
+}
