@@ -11,7 +11,7 @@
 //       key = HKDF-SHA256(ikm = X25519(esk, vaultKey), salt = epk || vaultKey, info = "grove-vault-v1\n" + request id, 32 bytes)
 //     and seals with AES-256-GCM (random 12-byte iv, "<request id>\n<nonce>" as AAD).
 //   - The ciphertext on the wire is base64(epk (32) || iv (12) || sealed || tag (16)).
-//   - Setup runs the other way: the phone gives a one-time public key (`recipient`), and the
+//   - Setup and reveal run the other way: the phone gives a one-time public key (`recipient`), and the
 //     bridge seals the new unseal key to it, the same way.
 // The phone's device key signs `vaultText(...)`, which holds the SHA-256 of each ciphertext.
 import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, type KeyObject } from "node:crypto";
@@ -104,7 +104,7 @@ export function fingerprintOf(raw: Buffer): string {
   return hex.match(/.{4}/g)!.join("-");
 }
 
-export type VaultOp = "setup" | "store" | "read" | "list" | "forget";
+export type VaultOp = "setup" | "store" | "read" | "reveal" | "list" | "forget";
 
 /** What a device signs to unseal for one request: every field that makes it this request's, and a hash of each ciphertext. */
 export function vaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; keyHash: string; valueHash: string; recipient: string }): string {
