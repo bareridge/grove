@@ -146,7 +146,7 @@ def test_tickets_and_policy_json_free_outputs_stay_text(cs):
     """grove tickets is git worktree list per repo: a path, a sha, [branch]."""
     cs.add_repo("demo")
     cs.grove("new-quick", "demo", "A")
-    rows = [x.split() for x in cs.grove("tickets").out.splitlines() if not x.startswith("==")]
+    rows = [x.rsplit(None, 2) for x in cs.grove("tickets").out.splitlines() if not x.startswith("==")]
     assert all(len(r) == 3 and r[2].startswith("[") for r in rows), rows
 
 
