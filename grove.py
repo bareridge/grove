@@ -3812,6 +3812,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
     the epic are issues, read with gh, and nothing needs moving."""
     key, epic = row["key"], epic_info["key"]
     folder = folder or key
+    remote = pr_home(repo)[1]  # the remote the integration branch's PRs go through (a fork's, not origin)
     if tracker and tracker["type"] == "github":
         slug, n, en = tracker["repo"], issue_number(key), issue_number(epic)
         eslug = epic_slug or slug
@@ -3830,7 +3831,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -3850,7 +3851,7 @@ The epic tab (the integration branch's own) is herdr workspace "{epic_label}", i
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -5111,7 +5112,7 @@ def cmd_remove_ticket(a) -> None:
     prs = []
     gh = gh_exe()
     if gh:
-        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
+        r = subprocess.run([gh, "pr", "list", *pr_repo_args(repo), "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
                            cwd=base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         prs = r.stdout.split()
     merged = bool(prs)
@@ -6286,10 +6287,69 @@ def ticket_statuses(keys: dict, hdr: dict | None) -> dict[tuple[str, ...], tuple
 PR_LIST_FIELDS = "number,title,state,isDraft,reviewDecision,headRefName,headRefOid,baseRefName,url,statusCheckRollup"
 
 
+def url_slug(url: str) -> str:
+    """<owner>/<name> of a GitHub URL; "" when it is not a GitHub one."""
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else ""
+
+
 def repo_slug(repo: str) -> str:
     """<owner>/<name> on GitHub, from the repo's URL; "" when it is not a GitHub one."""
-    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", (find_repo(repo) or {}).get("url", ""))
-    return f"{m.group(1)}/{m.group(2)}" if m else ""
+    return url_slug((find_repo(repo) or {}).get("url", ""))
+
+
+def clone_remotes(base: Path) -> tuple[dict[str, str], str]:
+    """A clone's remotes ({name: GitHub slug, "" when not GitHub}) and the one
+    gh resolves as base (remote.<name>.gh-resolved = base, which gh repo
+    set-default writes), "" for none: one git call."""
+    slugs, resolved = {}, ""
+    for line in git_out("config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$", cwd=base).splitlines():
+        key, _, value = line.partition(" ")
+        name, var = key[len("remote."):].rsplit(".", 1)
+        if var == "url":
+            slugs[name] = url_slug(value.strip())
+        elif value.strip() == "base":
+            resolved = name
+    return slugs, resolved
+
+
+def pr_home(repo: str) -> tuple[str, str]:
+    """Where repo's PRs live: (<owner>/<name>, the remote of its base clone that
+    reaches it). A repo worked through a fork has them on the fork, not on the
+    upstream its URL names: the tracker's GitHub repo when a remote points to it
+    (github:<owner>/<name>), else the remote gh resolves as base, else the URL,
+    pushed to through origin. ("", "origin") when none is on GitHub."""
+    base = repo_root(repo) / "main"
+    slugs, resolved = clone_remotes(base) if (base / ".git").exists() else ({}, "")
+    by_slug = {}
+    for name, slug in slugs.items():  # origin first, so it wins a tie
+        if slug and (slug.lower() not in by_slug or name == "origin"):
+            by_slug[slug.lower()] = name
+    tracked = (github_slug(repo) or "").lower()
+    if tracked in by_slug:
+        return slugs[by_slug[tracked]], by_slug[tracked]
+    if resolved and slugs.get(resolved):
+        return slugs[resolved], resolved
+    url = repo_slug(repo) or slugs.get("origin", "")
+    return url, by_slug.get(url.lower(), "origin")
+
+
+def pr_slug(repo: str) -> str:
+    """The GitHub repo (<owner>/<name>) of repo's PRs (pr_home), "" for none."""
+    return pr_home(repo)[0]
+
+
+def repo_slugs(repo: str) -> list[str]:
+    """The GitHub repos a PR of repo may be on: its PRs' (pr_home), then its
+    URL's when that differs (a fork's upstream). What maps a PR found by a
+    GitHub search back to the repo here."""
+    return list(dict.fromkeys(x for x in (pr_slug(repo), repo_slug(repo)) if x))
+
+
+def pr_repo_args(repo: str | None) -> list[str]:
+    """gh's -R for repo's PRs, or nothing (gh then finds the repo itself)."""
+    slug = pr_slug(repo) if repo else ""
+    return ["-R", slug] if slug else []
 
 
 PR_GRAPHQL_FIELDS = """number title state isDraft reviewDecision mergeable headRefName headRefOid baseRefName url
@@ -6326,11 +6386,12 @@ def repo_prs(repo: str, branches: list[str] | None = None) -> tuple[dict[str, di
     under a second, where listing the newest 200 PRs takes several. Otherwise,
     or for a repo not on GitHub, gh pr list's newest 200. An open PR wins over
     closed ones on the same branch, then the newest."""
-    slug = repo_slug(repo) if branches else ""
-    if slug:
+    slug = pr_slug(repo)
+    if slug and branches:
         prs, why = branch_prs(slug, branches)
     else:
-        prs, why = gh_json(["pr", "list", "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS], cwd=repo_root(repo) / "main")
+        prs, why = gh_json(["pr", "list", *(["-R", slug] if slug else []), "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS],
+                           cwd=repo_root(repo) / "main")
     if prs is None:
         return {}, why
     out: dict[str, dict] = {}
@@ -6417,8 +6478,8 @@ def auto_review_due(requests: list[dict]) -> list[tuple[str, dict]]:
     auto = {}
     for name in board_repos(None):
         entry = find_repo(name)
-        if entry and policy(entry)["autoReview"] and (slug := repo_slug(name)):
-            auto[slug.lower()] = name
+        if entry and policy(entry)["autoReview"]:
+            auto.update((slug.lower(), name) for slug in repo_slugs(name))
     return [(auto[p["repo"].lower()], p) for p in requests
             if not p.get("isDraft") and p["url"] not in seen and p["repo"].lower() in auto]
 
@@ -6715,7 +6776,7 @@ def cmd_nudge(a) -> None:
     a comment on my PR (gh pr comment) and record when, so grove tui's flag
     says "nudged" and waits reviewNudgeDays again before flagging it. grove
     tui drafts the message (nudge_text) and runs this once you confirm it."""
-    slug = a.repo if "/" in a.repo else repo_slug(a.repo)
+    slug = a.repo if "/" in a.repo else pr_slug(a.repo)
     if not slug:
         raise Fail(f"{a.repo} is not a GitHub repo known here: give <owner>/<name>.")
     text = (a.message or "").strip()
@@ -8156,7 +8217,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     GitHub), jira_why, tracker ("jira" or "github") and tracker_repo (the
     GitHub repo, owner/name, or ""). Its repo and
     integration branch: repo, branch, branch_key (the branch ticket),
-    branch_folder (that branch's worktree here), ahead / behind origin/main as
+    branch_folder (that branch's worktree here), ahead / behind <pr_remote>/main as
     last fetched, and the integration PR, pr (epic_pr's shape). rows: one per
     child in the epic's order (key, is_branch_ticket, status, summary,
     worktrees: [{repo, path, folder, branch, elsewhere, agent, pending}], pr,
@@ -8244,7 +8305,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         prs[r] = got
         into[r] = []
         if b:
-            listed, why_into = gh_json(["pr", "list", "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
+            listed, why_into = gh_json(["pr", "list", *pr_repo_args(r), "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
                                        cwd=ticket_base(r))
             into[r] = [pr for pr in listed or [] if pr.get("baseRefName") == b]
             why_of[r] = why_of[r] or why_into
@@ -8289,7 +8350,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     repos_out = []
     for r, b in branches.items():
         cloned = r == home or (repo_root(r) / "main" / ".git").exists()
-        ra, rbh = branch_counts(ticket_base(r), b) if b and cloned else (None, None)
+        ra, rbh = branch_counts(ticket_base(r), b, pr_home(r)[1]) if b and cloned else (None, None)
         repos_out.append({"repo": r, "slug": slugs.get(r, ""), "branch": b, "how": how.get(r, ""),
                           "branch_folder": next((p.name for r_, p, b_ in trees if r_ == r and b_ == b), b or ""),
                           "ahead": ra, "behind": rbh, "pr": epic_pr(prs[r].get(b), "main") if b else None,
@@ -8308,14 +8369,15 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         repos_out = None
         for r in rows:
             r.pop("repo"), r.pop("ref")
-    ahead, behind = branch_counts(base, branch) if branch else (None, None)
+    remote = pr_home(repo)[1] if repo else "origin"
+    ahead, behind = branch_counts(base, branch, remote) if branch else (None, None)
     steps = [c for c in children if c["key"] != branch_key]
     plan = {"epic": epic, "summary": info["summary"] if info else "", "status": info["status"] if info else "",
             "jira": bool(info), "jira_why": "" if info else jira_why,
             "tracker": kind, "tracker_repo": (github_slug(read_repo) or "") if kind == "github" else "",
             "repo": repo, "branch": branch, "branch_key": branch_key,
             "branch_folder": next((p.name for r, p, b in trees if r == repo and b == branch), branch or ""),
-            "ahead": ahead, "behind": behind, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
+            "ahead": ahead, "behind": behind, "pr_remote": remote, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
             "rows": rows, "steps": len(steps), "done": sum(c["status"].lower() in CLOSED_STATUSES for c in steps),
             "open": [c["key"] for c in steps if c["status"].lower() not in CLOSED_STATUSES],
             "branch_open": any(c["key"] == branch_key and c["status"].lower() not in CLOSED_STATUSES for c in children),
@@ -8325,11 +8387,13 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     return plan
 
 
-def branch_counts(base: Path, branch: str) -> tuple[int | None, int | None]:
-    """(ahead, behind) of an integration branch against origin/main as last
-    fetched: the local branch, else origin/<branch>; (None, None) for neither."""
-    for ref in (branch, f"origin/{branch}"):
-        counts = git_out("rev-list", "--left-right", "--count", f"origin/main...{ref}", cwd=base).split()
+def branch_counts(base: Path, branch: str, remote: str = "origin") -> tuple[int | None, int | None]:
+    """(ahead, behind) of an integration branch against the main its PR goes
+    to, as last fetched: <remote>/main, where remote is the one its PRs go
+    through (pr_home: a fork's, else origin). The local branch, else
+    <remote>/<branch>; (None, None) for neither."""
+    for ref in (branch, f"{remote}/{branch}"):
+        counts = git_out("rev-list", "--left-right", "--count", f"{remote}/main...{ref}", cwd=base).split()
         if len(counts) == 2:
             return int(counts[1]), int(counts[0])
     return None, None
@@ -8370,7 +8434,7 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
     if branch:
         line = f"integration branch  {branch} ({repo})"
         if plan["ahead"] is not None:
-            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind (origin/main as last fetched)"
+            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind ({plan.get('pr_remote') or 'origin'}/main as last fetched)"
         print(line)
         ipr, why = plan["pr"], plan["pr_why"]
         print("integration PR      " + (f"#{ipr['number']} {ipr['state']} -> {ipr['base']}  {ipr['url']}" if ipr
@@ -8921,7 +8985,7 @@ def epic_merge(epic: str, a) -> None:
         if (why := merge_refusal(pr, a.anyway)):
             raise Fail(why)
         step(f"1/4 merging #{n} into {branch} (a merge commit; its branch is kept)")
-        code, out = gh_run(["pr", "merge", str(n), "--merge"], cwd=base)
+        code, out = gh_run(["pr", "merge", str(n), *pr_repo_args(repo), "--merge"], cwd=base)
         if code:
             raise Fail(f"GitHub did not merge #{n}: {last_line(out) or f'gh exit {code}'}")
         print(f"  #{n} merged into {branch}: {pr['url']}")
@@ -8943,6 +9007,7 @@ def pull_integration(repo: str, branch: str) -> None:
     (fast-forward only) in its worktree, else its local branch fetched; said
     when it could not be, never forced."""
     base = ticket_base(repo)
+    remote = pr_home(repo)[1]
     path = next((p for r, p, b in board_trees([repo]) if b == branch), None)
     if path:
         if git("pull", "-q", "--ff-only", cwd=path, quiet=True):
@@ -8951,13 +9016,13 @@ def pull_integration(repo: str, branch: str) -> None:
             print(f"  {path.name} pulled")
         return
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=base):
-        if git("fetch", "-q", "origin", f"{branch}:{branch}", cwd=base, quiet=True):
-            warn(f"{branch} (no worktree here) did not fast-forward to origin/{branch}: update it by hand.")
+        if git("fetch", "-q", remote, f"{branch}:{branch}", cwd=base, quiet=True):
+            warn(f"{branch} (no worktree here) did not fast-forward to {remote}/{branch}: update it by hand.")
         else:
             print(f"  {branch} fetched (no worktree here)")
     else:
-        git("fetch", "-q", "origin", cwd=base, quiet=True)
-        print(f"  origin/{branch} fetched (no worktree or local branch here)")
+        git("fetch", "-q", remote, cwd=base, quiet=True)
+        print(f"  {remote}/{branch} fetched (no worktree or local branch here)")
 
 
 def sync_after(epic: str, repo: str | None) -> None:
@@ -9065,7 +9130,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if pr["gh_state"] != "OPEN":
         raise Fail(f"#{n} is {pr['state']}: its body is left as it is.")
     base = ticket_base(plan["repo"])
-    d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+    d, why = gh_json(["pr", "view", str(n), *pr_repo_args(plan["repo"]), "--json", "body"], cwd=base)
     if d is None:
         raise Fail(f"cannot read #{n}'s body ({why}).")
     body = d.get("body") or ""
@@ -9073,7 +9138,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if new.strip() == body.strip():
         print(f"  #{n}'s Plan is current")
         return
-    code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+    code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(plan["repo"]), "--body-file", "-"], cwd=base, input=new)
     if code:
         raise Fail(f"gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
     print(f"  #{n}'s Plan updated: {plan['done']} of {plan['steps']} steps done, {pr['url']}")
@@ -9573,6 +9638,13 @@ def cmd_policy(a) -> None:
         note(f"Overridden in {REPOS_LOCAL_PATH} (this environment only):")
         for r in over:
             print(f"  {r['name']}: " + "; ".join(override_notes(r)))
+    forks = [(r["name"], *pr_home(r["name"])) for r in repos]
+    forks = [(n, slug, remote) for n, slug, remote in forks if remote != "origin" or slug.lower() != repo_slug(n).lower()]
+    if forks:
+        print()
+        note("PRs not on the repo's URL (worked through a fork): /finish-ticket and /epic push there and pass gh -R:")
+        for n, slug, remote in forks:
+            print(f"  {n}: PRs on {slug}, pushed through remote {remote}" + (f" (the URL is {repo_slug(n)})" if repo_slug(n) else ""))
     if any((entry_tracker(r) or {}).get("type") == "jira" for r in repos):
         print()
         show_jira()

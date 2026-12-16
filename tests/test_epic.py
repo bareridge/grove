@@ -410,6 +410,7 @@ class GH:
         self.heads: dict[str, dict] = {}
         self.bodies: dict[str, str] = {}
         self.ran: list[list[str]] = []
+        self.repos: list[str] = []  # each -R a call gave (a repo worked through a fork)
         self.merge_answer = (0, "")
         self.on_merge = None
         monkeypatch.setattr(g, "repo_prs", lambda repo, branches: ({b: self.heads[b] for b in branches if b in self.heads}, ""))
@@ -417,7 +418,16 @@ class GH:
         monkeypatch.setattr(g, "gh_run", self.run)
         monkeypatch.setattr(g, "herdr_state", lambda: (None, None, "faked"))
 
+    def unrepo(self, args):
+        """args without a -R <owner>/<name>, which is kept in self.repos (one per call that had one)."""
+        if "-R" in args:
+            i = args.index("-R")
+            self.repos.append(args[i + 1])
+            return args[:i] + args[i + 2:]
+        return list(args)
+
     def json(self, args, cwd=None):
+        args = self.unrepo(args)
         if args[:3] == ["pr", "list", "--base"]:
             return [p for p in self.heads.values() if p["baseRefName"] == args[3]], ""
         if args[:2] == ["pr", "view"]:
@@ -426,6 +436,7 @@ class GH:
 
     def run(self, args, cwd=None, input=None):
         self.ran.append(list(args))
+        args = self.unrepo(args)
         if args[:2] == ["pr", "merge"]:
             if self.merge_answer[0] == 0:
                 pr = next(p for p in self.heads.values() if str(p["number"]) == args[2])
