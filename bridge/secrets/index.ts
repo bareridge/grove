@@ -10,7 +10,7 @@ import type { BridgeExtension, Conn, ExtensionFactory } from "../extension";
 import { Broker, type AuditEntry, type PendingRequest } from "./broker";
 import { DeviceKeys } from "./keys";
 import { opReader, tokenFile, type RunOp, runOp } from "./op";
-import { locate as locateIn, worktreeName, type Where } from "../peer";
+import { locateOnHost, worktreeName, type Where } from "../peer";
 import { listenSecrets } from "./socket";
 import type { VaultFactory } from "./vault";
 
@@ -122,9 +122,9 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       grantMs: cfg.grantMs,
       enabled: () => cfg.enabled !== false,
     });
-    /** The worktree and agent for a process's directory: the agent pane whose directory holds it. */
-    const locate = (cwd: string): Where => {
-      const { worktree, agent } = locateIn(host.herdrs.view.panes, cwd);
+    /** The worktree and agent for a process: the agent pane that holds it (the one running it, when several share a directory). */
+    const locate = async (peer: { pid: number; cwd: string }): Promise<Where> => {
+      const { worktree, agent } = await locateOnHost(host, peer);
       return { worktree, agent };
     };
     // The vault is a part of this extension (it shares the paired devices, the pending list and the audit trail), and it is

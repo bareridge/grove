@@ -8,6 +8,7 @@
 // read from there, not taken from the message.
 import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, unlinkSync } from "node:fs";
 import { dirname, sep } from "node:path";
+import type { BridgeHost } from "./extension";
 import type { PaneView } from "./state";
 
 export interface Peer {
@@ -45,16 +46,100 @@ export interface Where {
   pane?: PaneView;
 }
 
-/** The worktree and agent for a process's directory: the agent pane whose directory holds it (the deepest one). */
-export function locate(panes: PaneView[], cwd: string): Where {
+export interface LocateOptions {
+  /** Paths of the worktrees grove knows (its board's rows). Given, a worktree is named only when one holds the directory, else it is "". */
+  worktrees?: string[];
+}
+
+const dirHolds = (base: string, dir: string) => {
   // Either separator: on Windows a path may come with "/" (herdr's, a message's own cwd).
-  const inside = (base: string) => {
-    const b = base.replace(/[\\/]+$/, "");
-    return cwd === base || cwd === b || cwd.startsWith(b + "/") || cwd.startsWith(b + sep);
-  };
-  let best: PaneView | null = null;
-  for (const p of panes) if (p.cwd && p.agent && inside(p.cwd) && (!best || p.cwd.length > best.cwd!.length)) best = p;
-  return { worktree: worktreeName(best?.cwd ?? cwd), agent: best?.agent ?? "", pane: best ?? undefined };
+  const b = base.replace(/[\\/]+$/, "");
+  return dir === base || dir === b || dir.startsWith(b + "/") || dir.startsWith(b + sep);
+};
+
+/** The agent panes whose directory holds `cwd`: the deepest directory's, several when they share it. */
+function holders(panes: PaneView[], cwd: string): PaneView[] {
+  let best: PaneView[] = [];
+  for (const p of panes) {
+    if (!p.cwd || !p.agent || !dirHolds(p.cwd, cwd)) continue;
+    if (!best.length || p.cwd.length > best[0].cwd!.length) best = [p];
+    else if (p.cwd.length === best[0].cwd!.length) best.push(p);
+  }
+  return best;
+}
+
+function whereOf(pane: PaneView | undefined, cwd: string, o: LocateOptions): Where {
+  const dir = pane?.cwd ?? cwd;
+  let worktree = worktreeName(dir);
+  if (o.worktrees) {
+    const known = o.worktrees.filter((w) => dirHolds(w, dir)).sort((a, b) => b.length - a.length)[0];
+    worktree = known ? worktreeName(known) : "";
+  }
+  return { worktree, agent: pane?.agent ?? "", pane };
+}
+
+/** The worktree and agent for a process's directory: the agent pane whose directory holds it (the deepest one; the first when several share it). */
+export function locate(panes: PaneView[], cwd: string, o: LocateOptions = {}): Where {
+  return whereOf(holders(panes, cwd)[0], cwd, o);
+}
+
+/** The parent of a process, from /proc/<pid>/stat; null when there is none to read. */
+export function parentOf(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // "pid (comm) S ppid ...": comm may hold spaces and parentheses, so read after the last ")".
+    const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The process and its ancestors, nearest first. */
+export function ancestry(pid: number, parent: (pid: number) => number | null = parentOf): number[] {
+  const out: number[] = [];
+  for (let p: number | null = pid; p && !out.includes(p) && out.length < 64; p = parent(p)) out.push(p);
+  return out;
+}
+
+export interface LocateAskerOptions extends LocateOptions {
+  /** The pids of a pane's own processes (its shell and what runs in front): herdr's `pane.process_info`. */
+  panePids?: (pane: PaneView) => Promise<number[]>;
+  /** Tests give their own view of /proc. */
+  parent?: (pid: number) => number | null;
+}
+
+/**
+ * `locate` for a process: when several agent panes share its directory (a claude and two agy at the dev
+ * root), the one whose process is an ancestor of the asker. Without /proc, or the pane's pids, the first
+ * pane, as `locate` does.
+ */
+export async function locateAsker(panes: PaneView[], peer: { pid: number; cwd: string }, o: LocateAskerOptions = {}): Promise<Where> {
+  const tied = holders(panes, peer.cwd);
+  let pick = tied[0];
+  if (tied.length > 1 && o.panePids) {
+    const chain = new Set(ancestry(peer.pid, o.parent));
+    if (chain.size > 1) {
+      for (const p of tied) {
+        const pids = await o.panePids(p).catch(() => [] as number[]);
+        if (pids.some((x) => chain.has(x))) {
+          pick = p;
+          break;
+        }
+      }
+    }
+  }
+  return whereOf(pick, peer.cwd, o);
+}
+
+/** Where an asking process is, as the host sees it: its panes, the worktrees on grove's board and herdr's pane pids. */
+export function locateOnHost(host: BridgeHost, peer: { pid: number; cwd: string }): Promise<Where> {
+  // Until a board is read nothing says which folders are worktrees, so a worktree is named from the path as before.
+  const rows = host.groves.latest?.board?.rows;
+  return locateAsker(host.herdrs.view.panes, peer, {
+    worktrees: rows?.map((r) => r.path).filter(Boolean),
+    panePids: (p) => host.herdrs.panePids(p.pane_id),
+  });
 }
 
 export interface LineSocketOptions {

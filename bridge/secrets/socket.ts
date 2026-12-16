@@ -23,7 +23,7 @@ export interface SocketOptions {
   broker: Broker;
   keys: DeviceKeys;
   /** The worktree and agent for a process's working directory (the herdr pane it is in). */
-  locate: (cwd: string) => Where;
+  locate: (peer: { pid: number; cwd: string }) => Where | Promise<Where>;
   peer?: typeof peerOf;
   /** More ops, when the vault is on (`vault-read`, `vault-has`). */
   ops?: VaultPart["socketOps"];
@@ -44,7 +44,7 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     if (m?.op !== "read" && m?.op !== "ask" && !extra) return { ok: false, error: 'op is "ask", "read" or "pair".' };
     const peer = peerFor(m.pid, m.cwd);
     if (!peer) return { ok: false, error: "That pid isn't a process of this user." };
-    const where = o.locate(peer.cwd);
+    const where = await o.locate(peer);
     if (extra) return await extra(m, { worktree: where.worktree, agent: where.agent, command: peer.command, reason: "" }, cancelOn);
     if (m.op === "ask") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
