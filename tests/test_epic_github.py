@@ -435,9 +435,7 @@ def test_an_epic_in_a_fork_reads_and_writes_its_prs_there(sb, ghrepo, grove_mod,
     fork(sb, ghrepo)
     integration(sb, grove_mod, capsys)
     step_in_flight(sb, grove_mod, capsys, gh)
-    out = run(grove_mod, capsys, "epic", "GH-1")
-    assert "as last fetched" not in out  # fork/main not fetched yet: no counts, rather than origin's main
-    sb.git("fetch", "-q", "fork", cwd=ghrepo)
+    # starting a step cut from the branch fetched the fork (resolve_base), so fork/main is known
     out = run(grove_mod, capsys, "epic", "GH-1")
     assert "integration PR      #10 draft -> main" in out and "(fork/main as last fetched)" in out
     assert gh.repos and set(gh.repos) == {SLUG}

@@ -3787,7 +3787,7 @@ class GroveTui(App, inherit_bindings=False):
         are doing), and the brief: /review-pr, as a second look."""
         g, n = self.g, str(pr["number"])
         folder = f"review-PR{n}"
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}   (autoReview)")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, pr["repo"])], f"grove new-review {repo} {n}   (autoReview)")
         if code != 0:
             self.after(code, out, "", f"autoReview: grove new-review {repo} {n} failed")
             return
@@ -3835,7 +3835,7 @@ class GroveTui(App, inherit_bindings=False):
         if act == "open":
             self.browse(pr["url"])
         elif act == "checkout":
-            await self.check_out_review(repo, str(pr["number"]))
+            await self.check_out_review(repo, str(pr["number"]), pr["repo"])
 
     # --- my PRs ---------------------------------------------------------------------
 
@@ -5535,8 +5535,12 @@ and say so in one line. Nothing else.""")
             return
         await self.check_out_review(repo, n)
 
-    async def check_out_review(self, repo: str, n: str) -> None:
-        """Confirm and run grove new-review for PR #n of repo, with an optional brief."""
+    def pr_repo_args(self, repo: str, slug: str) -> list[str]:
+        """new-review's --pr-repo, when the PR asked for is on another GitHub repo than repo's PRs'."""
+        return ["--pr-repo", slug] if slug and slug.lower() != self.g.pr_slug(repo).lower() else []
+
+    async def check_out_review(self, repo: str, n: str, slug: str = "") -> None:
+        """Confirm and run grove new-review for PR #n of repo (on GitHub repo slug, when not repo's PRs'), with an optional brief."""
         g = self.g
         brief = await self.ask_brief(f"review-PR{n}")
         if brief is None:
@@ -5550,7 +5554,7 @@ and say so in one line. Nothing else.""")
             lines.append("Its claude reads your brief first.")
         if not await self.ask(Confirm(f"Review PR #{n} in {repo}", lines, yes="Check it out")):
             return
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, slug)], f"grove new-review {repo} {n}")
         self.after(code, out, f"{folder} is ready.", f"grove new-review {n} failed")
         if code == 0:
             self.deliver(repo, folder, brief, [])

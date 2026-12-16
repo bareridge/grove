@@ -494,6 +494,7 @@ The note has the ticket and how to read it (a quick change: none), what was done
 - `<pr>`: `401`, `#401` or `PR401`.
 - It reads the PR with `gh` (warning when it is merged or closed), pulls the base clone, fetches `refs/pull/<N>/head` and creates `<dev>/<repo>/review-PR<N>` detached at it, with no local branch. Dependencies as for a ticket, but with `uv sync --frozen`, so the lockfiles stay as the PR has them, and without the worktree setup's `run` commands (someone else's PR code) unless the repo's setup has `"runInReview": true`.
 - Run again for the same PR, it moves the checkout to the PR's new head and lists the commits pushed since (or says the PR was rebased).
+- `--pr-repo <owner>/<name>`: the GitHub repo the PR is on, for one that is not on the repo's PRs' (a repo worked through a fork: its fork's, see `grove policy`); the PR is read there and its head fetched from the remote of the base clone that reaches it. `grove tui` passes it for a review request on the other repo.
 - `--model <model>` and `--agent <agent>` as for `new-ticket`.
 
 ### `grove remove`

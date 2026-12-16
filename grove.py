@@ -1598,7 +1598,7 @@ def base_branch(base: Path, branch: str) -> str:
     return base_branches(base).get(branch) or "main"
 
 
-def resolve_base(base: Path, name: str, branch: str) -> str:
+def resolve_base(base: Path, name: str, branch: str, remote: str = "origin") -> str:
     """The start point for a worktree cut with --base <name>, after the base
     clone's pull fetched origin: origin/<name>, or a local branch of that
     name (an integration branch worked on in a worktree beside it, not pushed
@@ -1607,8 +1607,9 @@ def resolve_base(base: Path, name: str, branch: str) -> str:
         raise Fail(f"'{name}' is not a valid branch name.")
     if name == branch:
         raise Fail(f"{branch} cannot be its own base.")
-    if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=base):
-        return f"origin/{name}"
+    for rem in dict.fromkeys((remote, "origin")):  # the remote its PRs go through (a fork's) first
+        if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/{rem}/{name}", cwd=base):
+            return f"{rem}/{name}"
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=base):
         return name
     raise Fail(f"No branch {name} on origin or in {base}: --base takes an existing branch (push it first, or spell it as git has it).")
@@ -2013,7 +2014,10 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
     git("pull", "--ff-only", cwd=base, check=True)
     if base_name == "main":
         base_name = None
-    start = resolve_base(base, base_name, branch) if base_name else "main"
+    remote = pr_home(repo)[1] if base_name else "origin"
+    if remote != "origin":
+        git("fetch", "-q", remote, cwd=base, quiet=True)  # a fork's branches, as the pull fetched origin's
+    start = resolve_base(base, base_name, branch, remote) if base_name else "main"
     tag = f"   (base {base_name}{f', from epic {epic}' if epic else ''})" if base_name else ""
     if from_branch:
         continue_remote_branch(base, path, branch, steps, tag)
@@ -5715,11 +5719,13 @@ def review_path(repo: str, n: str) -> Path:
     return repo_root(repo) / f"review-PR{n}"
 
 
-def gh_pr(base: Path, n: str) -> tuple[dict | None, str]:
+def gh_pr(base: Path, n: str, repo: str | None = None, slug: str = "") -> tuple[dict | None, str]:
     """(pr, "") with number, title, state (OPEN/CLOSED/MERGED), isDraft,
     reviewDecision, headRefOid, headRefName and url, or (None, why). gh finds
-    the repo from the base clone's origin."""
-    return gh_json(["pr", "view", n, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
+    the repo from the base clone's origin, unless repo's PRs are elsewhere
+    (pr_home: a fork) or slug names the GitHub repo the PR is on."""
+    where = ["-R", slug] if slug else pr_repo_args(repo)
+    return gh_json(["pr", "view", n, *where, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
 
 
 def pr_state(pr: dict) -> str:
@@ -5736,10 +5742,21 @@ def review_status(pr: dict, path: Path) -> str:
     return pr_state(pr) + (", new commits: grove new-review again" if moved else "")
 
 
-def fetch_pr_head(base: Path, n: str, pr: dict) -> str:
+def review_home(repo: str, base: Path, slug: str = "") -> tuple[str, str]:
+    """(GitHub repo, remote of the base clone) a PR to review is on: slug's, when
+    the request names one and a remote reaches it; else repo's PRs' (pr_home)."""
+    home_slug, home_remote = pr_home(repo)
+    if not slug or slug.lower() == home_slug.lower():
+        return home_slug, home_remote
+    slugs, _ = clone_remotes(base)
+    named = [r for r, sl in slugs.items() if sl.lower() == slug.lower()]
+    return slug, "origin" if "origin" in named or not named else named[0]
+
+
+def fetch_pr_head(base: Path, n: str, pr: dict, remote: str = "origin") -> str:
     """Fetch the PR's head (refs/pull/<N>/head, which works for a fork's PR too)
-    without making a local branch. Returns the commit."""
-    if git("fetch", "--quiet", "origin", f"refs/pull/{n}/head", cwd=base):
+    from the remote its repo is, without making a local branch. Returns the commit."""
+    if git("fetch", "--quiet", remote, f"refs/pull/{n}/head", cwd=base):
         raise Fail(f"git fetch of PR #{n}'s head failed.")
     sha = git_out("rev-parse", "FETCH_HEAD", cwd=base)
     if sha != pr["headRefOid"]:
@@ -5758,11 +5775,12 @@ def cmd_new_review(a) -> None:
     n = pr_number(a.pr)
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
-    pr, why = gh_pr(base, n)
+    where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
+    pr, why = gh_pr(base, n, slug=where)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
     if path.exists():
-        refresh_review(a.repo, base, path, n, pr)
+        refresh_review(a.repo, base, path, n, pr, remote)
         return
     if pr["state"] != "OPEN":
         warn(f"PR #{n} is {pr['state'].lower()}; checking it out anyway.")
@@ -5773,7 +5791,7 @@ def cmd_new_review(a) -> None:
     step(f"1/{steps} git pull  ({base})")
     git("pull", "--ff-only", cwd=base, check=True)
     step(f"2/{steps} fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"3/{steps} git worktree add --detach {path} {sha[:8]}   (no local branch)")
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
@@ -5786,7 +5804,7 @@ def cmd_new_review(a) -> None:
     review_ready_notes(a.repo, n, pr)
 
 
-def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
+def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin") -> None:
     """new-review for a checkout that exists: move it to the PR's current head,
     for a second look after the author pushed."""
     if not any(os.path.realpath(p) == os.path.realpath(path) for p, _ in open_worktrees(repo)):
@@ -5801,7 +5819,7 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
     if git_out("status", "--porcelain", "--untracked-files=no", cwd=path):
         raise Fail(f"{path} has changes to tracked files, and a review checkout is read-only. Look at them (git -C \"{path}\" status) and discard them first.")
     step(f"1/2 fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"2/2 move the checkout {head[:8]} -> {sha[:8]}")
     git("checkout", "--quiet", "--detach", sha, cwd=path, check=True)
     if git_ok("merge-base", "--is-ancestor", head, sha, cwd=path):
@@ -6145,7 +6163,7 @@ def cmd_tickets(a) -> None:
                 print(f"  {p.name}: base {target} (cut from it; its PR goes there)")
             m = REVIEW_RE.match(p.name)
             if m:
-                pr, why = gh_pr(base, m.group(1))
+                pr, why = gh_pr(base, m.group(1), r)
                 print(f"  {p.name}: " + (f"PR #{pr['number']} {review_status(pr, p)}: {pr['title']}" if pr else f"PR not read ({why})"))
 
 
@@ -6264,7 +6282,7 @@ def ticket_lookup(k: tuple[str, ...], hdr: dict | None) -> tuple[str, str]:
     """(status, summary) for one ticket_keys key: Jira by REST, a GitHub issue or a review's PR by gh."""
     kind = k[0]
     if kind == "pr":
-        pr, why = gh_pr(repo_root(k[1]) / "main", k[2])
+        pr, why = gh_pr(repo_root(k[1]) / "main", k[2], k[1])
         return (f"PR {review_status(pr, Path(k[3]))}", pr["title"]) if pr else (f"PR: {why}", "")
     if kind == "jira":
         return jira_status(k[2], hdr)
@@ -9163,7 +9181,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
             dim(f"  {o['repo']}: #{n} is {pr['state']}: its body is left as it is.")
             continue
         base = ticket_base(o["repo"])
-        d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+        d, why = gh_json(["pr", "view", str(n), *pr_repo_args(o["repo"]), "--json", "body"], cwd=base)
         if d is None:
             warn(f"{o['repo']}: cannot read #{n}'s body ({why}).")
             continue
@@ -9173,7 +9191,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
         if new.strip() == body.strip():
             print(f"  {o['repo']}: #{n}'s Plan is current")
             continue
-        code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+        code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(o["repo"]), "--body-file", "-"], cwd=base, input=new)
         if code:
             warn(f"{o['repo']}: gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
             continue
@@ -11285,6 +11303,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
     sp = add("new-review", cmd_new_review, "check out someone else's PR to review it (again: move it to the PR's new head)")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
+    sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs' (a fork's, or its upstream)")
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
