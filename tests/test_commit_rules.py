@@ -42,7 +42,7 @@ def test_a_commit_without_a_signoff_is_named_with_its_fix(sb):
 @pytest.mark.parametrize("trailer", [
     "Co-Authored-By: Claude Sonnet 5.5 <bot@example.invalid>",
     "Claude-Session: https://claude.ai/code/session_x",
-    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "Generated with [Some Tool](https://example.invalid/tool)",
 ])
 def test_each_ai_trailer_is_refused(sb, trailer):
     wt = started(sb, rules={"aiTrailers": "forbid"})
