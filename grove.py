@@ -5768,11 +5768,6 @@ def cmd_publish(a) -> None:
 # project's own precheck) that must pass before anything is pushed. /finish-ticket
 # runs grove pre-finish before its push, grove publish runs it itself.
 
-def pre_finish_shell_argv(command: str) -> list[str]:
-    """The command as the platform's shell runs it: sh -c, or cmd /c on Windows."""
-    return ["cmd.exe", "/c", command] if os.name == "nt" else ["sh", "-c", command]
-
-
 def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     """Run the repo's preFinish command in path. Returns "" when there is none or
     it passed, else the line for the PR body (skipped). A failure raises Fail,
@@ -5786,7 +5781,8 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
         return f"preFinish check skipped (`{command}` was not run before this push)."
     step(f"preFinish: {command}")
     try:
-        code = subprocess.run(pre_finish_shell_argv(command), cwd=path).returncode
+        # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
+        code = subprocess.run(command, shell=True, cwd=path).returncode
     except OSError as e:
         raise Fail(f"preFinish could not start ({command}): {e}. Nothing was pushed.") from None
     if code == 127 or (os.name == "nt" and code == 9009):
