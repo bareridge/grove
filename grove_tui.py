@@ -1896,6 +1896,15 @@ class BoardScreen(Screen):
                 text.append_text(health)
             text.append("  ·  A adds a machine", style=GRAY)
             text.append("\n")
+        try:  # opt-in: a line only where a device was added
+            gd = t.g.sibling_module("grove_device")
+            devs = gd.device_rows(t.g, cached=True)
+        except Exception:  # noqa: BLE001 - never stops the board
+            devs = []
+        if devs:
+            text.append("devices  ", style=GRAY)
+            text.append("  ·  ".join(gd.summary(r) for r in devs), style=GRAY)
+            text.append("\n")
         ages = [("herdr", "herdr"), ("git", "git"), ("GitHub", "remote")]
         text.append("  ·  ".join(f"{name} {ago(now - b.when[k]) if k in b.when else '…'}" for name, k in ages), style=GRAY)
         text.append("  ·  ", style=GRAY)
