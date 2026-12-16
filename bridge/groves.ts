@@ -404,6 +404,13 @@ export class Groves {
     return { spec: e.spec, repo: r.repo, folder: r.folder, path: r.path };
   }
 
+  /** The path of every worktree on the groves' latest boards, read from each grove's own last read (so background reads count); null until one has been read. */
+  worktreePaths(): string[] | null {
+    const read = this.entries.filter((e) => e.latest && "board" in e.latest);
+    if (!read.length) return null;
+    return read.flatMap((e) => (e.latest as { board: GroveBoardDoc }).board.rows.map((r) => r.path).filter(Boolean));
+  }
+
   /** Sends the groves again, as when a grove's own herdr comes or goes. */
   republish() {
     if (this.listeners.size) this.publish();

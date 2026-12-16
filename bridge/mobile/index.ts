@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeExtension, Conn, ExtensionFactory } from "../extension";
-import { listenLines, locate, peerOf } from "../peer";
+import { listenLines, locateOnHost, peerOf } from "../peer";
 import type { Channel } from "../update";
 import { AppReleaseProxy, toPublicRelease, type DownloadAsset } from "./app-release";
 import { AgentGate, agentNotice, cleanMessage, forwardedNotice, type Limits } from "./agent";
@@ -155,7 +155,7 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
       if (!peer) return { ok: false, error: "That pid isn't a process of this user." };
       const msg = cleanMessage(m);
       if (typeof msg === "string") return { ok: false, error: msg };
-      const where = locate(host.herdrs.view.panes, peer.cwd);
+      const where = await locateOnHost(host, peer);
       return tell(agentNotice(msg, { machine, worktree: where.worktree, agent: where.agent, pane: where.pane?.pane_id, grove: where.pane ? notifier.groveOfPane(where.pane) : null }), true);
     };
     let socket: { stop(): void } | null = null;
