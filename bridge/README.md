@@ -35,7 +35,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/main.ts` | The daemon's entry point (`bun start`): the core, the mobile extension unless `GM_MOBILE=0`, self-update |
 | `bridge/server.ts` | The core: the WebSocket and HTTP endpoints |
 | `bridge/extension.ts` | What an extension is: messages and HTTP routes it handles, start / stop / close hooks |
-| `bridge/secrets/` | The secrets extension: `broker.ts` (requests, signed approvals, grants, audit), `input.ts` (typed input's seal and fingerprint), `keys.ts`, `op.ts`, `socket.ts`; `vault/` is the sealed vault for remembered secrets, loaded only with `GM_VAULT=on` |
+| `bridge/secrets/` | The secrets extension: `broker.ts` (requests, signed approvals, grants, audit), `input.ts` (typed input's seal and fingerprint), `keys.ts`, `op.ts`, `socket.ts`, `passkey.ts` and `web.ts` with `page/` (typing a value at a desktop, approved with a passkey); `vault/` is the sealed vault for remembered secrets, loaded only with `GM_VAULT=on` |
 | `bridge/schedules/` | The schedules extension: `index.ts` (the clock that ticks grove's schedules, and the list / runs / approve messages) |
 | `bridge/preview/` | The preview extension: `index.ts` (the messages), `ports.ts` (a worktree's listening ports, from `/proc`), `proxy.ts` (the preview listener) |
 | `bridge/mcp/` | The MCP extension: `index.ts` (Streamable HTTP at `/mcp`), `rpc.ts` (JSON-RPC), `tools.ts`, `events.ts`, `runtime.ts`, `stdio.ts` |
@@ -250,6 +250,8 @@ Set up, once, on the bridge's machine:
 | `GM_SECRETS_DIR` | `~/.config/grove-bridge/secrets` | Paired devices' public keys and `audit.log` (no values) |
 | `GM_SECRETS_SOCKET` | see above | The request socket |
 | `GM_SECRETS_TOKEN_FILE` | see above | The service account's token file |
+
+**Typing at a desktop.** The same request can be answered in a browser instead of on the phone: grove prints a link (`https://<bridge>/secret/<id>`), the page is served by the bridge behind the same Tailscale login, seals the value in the browser to the request's key, and a **passkey** approves it (WebAuthn, user verification required, bound to the bridge's address). Register one with `grove secret pair-browser` (a one-time code, typed on `/secret/pair`); `grove secret passkeys` and `grove secret unpair-browser` list and remove them. The link needs the bridge's address: `GM_PUBLIC_URL`, else `tailscale serve`'s name, else the machine's tailnet name. A passkey approves typed input only. Details are in [the protocol](../docs/bridge-protocol.md#secrets).
 
 What this protects against: a secret landing in a transcript, the bridge or its logs, and an agent holding a secret nobody approved. It does not isolate a hostile process running as the same user (it could read the child's environment, or the token file): the socket trusts the machine's user, as the bridge does.
 

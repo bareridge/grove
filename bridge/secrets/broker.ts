@@ -7,6 +7,7 @@
 // to the requester.
 import { fingerprint, hashOf, inputText, NAME, rawRequesterKey, sealedBytes } from "./input";
 import { approvalText, verifySignature, type DeviceKeys } from "./keys";
+import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "./passkey";
 
 export type Scope = "once" | "worktree";
 
@@ -49,7 +50,7 @@ export type Outcome = { ok: true; value: string } | { ok: true; ciphertext: stri
 /** One line of the audit trail. It never has a value. */
 export interface AuditEntry {
   at: number;
-  event: "requested" | "approved" | "provided" | "denied" | "expired" | "refused" | "granted" | "read-failed" | "cancelled" | "unsealed" | "revealed" | "vault-failed";
+  event: "requested" | "approved" | "provided" | "denied" | "expired" | "refused" | "granted" | "read-failed" | "cancelled" | "unsealed" | "revealed" | "vault-failed" | "paired" | "unpaired";
   request?: string;
   ref?: string;
   /** Input and vault requests: which variable or secret was asked for (never its value). */
@@ -155,7 +156,7 @@ export class Broker {
     if (this.o.op && !this.o.op()) return none("The 1Password source is off on this bridge (GM_SECRETS_OP=on turns it on). Ask for a typed value instead: grove secret run.");
     const bad = this.refError(a.ref);
     if (bad) return none(bad);
-    if (!this.o.keys.list.length) return none("No phone is paired to approve secrets on this bridge.");
+    if (!this.o.keys.phones.length) return none("No phone is paired to approve secrets on this bridge.");
 
     const key = `${a.ref}\0${a.worktree}`;
     const granted = a.worktree && (this.grants.get(key) ?? 0) > this.now();
@@ -310,13 +311,52 @@ export class Broker {
   }
 
   /**
+   * A desktop browser provides the value it sealed, approved by a passkey. It counts only if the
+   * passkey is registered, its assertion is for this bridge's origin and RP ID with user
+   * verification and a counter that moved on, and its challenge is the SHA-256 of this request's
+   * input text over these very sealed bytes. Whatever fails, the answer is one fixed message
+   * (the audit trail says which check) and nothing is handed over. Returns the refusal, or null.
+   */
+  async providePasskey(
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    origin: string,
+  ): Promise<string | null> {
+    const refuse = (why: string, w?: Waiting, device?: string) => {
+      this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, name: w?.req.name, device, note: `passkey: ${why}` });
+      return PASSKEY_REFUSED;
+    };
+    const w = typeof m.request === "string" ? this.waiting.get(m.request) : undefined;
+    if (!w) return refuse("that request isn't waiting");
+    if (w.req.kind !== "input") return refuse("that request isn't a typed input", w);
+    if (w.req.expires <= this.now()) return refuse("that request has lapsed", w);
+    const device = this.o.keys.passkeyByCredential(m.credentialId);
+    if (!device) return refuse("that passkey isn't registered", w);
+    const bytes = sealedBytes(m.ciphertext);
+    if (!bytes) return refuse("the ciphertext isn't a sealed value", w, device.id);
+    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes) });
+    const v = verifyAssertion(
+      { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 },
+      { origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
+    );
+    if (!v.ok) return refuse(v.why, w, device.id);
+
+    this.drop(w.req.id);
+    // The counter moves in memory before anything awaits, so a replay of this assertion is refused at once.
+    const saved = this.o.keys.setCounter(device.id, v.counter);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: "passkey" });
+    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce });
+    await saved.catch(() => {});
+    return null;
+  }
+
+  /**
    * The vault part's way in: opens a request of kind `vault`, which only a signed `vault.unseal`
    * (checked by the vault part, which holds the one-time key) or a signed denial answers.
    * `tell: false` for a request the phone itself made: no push for what it just did.
    */
   openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
     if (this.o.enabled && !this.o.enabled()) return this.none("Secrets are switched off on this bridge.", { ...b, ref: "" });
-    if (!this.o.keys.list.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
+    if (!this.o.keys.phones.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
     return this.enqueue({ kind: "vault", ref: "", ...b }, ttl, tell);
   }
 

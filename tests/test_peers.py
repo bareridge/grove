@@ -13,6 +13,7 @@ import base64
 import json
 import sys
 import threading
+import threading
 
 import pytest
 import websockets
@@ -610,3 +611,27 @@ def test_m_with_no_machine_asks_for_an_address_and_links_it(sb, grove_mod, fakes
     asyncio.run(go())
     assert "tailnet address" in seen["title"] and seen["links"] == ["Lab"]
     assert [p["name"] for p in json.loads(peers.read_text())["peers"]] == ["Lab"]
+
+
+def test_enter_focuses_a_machine_saved_in_herdr_off_the_ui_thread(sb, grove_mod, fakes, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    seen = {}
+
+    def opened(label, repo, folder):
+        seen["thread"] = threading.current_thread()
+        seen["args"] = (label, repo, folder)
+        return True
+    monkeypatch.setattr(grove_mod, "herdr_bin", lambda: "herdr")
+    monkeypatch.setattr(grove_mod, "herdr_machine_of", lambda name, labels=None: name)
+    monkeypatch.setattr(grove_mod, "herdr_machine_open", opened)
+
+    async def go(app, pilot, bridge):
+        select_key(app, LAB_ROW)
+        await pilot.press("enter")
+        await until(pilot, lambda: "thread" in seen, "herdr asked")
+        await pilot.pause(0.2)
+        assert not isinstance(app.screen, grove_tui.PaneScreen)  # no pane streamed
+        seen["ui"] = threading.current_thread()
+    drive_linked(sb, grove_mod, monkeypatch, [go])
+    assert seen["args"] == ("Lab", "app", "GH-12-Widget")
+    assert seen["thread"] is not seen["ui"]
