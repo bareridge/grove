@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Groves, parseGroves } from "../bridge/groves";
-import { planTask, RESULT_MARK, streamTask, type StreamGrove } from "../bridge/remote-task";
+import { planTask, RESULT_MARK, streamTask, trackTask, type StreamGrove } from "../bridge/remote-task";
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const POLICY = "REPO  FROM  SCOPE  TRACKER  DEFAULT  DIRECTPUSH  AUTOREVIEW  TICKETSFOLDER\napp  x  work  none  quick  false  false  -\n";
@@ -119,5 +119,20 @@ describe("task.run: in a grove", () => {
     gr.startTask({ id: "4", repo: "app", commit: COMMIT, name: "build" }, emit);
     await flush();
     expect(got.length).toBe(2); // 4 is running, not refused
+  });
+});
+
+describe("task.run: what a connection keeps", () => {
+  test("a run's stop function is kept only while it runs, a refusal's never", () => {
+    const tasks = new Set<() => void>();
+    const sent: any[] = [];
+    let finish: () => void = () => {};
+    trackTask(tasks, (emit) => { finish = () => emit({ t: "task.end", id: "1", ok: true }); return () => {}; }, (m) => sent.push(m));
+    expect(tasks.size).toBe(1);
+    finish();
+    expect(tasks.size).toBe(0);
+    trackTask(tasks, (emit) => { emit({ t: "task.end", id: "2", ok: false, message: "no" }); return () => {}; }, (m) => sent.push(m));
+    expect(tasks.size).toBe(0);
+    expect(sent.map((m) => m.id)).toEqual(["1", "2"]);
   });
 });

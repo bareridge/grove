@@ -143,6 +143,9 @@ class FakeBridge:
         return [{"id": "local", "name": "Lab box", "color": "", "herdr": True, "herdrError": "", "error": "", "read": True,
                  "unsupported": False, "features": {}, "version": "1.0.0", "contracts": {"board": 1}}]
 
+    def repos_listed(self) -> list[dict]:
+        return [{"grove": "local", "name": "app", "tracker": "github:me/app", "defaultChange": "ticket"}]
+
     async def handle(self, ws):
         self.conns.add(ws)
         try:
@@ -172,8 +175,7 @@ class FakeBridge:
                             return
                         await ws.send(json.dumps({"id": msg["id"], **reply}))
                 elif t == "repos.list":
-                    await ws.send(json.dumps({"t": "repos", "repos": [{"grove": "local", "name": "app", "tracker": "github:me/app",
-                                                                       "defaultChange": "ticket"}], "error": ""}))
+                    await ws.send(json.dumps({"t": "repos", "repos": self.repos_listed(), "error": ""}))
                 else:
                     await ws.send(json.dumps({"t": "error", "id": msg.get("id"), "message": f"unknown message {t}"}))
         except websockets.ConnectionClosed:

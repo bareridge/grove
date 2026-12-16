@@ -5175,8 +5175,9 @@ def task_on(a, repo: str, path: Path, name: str) -> None:
     if git_out("status", "--porcelain", cwd=path):
         raise Fail(f"{path} has uncommitted changes, which {peer.name} would not get. Commit and push them first.")
     commit = git_out("rev-parse", "HEAD", cwd=path)
-    git("fetch", "origin", "--quiet", cwd=path)
-    if not git_out("branch", "-r", "--contains", commit, cwd=path):
+    if git("fetch", "origin", "--quiet", cwd=path, quiet=True):
+        raise Fail(f"origin cannot be reached, so it cannot be checked that {commit[:10]} is there for {peer.name} to fetch.")
+    if not git_out("for-each-ref", "--contains", commit, "--count=1", "--format=%(refname)", "refs/remotes/origin", cwd=path):
         raise Fail(f"HEAD ({commit[:10]}) is not on origin, which is where {peer.name} gets it: push it first (git push).")
     script = repo_tasks(repo).get(name, (None, ""))[0]
     outputs = task_outputs(script) if script else []
@@ -5201,6 +5202,51 @@ def task_on(a, repo: str, path: Path, name: str) -> None:
     ok(f"{name} ran on {peer.name}" + (f"; copied back to {dest}: {', '.join(result.files)}" if result.files else "") + ".")
 
 
+_HELD_LOCKS: list = []  # kept open for the life of the process: the lock goes when it does
+
+
+def lock_checkout(path: Path) -> None:
+    """One run at a time in a build checkout: a second would switch its files under the first
+    and share its output folders. The lock is a file beside the checkout; the OS drops it
+    when the run ends, however it ends. Raises Fail when another run holds it."""
+    f = open(path.parent / f"{path.name}.lock", "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Fail(f"{path.name} is busy: another task is running in it for a linked machine. Try again when that one ends.")
+    _HELD_LOCKS.append(f)
+
+
+def stop_tree(child: subprocess.Popen) -> None:
+    """End a task and everything it started (make, compilers): its whole process group, or on
+    Windows its tree; SIGKILL if it is still up after 5 seconds."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.killpg(child.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def remote_task_checkout(repo: str, commit: str, branch: str | None) -> Path:
     """The checkout grove keeps here for tasks run for a linked machine: one per
     branch (build-<branch>), detached at the commit, made on first use and reused,
@@ -5214,6 +5260,7 @@ def remote_task_checkout(repo: str, commit: str, branch: str | None) -> Path:
         raise Fail(f"{commit[:10]} is not on origin (or origin cannot be reached): push it first.")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch or commit[:8]).strip("-.")[:60] or commit[:8]
     path = repo_root(repo) / f"build-{slug}"
+    lock_checkout(path)
     if (path / ".git").exists():
         git("checkout", "--quiet", "--detach", "--force", commit, cwd=path, check=True)
     else:
@@ -5236,14 +5283,17 @@ def cmd_remote_task(a) -> None:
     print(f"grove task {name}: {what}, in {path}", flush=True)
     ctrl_c_on()
     try:
-        child = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}))
     except OSError as e:
         raise Fail(f"Could not start {argv[0]}: {e}")
     if hasattr(signal, "SIGTERM"):  # the bridge ends us when the other machine hangs up: end the task with us
-        signal.signal(signal.SIGTERM, lambda *_: (child.terminate(), sys.exit(143)))
+        signal.signal(signal.SIGTERM, lambda *_: (stop_tree(child), sys.exit(143)))
     out = sys.stdout.buffer
     tail = b"\n"
     for chunk in iter(lambda: child.stdout.read1(65536), b""):
+        # The task's text can never pass for a result line: the mark is replaced where it prints one.
+        chunk = chunk.replace(RESULT_MARK.encode(), "\ufffd".encode())
         out.write(chunk)
         out.flush()
         tail = chunk[-1:]

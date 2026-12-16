@@ -37,7 +37,9 @@ import base64
 import json
 import os
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -375,6 +377,7 @@ class PeerLink:
         queue: asyncio.Queue = asyncio.Queue()
         self.tasks[rid] = queue
         parts: dict[str, Path] = {}
+        scratch = dest / f".grove-part-{uuid.uuid4().hex[:12]}"  # this run's own: another run's files are never touched
         try:
             await self.send({"t": "task.run", "id": rid, **fields})
             while True:
@@ -386,7 +389,7 @@ class PeerLink:
                     rel = str(msg.get("path", ""))
                     if not safe_rel(rel):
                         raise Refused(f"{self.peer.name} sent a file called {rel!r}: refused, nothing kept")
-                    part = Path(str(dest / rel) + ".grove-part")
+                    part = scratch / rel
                     part.parent.mkdir(parents=True, exist_ok=True)
                     first = rel not in parts or msg.get("offset") == 0
                     try:
@@ -404,6 +407,7 @@ class PeerLink:
                     if ok:
                         for rel, part in parts.items():
                             final = dest / rel
+                            final.parent.mkdir(parents=True, exist_ok=True)
                             part.replace(final)
                             done.append(rel)
                         parts = {}
@@ -412,8 +416,7 @@ class PeerLink:
                                       missing=[x for x in msg.get("missing") or [] if isinstance(x, str)])
         finally:
             self.tasks.pop(rid, None)
-            for part in parts.values():  # a run that did not end well leaves no half file
-                part.unlink(missing_ok=True)
+            shutil.rmtree(scratch, ignore_errors=True)  # a run that did not end well leaves no half file
 
     async def type_text(self, pane: str, text: str, submit: bool = False, clear: bool = False) -> None:
         msg = {"t": "send", "pane": pane, "text": text}
@@ -616,7 +619,17 @@ async def run_task(peer: Peer, fields: dict, out, dest: Path, connect=None) -> T
         groves = [x for x in link.state.groves if not x.get("unsupported") and not x.get("error")]
         if not groves:
             raise Refused(f"{peer.name} has no grove that answers")
-        result = await link.task({**fields, "grove": groves[0]["id"]}, out, dest)
+        chosen = groves[0]
+        if len(groves) > 1:  # a bridge with several (Windows and WSL): the first that lists the repo
+            try:
+                listed = (await link.read({"t": "repos.list"}, "repos")).get("repos") or []
+            except Refused:
+                listed = []
+            have = {x.get("grove") for x in listed if isinstance(x, dict) and x.get("name") == fields.get("repo")}
+            chosen = next((g for g in groves if g["id"] in have), None)
+            if chosen is None:
+                raise Refused(f"none of {peer.name}'s groves lists the repo {fields.get('repo')}: add it there first (grove add-repo)")
+        result = await link.task({**fields, "grove": chosen["id"]}, out, dest)
         if not result.ok and result.message.startswith("unknown message"):
             raise Refused(f"{peer.name}'s bridge is too old to run tasks for another machine: update grove-bridge there")
         return result

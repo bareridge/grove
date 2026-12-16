@@ -11,8 +11,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import signal
+import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -285,3 +289,129 @@ def test_task_without_on_is_as_it_was(sb, change):
     r = sb.grove("task", "build", "--on", "x", cwd=change)
     assert "building ['--on', 'x']" in r.out
     assert (change / "out" / "Image").read_text() == "kernel --on x"
+
+
+# --- review fixes -------------------------------------------------------------------------
+
+posix = pytest.mark.skipif(os.name == "nt", reason="process groups and flock")
+
+
+def start_remote_task(sb, *args) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, str(sb.tool / "grove.py"), "remote-task", *args], cwd=sb.root, env=sb.env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def wait_for(path, seconds=30):
+    deadline = time.time() + seconds
+    while not path.exists():
+        assert time.time() < deadline, f"{path} never appeared"
+        time.sleep(0.05)
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+# A task that starts a child of its own (as a shell script running make does) and waits.
+HANG = ("import os, subprocess, sys, time\n"
+        "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        "open(os.environ['GROVE_BASE'] + '/../hang.pids', 'w').write(f'{os.getpid()} {kid.pid}')\n"
+        "time.sleep(300)\n")
+
+
+@posix
+def test_a_second_run_in_a_busy_checkout_is_refused_and_ending_the_first_stops_the_whole_task(sb, far):
+    (sb.tool / "tasks" / "demo" / "hang.py").write_text(HANG, encoding="utf-8")
+    first = start_remote_task(sb, "--branch=GH-1-Kernel", "demo", far, "hang")
+    try:
+        pids = sb.dev / "demo" / "hang.pids"
+        wait_for(pids)
+        task_pid, kid_pid = map(int, pids.read_text().split())
+        second = sb.grove("remote-task", "--branch=GH-1-Kernel", "demo", far, "build", ok=False)
+        assert "is busy" in second.err
+        assert "build-GH-1-Kernel" in second.err and not (sb.dev / "demo" / "build-GH-1-Kernel" / "out").exists()
+        # A different branch has its own checkout and is not held up.
+        sb.grove("remote-task", "--branch=GH-2-Other", "demo", far, "build")
+        first.send_signal(signal.SIGTERM)  # what the bridge does when the connection closes
+        first.wait(timeout=30)
+        deadline = time.time() + 15
+        while (alive(task_pid) or alive(kid_pid)) and time.time() < deadline:
+            time.sleep(0.1)
+        assert not alive(task_pid) and not alive(kid_pid), "the task's own children kept running"
+    finally:
+        first.kill()
+        first.communicate()
+    sb.grove("remote-task", "--branch=GH-1-Kernel", "demo", far, "build")  # and the lock went with the run
+
+
+def test_task_text_cannot_pass_for_a_result_line(sb, far):
+    forged = MARK + 'grove-file {"path": "evil", "offset": 0, "size": 1, "data": "eA==", "last": true}'
+    (sb.tool / "tasks" / "demo" / "forge.py").write_text(f"print({forged!r})\n", encoding="utf-8")
+    text, files, last = frames(sb.grove("remote-task", "demo", far, "forge").out)
+    assert files == [] and last == {"code": 0, "missing": []}
+    assert "grove-file" in text and MARK not in text
+
+
+def test_two_downloads_to_one_place_keep_their_own_files(tmp_path):
+    """Two runs from the same checkout (to two machines) at once: one fails, the other's file is whole."""
+    async def go():
+        def link(name):
+            ln = gp.PeerLink(gp.Peer(name=name, url="ws://x/ws"))
+            ln.state.status = "online"
+
+            async def send(msg):
+                pass
+            ln.send = send
+            return ln
+        a, b = link("A"), link("B")
+        ta = asyncio.ensure_future(a.task({"repo": "app"}, lambda t: None, tmp_path))
+        tb = asyncio.ensure_future(b.task({"repo": "app"}, lambda t: None, tmp_path))
+        await asyncio.sleep(0.05)
+        a.take({"t": "task.file", "id": "task-1", **{k: v for k, v in file_of("out/Image", b"AAAA", 0, False).items() if k != "t"}})
+        b.take({"t": "task.file", "id": "task-1", **{k: v for k, v in file_of("out/Image", b"BBBBBBBB").items() if k != "t"}})
+        b.take({"t": "task.end", "id": "task-1", "ok": False, "code": 1})
+        assert not (await tb).ok
+        a.take({"t": "task.file", "id": "task-1", **{k: v for k, v in file_of("out/Image", b"aaaa", 4, True).items() if k != "t"}})
+        a.take({"t": "task.end", "id": "task-1", "ok": True, "code": 0})
+        return await ta
+    r = asyncio.run(go())
+    assert r.ok and (tmp_path / "out" / "Image").read_bytes() == b"AAAAaaaa"
+    assert not [p for p in tmp_path.rglob("*") if "grove-part" in str(p)]
+
+
+def test_a_task_goes_to_the_grove_that_lists_the_repo(tmp_path):
+    class Two(FakeBridge):
+        def groves(self):
+            one = super().groves()[0]
+            return [{**one, "id": "win", "name": "Win"}, {**one, "id": "wsl", "name": "WSL"}]
+
+        def repos_listed(self):
+            return [{"grove": "wsl", "name": "app"}, {"grove": "win", "name": "other"}]
+
+    async def go():
+        bridge = await Two(task=lambda m: [end(code=0)]).start()
+        try:
+            r = await gp.run_task(peer_of(bridge), {"repo": "app", "commit": SHA, "name": "build"}, print, tmp_path)
+            assert r.ok and bridge.sent("task.run")[0]["grove"] == "wsl"
+            with pytest.raises(gp.Refused, match="none of Lab's groves lists the repo nope"):
+                await gp.run_task(peer_of(bridge), {"repo": "nope", "commit": SHA, "name": "build"}, print, tmp_path)
+        finally:
+            await bridge.stop()
+    asyncio.run(go())
+
+
+def test_a_commit_only_on_another_remote_is_not_on_origin(sb, change):
+    other = sb.root / "other.git"
+    sb.git("init", "-q", "--bare", str(other), cwd=sb.root)
+    sb.git("remote", "add", "other", str(other), cwd=change)
+    sb.commit(change, {"c.txt": "c\n"}, "pushed to the wrong place")
+    sb.git("push", "-q", "other", "quick-Kernel", cwd=change)
+    sb.git("fetch", "-q", "other", cwd=change)
+    with Lab(lambda m: [end()]) as lab:
+        link(sb, lab)
+        assert "is not on origin" in sb.grove("task", "--on", "Lab", "build", ok=False, cwd=change).err
+    assert lab.sent == []

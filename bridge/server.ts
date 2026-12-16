@@ -2,6 +2,7 @@
 // machine's groves, its herdr session state, live pane frames and typed input, plus a few
 // HTTP endpoints. Optional parts (bridge/mobile/) plug in as extensions; bridge/main.ts
 // is the daemon's entry point.
+import { trackTask } from "./remote-task";
 import { isAbsolute, join, normalize } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { resolveSocketPath } from "./herdr";
@@ -471,9 +472,7 @@ export function startBridge(cfg: BridgeConfig) {
         // A task for a linked machine: streamed back as task.out / task.file, then task.end.
         // The run stops with the connection, and an unfinished one's counter is released.
         case "task.run": {
-          const tasks = (ws.data.tasks ??= new Set());
-          const stop = groves.startTask(m, (msg) => send(ws, msg));
-          tasks.add(stop);
+          trackTask((ws.data.tasks ??= new Set()), (emit) => groves.startTask(m, emit), (msg) => send(ws, msg));
           return;
         }
         case "plugin.do": {

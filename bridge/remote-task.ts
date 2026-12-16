@@ -101,3 +101,21 @@ export function streamTask(id: unknown, stream: StreamGrove, args: string[], emi
     run.kill();
   };
 }
+
+/**
+ * Starts a run for a connection and keeps its stop function only while it runs: the entry goes
+ * when its `task.end` is sent, including a refusal sent before start returns.
+ */
+export function trackTask(tasks: Set<() => void>, start: (emit: (msg: object) => void) => () => void, emit: (msg: object) => void): void {
+  let stop: (() => void) | null = null;
+  let ended = false;
+  const stopIt = start((msg) => {
+    if ((msg as { t?: string }).t === "task.end") {
+      ended = true;
+      if (stop) tasks.delete(stop);
+    }
+    emit(msg);
+  });
+  stop = stopIt;
+  if (!ended) tasks.add(stopIt);
+}
