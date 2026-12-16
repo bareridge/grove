@@ -103,9 +103,10 @@ A plugin is a program beside grove that adds to what a client shows for it: badg
 ### How a pack uses the engine
 
 - **A submodule.** The pack holds this repo as `grove/`, pinned to one commit: `git submodule add https://github.com/<owner>/grove.git grove`. The dependency is visible in the tree and in `git log`, and there is no release step: bumping the engine is a one-line PR in the pack that moves the pin (`git -C grove checkout <commit>`, commit `grove`).
-- **The install** is `uv tool install --editable <dev>/<pack repo>/main/grove`: the `grove` command runs the `grove.py` the pack's base clone has checked out, and reads the pack around it.
+- **The install** is `uv tool install --editable <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`: the `grove` command runs the `grove.py` the pack's base clone has checked out, and reads the pack around it.
 - **`grove setup install`** lays down the managed files (the engine's, with the pack's conventions put in), sets the global git config, `submodule.recurse true` among it, so `git pull` in the pack's base clone also moves `grove/` to the commit it pins, and clones the repos this machine works with.
 - **Worktrees.** Any repo with a `.gitmodules`, the pack's own included, gets `git submodule update --init --recursive` as part of worktree setup (`new-ticket`, `new-quick`, `new-review`, `deps`), since `git worktree add` leaves submodules empty.
+- **Drift.** The install is editable, so a pull or checkout inside `grove/` moves the engine while the pin stays. `grove info` and `grove setup status` compare the running engine's commit with the one the pack records and warn when they differ or the folder has uncommitted changes (`engine: 3f2a1c0, but the pack pins 9b8e7d6 (move the pin, or check out the pinned commit)`); they say nothing when grove is not run from a pack. They only warn.
 - **`grove setup status`** reports a pack whose submodule is not as it pins it: **moved** (the checkout is another commit: `git submodule update --init` there), **not initialised**, **dirty** or **unpushed** (an edit made inside the pack's `grove/`: engine changes are PRs to this repo, from a [worktree of it](#working-on-the-engine), never edits in a pack's `grove/` folder; `grove setup capture` refuses to write there).
 
 ### Start your own pack
@@ -114,7 +115,7 @@ A plugin is a program beside grove that adds to what a client shows for it: badg
 
 1. Make a repo for the pack from `examples/pack/`, and clone it as `<dev>/<pack repo>/main`.
 2. Add this repo as its `grove/` submodule (`git submodule add <engine URL> grove`), commit and push.
-3. Install: `uv tool install --editable <dev>/<pack repo>/main/grove`.
+3. Install: `uv tool install --editable <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`.
 4. Fill in `pack.json`, `repos.example.json` and `dev/conventions.md`; then `grove setup install`.
 
 Anyone installing a pack needs read access to this repo while it is private.
@@ -211,7 +212,7 @@ Any other agent (Cursor, Kiro, Grok, an Agent Client Protocol agent) is defined 
 
 The same steps on every OS: install [uv](https://docs.astral.sh/uv/), clone the pack's repo as `<dev>/<pack repo>/main` with its submodule, install the `grove` command from the engine inside it, then run `grove setup install`. `<dev>` is the folder you clone the pack into: `grove` takes the folder that holds the pack's base clone as its dev folder, so nothing records it (`C:\dev` on Windows and `~/dev` elsewhere, typically).
 
-The install is **editable** on purpose. `uv tool install` gives `grove` its own virtualenv with psutil, colorama and textual and puts the command on PATH (`~/.local/bin`, on Windows `%USERPROFILE%\.local\bin`; `uv tool update-shell` adds that folder if uv says it is missing). Editable, that command runs `grove.py` straight from the pack's `grove/`: pulling the pack's main (with `submodule.recurse`) updates it with no reinstall, and it reads the pack around it. A plain install would freeze a copy of `grove.py` in uv's tool folder, away from any pack, and need a reinstall after every pull. Reinstall only when `pyproject.toml` changes (a new dependency or command): `uv tool install --editable --reinstall <dev>/<pack repo>/main/grove`. pipx or pip work too (`pipx install --editable ...`).
+The install is **editable** on purpose. `uv tool install` gives `grove` its own virtualenv with psutil, colorama and textual and puts the command on PATH (`~/.local/bin`, on Windows `%USERPROFILE%\.local\bin`; `uv tool update-shell` adds that folder if uv says it is missing). Editable, that command runs `grove.py` straight from the pack's `grove/`: pulling the pack's main (with `submodule.recurse`) updates it with no reinstall, and it reads the pack around it. A plain install would freeze a copy of `grove.py` in uv's tool folder, away from any pack, and need a reinstall after every pull. **Dependencies are pinned**: `constraints.txt`, exported from `uv.lock` (`uv export --no-hashes --no-dev --no-emit-project -o constraints.txt`; a test checks it matches the lock), holds the exact version of every dependency, so the same engine commit installs the same Textual and the rest on any day. `--constraints` is optional: without it the install resolves afresh, as before. `grove info` prints the installed Textual beside the pinned one and warns when they differ. Reinstall only when `pyproject.toml` changes (a new dependency or command): `uv tool install --editable --reinstall <dev>/<pack repo>/main/grove`. pipx or pip work too (`pipx install --editable ...`).
 
 Prerequisites on Windows: Windows 10 or 11, Git for Windows, the GitHub CLI (`gh`) logged in with access to the pack's and the engine's repos, and Claude Code. uv brings a Python if the machine has none. Node is only needed for the repos that use it.
 
@@ -222,7 +223,7 @@ git config --global user.name  "Your Name"
 git config --global user.email "you@example.com"
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"   # uv; then open a new window
 git clone --recurse-submodules https://github.com/<org>/<pack repo>.git C:\dev\<pack repo>\main
-uv tool install --editable C:\dev\<pack repo>\main\grove
+uv tool install --editable C:\dev\<pack repo>\main\grove --constraints C:\dev\<pack repo>\main\grove\constraints.txt
 grove setup install
 ```
 
@@ -310,7 +311,7 @@ git config --global user.email "you@example.com"
 curl -LsSf https://astral.sh/uv/install.sh | sh && . ~/.local/bin/env   # uv
 git clone --recurse-submodules https://github.com/<org>/<pack repo>.git ~/dev/<pack repo>/main
 echo '{"repos": ["services", "<pack repo>"]}' > ~/dev/<pack repo>/main/config.json
-uv tool install --editable ~/dev/<pack repo>/main/grove
+uv tool install --editable ~/dev/<pack repo>/main/grove --constraints ~/dev/<pack repo>/main/grove/constraints.txt
 grove setup install
 ```
 

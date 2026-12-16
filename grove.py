@@ -460,7 +460,7 @@ NO_PACK = (f"grove found no pack: none is named, and no folder at or above {HERE
            f" <pack>/grove. A pack is a folder with a pack.json and a repos.json (README: Packs; the engine's"
            f" examples/pack is one to start from).")
 INSTALL_HINT = (f'Install the grove command with uv (https://docs.astral.sh/uv/): uv tool install --editable '
-                f'"{ENGINE_HOME}"  (README: Setting up a new machine).')
+                f'"{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"  (README: Setting up a new machine).')
 
 
 def jira_browse(key: str) -> str:
@@ -7668,6 +7668,55 @@ def grove_commands() -> list[str]:
     return out
 
 
+def engine_drift() -> list[str]:
+    """Why the engine that runs is not the one its pack pins: [] when it is, or
+    when grove is not run from a pack (a plain clone pins nothing). The install
+    is editable, so a pull or checkout inside the pack's grove/ moves the
+    engine while the pin stays where it was."""
+    if not ENGINE_IN_PACK:
+        return []
+    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
+    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
+    running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+    if not m or not running:
+        return []
+    pinned, out = m.group(1), []
+    if running != pinned:
+        out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
+    if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+        out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+    return out
+
+
+CONSTRAINTS_FILE = HERE / "constraints.txt"  # exported from uv.lock; the install pins its dependencies to it
+
+
+def pinned_version(name: str) -> str:
+    """The version constraints.txt pins name to ("" when there is no such file or line)."""
+    try:
+        text = CONSTRAINTS_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(rf"(?mi)^{re.escape(name)}==([^\s;]+)", text)
+    return m.group(1) if m else ""
+
+
+def dependency_drift(name: str = "textual") -> tuple[str, str, str]:
+    """(installed, pinned, warning) for one dependency: the warning is "" when
+    they agree or either is unknown."""
+    try:
+        from importlib import metadata
+        have = metadata.version(name)
+    except Exception:
+        have = ""
+    want = pinned_version(name)
+    warning = ""
+    if have and want and have != want:
+        warning = (f"{name} {have} is installed, but constraints.txt pins {want}: reinstall with"
+                   f' uv tool install --editable --reinstall "{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"')
+    return have, want, warning
+
+
 def cmd_info(a) -> None:
     """grove info: who this grove is (its name, environment, machine, <dev>,
     pack, version, contracts and features); --json as one document on stdout;
@@ -7711,9 +7760,14 @@ def cmd_info(a) -> None:
                                           for p in f["plugins"]) or "-"])
     except Fail as e:
         rows.append(["plugins", f"no: {e}"])
+    have, want, dep_warning = dependency_drift("textual")
+    if have or want:
+        rows.append(["textual", f"{have or '?'} (pinned {want or 'none'})"])
     width = max(len(k) for k, _ in rows)
     for k, v in rows:
         print(f"{k:<{width}}  {v}")
+    for why in [*engine_drift(), *([dep_warning] if dep_warning else [])]:
+        warn(why)
 
 # --- triage ----------------------------------------------------------------------
 # grove triage [<text>]: when grove misbehaves, an agent finds out why. grove
@@ -10383,6 +10437,12 @@ def setup_status() -> None:
             note("  install writes them: grove's skills and CLAUDE.md for agy.")
     print()
     explain_submodules()
+    drift = [*engine_drift(), *([dependency_drift("textual")[2]] if dependency_drift("textual")[2] else [])]
+    if drift:
+        step("Engine")
+        for why in drift:
+            warn(f"  {why}")
+        print()
     step("Global git config")
     table(["STATE", "KEY", "WANTED", "CURRENT"], git_config_rows(), "  ")
     print()

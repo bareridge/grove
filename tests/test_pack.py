@@ -558,6 +558,56 @@ def test_setup_status_flags_a_submodule_off_its_pin(sb):
     assert states() == "moved, unpushed"
 
 
+def test_info_and_setup_status_warn_when_the_engine_drifts_from_the_pin(sb):
+    """The running engine is not the commit the pack records, or its folder has
+    edits: grove info and setup status warn, and say what to do. On the pin,
+    nothing is said."""
+    pack, engine = submodule_world(sb)
+    script = engine / "grove.py"
+    for cmd in (("info",), ("setup", "status")):
+        r = run(sb, script, *cmd)
+        assert "but the pack pins" not in r.stdout + r.stderr and "uncommitted changes" not in r.stdout + r.stderr
+    pinned = sb.git("rev-parse", "HEAD", cwd=engine)
+    (engine / "NOTES.txt").write_text("x\n", encoding="utf-8")
+    sb.git("add", "NOTES.txt", cwd=engine)
+    sb.git("commit", "-q", "-m", "moves the engine off the pin", cwd=engine)
+    moved = sb.git("rev-parse", "HEAD", cwd=engine)
+    for cmd in (("info",), ("setup", "status")):
+        r = run(sb, script, *cmd)
+        out = r.stdout + r.stderr
+        assert f"engine: {moved[:7]}, but the pack pins {pinned[:7]}" in out and "check out the pinned commit" in out
+    (engine / "grove.py").write_text((engine / "grove.py").read_text(encoding="utf-8") + "\n# an edit\n", encoding="utf-8")
+    assert "uncommitted changes" in run(sb, script, "info").stderr + run(sb, script, "info").stdout
+
+
+def test_no_drift_warning_outside_a_pack(sb, repo):
+    """Run from a plain checkout (the layout before the split), nothing is pinned, so nothing is said."""
+    out = sb.grove("info")
+    assert "but the pack pins" not in out.out + out.err
+
+
+def test_constraints_txt_matches_the_lock():
+    """constraints.txt is what uv.lock exports (uv export --no-hashes --no-dev --no-emit-project);
+    the install steps use it, so a change to the lock needs it regenerated."""
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("uv is not installed")
+    r = subprocess.run([uv, "export", "--frozen", "--no-hashes", "--no-dev", "--no-emit-project", "-q"], cwd=CHECKOUT,
+                       capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    def body(text: str) -> str:  # the header names the command line it was made with
+        return "\n".join(x for x in text.replace("\r\n", "\n").splitlines() if not x.startswith("#    uv export"))
+
+    have = (CHECKOUT / "constraints.txt").read_text(encoding="utf-8")
+    assert body(have) == body(r.stdout), \
+        "constraints.txt is out of date: uv export --no-hashes --no-dev --no-emit-project -o constraints.txt"
+
+
+def test_the_install_steps_use_the_constraints():
+    readme = (CHECKOUT / "README.md").read_text(encoding="utf-8")
+    assert "--constraints" in readme and "constraints.txt" in readme
+
+
 def test_the_example_pack_is_valid(sb):
     """examples/pack, which a new pack starts from, is one grove reads with no
     error: info and policy work with GROVE_PACK naming a copy of it (CI also
