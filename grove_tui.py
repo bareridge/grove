@@ -467,7 +467,7 @@ class Board:
 
     def slugs(self) -> dict[str, str]:
         """{<owner>/<name>, lower case: repo} of the repos cloned here."""
-        return {slug.lower(): r for r in self.g.board_repos(self.only) if (slug := self.g.repo_slug(r))}
+        return {slug.lower(): r for r in self.g.board_repos(self.only) for slug in self.g.repo_slugs(r)}
 
     def tree_of(self, pr: dict, here: dict[str, str]) -> tuple[str, Path] | None:
         """(repo, path) of the open worktree on a PR's branch, if there is one."""
@@ -2279,7 +2279,7 @@ class BoardScreen(Screen):
         if not row or not row["pr"]:
             self.app.notify("No PR for this row" + ("" if not row else " yet") + ".", severity="warning")
             return
-        slug = self.tui.g.repo_slug(row["repo"])
+        slug = self.tui.g.pr_slug(row["repo"])
         url = row["pr"].get("url") or (f"https://github.com/{slug}/pull/{row['pr']['number']}" if slug else "")
         self.tui.browse(url)
 
@@ -3810,7 +3810,7 @@ class GroveTui(App, inherit_bindings=False):
         are doing), and the brief: /review-pr, as a second look."""
         g, n = self.g, str(pr["number"])
         folder = f"review-PR{n}"
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}   (autoReview)")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, pr["repo"])], f"grove new-review {repo} {n}   (autoReview)")
         if code != 0:
             self.after(code, out, "", f"autoReview: grove new-review {repo} {n} failed")
             return
@@ -3833,7 +3833,7 @@ class GroveTui(App, inherit_bindings=False):
             self.notify("No PR asks for your review." if not b.reviews_why else f"Review requests not read: {b.reviews_why}",
                         severity="warning" if b.reviews_why else "information")
             return
-        here = {slug.lower(): r for r in g.board_repos(None) if (slug := g.repo_slug(r))}
+        here = {slug.lower(): r for r in g.board_repos(None) for slug in g.repo_slugs(r)}
         options = []
         for p in b.reviews:
             hint = p["author"] + (" · draft" if p["isDraft"] else "")
@@ -3858,7 +3858,7 @@ class GroveTui(App, inherit_bindings=False):
         if act == "open":
             self.browse(pr["url"])
         elif act == "checkout":
-            await self.check_out_review(repo, str(pr["number"]))
+            await self.check_out_review(repo, str(pr["number"]), pr["repo"])
 
     # --- my PRs ---------------------------------------------------------------------
 
@@ -5558,8 +5558,12 @@ and say so in one line. Nothing else.""")
             return
         await self.check_out_review(repo, n)
 
-    async def check_out_review(self, repo: str, n: str) -> None:
-        """Confirm and run grove new-review for PR #n of repo, with an optional brief."""
+    def pr_repo_args(self, repo: str, slug: str) -> list[str]:
+        """new-review's --pr-repo, when the PR asked for is on another GitHub repo than repo's PRs'."""
+        return ["--pr-repo", slug] if slug and slug.lower() != self.g.pr_slug(repo).lower() else []
+
+    async def check_out_review(self, repo: str, n: str, slug: str = "") -> None:
+        """Confirm and run grove new-review for PR #n of repo (on GitHub repo slug, when not repo's PRs'), with an optional brief."""
         g = self.g
         brief = await self.ask_brief(f"review-PR{n}")
         if brief is None:
@@ -5573,7 +5577,7 @@ and say so in one line. Nothing else.""")
             lines.append("Its claude reads your brief first.")
         if not await self.ask(Confirm(f"Review PR #{n} in {repo}", lines, yes="Check it out")):
             return
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, slug)], f"grove new-review {repo} {n}")
         self.after(code, out, f"{folder} is ready.", f"grove new-review {n} failed")
         if code == 0:
             self.deliver(repo, folder, brief, [])
