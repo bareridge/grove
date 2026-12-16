@@ -566,3 +566,72 @@ def test_backup_refuses_what_is_not_a_key_and_never_echoes_the_key_when_op_fails
 def test_the_old_forms_are_untouched_by_the_new_subcommands(sb):
     r = sb.grove("secret", "--help")
     assert r.code == 0 and "run" in r.out and "get" in r.out
+
+
+# --- the link to type it on a desktop, and registering a passkey there ---
+
+LINK = "https://box.example.ts.net/secret/0b3c1f9e-6a41-4c52-9a5e-1d2f3a4b5c6d"
+
+
+def with_link(value, url=LINK):
+    """A bridge that sends the link first (as it does for an ask with "link": true), then the phone's sealed answer."""
+    answer = fake_phone(value)
+    return lambda q: ([{"pending": True, "id": "req-1", **({"url": url} if url else {})}] if q.get("link") is True else []) + answer(q)
+
+
+def test_ask_prints_the_link_and_still_runs_with_the_value(sb, tmp_path, sockdir, bridge, value):
+    b = bridge(with_link(value))
+    out = tmp_path / "seen.txt"
+    r = grove_secret(sb, sockdir, "run", "--env", "TOKEN", "--", sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(os.environ['TOKEN'])")
+    assert r.code == 0, r
+    assert out.read_text() == value
+    assert b.requests[0]["link"] is True
+    assert LINK in r.err and value not in r.out and value not in r.err
+    assert "the request's key fingerprint is" in r.err
+
+
+def test_a_bridge_that_sends_no_link_changes_nothing(sb, tmp_path, sockdir, bridge, value):
+    bridge(with_link(value, url=""))  # pending with no address, then the answer
+    r = grove_secret(sb, sockdir, "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass")
+    assert r.code == 0, r
+    assert "/secret/" not in r.err
+
+
+@pytest.mark.parametrize("url", ["http://box.example.ts.net/secret/0b3c1f9e-6a41-4c52-9a5e-1d2f3a4b5c6d",
+                                 "https://box.example.ts.net/secret/x?next=https://evil.example.com",
+                                 "https://box.example.ts.net/secret/0b3c1f9e-6a41-4c52-9a5e-1d2f3a4b5c6d\x1b[2J",
+                                 "javascript:alert(1)"])
+def test_a_link_that_is_not_this_shape_is_never_printed(sb, tmp_path, sockdir, bridge, value, url):
+    bridge(with_link(value, url=url))
+    r = grove_secret(sb, sockdir, "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass")
+    assert r.code == 0, r
+    assert "/secret/" not in r.err and "\x1b" not in r.err
+
+
+def test_a_denial_after_the_link_still_exits_as_before(sb, tmp_path, sockdir, bridge):
+    bridge(lambda q: [{"pending": True, "id": "r", "url": LINK}, {"ok": False, "error": "Denied."}])
+    marker = tmp_path / "ran"
+    r = grove_secret(sb, sockdir, "run", "--env", "TOKEN", "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+    assert r.code == 20 and not marker.exists()
+
+
+def test_pair_browser_prints_the_code_and_the_page(sb, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True, "code": "12345678", "expires": 1, "url": "https://box.example.ts.net/secret/pair"}])
+    r = grove_secret(sb, sockdir, "pair-browser")
+    assert r.code == 0, r
+    assert b.requests[0]["op"] == "pair-browser"
+    assert "12345678" in r.out and "https://box.example.ts.net/secret/pair" in r.out
+
+
+def test_pair_browser_on_an_older_bridge_says_so(sb, sockdir, bridge):
+    bridge(lambda q: [{"ok": False, "error": 'op is "ask", "read" or "pair".'}])
+    r = grove_secret(sb, sockdir, "pair-browser", ok=None)
+    assert r.code == 1 and "older than passkeys" in r.err
+
+
+def test_passkeys_lists_and_unpair_removes(sb, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True, "passkeys": [{"id": "passkey-ab12", "name": "Desk", "created": 1}]}] if q["op"] == "passkeys" else [{"ok": True}])
+    r = grove_secret(sb, sockdir, "passkeys")
+    assert r.code == 0 and "passkey-ab12" in r.out and "Desk" in r.out
+    r = grove_secret(sb, sockdir, "unpair-browser", "passkey-ab12")
+    assert r.code == 0 and b.requests[-1] == {"op": "passkey-remove", "id": "passkey-ab12"}

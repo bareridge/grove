@@ -3058,6 +3058,12 @@
           "$ref": "#/$defs/to.secrets.unwatch"
         },
         {
+          "$ref": "#/$defs/to.secrets.passkeys"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.passkey.remove"
+        },
+        {
           "$ref": "#/$defs/to.secrets.decide"
         },
         {
@@ -3190,6 +3196,9 @@
         },
         {
           "$ref": "#/$defs/from.secrets.pending"
+        },
+        {
+          "$ref": "#/$defs/from.secrets.passkeys"
         },
         {
           "$ref": "#/$defs/from.vault.status"
@@ -4880,6 +4889,72 @@
         }
       ],
       "description": "What a pane's agent changed in its worktree."
+    },
+    "to.secrets.passkeys": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkeys"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "secrets extension. Asks for the passkeys registered from a desktop browser; answered by secrets.passkeys."
+    },
+    "to.secrets.passkey.remove": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkey.remove"
+        },
+        "id": {},
+        "device": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "device"
+      ],
+      "description": "secrets extension. Removes a registered passkey by its device id (never a phone)."
+    },
+    "from.secrets.passkeys": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkeys"
+        },
+        "id": {},
+        "passkeys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "created": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "created"
+            ]
+          }
+        }
+      },
+      "required": [
+        "t",
+        "passkeys"
+      ],
+      "description": "secrets extension. The registered passkeys: id, name and when registered (ms), never key material."
     }
   }
 }

@@ -12,6 +12,7 @@ import { DeviceKeys } from "./keys";
 import { opReader, tokenFile, type RunOp, runOp } from "./op";
 import { locate as locateIn, worktreeName, type Where } from "../peer";
 import { listenSecrets } from "./socket";
+import { secretWeb } from "./web";
 import type { VaultFactory } from "./vault";
 
 /** What a phone's push needs to know of a request: the shape of a mobile `Notice`, with no secret in it. */
@@ -52,6 +53,8 @@ export interface SecretsConfig {
   grantMs?: number;
   /** The vault (bridge/secrets/vault/), given by main.ts only when GM_VAULT=on: absent, none of its code is loaded. */
   sealed?: VaultFactory;
+  /** This bridge's address for links (`https://<name>`): given by main.ts, which knows the port. Absent: no link is printed. */
+  baseUrl?: () => Promise<string | null>;
   /** Tests give their own view of /proc. */
   peer?: Parameters<typeof listenSecrets>[0]["peer"];
 }
@@ -135,6 +138,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
     } catch (e: any) {
       host.log(`vault: not started: ${String(e?.message ?? e).slice(0, 100)}`);
     }
+    const web = secretWeb({ broker, keys });
     let socket: { stop(): void } | null = null;
     const stopWatching = (conn: Conn) => void watchers.delete(conn);
 
@@ -143,6 +147,10 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       broker,
       keys,
       socketPath,
+      // The page where a person types a requested value, approved with a passkey (bridge/secrets/web.ts).
+      httpPrefix: {
+        "/secret/": (req, ctx) => (cfg.enabled === false ? null : web(req, ctx)),
+      },
       // The messages are described in docs/bridge-protocol.md ("Secrets").
       messages: {
         ...vaultPart?.messages,
@@ -159,6 +167,13 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
           stopWatching(conn);
           conn.send({ t: "ok", id: m.id });
         },
+        // Passkeys registered from a desktop browser: listed and removed here (a phone has no entry in this list).
+        "secrets.passkeys": (conn, m) => conn.send({ t: "secrets.passkeys", id: m.id, passkeys: keys.passkeyList() }),
+        "secrets.passkey.remove": async (conn, m) => {
+          if (!(await keys.removePasskey(m.device))) return conn.send({ t: "error", id: m.id, message: "No passkey has that id." });
+          broker.record({ event: "unpaired", device: m.device, note: "passkey" });
+          conn.send({ t: "ok", id: m.id });
+        },
         "secrets.provide": (conn, m) => {
           const err = broker.provide(m);
           conn.send(err ? { t: "error", id: m.id, message: err } : { t: "ok", id: m.id });
@@ -171,7 +186,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       start: async () => {
         if (cfg.enabled === false) return;
         await keys.load();
-        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, log: host.log });
+        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log });
         host.log(`secrets: asking on ${socketPath}; ${keys.list.length} paired device${keys.list.length === 1 ? "" : "s"}`);
       },
       stop: () => {

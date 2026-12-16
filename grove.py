@@ -11041,7 +11041,9 @@ def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup}[a.action](a)
+            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
+            "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
     if code:
         raise SystemExit(code)
 
@@ -11354,7 +11356,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -11370,6 +11372,10 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("list", allow_abbrev=False, help="the names the Grove vault remembers (never a value)")
     ssp = ssub.add_parser("forget", allow_abbrev=False, help="forget a remembered secret (the phone approves)")
     ssp.add_argument("name", metavar="NAME")
+    ssub.add_parser("pair-browser", allow_abbrev=False, help="print a one-time code to register a passkey in a desktop browser, which then approves typed secrets")
+    ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
+    ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
+    ssp.add_argument("id", metavar="ID")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")

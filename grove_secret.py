@@ -52,6 +52,14 @@ here) nothing differs from before: no extra request is made.
     grove secret forget NAME             the bridge forgets NAME (a phone approval)
     grove secret backup --to-1password   the vault's key, from the phone, into the user's 1Password with the desktop `op`
 
+Typing at a desktop: with "link": true on an ask the bridge first sends {"pending": true, "id", "url"} and grove
+prints the link (https://<bridge>/secret/<id>): a page where the value is sealed in the browser and approved with a
+passkey, whichever answers first (the phone's card or the page) winning. grove never sees a value but the one it opens.
+
+    grove secret pair-browser            a one-time code, and the page, to register a passkey in a browser
+    grove secret passkeys                the registered passkeys (id and name)
+    grove secret unpair-browser ID       remove one
+
 Not protected against: a process of the same user on this machine, which can read the
 running command's environment.
 """
@@ -215,8 +223,9 @@ def unseal(blob: bytes, private, recipient: bytes, request: str, nonce: str) -> 
         raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
 
 
-def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say) -> dict:
-    """Sends one request line, waits for the answer line: the reply, or a SecretError."""
+def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pending=None) -> dict:
+    """Sends one request line, waits for the answer line: the reply, or a SecretError. A bridge that was asked for
+    it (`"link": true`) may first send `{"pending": true, "id", "url"}`: on_pending gets it, and the wait goes on."""
     path = sock or socket_path()
     if not hasattr(socket, "AF_UNIX"):
         raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here).", EXIT_UNREACHABLE)
@@ -236,27 +245,33 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say) -> dict
             say("Waiting for the phone...")
         deadline = time.monotonic() + wait
         buf = b""
-        while b"\n" not in buf:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED)
-            s.settimeout(left)
+        while True:
+            while b"\n" not in buf:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED)
+                s.settimeout(left)
+                try:
+                    chunk = s.recv(65536)
+                except socket.timeout:
+                    raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED) from None
+                except OSError as e:
+                    raise SecretError(f"The bridge's connection failed: {e.strerror or type(e).__name__}.", EXIT_UNREACHABLE) from None
+                if not chunk:
+                    break
+                buf += chunk
             try:
-                chunk = s.recv(65536)
-            except socket.timeout:
-                raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED) from None
-            except OSError as e:
-                raise SecretError(f"The bridge's connection failed: {e.strerror or type(e).__name__}.", EXIT_UNREACHABLE) from None
-            if not chunk:
-                break
-            buf += chunk
-        try:
-            reply = json.loads(buf.split(b"\n", 1)[0])
-        except ValueError:
-            raise SecretError("The bridge closed the connection without an answer it could give." if not buf.strip()
-                              else "The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE if not buf.strip() else EXIT_FAIL) from None
-        if not isinstance(reply, dict):
-            raise SecretError("The bridge sent an answer grove cannot read.")
+                reply = json.loads(buf.split(b"\n", 1)[0])
+            except ValueError:
+                raise SecretError("The bridge closed the connection without an answer it could give." if not buf.strip()
+                                  else "The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE if not buf.strip() else EXIT_FAIL) from None
+            if not isinstance(reply, dict):
+                raise SecretError("The bridge sent an answer grove cannot read.")
+            if reply.get("pending") is True and on_pending is not None and b"\n" in buf:
+                on_pending(reply)
+                buf = buf.split(b"\n", 1)[1]
+                continue
+            break
         if reply.get("ok") is not True:
             raise refusal(str(reply.get("error") or ""), what)
         return reply
@@ -283,8 +298,14 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
         say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {fingerprint(pub)}; "
             "check the phone shows the same before sending.")
     msg = {"op": "ask", "name": name, "label": label, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd(),
-           "pubkey": base64.b64encode(pub).decode("ascii")}
-    reply = _exchange(msg, name, sock, wait, say)
+           "pubkey": base64.b64encode(pub).decode("ascii"), "link": True}
+
+    def pending(note: dict) -> None:
+        url = note.get("url")
+        if say and isinstance(url, str) and LINK_SHAPE.fullmatch(url):
+            say(f"Or type it on this desktop (approved with a passkey): {url}")
+
+    reply = _exchange(msg, name, sock, wait, say, pending)
     try:
         blob = base64.b64decode(reply.get("ciphertext") or "", validate=True)
     except (ValueError, TypeError):
@@ -408,6 +429,74 @@ def forget(name: str, sock: Path | None = None, say=None) -> None:
         if e.code == EXIT_FAIL and "op is" in str(e):  # the bridge's reply to an op it has not got
             raise SecretError(f"This bridge cannot forget {name} from the desktop yet: forget it in the app (Settings, Grove vault).") from None
         raise
+
+
+def _simple(op: str, extra: dict | None = None, sock: Path | None = None) -> dict:
+    return _exchange({"op": op, **(extra or {})}, op, sock, 15, None)
+
+
+def pair_browser(sock: Path | None = None) -> tuple[str, str]:
+    """A one-time code (5 minutes) to register a passkey in a browser, and the page to type it on ("" when the bridge has no address)."""
+    r = _simple("pair-browser", sock=sock)
+    code = r.get("code")
+    if not isinstance(code, str) or not re.fullmatch(r"[0-9]{8}", code):
+        raise SecretError("The bridge's answer had no pairing code.")
+    url = r.get("url")
+    return code, url if isinstance(url, str) and url.startswith("https://") else ""
+
+
+LINK_SHAPE = re.compile(r"https://[A-Za-z0-9.:_-]+/secret/[0-9a-f-]{36}")
+
+
+def pending_requests(sock: Path | None = None) -> list[dict]:
+    """The typed requests waiting on this machine's bridge that have a link to type them on (for grove tui);
+    [] when there are none, no bridge, or an older one. Never a value: the bridge has none."""
+    try:
+        r = _exchange({"op": "pending"}, "pending", sock, 5, None)
+    except SecretError:
+        return []
+    out = []
+    for q in r.get("requests") if isinstance(r.get("requests"), list) else []:
+        if isinstance(q, dict) and isinstance(q.get("url"), str) and LINK_SHAPE.fullmatch(q["url"]) and isinstance(q.get("name"), str):
+            out.append({k: q.get(k) for k in ("id", "name", "label", "worktree", "agent", "expires", "url")})
+    return out
+
+
+def main_pair_browser(a) -> int:
+    try:
+        code, url = pair_browser()
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        if e.code == EXIT_FAIL and "op is" in str(e):
+            print("This bridge is older than passkeys: update it.", file=sys.stderr)
+        return e.code
+    print(f"Open {url or 'https://<this machine>/secret/pair'} in a browser and type this code (5 minutes, once): {code}")
+    return 0
+
+
+def main_passkeys(a) -> int:
+    try:
+        r = _simple("passkeys")
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    keys = r.get("passkeys") if isinstance(r.get("passkeys"), list) else []
+    for k in keys:
+        if isinstance(k, dict):
+            print(f"{k.get('id')}\t{k.get('name') or ''}")
+    if not keys:
+        print("No passkey is registered: grove secret pair-browser.", file=sys.stderr)
+    return 0
+
+
+def main_unpair_browser(a) -> int:
+    try:
+        _simple("passkey-remove", {"id": a.id})
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"Removed {a.id}.")
+    return 0
 
 
 def main_list(a) -> int:

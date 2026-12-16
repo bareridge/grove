@@ -60,7 +60,7 @@ export function locate(panes: PaneView[], cwd: string): Where {
 export interface LineSocketOptions {
   path: string;
   /** One request line to its answer. `cancelOn` is called with what to do if the asker goes away first. */
-  handle: (line: string, cancelOn: (fn: () => void) => void) => Promise<unknown>;
+  handle: (line: string, cancelOn: (fn: () => void) => void, notify: (line: unknown) => void) => Promise<unknown>;
   /** What the log calls it ("secrets", "notify"). */
   name: string;
   log?: (line: string) => void;
@@ -94,7 +94,7 @@ export function listenLines(o: LineSocketOptions): { stop(): void } {
         const line = s.data.buf.slice(0, nl);
         s.data.buf = "";
         void o
-          .handle(line, (fn) => (s.data.cancel = fn))
+          .handle(line, (fn) => (s.data.cancel = fn), (m) => void s.write(JSON.stringify(m) + "\n"))
           .catch((e: any) => ({ ok: false, error: String(e?.message ?? e) }))
           .then((out) => {
             s.write(JSON.stringify(out) + "\n");
