@@ -30,6 +30,8 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
    ```
    If the rebase hits conflicts, `git rebase --abort`, report the conflicting files, and stop. If `origin/<base>` does not exist (the integration branch was never pushed, or is gone), say so and stop: the PR has nothing to go against.
 
+   **The repo's preFinish check.** When `grove policy <repo>` shows a `PREFINISH` command, run `grove pre-finish` in the worktree before anything is pushed (`grove publish` and `publish-quick` run it themselves). If it fails, stop: its output is shown and nothing is pushed; fix what it reports, commit, and run it again. Only when the user says to go past it, run `grove pre-finish --skip-pre-finish` (it prints the line to put in the PR body, `PR body line: ...`; add that line to the PR body in step 5), or pass `--skip-pre-finish` to `grove publish`. A repo with no `preFinish` has nothing to run.
+
 3. **Run the repo's tests** if the CLAUDE.md/AGENTS.md names a suite and you have not run it since the last change. Report failures and stop on red.
 
    **Quick change, no PR.** A quick change opens a PR by default. **Only in a repo whose policy has `directPush` true and `protected` false** (`grove policy <repo>`), when the user asks to skip the PR ("push it straight to main", "no PR"), push it directly instead of steps 4-6:

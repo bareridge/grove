@@ -20,6 +20,7 @@ typically; GROVE_DEV_ROOT overrides it):
                       check a change is clean and pushed, and print the command that continues it on another machine
   grove publish       <repo> <folder>         skip the PR: push a quick change or a no-code ticket to main, or its
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
+  grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
                       remove a worktree: a ticket's or quick change's after merge, or a review checkout.
@@ -583,11 +584,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "preFinish")
 BOOL_KEYS = ("directPush", "protected", "autoReview")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode")
+OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "preFinish")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1188,6 +1189,8 @@ def policy(entry: dict) -> dict:
         "ticketsFolder": entry.get("ticketsFolder") or None,
         # The permission mode its agents start in (MODES); None: each agent's own default.
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
+        # A command run in the worktree before finish pushes anything; None: no check.
+        "preFinish": entry["preFinish"].strip() if isinstance(entry.get("preFinish"), str) and entry["preFinish"].strip() else None,
     }
 
 
@@ -5739,6 +5742,8 @@ def cmd_publish(a) -> None:
         git("rebase", "--abort", cwd=path)
         raise Fail(f"Rebase on origin/{target} hit conflicts and was aborted; nothing was pushed. Resolve with 'git rebase origin/{target}' in {path}.")
     count = git_count(f"origin/{target}..HEAD", path)
+    if count:
+        run_pre_finish(a.repo, path, bool(getattr(a, "skip_pre_finish", False)))
     if count and not getattr(a, "anyway", False) and (why := identity_refusal(path, a.repo, [f"origin/{target}..HEAD"])):
         raise Fail(why)
     if count == 0:
@@ -5756,6 +5761,58 @@ def cmd_publish(a) -> None:
     ok(f"{pushed}. main is at {git_out('log', '--oneline', '-1', cwd=base)}. Clean up with grove remove (in it: removed once its tab closes) or grove remove {a.repo} {branch}.")
     if not quick:
         print("  No PR, so the ticket was not moved: move it as its state says (the /finish-ticket skill does).")
+
+
+# --- commands: pre-finish -------------------------------------------------------
+# A repo's "preFinish" policy is a command (style checks, a patch checker, the
+# project's own precheck) that must pass before anything is pushed. /finish-ticket
+# runs grove pre-finish before its push, grove publish runs it itself.
+
+def pre_finish_shell_argv(command: str) -> list[str]:
+    """The command as the platform's shell runs it: sh -c, or cmd /c on Windows."""
+    return ["cmd.exe", "/c", command] if os.name == "nt" else ["sh", "-c", command]
+
+
+def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
+    """Run the repo's preFinish command in path. Returns "" when there is none or
+    it passed, else the line for the PR body (skipped). A failure raises Fail,
+    its output already shown, so nothing is pushed."""
+    entry = find_repo(repo)
+    command = policy(entry)["preFinish"] if entry else None
+    if not command:
+        return ""
+    if skip:
+        warn(f"preFinish skipped (--skip-pre-finish): {command}")
+        return f"preFinish check skipped (`{command}` was not run before this push)."
+    step(f"preFinish: {command}")
+    try:
+        code = subprocess.run(pre_finish_shell_argv(command), cwd=path).returncode
+    except OSError as e:
+        raise Fail(f"preFinish could not start ({command}): {e}. Nothing was pushed.") from None
+    if code == 127 or (os.name == "nt" and code == 9009):
+        raise Fail(f"preFinish command not found ({command}), exit {code}. Nothing was pushed. Fix the policy (grove policy {repo} --set preFinish=...), "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if code:
+        raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    ok("preFinish passed")
+    return ""
+
+
+def cmd_pre_finish(a) -> None:
+    """grove pre-finish [path] [--skip-pre-finish]: the repo's preFinish check,
+    for /finish-ticket before it pushes. With --skip-pre-finish it runs nothing
+    and prints the line the PR body must carry."""
+    path = Path(a.path).resolve() if a.path else here_checkout()[1]
+    try:
+        repo = path.relative_to(os.path.realpath(DEV_ROOT)).parts[0]
+    except ValueError:
+        raise Fail(f"{path} is not under {DEV_ROOT} (<repo>/<folder>).") from None
+    line = run_pre_finish(repo, path, a.skip_pre_finish)
+    if line:
+        print(f"PR body line: {line}")
+    elif not (find_repo(repo) and policy(find_repo(repo))["preFinish"]):
+        print(f"  No preFinish check for {repo}: nothing to run.")
 
 
 # --- commands: review checkouts -----------------------------------------------
@@ -7769,6 +7826,8 @@ def policy_problems() -> list[str]:
                            f'{str(bool(e[k])).lower()}' + (" (a non-empty string is true, even \"false\")" if isinstance(e[k], str) else "") + ".")
         if "ticketsFolder" in e and e["ticketsFolder"] is not None and not isinstance(e["ticketsFolder"], str):
             out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
+        if "preFinish" in e and e["preFinish"] is not None and not isinstance(e["preFinish"], str):
+            out.append(f'{at}: "preFinish" is a command (a string) or null, not {json.dumps(e["preFinish"])}: grove reads it as no check.')
 
     for path in (REPOS_PATH, REPOS_LOCAL_PATH):
         items = entries(path)
@@ -9468,7 +9527,9 @@ def policy_fields(sets: list[str]) -> dict:
         k, sep, v = s.partition("=")
         if not sep or k not in POLICY_KEYS:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
-        if k in ("tracker", "ticketsFolder"):
+        if k == "preFinish":
+            out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
+        elif k in ("tracker", "ticketsFolder"):
             try:
                 out[k] = parse_tracker(v) if k == "tracker" else parse_tickets_folder(v)
             except ValueError as e:
@@ -9619,13 +9680,14 @@ def cmd_policy(a) -> None:
             raise Fail(f"{a.repo} is in neither {REPOS_LOCAL_PATH} nor {REPOS_PATH}. grove add-repo {a.repo} adds it.")
     rows = [policy(r) for r in repos]
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
+    pres = any(p["preFinish"] for p in rows)
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else [])]
+            *(["AGENTMODE"] if modes else []), *(["PREFINISH"] if pres else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
              str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
-             *([p["agentMode"] or "-"] if modes else [])] for p in rows]
+             *([p["agentMode"] or "-"] if modes else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
@@ -11264,14 +11326,20 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
         if name == "remove-ticket":
             sp.add_argument("--no-jira", action="store_true", help=jira_help)
+    skip_pre_help = "do not run the repo's preFinish check (only when the user says so); it is recorded in the PR body"
     anyway_help = "push although a commit is not by the repo's identity (only when the user says so)"
     sp = add("publish", cmd_publish, "push a quick change or a no-code ticket straight to main (or its recorded base), no PR: directPush repos only")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("folder", help="quick-<Name>, or a no-code ticket's PROJ-XXXX[-Name] / GH-12[-Name]")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("publish-quick", cmd_publish_quick, "the same as publish, for a quick change by its ShortName")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the quick change's ShortName")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp = add("pre-finish", cmd_pre_finish, "run the repo's preFinish check (policy) in a worktree before pushing; non-zero when it fails")
+    sp.add_argument("path", nargs="?", help="the worktree (default: the current folder's checkout)")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\")")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")
@@ -11399,7 +11467,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder or agentMode in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode or preFinish (a command, or none) in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
