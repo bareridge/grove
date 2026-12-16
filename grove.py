@@ -35,6 +35,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove policy        [<repo>] [--init-local]   each repo's policy and worktree setup, defaults filled in
                       (--init-local: write repos.local.json from repos.example.json, or bring it up to date)
                       <repo> --set key=value [--share] | --reset | --here on|off   change it (repos.local.json, config.json, or a PR)
+  grove device        [add|list|remove|take|release] [<name>] [--for 30m] [--no-wait]   a test machine one agent holds at a time (opt-in)
   grove info          [--json] [--name <text>|none]   who this grove is: name, environment, machine, pack, version, features
   grove triage        [<text>] [--no-agent] [--json]   grove misbehaves: snapshot its state and logs, and start an
                       agent that finds the cause and drafts an issue (it asks before posting or changing anything)
@@ -6985,6 +6986,7 @@ def cmd_board(a) -> None:
     trees = board_trees(board_repos(a.repo))
     if not trees:
         print("No open worktrees.")
+        show_devices()
         return
     spaces, panes, no_herdr = herdr_state()
     keys = ticket_keys(trees)
@@ -7000,10 +7002,26 @@ def cmd_board(a) -> None:
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
     table(["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"], rows)
+    show_devices()
     if panes is None:
         dim(f"No workspace or agent state ({no_herdr}).")
     if not hdr and any(k[0] == "jira" for k in keys.values()):
         dim(f"Jira status needs JIRA_EMAIL and JIRA_API_TOKEN: {JIRA_HINT}")
+
+
+def device_rows(with_status: bool = True) -> list[dict]:
+    """The devices added (grove device), none for most: a board with no device is as it was."""
+    try:
+        return sibling_module("grove_device").device_rows(grove_module(), with_status)
+    except Exception:  # noqa: BLE001 - a surprise in an optional part never stops the board
+        return []
+
+
+def show_devices() -> None:
+    if devs := device_rows():
+        gd = sibling_module("grove_device")
+        for r in devs:
+            dim("device " + gd.summary(r))
 
 
 def board_json(repo: str | None, local: bool) -> None:
@@ -7020,6 +7038,8 @@ def board_json(repo: str | None, local: bool) -> None:
         except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
             load = None
         doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
+        if devs := device_rows(not local):  # only where a device was added: the document is as it was otherwise
+            doc["devices"] = devs
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
     out.write(text + "\n")
     out.flush()
@@ -11116,6 +11136,11 @@ def cmd_schedule(a) -> None:
     sibling_module("grove_schedule").main(grove_module(), a)
 
 
+def cmd_device(a) -> None:
+    """grove device add|list|remove|take|release: one agent at a time holds a test machine (grove_device.py)."""
+    sibling_module("grove_device").main(grove_module(), a)
+
+
 def cmd_bridge(a) -> None:
     """grove bridge setup|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
     sibling_module("grove_bridge").main(grove_module(), a)
@@ -11463,6 +11488,13 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--share", action="store_true", help="add, remove: the pack's schedules.json (by PR) instead of schedules.local.json")
     sp.add_argument("--watch", action="store_true", help="tick: keep going (what add starts in the background)")
     sp.add_argument("--json", action="store_true", help="list, runs: as JSON, for a program such as grove-mobile (with the approvals waiting for you)")
+    sp = add("device", cmd_device, "a test machine one agent at a time holds (opt-in): add, list, remove, take [--for 30m], release")
+    sp.add_argument("action", nargs="?", choices=["list", "add", "remove", "take", "release"],
+                    help="list (default), add <name> [--status <cmd>], remove <name>, take <name> [--for 30m] [--no-wait], release <name>")
+    sp.add_argument("name", nargs="?", help="the device")
+    sp.add_argument("--status", metavar="<cmd>", help="add: a command whose output (JSON, or key: value lines) is shown beside the device")
+    sp.add_argument("--for", dest="duration", metavar="30m", help="take: how long the lease lasts (default 30m); the holder taking it again renews it")
+    sp.add_argument("--no-wait", action="store_true", help="take: exit 24 at once when another agent holds it, instead of waiting")
     sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, status, logs, restart, uninstall")
     sp.add_argument("action", choices=["setup", "status", "logs", "restart", "uninstall", "run"],
                     help="setup (check Bun and herdr, bun install, settings, install and start), status, logs, restart, uninstall; run is what the service runs")
