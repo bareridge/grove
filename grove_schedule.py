@@ -43,6 +43,7 @@ import collections
 import json
 import os
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -62,9 +63,11 @@ CONSOLE_POLL = 5.0                                                 # seconds bet
 CONSOLE_SOURCES = ("file", "device", "cmd")
 CONSOLE_LINES = 20                                                 # lines of context in a notification, by default
 CONSOLE_COOLDOWN = 60.0                                            # seconds before one pattern notifies again
+CONSOLE_PENDING = 2000                                            # lines waiting for a look, at most (a flood keeps the newest)
 CONSOLE_KEEP = 200                                                 # lines remembered per console
 BODY_MAX = 1000                                                    # what a notification body holds (grove_notify)
-DEFAULT_REDACT = r"(?i)\b(pass(?:word|wd)?|token|secret|api[_ -]?key)\b(\s*[=:]\s*)\S+"
+DEFAULT_REDACT = (r"(?i)([\"']?[\w.-]*(?:pass(?:word|wd)?|token|secret|api[_ -]?key)\w*[\"']?\s*[=:]\s*)"
+                  r"(?:\"[^\"]*\"|'[^']*'|\S+)")                  # name = value, either one quoted, the value whole
 WAIT_PR_LIMIT = 7 * 86400                                          # a wait-pr that long fails the run
 
 
@@ -514,82 +517,126 @@ def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
 # --- console watchers ----------------------------------------------------------------------
 
 class Console:
-    """One log stream, read by a background thread into a ring of its last lines."""
+    """One log stream, read by a background thread. The stream is opened here, before the thread starts, so
+    "from now on" means from the moment of the watcher's look, and a source that cannot be opened is `error`."""
 
-    def __init__(self, source: dict):
+    def __init__(self, source: dict, last: float | None = None):
         self.kind, self.target = next(iter(source.items()))
-        self.tail: collections.deque = collections.deque(maxlen=CONSOLE_KEEP)
-        self.fresh: list[str] = []          # lines not looked at yet
-        self.last = time.time()             # when a line last came (or it started)
+        self.fresh: collections.deque = collections.deque(maxlen=CONSOLE_PENDING)  # lines not looked at yet (the oldest go first)
+        self.history: collections.deque = collections.deque(maxlen=CONSOLE_KEEP)   # lines already looked at
+        self.count = 0                      # lines read, in all
+        self.last = time.time() if last is None else last   # when bytes last came (or it started)
         self.error = ""
         self.proc = None
+        self.fd = None
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.thread = None
+        try:
+            self._open()
+        except (OSError, ValueError) as e:
+            self.error = f"{self.target}: {getattr(e, 'strerror', None) or e}"
+            return
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def alive(self) -> bool:
-        return self.thread.is_alive()
+        return self.thread is not None and self.thread.is_alive()
+
+    def _open(self) -> None:
+        if self.kind == "file":
+            self.fd = os.open(self.target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            os.lseek(self.fd, 0, os.SEEK_END)
+        elif self.kind == "device":
+            self.fd = os.open(self.target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
+        else:
+            argv = self.target if os.name == "nt" else shlex.split(self.target)  # Windows takes the command line as written
+            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.fd = self.proc.stdout.fileno()
 
     def _add(self, raw: bytes) -> None:
-        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
         with self.lock:
-            self.tail.append(line)
-            self.fresh.append(line)
-            self.last = time.time()
+            self.fresh.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+            self.count += 1
+
+    def _read(self):
+        """Bytes, b"" at the end of a command's output, None when there is nothing yet (a file, a device)."""
+        if self.kind == "cmd":
+            return os.read(self.fd, 4096)
+        if self.kind == "device" and os.name != "nt":
+            if not select.select([self.fd], [], [], 0.2)[0]:
+                return None
+            try:
+                return os.read(self.fd, 4096) or None   # a serial line has no end
+            except BlockingIOError:
+                return None
+        chunk = os.read(self.fd, 4096)
+        if chunk:
+            return chunk
+        if self.kind == "file":
+            self._rotated()
+        self.stop.wait(0.2)
+        return None
+
+    def _rotated(self) -> None:
+        """At the end of a file: a shorter one was truncated, a different one at the path was rotated in."""
+        try:
+            now, mine = os.stat(self.target), os.fstat(self.fd)
+        except OSError:
+            return                                      # gone for a moment: the new one is not there yet
+        if (now.st_ino, now.st_dev) != (mine.st_ino, mine.st_dev) and now.st_ino:
+            fd, self.fd = self.fd, os.open(self.target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            os.close(fd)                                # from the start: all of it is new
+        elif now.st_size < os.lseek(self.fd, 0, os.SEEK_CUR):
+            os.lseek(self.fd, 0, os.SEEK_SET)
 
     def _run(self) -> None:
+        buf = b""
         try:
-            if self.kind == "file":
-                self._follow()
-            elif self.kind == "device":
-                with open(self.target, "rb", buffering=0) as f:
-                    buf = b""
-                    while not self.stop.is_set():
-                        chunk = f.read(4096)
-                        if not chunk:
-                            break
-                        *done, buf = (buf + chunk).split(b"\n")
-                        for raw in done:
-                            self._add(raw)
-                        buf = buf[-65536:]
-                self.error = "the device closed"
-            else:
-                self.proc = subprocess.Popen(shlex.split(self.target), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                             stderr=subprocess.STDOUT)
-                for raw in self.proc.stdout:
-                    self._add(raw)
-                self.error = f"the command ended ({self.proc.wait()})"
-        except (OSError, ValueError) as e:
-            self.error = f"{self.target}: {getattr(e, 'strerror', None) or e}"
-
-    def _follow(self) -> None:
-        with open(self.target, "rb") as f:
-            f.seek(0, os.SEEK_END)
             while not self.stop.is_set():
-                pos = f.tell()
-                raw = f.readline()
-                if raw.endswith(b"\n"):
-                    self._add(raw)
+                chunk = self._read()
+                if chunk == b"":
+                    break
+                if chunk is None:
                     continue
-                f.seek(pos)                 # half a line: wait for the rest
-                if os.fstat(f.fileno()).st_size < pos:
-                    f.seek(0)               # truncated (a rotated log)
-                self.stop.wait(0.2)
+                self.last = time.time()                  # progress without a newline is output too
+                *done, buf = (buf + chunk).split(b"\n")
+                for raw in done:
+                    self._add(raw)
+                buf = buf[-65536:]
+            if buf and not self.stop.is_set():
+                self._add(buf)
+            if not self.stop.is_set():
+                self.error = f"the command ended ({self.proc.wait()})" if self.proc else "the device closed"
+        except (OSError, ValueError) as e:
+            if not self.stop.is_set():
+                self.error = f"{self.target}: {getattr(e, 'strerror', None) or e}"
+        finally:
+            try:
+                if self.proc is None and self.fd is not None:
+                    os.close(self.fd)
+            except OSError:
+                pass
 
     def close(self) -> None:
+        """Stop reading, and wait for the reader to let go: a replacement must not share the stream."""
         self.stop.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
+        if self.thread:
+            self.thread.join(2)
 
     def take(self) -> tuple[list[str], list[str]]:
+        """(the lines read before this look, the lines new since the last one)."""
         with self.lock:
-            fresh, self.fresh = self.fresh, []
-            return fresh, list(self.tail)
+            fresh, self.fresh = list(self.fresh), collections.deque(maxlen=CONSOLE_PENDING)
+            before = list(self.history)
+            self.history.extend(fresh)
+            return before, fresh
 
 
 def redact(text: str, extra: list[str]) -> str:
-    text = re.sub(DEFAULT_REDACT, lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = re.sub(DEFAULT_REDACT, lambda m: f"{m.group(1)}[redacted]", text)
     for rx in extra:
         text = re.sub(rx, "[redacted]", text)
     return text
@@ -615,21 +662,21 @@ def console_notify(title: str, body: str) -> str:
 def console_look(g, s: dict, c: Console, st: dict, now: float) -> list[str]:
     """Look at what a console wrote since last time: the lines that say what happened."""
     cfg, name, out = s["console"], s["name"], []
-    fresh, tail = c.take()
+    before, fresh = c.take()
     pats = [(re.compile(p["match"]), p.get("title") or f"{name}: {p['match']}"[:120]) for p in cfg.get("patterns", [])]
+    seen = before + fresh
     for i, line in enumerate(fresh):
         for rx, title in pats:
             if rx.search(line) and now - st["fired"].get(rx.pattern, 0) >= CONSOLE_COOLDOWN:
                 st["fired"][rx.pattern] = now
-                upto = len(tail) - len(fresh) + i + 1   # the context ends at the matching line
-                err = console_notify(title, console_body(tail[:upto], cfg))
+                err = console_notify(title, console_body(seen[:len(before) + i + 1], cfg))  # the context ends at the matching line
                 out.append(f"{name}: {title}" + (f" (not sent: {err})" if err else ""))
     silence = cfg.get("silence")
-    if silence and fresh:
-        st["quiet"] = False
+    if silence and c.last > st.get("last", 0):
+        st["last"], st["quiet"] = c.last, False
     elif silence and not st.get("quiet") and now - c.last >= silence * 60:
-        st["quiet"] = True                              # once, until a line comes again
-        err = console_notify(f"{name}: no output for {silence:g} min", console_body(tail, cfg))
+        st["quiet"] = True                              # once, until output comes again
+        err = console_notify(f"{name}: no output for {silence:g} min", console_body(seen, cfg))
         out.append(f"{name}: silent for {silence:g} min" + (f" (not sent: {err})" if err else ""))
     return out
 
@@ -647,12 +694,12 @@ def console_tick(g, consoles: dict, marks: dict, now: float | None = None) -> li
             consoles[name] = (Console(s["console"]["source"]), s)
             marks[name] = {"fired": {}, "quiet": False}
         c, _ = consoles[name]
-        if not c.alive():                              # a command that ended, a device that closed: again
-            err = c.error
-            consoles[name] = (Console(s["console"]["source"]), s)
-            c = consoles[name][0]
-            c.error = err
+        ended = not c.alive()                          # asked first: what it wrote before ending is still looked at below
         out += console_look(g, s, c, marks[name], now)
+        if ended:                              # a command that ended, a device that closed, a file not there yet: again
+            c.close()
+            c = Console(s["console"]["source"], last=c.last)  # (what it wrote was looked at above; its silence counts on)
+            consoles[name] = (c, s)
         if c.error != state["errors"].get(name, ""):
             state["errors"][name] = c.error
             if not c.error:
@@ -723,6 +770,23 @@ def parse_step(text: str) -> dict:
     return {"do": do, **({"text": body.strip()} if eq and body.strip() else {})}
 
 
+def split_title(text: str) -> tuple[str, str]:
+    """'REGEX=title' at the first "=" that is not escaped or inside a [character class]."""
+    depth, i = 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 1
+        elif ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        elif ch == "=" and not depth:
+            return text[:i], text[i + 1:].strip()
+        i += 1
+    return text, ""
+
+
 def console_def(a) -> dict:
     """The "console" of a schedule from add's flags."""
     given = [(k, v) for k, v in (("file", a.file), ("device", a.device), ("cmd", a.cmd)) if v]
@@ -731,8 +795,8 @@ def console_def(a) -> dict:
     c: dict = {"source": dict(given)}
     pats = []
     for text in a.pattern or []:
-        match, eq, title = text.partition("=")   # the title follows the first "=": a regex with one is written \x3d or [=]
-        pats.append({"match": match, **({"title": title.strip()} if eq and title.strip() else {})})
+        match, title = split_title(text)
+        pats.append({"match": match, **({"title": title} if title else {})})
     if pats:
         c["patterns"] = pats
     if a.silence is not None:
@@ -818,7 +882,7 @@ def run_action(g, a) -> None:
         for s, where in all_defs(g):
             run = last_run(data["runs"], s["name"])
             rows.append({"name": s["name"], "repo": s.get("repo", ""), "trigger": f"cron {s['cron']}" if s.get("cron") else f"on {s['on']}" if s.get("on") else "by hand",
-                         "steps": [st["do"] + (f"={st['text']}" if st.get("text") else "") for st in s["steps"]] or (["notify"] if s.get("on") == "console" else []), "defined": where,
+                         "steps": [st["do"] + (f"={st['text']}" if st.get("text") else "") for st in s.get("steps", [])] or (["notify"] if s.get("on") == "console" else []), "defined": where,
                          "paused": s["name"] in state["paused"], "lastRun": run, "error": state["errors"].get(s["name"], ""),
                          "running": sum(1 for r in data["runs"] if r["schedule"] == s["name"] and r["status"] not in FINAL)})
         if a.json:
