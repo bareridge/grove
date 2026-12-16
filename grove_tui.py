@@ -1795,6 +1795,10 @@ class BoardScreen(Screen):
         read_remote, now = "remote" in b.when, time.time()
         columns = self.columns()
         lines = []
+        for req in t.secrets:  # a request waiting for a value: its own line at the top, Enter opens the page to type it on
+            head = Text(f"🔑 {req['name']}", style=f"bold {YELLOW}")
+            where = f"{req['worktree']} · {req['agent']}" if req.get("worktree") and req.get("agent") else (req.get("worktree") or req.get("agent") or "")
+            lines.append((f"secret\0{req['id']}", (head, Text("secret requested — Enter to type it" + (f" ({where})" if where else ""), style=YELLOW)) + ("",) * max(0, len(columns) - 2)))
         last_group = None
         for row, nested in (nest_steps(rows) if t.grouped else [(r, False) for r in rows]):
             group = (row.get("peer", ""), row["repo"])
@@ -1932,6 +1936,13 @@ class BoardScreen(Screen):
         row = t.row_by_key.get(t.selected or "")
         detail = self.query_one("#detail", Static)
         if not row:
+            if t.selected and t.selected.startswith("secret\0"):
+                req = next((r for r in t.secrets if r["id"] == t.selected.split("\0", 1)[1]), None)
+                if req:
+                    detail.update(Text(f"{req['name']} is waiting for a value" + (f" ({req['label']})" if req.get("label") and req["label"] != req["name"] else "")
+                                       + (f", asked in {req['worktree']}" if req.get("worktree") else "")
+                                       + ".\nEnter opens the page to type it in the browser and approve it with a passkey; the phone can answer it too.", style=YELLOW))
+                    return
             if t.selected and t.selected.startswith("peerrepo\0"):
                 _, peer, repo = t.selected.split("\0", 2)
                 n = sum(1 for r in t.peer_rows if r["peer"] == peer and r["repo"] == repo)
@@ -2248,6 +2259,12 @@ class BoardScreen(Screen):
         self.query_one(DataTable).action_cursor_up()
 
     def action_open(self) -> None:
+        sel = self.tui.selected or ""
+        if sel.startswith("secret\0"):
+            req = next((r for r in self.tui.secrets if r["id"] == sel.split("\0", 1)[1]), None)
+            if req and not open_url(req["url"]):
+                self.app.notify(f"Open {req['url']} in a browser to type {req['name']}.", timeout=15)
+            return
         row = self.current()
         if row and row.get("peer"):
             self.tui.peer_action(row, "open")
@@ -3625,6 +3642,8 @@ class GroveTui(App, inherit_bindings=False):
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
+        # Typed secret requests waiting on this machine's bridge (grove_secret.pending_requests): pinned on the board, Enter opens the link.
+        self.secrets: list[dict] = []
         self.board_screen = self.screens["board"]()
         self.log_open = False
         self.undecided: dict[tuple, list[str]] = {}  # Board.undecided, as of the last show
@@ -3716,6 +3735,10 @@ class GroveTui(App, inherit_bindings=False):
     @work(thread=True, exclusive=True, group="herdr")
     def load_herdr(self) -> None:
         self.board.read_herdr()
+        try:
+            self.secrets = self.g.secret_module().pending_requests()
+        except Exception:  # noqa: BLE001 - no bridge, an older one, or no sockets here: nothing is pinned
+            self.secrets = []
         self.call_from_thread(self.show)
 
     @work(thread=True, exclusive=True, group="local")
