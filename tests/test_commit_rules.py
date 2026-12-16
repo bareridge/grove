@@ -24,7 +24,7 @@ def commit(sb, wt, msg, name="a.txt"):
 
 def test_a_repo_without_the_key_is_not_checked(sb):
     wt = started(sb, rules=None)
-    commit(sb, wt, "plain\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+    commit(sb, wt, "plain\n\nCo-Authored-By: Claude <bot@example.invalid>")
     assert "nothing to check" in sb.grove("check-identity", "p", "quick-Fix").out
     assert "COMMITRULES" not in sb.grove("policy").out
 
@@ -40,7 +40,7 @@ def test_a_commit_without_a_signoff_is_named_with_its_fix(sb):
 
 
 @pytest.mark.parametrize("trailer", [
-    "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>",
+    "Co-Authored-By: Claude Sonnet 5.5 <bot@example.invalid>",
     "Claude-Session: https://claude.ai/code/session_x",
     "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
 ])
@@ -55,7 +55,7 @@ def test_a_human_co_author_is_fine_and_an_ai_signoff_is_not_one(sb):
     wt = started(sb)
     commit(sb, wt, f"ok\n\nCo-Authored-By: Pat Person <pat@example.invalid>\n{SIGN}")
     assert "Every commit" in sb.grove("check-identity", "p", "quick-Fix").out
-    commit(sb, wt, "bot signed\n\nSigned-off-by: Claude <noreply@anthropic.com>", "b.txt")
+    commit(sb, wt, "bot signed\n\nSigned-off-by: Claude <bot@example.invalid>", "b.txt")
     assert "bot signed" in sb.grove("check-identity", "p", "quick-Fix", ok=False).err
 
 
