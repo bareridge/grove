@@ -237,22 +237,33 @@ def cron_due(text: str, since: float, now: float) -> bool:
 
 # --- state: runs, what was seen, who is paused ----------------------------------------
 
+def _newer(g, name: str, data=None) -> bool:
+    """state_dir's file is a newer format than this grove writes (one line, once): read as empty, never rewritten."""
+    return g.state_newer(state_dir(g) / name, data)
+
+
 def runs_read(g) -> dict:
     data = _read(state_dir(g) / "runs.json", {})
+    if _newer(g, "runs.json", data):
+        return {"next": 1, "runs": []}
     if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
         return {"next": 1, "runs": []}
     return data
 
 
 def runs_write(g, data: dict) -> None:
+    if _newer(g, "runs.json"):
+        return
     finished = [r for r in data["runs"] if r["status"] in FINAL]
     for r in finished[:-KEEP_RUNS]:
         data["runs"].remove(r)
-    _write(state_dir(g) / "runs.json", data)
+    _write(state_dir(g) / "runs.json", g.stamped(data))
 
 
 def state_read(g) -> dict:
     data = _read(state_dir(g) / "state.json", {})
+    if _newer(g, "state.json", data):
+        data = {}
     for k, v in (("fired", {}), ("seen", {}), ("polled", {}), ("paused", []), ("errors", {})):
         if not isinstance(data.get(k), type(v)):
             data[k] = v
@@ -260,7 +271,9 @@ def state_read(g) -> dict:
 
 
 def state_write(g, data: dict) -> None:
-    _write(state_dir(g) / "state.json", data)
+    if _newer(g, "state.json"):
+        return
+    _write(state_dir(g) / "state.json", g.stamped(data))
 
 
 class _Ctx(dict):

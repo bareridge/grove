@@ -400,7 +400,7 @@ def test_auto_review_due_starts_what_arrived_since_the_last_read_in_auto_review_
 
     waiting = asked_pr("acme/demo", 70, "Already waiting", "2026-11-04T08:00:00Z")
     assert due(waiting) == []  # no record yet: recorded, nothing started
-    assert json.loads(grove_mod.REVIEW_SEEN_PATH.read_text(encoding="utf-8")) == {"asking": [waiting["url"]]}
+    assert json.loads(grove_mod.REVIEW_SEEN_PATH.read_text(encoding="utf-8")) == {"format": 1, "asking": [waiting["url"]]}
     new = asked_pr("acme/demo", 71, "New one", "2026-11-04T09:00:00Z")
     draft = asked_pr("acme/demo", 72, "Draft", "2026-11-04T09:00:00Z", draft=True)
     plain = asked_pr("acme/other", 5, "Not auto", "2026-11-04T09:00:00Z")
