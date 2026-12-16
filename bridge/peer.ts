@@ -135,9 +135,8 @@ export async function locateAsker(panes: PaneView[], peer: { pid: number; cwd: s
 /** Where an asking process is, as the host sees it: its panes, the worktrees on grove's board and herdr's pane pids. */
 export function locateOnHost(host: BridgeHost, peer: { pid: number; cwd: string }): Promise<Where> {
   // Until a board is read nothing says which folders are worktrees, so a worktree is named from the path as before.
-  const rows = host.groves.latest?.board?.rows;
   return locateAsker(host.herdrs.view.panes, peer, {
-    worktrees: rows?.map((r) => r.path).filter(Boolean),
+    worktrees: host.groves.worktreePaths() ?? undefined,
     panePids: (p) => host.herdrs.panePids(p.pane_id),
   });
 }

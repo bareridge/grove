@@ -44,7 +44,11 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     if (m?.op !== "read" && m?.op !== "ask" && !extra) return { ok: false, error: 'op is "ask", "read" or "pair".' };
     const peer = peerFor(m.pid, m.cwd);
     if (!peer) return { ok: false, error: "That pid isn't a process of this user." };
+    // The asker may go away while its place is looked up: note it now, and ask nothing of the phone for a process that has gone.
+    let gone = false;
+    cancelOn(() => (gone = true));
     const where = await o.locate(peer);
+    if (gone) return { ok: false, error: "The asker went away." };
     if (extra) return await extra(m, { worktree: where.worktree, agent: where.agent, command: peer.command, reason: "" }, cancelOn);
     if (m.op === "ask") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
