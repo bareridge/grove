@@ -64,6 +64,7 @@ def test_quoting_survives_the_shell(sb):
 def test_the_command_goes_to_the_platforms_shell_whole(grove_mod, tmp_path, monkeypatch):
     """shell=True is what gets cmd's quoting right on Windows (a command that starts with a quote)."""
     g, seen = grove_mod, {}
+    monkeypatch.setattr(g, "git_out", lambda *a, **kw: "")
     monkeypatch.setattr(g, "find_repo", lambda name: {"name": name, "preFinish": 'npm run "lint all"'})
     monkeypatch.setattr(g.subprocess, "run", lambda *a, **kw: seen.update(args=a, kw=kw) or type("R", (), {"returncode": 0})())
     g.run_pre_finish("ws", tmp_path)
@@ -87,6 +88,7 @@ def test_a_check_that_edits_files_stops_the_push(sb):
     r = sb.grove("publish", "ws", "quick-Tiny", ok=False)
     assert "changed the worktree" in r.err and "Nothing was pushed" in r.err
     assert sb.git("rev-parse", "main", cwd=sb.origin / "ws.git") != sha
+    sb.git("checkout", "--", "t.txt", cwd=wt)  # the check's edit is there now: back to the commit
     assert "changed the worktree" in sb.grove("pre-finish", str(wt), ok=False).err
 
 
