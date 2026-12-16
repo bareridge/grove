@@ -23,10 +23,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
@@ -64,11 +66,52 @@ def read_devices(path: Path) -> list[dict]:
     return [d for d in items if isinstance(d, dict) and isinstance(d.get("name"), str) and NAME_RE.match(d["name"])]
 
 
-def write_devices(path: Path, devices: list[dict]) -> None:
+def write_atomic(path: Path, text: str) -> None:
+    """The whole file or none of it, through a temporary file of this writer's own."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"devices": devices}, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def write_devices(path: Path, devices: list[dict]) -> None:
+    write_atomic(path, json.dumps({"devices": devices}, indent=2) + "\n")
+
+
+@contextmanager
+def locked(path: Path, wait: float = 10.0, stale: float = 30.0):
+    """One at a time across processes: a directory made beside path (mkdir is atomic).
+    A lock older than `stale` seconds is its owner's crash and is broken."""
+    lock = path.with_name(path.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    end = time.time() + wait
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > stale:
+                    lock.rmdir()
+                    continue
+            except OSError:
+                pass
+            if time.time() > end:
+                raise DeviceError(f"{lock} is held by another grove device; remove it if none is running.")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        try:
+            lock.rmdir()
+        except OSError:
+            pass
+
+
+def change_devices(path: Path, change) -> None:
+    """Read, change and write the device list as one step: change(devices) returns the new list."""
+    with locked(path):
+        write_devices(path, change(read_devices(path)))
 
 
 def find(devices: list[dict], name: str) -> dict:
@@ -98,12 +141,24 @@ def left_text(secs: float) -> str:
     return f"{secs // 60}m" if secs >= 60 else f"{secs}s"
 
 
-def alive(pid: int) -> bool:
+def started_at(pid: int) -> float | None:
+    """When the process began (psutil), to tell it from a later one that got its pid; None when unknown."""
+    try:
+        import psutil
+        return psutil.Process(pid).create_time()
+    except Exception:  # noqa: BLE001 - no psutil, or a process we may not look at
+        return None
+
+
+def alive(pid: int, started: float | None = None) -> bool:
+    """The process runs; with `started`, and it is still the one that began then (a pid is reused)."""
     if pid <= 0:
         return False
     try:
         import psutil
-        return psutil.pid_exists(pid) and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        if not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return False
+        return started is None or abs(psutil.Process(pid).create_time() - started) < 2
     except ImportError:
         pass
     except Exception:  # noqa: BLE001 - a process we may not look at: as if gone is wrong, so ask the OS below
@@ -153,50 +208,42 @@ def lease_file(g, name: str) -> Path:
 
 
 def read_lease(g, name: str, now: float | None = None) -> dict | None:
-    """The live lease on a device, or None: a lease whose time ran out or whose
-    holder's process is gone is removed as it is found."""
-    path, now = lease_file(g, name), now if now is not None else time.time()
+    """The live lease on a device, or None: one whose time ran out or whose holder's
+    process is gone is no lease (the next taker replaces it). Only looks, never deletes."""
+    now = now if now is not None else time.time()
     try:
-        lease = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(lease, dict):
-            raise ValueError
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        lease = None
-    if lease is not None and float(lease.get("until", 0)) > now and alive(int(lease.get("pid", 0))):
-        return lease
-    try:
-        path.unlink()
-    except OSError:
+        lease = json.loads(lease_file(g, name).read_text(encoding="utf-8"))
+        if float(lease["until"]) > now and alive(int(lease["pid"]), lease.get("started")):
+            return lease
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
 
 
 def try_take(g, name: str, secs: int, pid: int, tree: str, now: float | None = None) -> dict | None:
-    """Make the lease, or renew the caller's own. None, or the lease of whoever holds it."""
+    """Make the lease, or renew the caller's own. None, or the lease of whoever holds it.
+    Read and write happen under the device's lock, the file is written whole."""
     now = now if now is not None else time.time()
-    lease = {"device": name, "worktree": tree, "agent": pid, "pid": pid, "since": now, "until": now + secs}
     path = lease_file(g, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(3):
+    with locked(path):
         held = read_lease(g, name, now)
-        if held:
-            if held["pid"] != pid or held["worktree"] != tree:
-                return held
-            lease["since"] = held.get("since", now)
-            tmp = path.with_name(path.name + f".{pid}.tmp")
-            tmp.write_text(json.dumps(lease), encoding="utf-8")
-            os.replace(tmp, path)
-            return None
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            continue  # another taker won between the look and the make: look again
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(lease, f)
-        return None
-    return read_lease(g, name, now)
+        if held and (held["pid"] != pid or held["worktree"] != tree):
+            return held
+        since = held.get("since", now) if held else now
+        write_atomic(path, json.dumps({"device": name, "worktree": tree, "agent": pid, "pid": pid, "started": started_at(pid),
+                                       "since": since, "until": now + secs}))
+    return None
+
+
+def drop_lease(g, name: str, only_pid: int | None = None, only_tree: str | None = None) -> bool:
+    """Remove the lease, under the lock, and only if it is still the one meant (its holder's)."""
+    path = lease_file(g, name)
+    with locked(path):
+        held = read_lease(g, name)
+        if held and only_pid is not None and (held["pid"] != only_pid or held["worktree"] != only_tree):
+            return False
+        path.unlink(missing_ok=True)
+    return True
 
 
 def holder_text(lease: dict, now: float | None = None) -> str:
@@ -228,15 +275,24 @@ def read_status(device: dict) -> dict:
     cmd = device.get("status")
     if not isinstance(cmd, str) or not cmd.strip():
         return {}
+    posix = os.name != "nt"
     try:
-        out = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=STATUS_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return {"status": "no answer"}
+        proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                start_new_session=posix)
     except OSError as e:
         return {"status": f"error: {e}"}
-    if out.returncode != 0:
-        return {"status": f"error: exit {out.returncode}"}
-    return parse_status(out.stdout)
+    try:
+        stdout, _ = proc.communicate(timeout=STATUS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:  # the shell and whatever it started: its own process group
+            os.killpg(proc.pid, signal.SIGKILL) if posix else proc.kill()
+        except OSError:
+            pass
+        proc.communicate()
+        return {"status": "no answer"}
+    if proc.returncode != 0:
+        return {"status": f"error: exit {proc.returncode}"}
+    return parse_status(stdout)
 
 
 _cache: dict[str, tuple[float, dict]] = {}
@@ -284,23 +340,25 @@ def main(g, a) -> None:
         if action == "add":
             if not a.name or not NAME_RE.match(a.name):
                 raise DeviceError("grove device add <name>: letters, digits, '.', '_' and '-', 40 at most.")
-            devices = read_devices(path)
-            if any(d["name"].lower() == a.name.lower() for d in devices):
-                raise DeviceError(f"{a.name} is already added.")
             entry = {"name": a.name}
             if a.status:
                 entry["status"] = a.status
-            write_devices(path, devices + [entry])
+
+            def add(devices: list[dict]) -> list[dict]:
+                if any(d["name"].lower() == a.name.lower() for d in devices):
+                    raise DeviceError(f"{a.name} is already added.")
+                return devices + [entry]
+            change_devices(path, add)
             g.ok(f"Added {a.name}. grove device take {a.name} holds it for one agent.")
             g.dim(f"  Saved in {path}")
         elif action == "remove":
-            devices = read_devices(path)
-            d = find(devices, a.name or "")
-            write_devices(path, [x for x in devices if x is not d])
-            try:
-                lease_file(g, d["name"]).unlink()
-            except OSError:
-                pass
+            d = find(read_devices(path), a.name or "")
+            with locked(lease_file(g, d["name"])):  # a lease taken now is seen, one that ends now is not kept out
+                held = read_lease(g, d["name"])
+                if held:
+                    raise DeviceError(f"{d['name']} is held by {holder_text(held)}; it can be removed once released or lapsed.")
+                change_devices(path, lambda devices: [x for x in devices if x["name"].lower() != d["name"].lower()])
+                lease_file(g, d["name"]).unlink(missing_ok=True)
             g.ok(f"Removed {d['name']}.")
         elif action == "list":
             rows = device_rows(g)
@@ -345,7 +403,6 @@ def release(g, device: dict) -> None:
     if held is None:
         print(f"{name} is not held.")
         return
-    if held["pid"] != agent_pid() or held["worktree"] != worktree_here():
+    if not drop_lease(g, name, agent_pid(), worktree_here()):
         raise DeviceError(f"{name} is held by {holder_text(held)}, not by this agent.")
-    lease_file(g, name).unlink(missing_ok=True)
     g.ok(f"Released {name}.")

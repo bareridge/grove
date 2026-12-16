@@ -119,3 +119,91 @@ def test_durations():
     for bad in ("", "0m", "x", "99d"):
         with pytest.raises(gd.DeviceError):
             gd.parse_duration(bad)
+
+
+# --- review fixes: races, remove, pid reuse, status children ---------------------
+
+@pytest.fixture
+def g_mod(sb):
+    class G:  # what grove_device asks of grove: where state lives
+        STATE_DIR = sb.home / ".grove"
+        PACK_HOME = sb.tool
+    return G
+
+
+def test_concurrent_takers_one_wins(g_mod):
+    import threading
+    procs = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(8)]
+    try:
+        results, barrier = [], threading.Barrier(len(procs))
+
+        def go(p):
+            barrier.wait()
+            results.append(gd.try_take(g_mod, "bench", 600, p.pid, f"/tree/{p.pid}"))
+        threads = [threading.Thread(target=go, args=(p,)) for p in procs]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert results.count(None) == 1
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+
+
+def test_a_reader_never_sees_half_a_lease(g_mod, holder):
+    import threading
+    stop, seen = threading.Event(), []
+
+    def look():
+        while not stop.is_set():
+            f = gd.lease_file(g_mod, "bench")
+            if f.exists():
+                seen.append(f.read_text(encoding="utf-8"))
+    t = threading.Thread(target=look)
+    t.start()
+    for i in range(200):
+        gd.try_take(g_mod, "bench", 600 + i, holder.pid, "/tree")
+    stop.set()
+    t.join()
+    assert seen and all(json.loads(x)["pid"] == holder.pid for x in seen)
+
+
+def test_remove_refuses_a_held_device(sb, holder):
+    sb.grove("device", "add", "bench")
+    take(sb, holder.pid, "bench")
+    r = sb.grove("device", "remove", "bench", ok=False)
+    assert "held by" in r.text
+    assert "bench" in sb.grove("device", "list").out
+    sb.env["GROVE_DEVICE_PID"] = str(holder.pid)
+    sb.grove("device", "release", "bench")
+    sb.grove("device", "remove", "bench")
+
+
+def test_concurrent_adds_all_land(sb):
+    ps = [subprocess.Popen([sys.executable, str(sb.tool / "grove.py"), "device", "add", f"d{i}"], env=sb.env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(6)]
+    assert [p.wait(60) for p in ps] == [0] * 6
+    assert len(sb.grove("device", "list").out.strip().splitlines()) == 6
+
+
+def test_a_reused_pid_is_not_the_holder(g_mod, holder):
+    psutil = pytest.importorskip("psutil")
+    gd.try_take(g_mod, "bench", 600, holder.pid, "/tree")
+    f = gd.lease_file(g_mod, "bench")
+    lease = json.loads(f.read_text(encoding="utf-8"))
+    assert lease["started"] == pytest.approx(psutil.Process(holder.pid).create_time())
+    lease["started"] -= 3600  # the pid is alive, but it began long before: not the process that took it
+    f.write_text(json.dumps(lease), encoding="utf-8")
+    assert gd.read_lease(g_mod, "bench") is None
+
+
+def test_a_timed_out_status_command_leaves_no_child(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("process groups are POSIX")
+    monkeypatch.setattr(gd, "STATUS_TIMEOUT", 1.0)
+    pidfile = tmp_path / "child.pid"
+    cmd = f"{sys.executable} -c \"import os,time; open(r'{pidfile}','w').write(str(os.getpid())); time.sleep(60)\" & wait"
+    assert gd.read_status({"name": "x", "status": cmd}) == {"status": "no answer"}
+    pid = int(pidfile.read_text())
+    time.sleep(0.5)
+    assert not gd.alive(pid)
