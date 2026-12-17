@@ -487,6 +487,25 @@ The note has the ticket and how to read it (a quick change: none), what was done
 ### `grove publish`
 `grove publish <repo> <folder>`: skip the PR. `<folder>` is a quick change's (`quick-<Name>`) or a no-code ticket's (`PROJ-123-Name`, or just its key when one worktree matches). Rebases it on `origin/main` (or its recorded `--base` branch), pushes it straight there, and pulls `main`; the worktree is then removed as usual (`grove remove` sees the branch in main, so merged). Only for repos with `"directPush": true` and not `"protected": true` (`grove policy` shows both); any other repo is refused, a protected one whatever its `directPush` says. A ticket must be a no-code one (its `<ticketsFolder>/<folder>/` exists): a code ticket always goes through a PR. It moves no ticket: `/finish-ticket` moves a no-code ticket as its state says. It refuses uncommitted changes, and pushes nothing when the rebase conflicts. It also refuses a commit whose author or committer email is not the repo's [commit identity](#commit-identity) (naming them), unless `--anyway`, which the user says. A repo's [`preFinish`](#grove-pre-finish) check runs before the push (`--skip-pre-finish` skips it).
 
+### AI subscription accounts
+Run some repos' agents on another subscription, at the same time as the rest, chosen by scope or repo the way [commit identities](#commit-identity) are. Opt-in: with no `"accounts"` in `config.json` nothing changes.
+
+```json
+"accounts": {
+  "org": {"agent": "agy", "isolate": "agy-state"},
+  "default": {}
+},
+"accountFor": {"scopes": {"work": "org"}, "repos": {"<repo>": "org"}}
+```
+
+- A repo's own entry in `accountFor.repos` wins over its scope's; a repo with neither uses `default`, today's behaviour (the one sign-in the agent CLI has).
+- An account may name the `agent` to start on it, overriding `config.json`'s `"agent"`; a worktree's recorded agent and `--agent` still win.
+- grove refuses to start an agent on an account that is not signed in (`grove account login <account>`), and never falls back to another account. `grove board`, `grove info`, `grove policy` and `grove account` show each repo's account.
+- `isolate: "claude-config"` (the default for a Claude Code account): its own `CLAUDE_CONFIG_DIR` under `~/.grove/accounts/<account>/claude` (`"dir"` moves the account's folder), set in the workspace's environment, so its sign-in, history and memory are its own. Pre-trust, resume and the board's sessions read that folder. It links back to `~/.claude`'s `CLAUDE.md`, `skills`, `hooks`, `commands`, `agents` and `settings.json`, so the rules are the same on every account (a file already in the account folder is left as it is). Do not run `/login` in a session on the default folder to switch accounts: that moves every session.
+- `isolate: "agy-state"` (the default for an Antigravity account; Linux only, needs `bwrap`): Antigravity keeps its sign-in in the desktop keyring, and no variable moves its folder. grove writes `~/.grove/accounts/<account>/bin/agy`, put first on the workspace's `PATH`, which runs the real `agy` under `bwrap` with the account's `antigravity-cli` folder bound over `~/.gemini/antigravity-cli` and the D-Bus session bus hidden, so the sign-in is the folder's token file; resume (`agy --continue`) and `/model` run the same command, so they stay inside. `~/.gemini/config` (rules, skills, MCP) stays shared. Elsewhere an account that needs it is refused, with the reason.
+- `isolate: "env"`: per-workspace variables for an agent that takes an API key or cloud credentials from its environment: `"env": {"GEMINI_API_KEY": {"secret": "<label or op://vault/item/field>"}}`. `config.json` holds only that reference. grove writes an `<account>/bin/<agent>` shim, first on the workspace's `PATH`, that runs the real agent under [`grove secret run`](#grove-secret): the value is asked for (or read from the vault, by the variable's name, or from 1Password) as the agent starts and lives in its environment only, never on a command line or in a message. POSIX shells only.
+- Inside the Antigravity isolation there is no D-Bus, so Antigravity's own desktop notifications do not show; grove's own (herdr, the bridge) are unaffected.
+
 ### Commit rules
 Some projects (the Linux kernel and bootloaders among them) require a human `Signed-off-by:` line on every commit and forbid AI attribution trailers. A repo's policy key `commitRules` makes that a check instead of a rule an agent has to remember: `grove policy <repo> --set commitRules=signoff=required,aiTrailers=forbid` (either rule alone is fine; `none` clears it; in a file: `"commitRules": {"signoff": "required", "aiTrailers": "forbid"}`). `grove policy` shows a `COMMITRULES` column once any repo sets it.
 
@@ -494,6 +513,9 @@ Some projects (the Linux kernel and bootloaders among them) require a human `Sig
 - `aiTrailers=forbid`: no `Co-Authored-By:` naming an AI tool (Claude, Copilot, a bot, ...), no `Claude-Session:` line, no "Generated with" line. A human co-author is fine.
 
 [`grove check-identity`](#grove-check-identity) (run by `/finish-ticket`) and `grove publish` refuse a branch with a commit that breaks one, naming each commit, what is wrong and the fix (`git commit --amend -s`, or a `git rebase -i` that rewords the trailer away); `--anyway` goes on, only when the user says so. Merge commits are not checked. Without the key nothing is checked or changed.
+
+### `grove account`
+`grove account [list|login <name>]`: `list` (the default) shows the AI subscription accounts in `config.json`'s `"accounts"`, which repos use each and whether each is signed in; `login` signs the account <name> in, inside the account's own isolation. See [AI subscription accounts](#ai-subscription-accounts).
 
 ### `grove check-identity`
 `grove check-identity [<repo> <folder>] [--anyway]`: from inside a worktree (or named), refuse a branch with a commit whose author or committer email is not its repo's [commit identity](#commit-identity), listing each such commit. Looks at the commits `origin/<base>` lacks (`main`, or the recorded `--base`). `--anyway` reports them and goes on, only when the user says so. With neither an identity nor `commitRules` configured for the repo it checks nothing. `/finish-ticket` runs it before pushing; `grove publish` and `grove publish-quick` do the same themselves and take `--anyway`.
