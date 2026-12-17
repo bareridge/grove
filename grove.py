@@ -11751,6 +11751,13 @@ def cmd_notify(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_approve(a) -> None:
+    """grove approve: a yes from a paired device before a risky step (grove_secret.py). Exit 0 approved, 20 denied, 21 expired."""
+    code = secret_module().main_approve(a)
+    if code:
+        sys.exit(code)
+
+
 def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
@@ -12261,6 +12268,11 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="what was made as one JSON document on stdout, for a program such as the bridge")
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
+    sp = add("approve", cmd_approve, "ask a paired phone (or desktop passkey) for a yes before a risky step; exits 0 approved, 20 denied, 21 expired")
+    sp.add_argument("what", metavar="what", help="what is to be approved, one line (the card's title)")
+    sp.add_argument("--detail", metavar="<text>", help="more for the card: the board, the command, what could go wrong")
+    sp.add_argument("--reason", metavar="<text>", help="why now")
+    sp.add_argument("--timeout", default="10m", metavar="<time>", help="how long to wait for an answer: 90s, 10m, 1h (default 10m, 10s to 1h)")
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
     ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"

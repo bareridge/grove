@@ -3263,7 +3263,8 @@
           "enum": [
             "read",
             "input",
-            "vault"
+            "vault",
+            "approve"
           ]
         },
         "ref": {
@@ -3307,6 +3308,12 @@
         },
         "vaultKey": {
           "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
         }
       },
       "required": [
@@ -3320,7 +3327,7 @@
         "agent",
         "command"
       ],
-      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value."
+      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, and `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`."
     },
     "to.secrets.register": {
       "type": "object",
