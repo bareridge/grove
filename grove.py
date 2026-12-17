@@ -451,7 +451,7 @@ STATUS = JIRA["statuses"]
 # The GitHub owner a new repo's URL defaults to (grove add-repo <name>); without one, add-repo asks for the URL.
 GITHUB_ORG = pack_str("githubOrg")
 # The holders --close-holders may stop: process names without .exe, any case.
-HOLDER_ALLOWLIST = ["claude", "agy", "opencode", "opencode.exe", "codex", "codex.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
+HOLDER_ALLOWLIST = ["claude", "agy", "bwrap", "opencode", "opencode.exe", "codex", "codex.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-[0-9]+$")
 GH_PREFIX = "GH"  # a GitHub issue's key: GH-12, branch GH-12-ShortName
 SHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -792,7 +792,7 @@ def pack_plugins() -> list[dict]:
     shape = '{"id", "name", "command": [program, args...], "contract": 1}'
     if not isinstance(plugins, list):
         raise Fail(f"{where} is a list of plugins, each {shape}, not {json.dumps(plugins)}.")
-    out, seen = [], set()
+    out, seen, claimed = [], set(), {}
     for i, p in enumerate(plugins):
         at = f"{where}[{i}]"
         if not isinstance(p, dict):
@@ -812,8 +812,42 @@ def pack_plugins() -> list[dict]:
         if isinstance(contract, bool) or not isinstance(contract, int) or contract < 1:
             raise Fail(f'{at}: "contract" is the grove plugin contract it speaks, a whole number '
                        f'({CONTRACTS["plugins"]} here), not {json.dumps(contract)}.')
-        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract})
+        cmds = p.get("commands", {})
+        if (not isinstance(cmds, dict) or not all(re.fullmatch(r"[a-z][a-z0-9-]*", c) and isinstance(h, str) and h.strip()
+                                                  for c, h in cmds.items())):
+            raise Fail(f'{at}: "commands" is the grove subcommands the plugin provides, each a lowercase name and its help '
+                       f'(such as {{"boot": "resume work after a reboot"}}), not {json.dumps(cmds)}.')
+        for c in cmds:
+            if c in claimed:
+                raise Fail(f'{at}: "commands" "{c}" is already provided by plugin "{claimed[c]}".')
+            claimed[c] = pid
+        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract,
+                    **({"commands": dict(cmds)} if cmds else {})})
     return out
+
+
+def plugin_command(name: str) -> dict | None:
+    """The pack's plugin that provides grove subcommand name, or None."""
+    try:
+        return next((p for p in pack_plugins() if name in p.get("commands", {})), None)
+    except Fail:
+        return None
+
+
+def run_plugin_command(plugin: dict, name: str, args: list[str]) -> int:
+    """grove <name> <args...> for a subcommand a plugin provides: runs
+    <command> grove-plugin run <name> <args...> with the terminal as it is,
+    GROVE_DEV (the dev folder), GROVE_PACK (the pack's folder) and GROVE_PLUGIN set, and returns its exit code."""
+    if plugin["contract"] != CONTRACTS["plugins"]:
+        raise Fail(f"grove {name}: plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+    if not shutil.which(plugin["command"][0]):
+        raise Fail(f"grove {name}: plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+    env = {**os.environ, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
+    try:
+        code = subprocess.call([*plugin["command"], "grove-plugin", "run", name, *args], env=env)
+    except OSError as e:
+        raise Fail(f"grove {name}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+    return 128 - code if code < 0 else code  # killed by a signal: the shell's 128 + signal
 
 
 def plugins_feature() -> list[dict]:
@@ -3547,6 +3581,324 @@ def restart_refused(kind: str, where: str, repo: str, folder: str, mode: str) ->
                 f"and grove open {repo} {folder} --mode {mode}, which starts it in {mode}.")
 
 
+# --- AI subscription accounts -----------------------------------------------------
+# config.json's "accounts" runs some repos' agents on another subscription, at the
+# same time as the rest: {"accounts": {"org": {"agent": "agy", "isolate": "agy-state"},
+# "default": {}}, "accountFor": {"scopes": {"work": "org"}, "repos": {"<repo>": "org"}}}.
+# A repo's own entry wins over its scope's, as in "identities"; a repo with none uses
+# "default" (today's behaviour). Each agent is kept apart its own way (ISOLATIONS).
+# Without "accounts" nothing here does anything.
+
+ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login")
+# isolate: how the account's agent is kept apart from the others.
+#   claude-config: its own CLAUDE_CONFIG_DIR (sign-in, history, memory), linked to the shared rules
+#   agy-state:     Antigravity's state folder bound over ~/.gemini/antigravity-cli under bwrap, no D-Bus (Linux)
+#   env:           per-workspace environment from "env" (secrets broker names), no folder
+ISOLATIONS = {"claude-config": "claude", "agy-state": "agy", "env": None}
+# What a Claude Code account folder shares with ~/.claude: the rules are the same on every account.
+CLAUDE_SHARED = ("CLAUDE.md", "skills", "hooks", "commands", "agents", "settings.json")
+# The default way to sign in, by agent: its arguments (an account's "login" replaces them).
+LOGIN_ARGS = {"claude": ["auth", "login"], "agy": []}
+
+
+def accounts_config() -> dict:
+    """config.json's "accounts" and "accountFor", checked: {} when there is no
+    "accounts", else {"accounts": {name: {...}}, "scopes": {...}, "repos": {...}}."""
+    data = config_data()
+    raw = data.get("accounts")
+    if raw is None:
+        return {}
+    where = f'{CONFIG_PATH}: "accounts"'
+    if not isinstance(raw, dict):
+        raise Fail(f'{where} is an object of account name to its settings: {{"org": {{"agent": "agy", "isolate": "agy-state"}}, "default": {{}}}}.')
+    accounts: dict = {}
+    for name, v in raw.items():
+        if not isinstance(v, dict):
+            raise Fail(f'{where}, "{name}": an object, {{}} for the default sign-in.')
+        if bad := [k for k in v if k not in ACCOUNT_KEYS]:
+            raise Fail(f'{where}, "{name}": "{bad[0]}" is not a setting ({", ".join(ACCOUNT_KEYS)}).')
+        acct = dict(v)
+        if "agent" in acct:
+            acct["agent"] = check_agent(acct["agent"], f'{where}, "{name}": "agent"') if isinstance(acct["agent"], str) else \
+                check_agent("", f'{where}, "{name}": "agent"')
+        if "isolate" in acct and acct["isolate"] not in ISOLATIONS:
+            raise Fail(f'{where}, "{name}": "isolate" is one of {", ".join(ISOLATIONS)}, not {json.dumps(acct["isolate"])}.')
+        if "dir" in acct and (not isinstance(acct["dir"], str) or not Path(acct["dir"]).is_absolute()):
+            raise Fail(f'{where}, "{name}": "dir" is an absolute folder path.')
+        if "login" in acct and not (isinstance(acct["login"], list) and all(isinstance(x, str) for x in acct["login"])):
+            raise Fail(f'{where}, "{name}": "login" is a list of arguments for the agent\'s sign-in.')
+        env = acct.get("env")
+        if env is not None:
+            if not isinstance(env, dict) or not all(isinstance(s, dict) and isinstance(s.get("secret"), str) and s["secret"].strip()
+                                                    for s in env.values()):
+                raise Fail(f'{where}, "{name}": "env" maps a variable to {{"secret": "<name>"}}: the value comes from grove secret, never from config.json.')
+        if acct.get("isolate") == "env" and not env:
+            raise Fail(f'{where}, "{name}": "isolate": "env" needs an "env".')
+        if env and "isolate" in acct and acct["isolate"] != "env":
+            raise Fail(f'{where}, "{name}": "env" goes with "isolate": "env".')
+        accounts[name] = acct
+    wherefor = f'{CONFIG_PATH}: "accountFor"'
+    pick = data.get("accountFor") or {}
+    if not isinstance(pick, dict) or bad_keys(pick, ("scopes", "repos")):
+        raise Fail(f'{wherefor} is {{"scopes": {{"work": "org"}}, "repos": {{"<repo>": "org"}}}}.')
+    out = {"accounts": accounts, "scopes": {}, "repos": {}}
+    for part in ("scopes", "repos"):
+        m = pick.get(part) or {}
+        if not isinstance(m, dict):
+            raise Fail(f'{wherefor}, "{part}" is an object of {part[:-1]} to account name.')
+        for k, name in m.items():
+            if name not in accounts and name != "default":
+                raise Fail(f'{wherefor}, "{part}", "{k}": no account "{name}" in "accounts" ({", ".join(accounts) or "none"}).')
+            out[part][k.lower() if part == "repos" else k] = name
+    return out
+
+
+def bad_keys(d: dict, allowed: tuple) -> list:
+    return [k for k in d if k not in allowed]
+
+
+def account_for(entry: dict, cfg: dict | None = None) -> dict | None:
+    """The account a repo's agents run on: {"name", "from", **settings} (from:
+    "repo <name>", "scope <scope>" or "default"), the repo's own over its scope's,
+    else "default" (no isolation, today's behaviour). None when no "accounts" is configured."""
+    cfg = accounts_config() if cfg is None else cfg
+    if not cfg:
+        return None
+    name, why = None, "default"
+    if (n := cfg["repos"].get(entry["name"].lower())):
+        name, why = n, f"repo {entry['name']}"
+    elif (n := cfg["scopes"].get(policy(entry)["scope"])):
+        name, why = n, f"scope {policy(entry)['scope']}"
+    name = name or "default"
+    return {"name": name, "from": why, **cfg["accounts"].get(name, {})}
+
+
+def account_isolation(acct: dict) -> str | None:
+    """The isolation an account uses: its "isolate", else the one its agent needs, None for none."""
+    if acct.get("isolate"):
+        return acct["isolate"]
+    if acct.get("env"):
+        return "env"
+    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent")) if acct["name"] != "default" else None
+
+
+def account_dir(acct: dict) -> Path:
+    return Path(acct["dir"]) if acct.get("dir") else STATE_DIR / "accounts" / acct["name"]
+
+
+def account_claude_dir(acct: dict) -> Path | None:
+    """The CLAUDE_CONFIG_DIR of an account that has one, else None."""
+    return account_dir(acct) / "claude" if account_isolation(acct) == "claude-config" else None
+
+
+def account_for_path(path: Path) -> dict | None:
+    """The account of the repo a worktree belongs to (<dev>/<repo>/<folder>), None without accounts or a listed repo."""
+    try:
+        if not accounts_config():
+            return None
+        entry = find_repo(Path(path).resolve().parent.name)
+    except (Fail, OSError):
+        return None
+    return account_for(entry) if entry else None
+
+
+def claude_account_dir(entry: dict | None) -> Path | None:
+    """The Claude Code folder of a repo's account, None for the launcher's own."""
+    acct = account_for(entry) if entry else None
+    return account_claude_dir(acct) if acct else None
+
+
+def claude_home_for(path: Path | None = None) -> Path:
+    """The Claude Code folder holding a worktree's sessions: its account's, else the launcher's (CLAUDE_CONFIG_DIR or ~/.claude)."""
+    acct = account_for_path(path) if path else None
+    return (acct and account_claude_dir(acct)) or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def claude_homes() -> list[Path]:
+    """Every Claude Code folder sessions may live in: the launcher's, then each account's."""
+    homes = [Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")]
+    try:
+        cfg = accounts_config()
+    except Fail:
+        return homes
+    for name, a in (cfg.get("accounts") or {}).items():
+        d = account_claude_dir({"name": name, **a})
+        if d and d not in homes:
+            homes.append(d)
+    return homes
+
+
+def link_shared_claude(acct: dict) -> list[str]:
+    """Link an account's Claude Code folder to the shared global rules, skills,
+    hooks and settings of ~/.claude, so every account follows the same ones. An
+    entry that already exists in the account folder is left as it is. Returns what was linked."""
+    home, shared = account_claude_dir(acct), Path.home() / ".claude"
+    home.mkdir(parents=True, exist_ok=True)
+    linked = []
+    for name in CLAUDE_SHARED:
+        src, dst = shared / name, home / name
+        if src.exists() and not (dst.exists() or dst.is_symlink()):
+            try:
+                dst.symlink_to(src, target_is_directory=src.is_dir())
+                linked.append(name)
+            except OSError as e:
+                warn(f"could not link {dst} to {src}: {e}")
+    return linked
+
+
+def agy_state(acct: dict) -> Path:
+    return account_dir(acct) / "antigravity-cli"
+
+
+def account_signed_in(acct: dict) -> tuple[bool, str]:
+    """(signed in, what to do when not) for an account, read from files only: never a token's value."""
+    iso = account_isolation(acct)
+    login = f"grove account login {acct['name']}"
+    if iso == "claude-config":
+        home = account_claude_dir(acct)
+        if (home / ".credentials.json").is_file():
+            return True, ""
+        try:
+            data = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("oauthAccount"):
+                return True, ""
+        except (OSError, ValueError):
+            pass
+        return False, f"it is not signed in: {login}"
+    if iso == "agy-state":
+        if (agy_state(acct) / "antigravity-oauth-token").is_file():
+            return True, ""
+        return False, f"it is not signed in: {login}"
+    if iso == "env":
+        return True, ""  # the secrets are fetched when the agent starts
+    return True, ""
+
+
+def isolation_refusal(acct: dict, kind: str) -> str | None:
+    """Why an account cannot start this agent kind, or None."""
+    iso = account_isolation(acct)
+    if iso is None:
+        return None
+    needs = ISOLATIONS[iso]
+    if needs and kind != needs:
+        return (f"it keeps {agent_name_of(needs)} apart ({iso}), not {agent_name_of(kind)}: "
+                f"start {agent_name_of(needs)}, or give the repo another account")
+    if iso == "agy-state":
+        if not sys.platform.startswith("linux"):
+            return "Antigravity's isolation needs bwrap, which is Linux only"
+        if not shutil.which("bwrap"):
+            return "Antigravity's isolation needs bwrap, which is not installed"
+    return None
+
+
+def bwrap_argv(acct: dict, real: list[str]) -> list[str]:
+    """The bwrap command that runs real (an Antigravity command) with the
+    account's state folder over ~/.gemini/antigravity-cli and no D-Bus session
+    bus, so its sign-in comes from the folder and never from the desktop keyring."""
+    home = Path.home()
+    argv = ["bwrap", "--dev-bind", "/", "/", "--bind", str(agy_state(acct)), str(home / ".gemini" / "antigravity-cli")]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.exists(os.path.join(runtime, "bus")):
+        argv += ["--ro-bind", "/dev/null", os.path.join(runtime, "bus")]
+    return [*argv, "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--chdir", os.getcwd(), "--", *real]
+
+
+def account_bin_dirs() -> list[Path]:
+    """Every account's folder of generated programs (<account>/bin), which a real program is never looked up in."""
+    try:
+        cfg = accounts_config()
+    except Fail:
+        return []
+    return [account_dir({"name": n, **a}) / "bin" for n, a in (cfg.get("accounts") or {}).items()]
+
+
+def real_program(name: str) -> str | None:
+    """The program name resolves to on PATH, leaving out every account's generated ones: a
+    shim of one account must never run another's."""
+    skip = {os.path.normcase(os.path.abspath(d)) for d in account_bin_dirs()}
+    path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.normcase(os.path.abspath(p)) not in skip)
+    return shutil.which(name, path=path)
+
+
+def write_shim(acct: dict, kind: str, prefix: list[str]) -> Path:
+    """Write <account>/bin/<kind>, a script that runs the real program with prefix (a
+    command, shell-quoted here) in front of it, and return its folder. Idempotent."""
+    import shlex
+    real = real_program(kind)
+    if not real:
+        raise Fail(f"Account {acct['name']}: {kind} is not installed (not on PATH).")
+    bindir = account_dir(acct) / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(["#!/bin/sh", f"# grove account {acct['name']}: written by grove, rewritten at every start.",
+                      f'exec {shlex.join(prefix)} -- {shlex.quote(real)} "$@"', ""])
+    shim = bindir / kind
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+    return bindir
+
+
+def agy_shim(acct: dict) -> Path:
+    """The shim folder that runs the real agy under bwrap in the account's isolation (herdr,
+    resume and /model switches all run "agy", so they run inside it)."""
+    state, gemini = agy_state(acct), Path.home() / ".gemini" / "antigravity-cli"
+    state.mkdir(parents=True, exist_ok=True)
+    gemini.mkdir(parents=True, exist_ok=True)  # the mount point
+    prefix = ["bwrap", "--dev-bind", "/", "/", "--bind", str(state), str(gemini)]
+    shim = account_dir(acct) / "bin" / "agy"
+    import shlex
+    real = real_program("agy")
+    if not real:
+        raise Fail(f"Account {acct['name']}: agy is not installed (not on PATH).")
+    text = "\n".join([
+        "#!/bin/sh", f"# grove account {acct['name']}: Antigravity with its own state folder and no desktop keyring.",
+        'if [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then',
+        f'  exec {shlex.join(prefix)} --ro-bind /dev/null "$XDG_RUNTIME_DIR/bus" --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"',
+        "fi",
+        f'exec {shlex.join(prefix)} --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"', ""])
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+    return shim.parent
+
+
+def env_shim(acct: dict, kind: str) -> Path:
+    """The shim folder whose program for kind asks the secrets broker for the account's variables as
+    it starts and runs the real one with them in its own environment only: a value never goes on a
+    command line (herdr's, a process listing) or into a message, and is not kept anywhere."""
+    if os.name == "nt":
+        raise Fail(f"Account {acct['name']}: an environment account needs a POSIX shell, which Windows has not.")
+    prefix = [sys.executable, str(Path(__file__).resolve()), "secret", "run"]
+    for var, src in acct["env"].items():
+        prefix += ["--env", f"{var}={src['secret']}"]
+    return write_shim(acct, kind, prefix)
+
+
+def account_env(entry: dict, kind: str) -> list[str]:
+    """The KEY=VALUE environment an agent of kind starts with on a repo's account:
+    [] without "accounts" or on "default". Raises Fail, naming why and what to do,
+    when the account cannot start the agent or is not signed in: never another
+    account's sign-in instead. Creates the account's folders and links."""
+    acct = account_for(entry)
+    if not acct or account_isolation(acct) is None:
+        return []
+    refusal = isolation_refusal(acct, kind)
+    if refusal:
+        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), but {refusal}.")
+    iso = account_isolation(acct)
+    if iso == "env":  # no value is read here: the shim asks for them as the agent starts
+        return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
+    if iso == "claude-config":
+        link_shared_claude(acct)
+    signed, todo = account_signed_in(acct)
+    if not signed:
+        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), and {todo}. No agent was started, and none uses another account.")
+    if iso == "claude-config":
+        return [f"CLAUDE_CONFIG_DIR={account_claude_dir(acct)}"]
+    return [f"PATH={agy_shim(acct)}{os.pathsep}{os.environ.get('PATH', '')}"]
+
+
 def restart_agent(path: Path, pane: dict, mode: str) -> None:
     """Quit the idle agent in pane (/exit) and start it again in the same pane
     in mode, continuing its session, on the model it ran. Never on Windows
@@ -3557,7 +3909,7 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     model, resume = None, ["--continue"]
     if kind == "claude":
         # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
-        sessions = tui_module("mode").Sessions()
+        sessions = tui_module("mode").Sessions(extra=claude_homes()[1:])
         resume = []
         if pane.get("session") and sessions.find(pane["session"]):
             resume = ["--resume", pane["session"]]
@@ -3626,10 +3978,14 @@ def recorded_agent(path: Path) -> str | None:
 
 def worktree_agent(path: Path, asked: str | None = None) -> str:
     """The agent kind to start in the worktree: --agent, else the one grove
-    started there before, else the default."""
+    started there before, else its repo's account's agent (config.json's
+    "accounts"), else the default."""
     if asked:
         return check_agent(asked, "--agent")
-    return recorded_agent(path) or default_agent()
+    if recorded := recorded_agent(path):
+        return recorded
+    acct = account_for_path(path)
+    return acct["agent"] if acct and acct.get("agent") else default_agent()
 
 
 def record_agent(path: Path, kind: str) -> None:
@@ -3656,12 +4012,13 @@ def _update_json(cfg: Path, change) -> bool:
     return True
 
 
-def trust_folder(path: Path, kind: str = "claude") -> None:
+def trust_folder(path: Path, kind: str = "claude", claude_dir: Path | None = None) -> None:
     """Pre-trust a worktree for the agent grove starts there, so it starts
     without the folder trust prompt: Claude Code's .claude.json
     (hasTrustDialogAccepted; in CLAUDE_CONFIG_DIR when it is set, else the home
     folder), Antigravity's settings.json (trustedWorkspaces), Codex's
-    config.toml (trust_level, codex_trust).
+    config.toml (trust_level, codex_trust). claude_dir: the Claude Code folder of the
+    worktree's account, instead of the launcher's.
     Best effort: a warning on failure, and a file that is unreadable is left alone."""
     def claude(data: dict) -> bool:
         entry = data.setdefault("projects", {}).setdefault(str(path), {})
@@ -3680,7 +4037,7 @@ def trust_folder(path: Path, kind: str = "claude") -> None:
         return True
 
     if kind == "claude":
-        cfg, change = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json", claude
+        cfg, change = (claude_dir or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())) / ".claude.json", claude
     elif kind == "agy":
         cfg, change = AGY_SETTINGS, agy
     elif kind == "codex":
@@ -3757,8 +4114,11 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             else:
                 note(f"  herdr workspace {existing[0]['workspace_id']} is already labelled \"{label}\"; left as it is.")
             return True
-        trust_folder(path, agent_kind)
+        entry = find_repo(repo) if accounts_config() else None  # no "accounts": the repo list is not read
+        account = account_env(entry, agent_kind) if entry else []  # refuses an account that is not signed in
+        trust_folder(path, agent_kind, claude_account_dir(entry))
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
+        agent_env = [*account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
                      *[x for kv in agent_env for x in ("--env", kv)])
         wid, pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
@@ -4390,15 +4750,16 @@ TURN_CAP = 2000         # characters of one message, at most
 SCREEN_LINES = 300      # lines of terminal read from an agent grove has no transcript reader for
 
 
-def claude_projects() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+def claude_projects(path: Path | None = None) -> Path:
+    """The projects folder of the Claude Code a worktree runs: its account's (config.json's "accounts"), else the launcher's."""
+    return claude_home_for(path) / "projects"
 
 
 def claude_transcript(path: Path, session: str | None) -> Path | None:
     """A Claude Code session's transcript: by herdr's session id when it has
     one, else the newest one of the worktree's own projects folder (Claude Code
     names it for the folder, every character that is not a letter or digit a -)."""
-    projects = claude_projects()
+    projects = claude_projects(path)
     if session and re.match(r"^[0-9a-fA-F-]{36}$", session):
         found = next((p for p in projects.glob(f"*/{session}.jsonl") if p.is_file()), None)
         if found:
@@ -4703,8 +5064,11 @@ def cmd_switch_agent(a) -> None:
     if anchor is None:
         raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}: grove close {repo} {path.name}, "
                    f"then grove switch-agent {repo} {path.name} {to_kind} opens one.")
+    entry = find_repo(repo) if accounts_config() else None
+    account = account_env(entry, to_kind) if entry else []  # refuses an account that is not signed in
     agent_args, agent_env = agent_command(to_kind, model, prompt)
-    trust_folder(path, to_kind)
+    agent_env = [*account, *agent_env]
+    trust_folder(path, to_kind, claude_account_dir(entry))
     try:
         # A new pane beside the old one first, so the workspace (and any other
         # pane in it, a server say) stays open while the old agent goes.
@@ -4792,6 +5156,8 @@ def cmd_open(a) -> None:
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
     if getattr(a, "machine", None):
+        if getattr(a, "prompt", None) is not None or getattr(a, "prompt_file", None) is not None:
+            raise Fail("grove open --prompt works on this machine only: run grove open there to deliver it.")
         if not a.repo or not a.target:
             raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
         label = herdr_machine_of(a.machine)
@@ -4813,9 +5179,63 @@ def cmd_open(a) -> None:
                    f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
+    prompt = open_prompt(a)
+    if prompt and open_prompt_to_running(repo, path, prompt, max(0, getattr(a, "wait", 0) or 0), focus=not getattr(a, "no_focus", False)):
+        return
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
-                      agent=asked_agent(a), mode=getattr(a, "mode", None)):
+                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt):
         raise Fail(f"herdr would not open a workspace for {path}.")
+
+
+def open_prompt(a) -> str | None:
+    """grove open's --prompt text, or --prompt-file's contents (- reads stdin); None without either."""
+    text, file = getattr(a, "prompt", None), getattr(a, "prompt_file", None)
+    if text is not None and file is not None:
+        raise Fail("grove open: give --prompt or --prompt-file, not both.")
+    if file is not None:
+        try:
+            text = sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8")
+        except OSError as e:
+            raise Fail(f"grove open --prompt-file {file}: {e}") from None
+    if text is not None and not text.strip():
+        raise Fail("grove open: the prompt is empty.")
+    return text.strip() if text is not None else None
+
+
+def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, focus: bool = False) -> bool:
+    """Type prompt into the idle agent of the worktree's open herdr workspace, as its next
+    message. False when no workspace is open there (herdr_open then starts the agent with
+    it as its first message); Fail while the agent is working or waiting on a prompt, or
+    when the workspace has no agent, nothing sent."""
+    scan = herdr_scan(repo, path)
+    if scan is None:
+        raise Fail(f"herdr could not say what runs in {path}.")
+    spaces, panes = scan
+    if not spaces:
+        return False
+    own = {w["workspace_id"] for w in spaces}  # its workspace's agents only, not another's that works in its folder
+    kinds = {k for k in (herdr_start_kind(k) for k in agent_specs()) if k}
+    agents = [p for p in panes if p["workspace_id"] in own and p.get("agent") in kinds]
+    if not agents:
+        raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
+                   f"then grove open {repo} {path.name} --prompt ... starts one with it.")
+    agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+    pane = agents[-1]  # the one that least needs you
+    deadline = time.time() + wait
+    while pane["status"] not in ("idle", "done"):
+        if time.time() >= deadline:
+            raise Fail(f"The {pane['agent']} in {pane['workspace'] or pane['pane_id']} is {pane['status']}: nothing was sent; "
+                       "try again when it is idle (grove open --wait <seconds> waits for it).")
+        time.sleep(1)
+        scan = herdr_scan(repo, path)
+        now = [p for p in (scan[1] if scan else []) if p["pane_id"] == pane["pane_id"]]
+        pane = now[0] if now else pane
+    herdr("pane", "send-text", pane["pane_id"], prompt)
+    herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    if focus:
+        herdr("workspace", "focus", pane["workspace_id"])
+    ok(f"Sent the prompt to the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}).")
+    return True
 
 
 def cmd_close(a) -> None:
@@ -7636,7 +8056,13 @@ def cmd_board(a) -> None:
         label = tree_label(r, p, branch) + (" (removal pending)" if pending_job(r, p) else "")
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
-    table(["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"], rows)
+    head = ["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"]
+    if acfg := accounts_config():  # accounts configured: the account each repo's agent runs on, a column only then
+        head.insert(4, "ACCOUNT")
+        for row in rows:
+            entry = find_repo(row[0])
+            row.insert(4, account_for(entry, acfg)["name"] if entry else "-")
+    table(head, rows)
     show_devices()
     if panes is None:
         dim(f"No workspace or agent state ({no_herdr}).")
@@ -7673,6 +8099,8 @@ def board_json(repo: str | None, local: bool) -> None:
         except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
             load = None
         doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
+        if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
+            doc["accounts"] = {r["name"]: account_for(r, acfg)["name"] for r in load_repos()}
         if devs := device_rows(not local):  # only where a device was added: the document is as it was otherwise
             doc["devices"] = devs
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
@@ -8072,7 +8500,7 @@ def gate_start(a, kind: str) -> bool:
 # The JSON documents grove speaks and their versions. A new field is no new
 # version; a field that goes or changes its meaning is.
 # plugins: the grove plugin contract a pack.json "plugins" entry declares and
-# grove info publishes (features.plugins); grove itself never runs a plugin.
+# grove info publishes (features.plugins); grove runs a plugin only for a subcommand it provides.
 CONTRACTS = {"board": 1, "epic": 1, "info": 1, "handoff": 1, "plugins": 1}
 ENVIRONMENTS = {"windows": "Windows", "wsl": "WSL", "linux": "Linux", "macos": "macOS"}
 
@@ -8223,10 +8651,13 @@ def grove_info(herdr: tuple[bool, str] | None = None) -> dict:
     """Who this grove is: grove info --json, and the "grove" object at the top
     of board --json and epic --json."""
     pack, pack_path = grove_pack()
-    return {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
+    doc = {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
             "dev_root": str(DEV_ROOT), "pack": pack, "pack_path": str(pack_path), "grove_version": grove_version(),
             "contracts": dict(CONTRACTS), "jira": jira_details(), "features": grove_features(herdr),
             "commands": grove_commands()}
+    if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
+        doc["accounts"] = {r["name"]: account_for(r, acfg)["name"] for r in load_repos()}
+    return doc
 
 
 def grove_commands() -> list[str]:
@@ -8323,6 +8754,9 @@ def cmd_info(a) -> None:
         x = f[k]
         detail = ", ".join(x["repos"]) if k in ("tasks", "serve") else ""
         rows.append([k, ("yes" + (f": {detail}" if detail else "")) if x["available"] else f"no: {x['why']}"])
+    if acfg := accounts_config():  # only where accounts are configured
+        rows.append(["accounts", "; ".join(f"{n}: {', '.join(r['name'] for r in load_repos() if account_for(r, acfg)['name'] == n) or '-'}"
+                                          for n in acfg["accounts"])])
     ag = f["agents"]
     rows.append(["agents", ", ".join(f"{a['kind']}" + (" (default)" if a["kind"] == ag["default"] else "")
                                      + ("" if a["installed"] else " (not installed)") for a in ag["kinds"])
@@ -10111,7 +10545,7 @@ def show_modes(repo: str | None = None, target: str | None = None) -> None:
     if panes is None:
         dim(f"No agent state ({why}).")
         return
-    sessions = tui_module("mode").Sessions()
+    sessions = tui_module("mode").Sessions(extra=claude_homes()[1:])
     rows = []
     for r, p, _ in trees:
         for m in tree_modes(r, p, spaces, panes, sessions):
@@ -10140,7 +10574,7 @@ def show_models() -> None:
         dim(f"No agent state ({why}).")
         return
     tui = tui_module("model")
-    sessions = tui.Sessions()
+    sessions = tui.Sessions(extra=claude_homes()[1:])
     rows = []
     for r, p, _ in trees:
         own = [w for w in spaces or [] if w.get("label") == herdr_label(r, p.name)]
@@ -10370,6 +10804,12 @@ def cmd_policy(a) -> None:
         for p, row in zip(rows, body):
             i = idents[p["repo"]]
             row.append(f"{i['email']} ({i['from']})" if i else "-")
+    acfg = accounts_config()
+    if acfg:  # accounts configured: the account each repo's agents run on, and where it comes from
+        head.append("ACCOUNT")
+        for p, row, r in zip(rows, body, repos):
+            ac = account_for(r, acfg)
+            row.append(f"{ac['name']} ({ac['from']})")
     table(head, body)
     over = [r for r in repos if r.get("_overrides")]
     if over:
@@ -10389,6 +10829,60 @@ def cmd_policy(a) -> None:
         show_jira()
     print()
     show_worktree_setup(repos)
+
+
+def account_rows() -> list[list[str]]:
+    """[account, agent, isolation, signed in, repos] per account in config.json."""
+    cfg = accounts_config()
+    repos = load_repos()
+    rows = []
+    for name, a in cfg["accounts"].items():
+        acct = {"name": name, **a}
+        iso = account_isolation(acct)
+        signed = "-" if iso is None else "yes" if account_signed_in(acct)[0] else "no"
+        mine = [r["name"] for r in repos if (account_for(r, cfg) or {}).get("name") == name]
+        rows.append([name, a.get("agent") or default_agent(), iso or "none", signed, ", ".join(mine) or "-"])
+    return rows
+
+
+def cmd_account(a) -> None:
+    """grove account [login <account>]: the accounts in config.json, which repos use each and
+    whether each is signed in; login signs one in, inside its own isolation."""
+    cfg = accounts_config()
+    if not cfg:
+        raise Fail(f'{CONFIG_PATH} has no "accounts": every agent grove starts uses the one account its agent CLI is signed in to.')
+    if not a.action or a.action == "list":
+        table(["ACCOUNT", "AGENT", "ISOLATION", "SIGNED IN", "REPOS"], account_rows())
+        return
+    if not a.name:
+        raise Fail("grove account login <account>: which account to sign in.")
+    if a.name not in cfg["accounts"] and a.name != "default":
+        raise Fail(f"No account \"{a.name}\" in {CONFIG_PATH} ({', '.join(cfg['accounts']) or 'none'}).")
+    acct = {"name": a.name, **cfg["accounts"].get(a.name, {})}
+    iso = account_isolation(acct)
+    kind = acct.get("agent") or ISOLATIONS.get(iso) or default_agent()
+    if iso is None or iso == "env":
+        raise Fail(f"Account {a.name} has no sign-in of its own to run: " + ("its environment comes from grove secret." if iso == "env"
+                   else f"it uses the one {agent_name_of(kind)} is signed in to."))
+    refusal = isolation_refusal(acct, kind)
+    if refusal:
+        raise Fail(f"Account {a.name}: {refusal}.")
+    login = acct.get("login", LOGIN_ARGS.get(kind, []))
+    if iso == "claude-config":
+        link_shared_claude(acct)
+        if not shutil.which("claude"):
+            raise Fail("claude is not installed (not on PATH).")
+        argv, env = ["claude", *login], {**os.environ, "CLAUDE_CONFIG_DIR": str(account_claude_dir(acct))}
+    else:
+        agy_shim(acct)  # makes the state folder and the mount point
+        argv = bwrap_argv(acct, [real_program("agy") or "agy", *login])
+        env = dict(os.environ)
+    step(f"sign in account {a.name}: {agent_name_of(kind)} in its own " + ("config folder" if iso == "claude-config" else "isolation"))
+    code = subprocess.run(argv, env=env).returncode
+    if code:
+        raise Fail(f"The sign-in for account {a.name} exited {code}.")
+    signed, todo = account_signed_in(acct)
+    (ok if signed else warn)(f"Account {a.name}: " + ("signed in." if signed else f"still not signed in ({todo})."))
 
 
 def show_jira() -> None:
@@ -11854,6 +12348,13 @@ def cmd_notify(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_approve(a) -> None:
+    """grove approve: a yes from a paired device before a risky step (grove_secret.py). Exit 0 approved, 20 denied, 21 expired."""
+    code = secret_module().main_approve(a)
+    if code:
+        sys.exit(code)
+
+
 def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
@@ -12207,6 +12708,9 @@ def parser() -> argparse.ArgumentParser:
     sp = add("pre-finish", cmd_pre_finish, "run the repo's preFinish check (policy) in a worktree before pushing; non-zero when it fails")
     sp.add_argument("path", nargs="?", help="the worktree (default: the current folder's checkout)")
     sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp = add("account", cmd_account, "the AI subscription accounts in config.json (\"accounts\"), which repos use each and whether each is signed in; login <account> signs one in")
+    sp.add_argument("action", nargs="?", choices=["list", "login"], help="list (the default), or login")
+    sp.add_argument("name", nargs="?", help="the account to sign in")
     sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\"), or that breaks its policy commitRules (sign-off, no AI trailers)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")
@@ -12300,6 +12804,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--prompt", metavar="<text>", help="a message for its agent: its first one when it starts, else typed into the idle agent already there")
+    sp.add_argument("--prompt-file", metavar="<file>", help="--prompt from a file (- for stdin), for a plugin delivering a resume prompt")
+    sp.add_argument("--wait", type=int, metavar="<seconds>", default=0, help="with a prompt: wait up to this long for a busy agent to be idle, instead of refusing")
     sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
@@ -12368,6 +12875,11 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="what was made as one JSON document on stdout, for a program such as the bridge")
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
+    sp = add("approve", cmd_approve, "ask a paired phone (or desktop passkey) for a yes before a risky step; exits 0 approved, 20 denied, 21 expired")
+    sp.add_argument("what", metavar="what", help="what is to be approved, one line (the card's title)")
+    sp.add_argument("--detail", metavar="<text>", help="more for the card: the board, the command, what could go wrong")
+    sp.add_argument("--reason", metavar="<text>", help="why now")
+    sp.add_argument("--timeout", default="10m", metavar="<time>", help="how long to wait for an answer: 90s, 10m, 1h (default 10m, 10s to 1h)")
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
     ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
@@ -12451,6 +12963,13 @@ def parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
     sp.add_argument("job")
+    try:  # a plugin's subcommands are listed with grove's own, except one named like a grove command (that runs grove's)
+        own = set(sub.choices)
+        listed = [f"  {c:<12}{h}  [{pl['id']}]" for pl in pack_plugins() for c, h in pl.get("commands", {}).items() if c not in own]
+        if listed:
+            p.epilog = "\n".join(["plugin commands (grove plugins in the README):", *listed])
+    except Fail:
+        pass
     return p
 
 
@@ -12459,6 +12978,15 @@ def main(argv: list[str] | None = None) -> int:
     p = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     RAW_ARGV[:] = raw
+    if raw and not raw[0].startswith("-"):
+        builtin = {n for act in p._actions if isinstance(act, argparse._SubParsersAction) for n in act.choices}
+        plugin = plugin_command(raw[0]) if raw[0] not in builtin else None
+        if plugin:
+            try:
+                return run_plugin_command(plugin, raw[0], raw[1:])
+            except Fail as e:
+                print(_c("31", str(e)), file=sys.stderr)
+                return 1
     if raw == ["--version"]:
         print(f"grove {grove_build_version()}")
         return 0

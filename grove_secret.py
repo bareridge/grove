@@ -318,6 +318,59 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
     return unseal(blob, private, pub, request, nonce)
 
 
+TIMEOUT_RE = re.compile(r"^(\d+)\s*(s|m|h)?$", re.I)
+APPROVE_WHAT_MAX, APPROVE_DETAIL_MAX = 120, 600  # what the card holds: longer is refused, never cut
+APPROVE_DEFAULT, APPROVE_MIN, APPROVE_MAX = 600, 10, 3600  # seconds: the bridge clamps to the same range
+
+
+def parse_timeout(text: str) -> int:
+    """`90`, `90s`, `10m` or `1h` as seconds, within what the bridge allows (10 s to 1 h)."""
+    m = TIMEOUT_RE.match((text or "").strip())
+    if not m:
+        raise SecretError(f"Not a timeout: {text!r}. Use 90s, 10m or 1h.")
+    seconds = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[(m.group(2) or "s").lower()]
+    if not APPROVE_MIN <= seconds <= APPROVE_MAX:
+        raise SecretError(f"The timeout is {APPROVE_MIN} seconds to 1 hour, got {text!r}.")
+    return seconds
+
+
+def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROVE_DEFAULT, sock: Path | None = None, say=None) -> str:
+    """Asks a paired device for a yes before a risky step and waits: the approving device's id, or a SecretError
+    (denied: EXIT_DENIED, nobody answered: EXIT_EXPIRED). Nothing secret is sent or returned."""
+    what = " ".join((what or "").split())
+    if not what:
+        raise SecretError("Say what is to be approved: grove approve \"<what>\".")
+    if len(what) > APPROVE_WHAT_MAX:
+        raise SecretError(f"What is to be approved is at most {APPROVE_WHAT_MAX} characters, got {len(what)}: shorten it and put the rest in --detail.")
+    if len(detail or "") > APPROVE_DETAIL_MAX:
+        raise SecretError(f"--detail is at most {APPROVE_DETAIL_MAX} characters, got {len(detail)}.")
+    if say:
+        say(f"Asking for approval: {what}")
+    msg = {"op": "approve", "what": what, "detail": detail or "", "reason": reason or "", "timeoutMs": timeout * 1000,
+           "pid": os.getpid(), "cwd": os.getcwd(), "link": True}
+
+    def pending(note: dict) -> None:
+        url = note.get("url")
+        if say and isinstance(url, str) and LINK_SHAPE.fullmatch(url):
+            say(f"Or approve it on this desktop (with a passkey): {url}")
+
+    reply = _exchange(msg, what, sock, timeout + 20.0, say, pending)
+    if reply.get("approved") is not True:
+        raise SecretError("The bridge's answer was not an approval; going ahead is not allowed.")
+    return str(reply.get("device") or "")
+
+
+def main_approve(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        device = approve(a.what, a.detail or "", a.reason or "", parse_timeout(a.timeout), say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"Approved{f' by {device}' if device else ''}: {' '.join(a.what.split())}")
+    return 0
+
+
 def vault_read(name: str, reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
     """A remembered secret: the bridge asks the phone to unseal the vault for this one read. Its value, or a SecretError."""
     reply = _exchange({"op": "vault-read", "name": name, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd()}, name, sock, wait, say)

@@ -4,6 +4,7 @@
 //   GET  /secret/<id>            the page for one request
 //   GET  /secret/<id>/info       what the page shows: the request as a phone sees it, and the registered credential ids
 //   POST /secret/<id>/provide    the sealed value and the passkey's assertion
+//   POST /secret/<id>/approve    a passkey's assertion that approves an approval request (grove approve)
 //   GET  /secret/pair            the page that registers a passkey
 //   POST /secret/pair/begin      {code} -> a challenge, if the code is live
 //   POST /secret/pair/finish     {code, ...registration} -> registers the passkey
@@ -17,7 +18,7 @@ import { join } from "node:path";
 import type { HttpContext, HttpHandler } from "../extension";
 import type { Broker } from "./broker";
 import type { DeviceKeys } from "./keys";
-import { checkRegistration, passkeyKey, PASSKEY_REFUSED, rpIdOf } from "./passkey";
+import { challengeOf, checkRegistration, passkeyKey, PASSKEY_REFUSED, rpIdOf } from "./passkey";
 
 const PAGE_DIR = join(import.meta.dir, "page");
 const ASSETS: Record<string, string> = {
@@ -79,6 +80,23 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
     if (req.method === "GET" && ID.test(a ?? "") && parts.length === 2) return file("request.html", "text/html; charset=utf-8");
 
     if (req.method === "GET" && ID.test(a ?? "") && b === "info" && parts.length === 3) {
+      const ap = o.broker.waitingApprove(a);
+      if (ap) {
+        return json({
+          kind: "approve",
+          id: ap.id,
+          what: ap.what,
+          detail: ap.detail,
+          reason: ap.reason,
+          worktree: ap.worktree,
+          agent: ap.agent,
+          machine: ap.machine,
+          nonce: ap.nonce,
+          expires: ap.expires,
+          challenge: challengeOf(o.broker.approveText(ap)),
+          credentials: o.keys.list.filter((d) => d.kind === "passkey").map((d) => d.credentialId),
+        });
+      }
       const r = o.broker.waitingInput(a);
       if (!r) return fixed(404, "That request isn't waiting.");
       return json({
@@ -101,6 +119,13 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       const m = await body(req, ctx);
       if (!m) return fixed(400, PASSKEY_REFUSED);
       const err = await o.broker.providePasskey({ ...m, request: a }, ctx.origin);
+      return err ? fixed(400, err) : json({ ok: true });
+    }
+
+    if (req.method === "POST" && ID.test(a ?? "") && b === "approve" && parts.length === 3) {
+      const m = await body(req, ctx);
+      if (!m) return fixed(400, PASSKEY_REFUSED);
+      const err = await o.broker.approvePasskey({ ...m, request: a }, ctx.origin);
       return err ? fixed(400, err) : json({ ok: true });
     }
 
