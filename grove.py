@@ -597,6 +597,36 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+# The state files grove writes under ~/.grove carry "format": N, the shape of that file. An
+# engine that meets a newer N than it knows (a development build wrote it, or a newer grove
+# on this machine) says so in one line and leaves the file alone: it reads as absent and is
+# never rewritten, so what the newer engine kept is not lost to a guess. A file with no
+# "format" is format 1 (every file written before the key existed).
+STATE_FORMAT = 1
+
+
+def stamped(data: dict) -> dict:
+    """data with "format" first: what a state file is written as."""
+    return {"format": STATE_FORMAT, **{k: v for k, v in data.items() if k != "format"}}
+
+
+def state_newer(path: Path, data=None) -> bool:
+    """True, with one line the first time, when path (or data, as read from it) says a
+    format newer than this engine's STATE_FORMAT. Absent or unreadable: False (the file's
+    own readers already cope)."""
+    if data is None:
+        try:
+            data = read_json(path)
+        except (OSError, ValueError):
+            return False
+    n = data.get("format") if isinstance(data, dict) else None
+    if isinstance(n, int) and not isinstance(n, bool) and n > STATE_FORMAT:
+        warn_once(f"{path} is state format {n}, newer than this grove's {STATE_FORMAT} (a newer or development build wrote it): "
+                  "left alone, not read or changed.")
+        return True
+    return False
+
+
 def committed_repos() -> list[dict]:
     """repos.json's entries as committed. If it cannot be read the list is
     empty: no shared entries, the safe side."""
@@ -5021,11 +5051,14 @@ def write_running(record: dict, child: int) -> Path | None:
         d.mkdir(parents=True, exist_ok=True)
         for old in d.glob("*.json"):
             try:
-                if not is_live(read_json(old)):
+                rec_old = read_json(old)
+                if state_newer(old, rec_old):
+                    continue
+                if not is_live(rec_old):
                     old.unlink(missing_ok=True)
             except (OSError, ValueError):
                 old.unlink(missing_ok=True)
-        rec = {**record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
+        rec = {"format": STATE_FORMAT, **record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
                "started": time.time(), "pane": os.environ.get("HERDR_PANE_ID") if os.environ.get("HERDR_ENV") == "1" else None,
                "own_pane": os.environ.get("GROVE_OWN_PANE") == "1"}
         path = d / f"{record['repo']}--{Path(record['checkout']).name}--{record['task']}--{os.getpid()}.json"
@@ -5151,7 +5184,7 @@ def running_tasks(checkout: Path | None = None) -> list[dict]:
             rec = read_json(f)
         except (OSError, ValueError):
             continue
-        if not isinstance(rec, dict) or not is_live(rec):
+        if not isinstance(rec, dict) or state_newer(f, rec) or not is_live(rec):
             continue
         if checkout is not None and os.path.normcase(os.path.realpath(rec.get("checkout", ""))) != os.path.normcase(os.path.realpath(checkout)):
             continue
@@ -5749,6 +5782,8 @@ def pending_marker(repo: str, path: Path) -> tuple[Path, dict] | None:
         job = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if state_newer(marker, job):  # a newer format: not ours to read, stop or drop
+        return None
     if os.path.realpath(job.get("path", "")) == os.path.realpath(path):
         return marker, job
     return None
@@ -5844,6 +5879,8 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     """Start the reaper that removes the worktree once nothing holds it, and say so."""
     step(f"{step_label} remove {path.name} once this tab closes")
     marker, log = pending_files(repo, path.name)
+    if state_newer(marker):  # before a reaper is started that could not record itself
+        raise Fail(f"{marker} was written by a newer grove: its pending removal is left as it is, and nothing was started.")
     job = {"repo": repo, "base": str(base), "path": str(path), "head": git_out("rev-parse", "HEAD", cwd=path),
            "herdr": plan["herdr"], "again": again, "log": str(log), "token": os.urandom(8).hex(), **extra}
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -5859,7 +5896,7 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
         started = psutil.Process(p.pid).create_time()
     except psutil.Error:
         started = 0
-    marker.write_text(json.dumps({**job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
+    marker.write_text(json.dumps({"format": STATE_FORMAT, **job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
     print(f"  reaper pid {p.pid}, log {log}")
     what = ("the checkout and its review branches" if job.get("pr") else
             f"the worktree and branch {job['branch']}, then main is pulled")
@@ -5884,7 +5921,8 @@ def cmd_reap(a) -> None:
         reap_log(f"failed: {type(e).__name__}: {e}. Nothing more is removed; {job['again']} from another folder finishes it.")
     finally:
         try:
-            if json.loads(marker.read_text(encoding="utf-8")).get("token") == job["token"]:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+            if rec.get("token") == job["token"] and not state_newer(marker, rec):
                 marker.unlink()
         except (OSError, ValueError):
             pass
@@ -6900,14 +6938,17 @@ def auto_review_due(requests: list[dict]) -> list[tuple[str, dict]]:
     turning autoReview on starts the requests that arrive from then on."""
     asking = sorted(p["url"] for p in requests if not p.get("isDraft"))
     try:
-        seen = set(read_json(REVIEW_SEEN_PATH)["asking"])
+        data = read_json(REVIEW_SEEN_PATH)
+        if state_newer(REVIEW_SEEN_PATH, data):
+            return []  # a newer format: left alone, nothing due
+        seen = set(data["asking"])
     except FileNotFoundError:
         seen = None
     except Exception:  # noqa: BLE001 - unreadable: start over, as the first read does
         seen = None
     if seen is None or set(asking) != seen:
         REVIEW_SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        REVIEW_SEEN_PATH.write_text(json.dumps({"asking": asking}, indent=2) + "\n", encoding="utf-8")
+        REVIEW_SEEN_PATH.write_text(json.dumps(stamped({"asking": asking}), indent=2) + "\n", encoding="utf-8")
     if seen is None:
         return []
     auto = {}
@@ -7122,6 +7163,8 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
     unreadable, which starts over; {url: when} of the nudges sent)."""
     try:
         data = read_json(MY_PRS_PATH)
+        if state_newer(MY_PRS_PATH, data):
+            return None, {}
         seen = data.get("prs")
         nudged = data.get("nudged") or {}
         return (seen if isinstance(seen, dict) else None), (nudged if isinstance(nudged, dict) else {})
@@ -7130,8 +7173,10 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
 
 
 def write_my_prs(record: dict, nudged: dict[str, str]) -> None:
+    if state_newer(MY_PRS_PATH):
+        return
     MY_PRS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MY_PRS_PATH.write_text(json.dumps({"prs": record, "nudged": nudged}, indent=2) + "\n", encoding="utf-8")
+    MY_PRS_PATH.write_text(json.dumps(stamped({"prs": record, "nudged": nudged}), indent=2) + "\n", encoding="utf-8")
 
 
 # --- the review nudge: a PR nobody has looked at in reviewNudgeDays working days ---
@@ -7571,6 +7616,8 @@ def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
 def queue_read() -> dict:
     try:
         data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        if state_newer(QUEUE_FILE, data):
+            return {"next": 1, "items": []}
         if isinstance(data, dict) and isinstance(data.get("items"), list):
             return data
     except (OSError, ValueError):
@@ -7579,9 +7626,11 @@ def queue_read() -> dict:
 
 
 def queue_write(q: dict) -> None:
+    if state_newer(QUEUE_FILE):
+        return
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = QUEUE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(q, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(stamped(q), indent=2), encoding="utf-8")
     os.replace(tmp, QUEUE_FILE)
 
 
@@ -7603,6 +7652,8 @@ RAW_ARGV: list[str] = []  # the command line main() was given, for queue_argv
 
 
 def queue_add(a) -> dict:
+    if state_newer(QUEUE_FILE):
+        raise Fail(f"{QUEUE_FILE} was written by a newer grove: nothing was queued, and the file is left as it is.")
     q = queue_read()
     item = {"id": q["next"], "argv": queue_argv(a), "at": int(time.time()), "machine": machine_name()}
     q["next"] += 1
@@ -11684,6 +11735,151 @@ def cmd_ui(a) -> None:
         pass
 
 
+# --- dev-sandbox: this engine against a world of its own ------------------------
+
+# Never passed into the sandbox: whatever points grove, git, gh, Jira, herdr or an agent at this
+# machine's real accounts, folders or sessions.
+SANDBOX_DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "JIRA_", "GH_", "XDG_")
+SANDBOX_DROP = ("GITHUB_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OneDrive", "OneDriveCommercial", "VIRTUAL_ENV")
+SANDBOX_HERDR_STUB = (
+    "import json, sys\n"
+    "print(json.dumps({'error': {'code': 'server_not_running', 'message': 'grove dev-sandbox: no herdr here'}}), file=sys.stderr)\n"
+    "sys.exit(1)\n")
+
+
+def sandbox_git(env: dict, *args: str, cwd: Path) -> None:
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise Fail(f"git {' '.join(args)} (building the sandbox): {(r.stderr or r.stdout).strip()}")
+
+
+def sandbox_rmtree(path: Path) -> None:
+    """Remove a sandbox, git's read-only object files on Windows included."""
+    def writable(fn, p, exc):
+        os.chmod(p, stat.S_IWRITE)
+        fn(p)
+    shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+
+
+def sandbox_build(root: Path) -> dict:
+    """The world under root, and the environment to run this engine in. Built once: a kept sandbox
+    is reused as it is. Its repos are the engine's example pack's (examples/pack/repos.example.json),
+    each a bare origin of its own with one commit and a base clone under <dev>, so no URL is ever
+    contacted and no real repo is touched."""
+    dev, origin, home, bin_, pack = (root / n for n in ("dev", "origin", "home", "bin", "pack"))
+    gitconfig = root / "gitconfig"
+    env = {k: v for k, v in os.environ.items() if k not in SANDBOX_DROP and not k.startswith(SANDBOX_DROP_PREFIXES)}
+    env.update({"GROVE_PACK": str(pack), "GROVE_DEV_ROOT": str(dev), "GROVE_USER_ENV": "0",
+                "HOME": str(home), "USERPROFILE": str(home),
+                "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                "GH_CONFIG_DIR": str(root / "gh-config"), "GH_NO_UPDATE_NOTIFIER": "1",
+                "PATH": str(bin_) + os.pathsep + os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"})
+    if not env.get("UV_CACHE_DIR") and (uv := shutil.which("uv")):  # HOME moves, uv's cache stays where it was
+        r = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 and r.stdout.strip():
+            env["UV_CACHE_DIR"] = r.stdout.strip()
+    if (root / "ready").exists():
+        return env
+    example = ENGINE_DIR / "examples" / "pack"
+    if not (example / "repos.example.json").is_file():
+        raise Fail(f"{example} has no repos.example.json: the sandbox's repos are made from it. Run this from a checkout of the engine.")
+    for d in (dev, origin, home, bin_):
+        d.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(example, pack, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "grove"))
+    gitconfig.write_text("[user]\n\tname = grove dev-sandbox\n\temail = dev-sandbox@example.invalid\n"
+                         "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+    (bin_ / "herdr_stub.py").write_text(SANDBOX_HERDR_STUB, encoding="utf-8")
+    if os.name == "nt":
+        (bin_ / "herdr.bat").write_text(f'@"{sys.executable}" "%~dp0herdr_stub.py" %*\r\n', encoding="utf-8")
+    else:
+        (bin_ / "herdr").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/herdr_stub.py" "$@"\n', encoding="utf-8")
+        (bin_ / "herdr").chmod(0o755)
+    entries = []
+    for e in read_json(example / "repos.example.json")["repos"]:
+        name, bare, base = e["name"], origin / f"{e['name']}.git", dev / e["name"] / "main"
+        sandbox_git(env, "init", "-q", "--bare", str(bare), cwd=root)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        sandbox_git(env, "clone", "-q", str(bare), str(base), cwd=root)
+        (base / "README.md").write_text(f"# {name}\n\nA repo of grove dev-sandbox: nothing here is real.\n", encoding="utf-8")
+        (base / ".gitignore").write_text(".venv\n", encoding="utf-8")
+        sandbox_git(env, "add", "-A", cwd=base)
+        sandbox_git(env, "commit", "-q", "-m", "initial", cwd=base)
+        sandbox_git(env, "push", "-q", "-u", "origin", "main", cwd=base)
+        entries.append({**e, "url": str(bare)})
+    (pack / "repos.json").write_text(json.dumps({"repos": entries}, indent=2) + "\n", encoding="utf-8")
+    (root / "ready").write_text("1\n", encoding="utf-8")
+    return env
+
+
+def sandbox_home() -> Path:
+    """Where kept sandboxes live: the user's own cache folder, never the shared temporary one, where
+    another user could plant a folder of the predictable name."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "grove-dev-sandbox"
+
+
+def sandbox_safe(path: Path) -> None:
+    """Refuse a kept sandbox that is a link, or (POSIX) not this user's own."""
+    if path.is_symlink():
+        raise Fail(f"{path} is a symlink: not used as a sandbox. Remove it.")
+    if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+        raise Fail(f"{path} is not yours: not used as a sandbox. Remove it.")
+
+
+def sandbox_root(keep: bool) -> tuple[Path, bool]:
+    """(the sandbox's folder, whether it is a kept one that already exists). A kept sandbox sits in
+    the user's private cache folder (0700) at a name made from this engine's folder, so the next
+    --keep run finds it; without --keep a fresh temporary folder (mkdtemp: private), removed after the run."""
+    import hashlib, tempfile  # only this command needs them: not every command's start
+    if keep:
+        home = sandbox_home()
+        sandbox_safe(home)
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sandbox_safe(home)
+        tag = hashlib.sha1(str(ENGINE_DIR).encode("utf-8")).hexdigest()[:8]
+        root = home / tag
+        sandbox_safe(root)
+        return root, (root / "ready").exists()
+    return Path(tempfile.mkdtemp(prefix="grove-dev-sandbox-")), False
+
+
+def cmd_dev_sandbox(a) -> None:
+    """Run this engine (the grove.py this is) against a throwaway dev root, state folder, git
+    config and herdr, with example repos: the real ~/.grove, repos, git config and herdr session
+    are never read or written. The arguments after -- are grove's own (default: info)."""
+    root, reused = sandbox_root(a.keep)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    code = 0
+    try:
+        env = sandbox_build(root)
+    except BaseException:
+        if not reused:  # half built: it has no "ready" mark, so a kept one would never be reused
+            sandbox_rmtree(root)
+        raise
+    try:
+        args = list(a.args or []) or ["info"]
+        engine = ENGINE_DIR / Path(__file__).name
+        print(f"dev-sandbox: {'reusing' if reused else 'built'} {root}", flush=True)
+        for what, where in (("engine", engine), ("pack", root / "pack"), ("dev root", root / "dev"),
+                            ("state", root / "home" / ".grove"), ("git config", root / "gitconfig"),
+                            ("repos' origins", root / "origin")):
+            print(f"  {what + ':':<15}{where}", flush=True)
+        print("  herdr:         none (a stub answers that no server runs)", flush=True)
+        print(f"  running:       grove {' '.join(args)}", flush=True)
+        code = subprocess.run([sys.executable, str(engine), *args], env=env, cwd=root / "dev").returncode
+    finally:
+        if a.keep:
+            print(f"dev-sandbox: kept {root}; the next `grove dev-sandbox --keep` reuses it, and deleting the folder ends it.", flush=True)
+        else:
+            sandbox_rmtree(root)
+    if code:
+        sys.exit(code)
+
+
 # --- arguments ----------------------------------------------------------------
 
 def parser() -> argparse.ArgumentParser:
@@ -12013,6 +12209,9 @@ def parser() -> argparse.ArgumentParser:
     sp = add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
     sp.add_argument("--simple", action="store_true", help=SIMPLE_HELP)
+    sp = add("dev-sandbox", cmd_dev_sandbox, "run this engine against a throwaway dev root, state folder and herdr, with example repos (a development build's trial; never your real ones)")
+    sp.add_argument("--keep", action="store_true", help="keep the sandbox folder for the next run (a kept one is reused as it is)")
+    sp.add_argument("args", nargs="*", help="after --: the grove command to run in it (default: info)")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
@@ -12030,6 +12229,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
+    sandbox_args: list[str] | None = None
+    if raw[:1] == ["dev-sandbox"] and "--" in raw:  # what follows -- is grove's own, options included
+        sandbox_args = raw[raw.index("--") + 1:]
+        raw = raw[:raw.index("--")]
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
     if keep == 2 and raw[1:2] == ["--on"]:
         keep = 4  # task --on <machine> <name>
@@ -12039,10 +12242,15 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(raw[:keep] if passthru else raw)
     if passthru:
         a.args = passthru
+    if sandbox_args is not None:
+        a.args = sandbox_args
     if not getattr(a, "fn", None):
         p.print_help()
         return 0
     try:
+        if a.fn is cmd_dev_sandbox:
+            a.fn(a)  # before the pack checks below: an engine checkout with no pack above it runs this
+            return 0
         if a.fn is cmd_triage:
             # triage is for when grove is broken, a broken pack included: it reports
             # what the check below would refuse instead of refusing.

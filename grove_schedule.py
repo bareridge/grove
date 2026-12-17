@@ -237,22 +237,33 @@ def cron_due(text: str, since: float, now: float) -> bool:
 
 # --- state: runs, what was seen, who is paused ----------------------------------------
 
+def _newer(g, name: str, data=None) -> bool:
+    """state_dir's file is a newer format than this grove writes (one line, once): read as empty, never rewritten."""
+    return g.state_newer(state_dir(g) / name, data)
+
+
 def runs_read(g) -> dict:
     data = _read(state_dir(g) / "runs.json", {})
+    if _newer(g, "runs.json", data):
+        return {"next": 1, "runs": []}
     if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
         return {"next": 1, "runs": []}
     return data
 
 
 def runs_write(g, data: dict) -> None:
+    if _newer(g, "runs.json"):
+        return
     finished = [r for r in data["runs"] if r["status"] in FINAL]
     for r in finished[:-KEEP_RUNS]:
         data["runs"].remove(r)
-    _write(state_dir(g) / "runs.json", data)
+    _write(state_dir(g) / "runs.json", g.stamped(data))
 
 
 def state_read(g) -> dict:
     data = _read(state_dir(g) / "state.json", {})
+    if _newer(g, "state.json", data):
+        data = {}
     for k, v in (("fired", {}), ("seen", {}), ("polled", {}), ("paused", []), ("errors", {})):
         if not isinstance(data.get(k), type(v)):
             data[k] = v
@@ -260,7 +271,9 @@ def state_read(g) -> dict:
 
 
 def state_write(g, data: dict) -> None:
-    _write(state_dir(g) / "state.json", data)
+    if _newer(g, "state.json"):
+        return
+    _write(state_dir(g) / "state.json", g.stamped(data))
 
 
 class _Ctx(dict):
@@ -282,6 +295,8 @@ def pascal(name: str) -> str:
 # --- firing -----------------------------------------------------------------------------
 
 def start_run(g, s: dict, trigger: str, ctx: dict) -> dict:
+    if _newer(g, "runs.json"):  # its record could not be saved, so no step would ever run
+        raise ScheduleError(f"{state_dir(g) / 'runs.json'} was written by a newer grove: nothing was started, and the file is left as it is.")
     data = runs_read(g)
     run = {"id": data["next"], "schedule": s["name"], "at": int(time.time()), "trigger": trigger, "status": "running",
            "ctx": {**{k: v for k, v in ctx.items() if v not in (None, "")}, "repo": ctx.get("repo") or s.get("repo") or ""},
@@ -486,6 +501,8 @@ def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
     """One look: fire what is due, advance the runs. The lines that say what happened."""
     now = time.time() if now is None else now
     out: list[str] = []
+    if _newer(g, "runs.json"):
+        return [f"{state_dir(g) / 'runs.json'} was written by a newer grove: nothing fired."]
     state = state_read(g)
     shared: dict = {}
     for s, _ in all_defs(g):
