@@ -8,7 +8,7 @@ from .link import BridgeLink
 from .url import bridge_url
 from .usage import cache_hit_rate, merge_usage
 
-__version__ = "1.3.0a0"
+__version__ = "1.2.1"
 
 __all__ = [
     "PROTOCOL",
