@@ -1,0 +1,56 @@
+// What the desktop page does with a value, as a module the bridge's tests load too: seal it to
+// the request's X25519 key as `grove-input-v1` (bridge/secrets/input.ts and docs/bridge-protocol.md
+// describe the box), and work out what the passkey must sign. No network, no DOM, no logging:
+// the plain value goes in, sealed bytes come out, and nothing else holds it.
+const enc = new TextEncoder();
+export const VERSION = "grove-input-v1";
+export const MAX_VALUE = 4096;
+
+export function b64(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+export function unb64(text) {
+  const t = text.replace(/-/g, "+").replace(/_/g, "/");
+  const s = atob(t + "=".repeat((4 - (t.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+export const b64url = (bytes) => b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const concat = (...parts) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) (out.set(p, at), (at += p.length));
+  return out;
+};
+const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const sha256 = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+
+/** Seals `value` (text, at most 4096 bytes of UTF-8) to the request's key: base64 of epk || iv || encrypted || tag. */
+export async function seal(value, pubkeyB64, requestId, nonce) {
+  const plain = enc.encode(value);
+  if (plain.length === 0 || plain.length > MAX_VALUE) throw new Error("size");
+  const pub = unb64(pubkeyB64);
+  const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const epk = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const peer = await crypto.subtle.importKey("raw", pub, { name: "X25519" }, false, []);
+  const shared = await crypto.subtle.deriveBits({ name: "X25519", public: peer }, eph.privateKey, 256);
+  const base = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: concat(epk, pub), info: enc.encode(`${VERSION}\n${requestId}`) },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(`${requestId}\n${nonce}`) }, key, plain));
+  return b64(concat(epk, iv, sealed));
+}
+
+/** The text a device signs for this request and these sealed bytes (bridge/secrets/input.ts `inputText`), and the passkey's challenge: base64url SHA-256 of it. */
+export async function challengeFor(req, ciphertextB64) {
+  const hash = hex(await sha256(unb64(ciphertextB64)));
+  const text = [VERSION, req.id, req.name, req.nonce, String(req.expires), req.fingerprint, hash].join("\n");
+  return { text, challenge: b64url(await sha256(enc.encode(text))) };
+}

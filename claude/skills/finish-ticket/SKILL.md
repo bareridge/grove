@@ -11,6 +11,8 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
 
 **The `grove` command** below is the same in every environment, from any shell. If it is not found, run `python <dev>/<pack repo>/main/grove/grove.py <args>`, the engine in the pack's base clone (in a layout from before the engine had its own repo, `<dev>/<pack repo>/main/grove.py`) (`python3` in WSL), and tell the user it is not installed (grove's README, "Setting up a new machine").
 
+**A repo worked through a fork** has its PRs on the fork, not on the upstream it was cloned from: `grove policy <repo>` then says so ("PRs on `<owner>/<name>`, pushed through remote `<remote>`"). Below, `<remote>` is that remote, and every `gh pr` command takes `-R <owner>/<name>`; a repo it does not name has `<remote>` = `origin` and needs no `-R`.
+
 **Answer in words, not command lines.** The commands here are for you to run. When the user asks what comes next (after the PR, after the merge), do it or offer to; never hand them a command to type.
 
 ## Steps
@@ -25,10 +27,10 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
 
 2. **Rebase on the base.**
    ```
-   git fetch origin
-   git rebase origin/<base>
+   git fetch <remote>
+   git rebase <remote>/<base>
    ```
-   If the rebase hits conflicts, `git rebase --abort`, report the conflicting files, and stop. If `origin/<base>` does not exist (the integration branch was never pushed, or is gone), say so and stop: the PR has nothing to go against.
+   If the rebase hits conflicts, `git rebase --abort`, report the conflicting files, and stop. If `<remote>/<base>` does not exist (the integration branch was never pushed, or is gone), say so and stop: the PR has nothing to go against.
 
    **The repo's preFinish check.** When `grove policy <repo>` shows a `PREFINISH` command, run `grove pre-finish` in the worktree before anything is pushed (`grove publish` and `publish-quick` run it themselves). If it fails, stop: its output is shown and nothing is pushed; fix what it reports, commit, and run it again. Only when the user says to go past it, run `grove pre-finish --skip-pre-finish` (it prints the line to put in the PR body, `PR body line: ...`; add that line to the PR body in step 5), or pass `--skip-pre-finish` to `grove publish`. A repo with no `preFinish` has nothing to run.
 
@@ -49,14 +51,14 @@ Run this from inside the worktree (`<dev>/<repo>/PROJ-123-ShortName`, `<dev>/<re
    - **waiting on someone** (a vendor, an approval, a user to test): **the review status**.
    Add a comment with the result and the link to the notes on main, `https://github.com/<owner>/<repo>/tree/main/<ticketsFolder>/<branch>`. Report what was pushed and the ticket's status, and offer to remove the worktree.
 
-4. **Check the commit identity, then push.** Run `grove check-identity` in the worktree first: when `config.json` has `identities` for this repo, it refuses a branch with a commit whose author or committer email is not the repo's, and names the commits. Stop on a refusal and tell the user which commits (and that `grove setup install` sets the identity in the clone); push past it with `--anyway` only when the user says so. It also enforces the repo's policy `commitRules` (a required human `Signed-off-by:`, no AI trailers such as `Co-Authored-By: Claude`, `Claude-Session:` or "Generated with"): on a refusal it names each commit and the fix (`git commit --amend -s`, a rebase that rewords the trailer away); make that fix, then rerun. With neither configured it checks nothing. Then `git push -u origin <branch>`; after a rebase of an already-pushed branch use `--force-with-lease`. Never push to `main` or to the base branch.
+4. **Check the commit identity, then push.** Run `grove check-identity` in the worktree first: when `config.json` has `identities` for this repo, it refuses a branch with a commit whose author or committer email is not the repo's, and names the commits. Stop on a refusal and tell the user which commits (and that `grove setup install` sets the identity in the clone); push past it with `--anyway` only when the user says so. It also enforces the repo's policy `commitRules` (a required human `Signed-off-by:`, no AI trailers such as `Co-Authored-By: Claude`, `Claude-Session:` or "Generated with"): on a refusal it names each commit and the fix (`git commit --amend -s`, a rebase that rewords the trailer away); make that fix, then rerun. With neither configured it checks nothing. Then `git push -u <remote> <branch>`; after a rebase of an already-pushed branch use `--force-with-lease`. Never push to `main` or to the base branch.
 
 5. **Open the PR, against the base.** Body: what changed and why, how it was tested, ending with the line `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. When the base is not main, the body's first paragraph says so (`Part of <base>: merges into that integration branch, not main.`), so a reviewer does not expect it on main.
    - Jira ticket: title `<KEY>: <summary>`, where the summary is the Jira summary (`getJiraIssue`) tightened to one line, or what the user said the ticket does. The body links the ticket, `https://<site>/browse/<KEY>` with the site grove printed (without a site, the key alone).
    - GitHub issue: title `GH-12: <summary>`, where the summary is the issue title (`gh issue view 12 -R <owner>/<name> --json title`) tightened to one line. The body's first line is `Closes #12`, so merging the PR closes the issue (write `Closes <owner>/<name>#12` if the tracker repo is not this repo's own `origin`). No Jira link, no Jira step.
    - Quick: title `<summary>` with no key, from what the user said the change does or from its commits. No Jira link.
    ```
-   gh pr create --base <base> --head <branch> --title "<title>" --body-file <tmpfile>
+   gh pr create [-R <owner>/<name>] --base <base> --head <branch> --title "<title>" --body-file <tmpfile>
    ```
    If a PR for the branch already exists, `gh pr view` and skip creation (check its base is `<base>`; `gh pr edit --base <base>` if not). In WSL `gh` is the Linux one, logged in there; if it is missing or logged out, say so (`gh auth login`) and stop rather than reaching for Windows' `gh.exe`.
 

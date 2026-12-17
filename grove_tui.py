@@ -467,7 +467,7 @@ class Board:
 
     def slugs(self) -> dict[str, str]:
         """{<owner>/<name>, lower case: repo} of the repos cloned here."""
-        return {slug.lower(): r for r in self.g.board_repos(self.only) if (slug := self.g.repo_slug(r))}
+        return {slug.lower(): r for r in self.g.board_repos(self.only) for slug in self.g.repo_slugs(r)}
 
     def tree_of(self, pr: dict, here: dict[str, str]) -> tuple[str, Path] | None:
         """(repo, path) of the open worktree on a PR's branch, if there is one."""
@@ -1795,6 +1795,10 @@ class BoardScreen(Screen):
         read_remote, now = "remote" in b.when, time.time()
         columns = self.columns()
         lines = []
+        for req in t.secrets:  # a request waiting for a value: its own line at the top, Enter opens the page to type it on
+            head = Text(f"🔑 {req['name']}", style=f"bold {YELLOW}")
+            where = f"{req['worktree']} · {req['agent']}" if req.get("worktree") and req.get("agent") else (req.get("worktree") or req.get("agent") or "")
+            lines.append((f"secret\0{req['id']}", (head, Text("secret requested — Enter to type it" + (f" ({where})" if where else ""), style=YELLOW)) + ("",) * max(0, len(columns) - 2)))
         last_group = None
         for row, nested in (nest_steps(rows) if t.grouped else [(r, False) for r in rows]):
             group = (row.get("peer", ""), row["repo"])
@@ -1892,6 +1896,15 @@ class BoardScreen(Screen):
                 text.append_text(health)
             text.append("  ·  A adds a machine", style=GRAY)
             text.append("\n")
+        try:  # opt-in: a line only where a device was added
+            gd = t.g.sibling_module("grove_device")
+            devs = gd.device_rows(t.g, cached=True)
+        except Exception:  # noqa: BLE001 - never stops the board
+            devs = []
+        if devs:
+            text.append("devices  ", style=GRAY)
+            text.append("  ·  ".join(gd.summary(r) for r in devs), style=GRAY)
+            text.append("\n")
         ages = [("herdr", "herdr"), ("git", "git"), ("GitHub", "remote")]
         text.append("  ·  ".join(f"{name} {ago(now - b.when[k]) if k in b.when else '…'}" for name, k in ages), style=GRAY)
         text.append("  ·  ", style=GRAY)
@@ -1932,6 +1945,13 @@ class BoardScreen(Screen):
         row = t.row_by_key.get(t.selected or "")
         detail = self.query_one("#detail", Static)
         if not row:
+            if t.selected and t.selected.startswith("secret\0"):
+                req = next((r for r in t.secrets if r["id"] == t.selected.split("\0", 1)[1]), None)
+                if req:
+                    detail.update(Text(f"{req['name']} is waiting for a value" + (f" ({req['label']})" if req.get("label") and req["label"] != req["name"] else "")
+                                       + (f", asked in {req['worktree']}" if req.get("worktree") else "")
+                                       + ".\nEnter opens the page to type it in the browser and approve it with a passkey; the phone can answer it too.", style=YELLOW))
+                    return
             if t.selected and t.selected.startswith("peerrepo\0"):
                 _, peer, repo = t.selected.split("\0", 2)
                 n = sum(1 for r in t.peer_rows if r["peer"] == peer and r["repo"] == repo)
@@ -2248,6 +2268,12 @@ class BoardScreen(Screen):
         self.query_one(DataTable).action_cursor_up()
 
     def action_open(self) -> None:
+        sel = self.tui.selected or ""
+        if sel.startswith("secret\0"):
+            req = next((r for r in self.tui.secrets if r["id"] == sel.split("\0", 1)[1]), None)
+            if req and not open_url(req["url"]):
+                self.app.notify(f"Open {req['url']} in a browser to type {req['name']}.", timeout=15)
+            return
         row = self.current()
         if row and row.get("peer"):
             self.tui.peer_action(row, "open")
@@ -2262,7 +2288,7 @@ class BoardScreen(Screen):
         if not row or not row["pr"]:
             self.app.notify("No PR for this row" + ("" if not row else " yet") + ".", severity="warning")
             return
-        slug = self.tui.g.repo_slug(row["repo"])
+        slug = self.tui.g.pr_slug(row["repo"])
         url = row["pr"].get("url") or (f"https://github.com/{slug}/pull/{row['pr']['number']}" if slug else "")
         self.tui.browse(url)
 
@@ -3625,6 +3651,8 @@ class GroveTui(App, inherit_bindings=False):
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
+        # Typed secret requests waiting on this machine's bridge (grove_secret.pending_requests): pinned on the board, Enter opens the link.
+        self.secrets: list[dict] = []
         self.board_screen = self.screens["board"]()
         self.log_open = False
         self.undecided: dict[tuple, list[str]] = {}  # Board.undecided, as of the last show
@@ -3716,6 +3744,10 @@ class GroveTui(App, inherit_bindings=False):
     @work(thread=True, exclusive=True, group="herdr")
     def load_herdr(self) -> None:
         self.board.read_herdr()
+        try:
+            self.secrets = self.g.secret_module().pending_requests()
+        except Exception:  # noqa: BLE001 - no bridge, an older one, or no sockets here: nothing is pinned
+            self.secrets = []
         self.call_from_thread(self.show)
 
     @work(thread=True, exclusive=True, group="local")
@@ -3787,7 +3819,7 @@ class GroveTui(App, inherit_bindings=False):
         are doing), and the brief: /review-pr, as a second look."""
         g, n = self.g, str(pr["number"])
         folder = f"review-PR{n}"
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}   (autoReview)")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, pr["repo"])], f"grove new-review {repo} {n}   (autoReview)")
         if code != 0:
             self.after(code, out, "", f"autoReview: grove new-review {repo} {n} failed")
             return
@@ -3810,7 +3842,7 @@ class GroveTui(App, inherit_bindings=False):
             self.notify("No PR asks for your review." if not b.reviews_why else f"Review requests not read: {b.reviews_why}",
                         severity="warning" if b.reviews_why else "information")
             return
-        here = {slug.lower(): r for r in g.board_repos(None) if (slug := g.repo_slug(r))}
+        here = {slug.lower(): r for r in g.board_repos(None) for slug in g.repo_slugs(r)}
         options = []
         for p in b.reviews:
             hint = p["author"] + (" · draft" if p["isDraft"] else "")
@@ -3835,7 +3867,7 @@ class GroveTui(App, inherit_bindings=False):
         if act == "open":
             self.browse(pr["url"])
         elif act == "checkout":
-            await self.check_out_review(repo, str(pr["number"]))
+            await self.check_out_review(repo, str(pr["number"]), pr["repo"])
 
     # --- my PRs ---------------------------------------------------------------------
 
@@ -4152,10 +4184,26 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
             self.notify(f"{link.peer.name}: grove {action} failed" + (f": {last}" if last else ""), severity="error", timeout=15)
         return ok
 
+    def herdr_machine_focus(self, link, row: dict) -> str | None:
+        """A machine saved in herdr's sidebar, with the worktree's workspace open there: focus it
+        (grove open --machine) instead of streaming its pane, and return its label. None: go on as
+        before. Blocking (herdr over SSH): run in a thread, never on the UI's."""
+        g = self.g
+        if not g.herdr_bin():
+            return None
+        label = g.herdr_machine_of(link.peer.name)
+        try:
+            return label if label and g.herdr_machine_open(label, row["repo"], row["folder"]) else None
+        except g.HerdrError:
+            return None
+
     @work(exclusive=True, group="action")
     async def peer_open(self, link, row: dict) -> None:
         """Enter: the agent's pane, live, here; with no workspace open there, grove open first (after a yes)."""
         if not self.peer_ok(link, row):
+            return
+        if row["workspace"] and (label := await asyncio.to_thread(self.herdr_machine_focus, link, row)):
+            self.notify(f"{row['folder']} is open on {label}: select {label} in herdr's sidebar.", timeout=8)
             return
         pane = link.agent_pane(row["workspace"]) or next(iter(link.panes_of(row["workspace"])), None)
         if not pane:
@@ -5535,8 +5583,12 @@ and say so in one line. Nothing else.""")
             return
         await self.check_out_review(repo, n)
 
-    async def check_out_review(self, repo: str, n: str) -> None:
-        """Confirm and run grove new-review for PR #n of repo, with an optional brief."""
+    def pr_repo_args(self, repo: str, slug: str) -> list[str]:
+        """new-review's --pr-repo, when the PR asked for is on another GitHub repo than repo's PRs'."""
+        return ["--pr-repo", slug] if slug and slug.lower() != self.g.pr_slug(repo).lower() else []
+
+    async def check_out_review(self, repo: str, n: str, slug: str = "") -> None:
+        """Confirm and run grove new-review for PR #n of repo (on GitHub repo slug, when not repo's PRs'), with an optional brief."""
         g = self.g
         brief = await self.ask_brief(f"review-PR{n}")
         if brief is None:
@@ -5550,7 +5602,7 @@ and say so in one line. Nothing else.""")
             lines.append("Its claude reads your brief first.")
         if not await self.ask(Confirm(f"Review PR #{n} in {repo}", lines, yes="Check it out")):
             return
-        code, out = await self.grove(["new-review", repo, n], f"grove new-review {repo} {n}")
+        code, out = await self.grove(["new-review", repo, n, *self.pr_repo_args(repo, slug)], f"grove new-review {repo} {n}")
         self.after(code, out, f"{folder} is ready.", f"grove new-review {n} failed")
         if code == 0:
             self.deliver(repo, folder, brief, [])

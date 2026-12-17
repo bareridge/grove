@@ -117,6 +117,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
+        shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,

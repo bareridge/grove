@@ -5,7 +5,7 @@ names the repos and worktrees and what grove's readers would read for each
 (each worktree's git state as tree_git reports it, the bases recorded, the
 epics), and stands in for the readers that run git (open_worktrees, tree_git,
 trees_git, base_branches, epic_links, review_status, branch_counts, ui_base_state,
-git_config_rows); herdr, gh and Jira are test_board's Fakes. Any git grove
+git_config_rows, clone_remotes); herdr, gh and Jira are test_board's Fakes. Any git grove
 would still run is an error naming the call, so a reader left out is found,
 not slow. Each test is then a few file writes instead of a world of clones,
 and nothing in it waits on a process.
@@ -85,10 +85,11 @@ class World:
         mp.setattr(g, "base_branches", lambda base: dict(self.bases.get(repo_of(base), {})))
         mp.setattr(g, "epic_links", lambda base: dict(self.epics.get(repo_of(base), {})))
         mp.setattr(g, "review_status", lambda pr, path: g.pr_state(pr))  # no HEAD to compare with the PR's
-        mp.setattr(g, "branch_counts", lambda base, branch: (0, 0))
+        mp.setattr(g, "branch_counts", lambda base, branch, remote="origin": (0, 0))
         mp.setattr(g, "ui_base_state", lambda r: {"branch": "main", "clean": "yes", "ahead": "0", "behind": "0", "todo": "up to date",
                                                   "pull": False, "ok": True} if r["state"] == "cloned" else real_base_state(r))
         mp.setattr(g, "git_config_rows", lambda: [])
+        mp.setattr(g, "clone_remotes", lambda base: ({}, ""))  # no remotes: PRs on the URL's repo
         for name in ("git", "git_out", "git_ok"):
             mp.setattr(g, name, no_git(name))
 

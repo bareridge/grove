@@ -65,6 +65,11 @@ export interface BridgeExtension {
   /** HTTP paths it handles, by pathname (e.g. "/app-release"). Core paths can't be taken over. */
   http?: Record<string, HttpHandler>;
   /**
+   * HTTP path prefixes it handles (e.g. "/secret/"): any pathname that starts with one, after the exact
+   * `http` paths. The login and Origin checks apply as for `http`. Core paths can't be taken over.
+   */
+  httpPrefix?: Record<string, HttpHandler>;
+  /**
    * HTTP paths it serves to any tailnet login, also one GM_ALLOW_USERS leaves out (still never
    * without a login, and still Origin-checked). The extension decides who gets what, by a token
    * of its own: a watch link. Core paths can't be taken over.
