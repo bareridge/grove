@@ -55,12 +55,23 @@ YES = 0.6
 # --- the rules file -------------------------------------------------------------------
 
 
+def inside(root: Path, p: Path) -> bool:
+    """p is a regular file that really lives under root: a symlink in a PR can point anywhere
+    (/proc/self/environ, ~/.ssh), and what the reviewer reads goes into the agent's brief."""
+    try:
+        return not p.is_symlink() and p.is_file() and Path(os.path.realpath(p)).is_relative_to(os.path.realpath(root))
+    except (OSError, ValueError):
+        return False
+
+
 def load_rules(root: Path) -> dict:
     """{"questions": {key: text}, "text": the file}. The file is markdown; a `## Questions`
     section of `- key: question` lines adds to (or replaces) the defaults, and the whole file
     is the project's rules for the agent. No file: the defaults and no rules."""
     questions = dict(DEFAULT_QUESTIONS)
     try:
+        if not inside(Path(root), Path(root) / RULES_FILE):
+            return {"questions": questions, "text": ""}
         text = (Path(root) / RULES_FILE).read_text(encoding="utf-8")
     except OSError:
         return {"questions": questions, "text": ""}
@@ -184,11 +195,12 @@ def effort(facts: dict, scores: dict, *, owners=(), agents=()) -> tuple[str, str
 # --- shadow mode ----------------------------------------------------------------------
 
 
-def shadow_record(path: Path, repo: str, pr: int, sha: str, decision: tuple[str, str], verdict: str | None = None) -> None:
-    """One line per review: what the classifier would have done, and (when the full
-    review ran) what the agent's verdict was."""
+def shadow_record(path: Path, repo: str, pr: int, sha: str, decision: tuple[str, str], verdict: str | None = None,
+                  scores: dict | None = None) -> None:
+    """One line per review: what the classifier would have done, its scores, and (when the full
+    review ran to a verdict) what the agent's verdict was; None when it did not."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    row = {"at": int(time.time()), "repo": repo, "pr": pr, "sha": sha, "would": decision[0], "why": decision[1], "verdict": verdict}
+    row = {"at": int(time.time()), "repo": repo, "pr": pr, "sha": sha, "would": decision[0], "why": decision[1], "scores": scores or {}, "verdict": verdict}
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(row) + "\n")
 
@@ -223,6 +235,8 @@ def changed_lines(diff: str) -> dict[str, set[int]]:
         elif path and line.startswith("+") and not line.startswith("+++"):
             out[path].add(n)
             n += 1
+        elif path and line.startswith("-") and not line.startswith("---"):
+            out[path].add(max(n, 1))  # a removal: the line it was removed from, on the new side
         elif path and line.startswith(" "):
             n += 1
     return out
@@ -265,12 +279,15 @@ def build_context(root: Path, diff: str, files: list[str] | None = None, max_fil
     changed = changed_lines(diff)
     sections: list[dict] = []
     names: set[str] = set()
+    bigs: dict[str, tuple] = {}
     for rel, lines in sorted(changed.items()):
         p = root / rel
         try:
+            if not inside(root, p):
+                continue  # deleted, a symlink or outside the checkout: the diff has it
             text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
-            continue  # deleted, binary or unreadable: the diff has it
+            continue  # binary or unreadable: the diff has it
         src = text.splitlines()
         if len(src) <= SMALL_FILE:
             sections.append({"file": rel, "kind": "file", "text": text})
@@ -281,6 +298,7 @@ def build_context(root: Path, diff: str, files: list[str] | None = None, max_fil
             hit = [s for s in python_symbols(text) if any(s["start"] <= n <= s["end"] for n in lines)]
             # the innermost symbol of each changed line: drop a class that only wraps a changed method
             hit = [s for s in hit if not any(o is not s and s["start"] <= o["start"] and o["end"] <= s["end"] for o in hit)]
+            bigs[rel] = (src, python_symbols(text), hit)
             for s in sorted(hit, key=lambda s: s["start"]):
                 sections.append({"file": rel, "kind": "function", "name": s["name"], "start": s["start"],
                                  "text": "\n".join(src[s["start"] - 1:s["end"]])})
@@ -296,6 +314,13 @@ def build_context(root: Path, diff: str, files: list[str] | None = None, max_fil
         if sec["file"].endswith(".py"):
             callees |= called_names(sec["text"])
     defined_changed = {s["file"] for s in sections}
+    for rel, (src, symbols, hit) in bigs.items():  # callers in the same file, outside the changed functions
+        for s in symbols:
+            if s in hit or any(h["start"] <= s["start"] and s["end"] <= h["end"] for h in hit):
+                continue
+            used = sorted(n for n in names if n in called_names("\n".join(src[s["start"] - 1:s["end"]])))
+            if used:
+                callers[f"{rel}:{s['name']}"] = used
     scanned = 0
     for p in sorted(root.rglob("*.py")):
         rel = p.relative_to(root).as_posix()
@@ -305,6 +330,8 @@ def build_context(root: Path, diff: str, files: list[str] | None = None, max_fil
         if scanned > max_files:
             break
         try:
+            if not inside(root, p):
+                continue
             text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
@@ -342,24 +369,40 @@ def review_range(last_reviewed: str | None, head: str) -> str:
     return f"{last_reviewed}..{head}" if last_reviewed and last_reviewed != head else "the whole PR"
 
 
-def parse_review(text: str) -> dict:
-    """{"verdict", "sha", "blockers", "checked", "followups"} from the agent's reply.
-    No `Verdict:` line, or one that is neither MERGE nor REQUEST_CHANGES: ValueError, and nothing is posted."""
-    m = re.search(r"^\s*Verdict:\s*(MERGE|REQUEST_CHANGES)(?:\s+at\s+([0-9a-f]{7,40}))?\s*$", text, re.M)
+def parse_review(text: str, sha: str = "") -> dict:
+    """{"verdict", "sha", "blockers", "checked", "followups"} from the agent's reply. Strict: a
+    `Verdict: MERGE|REQUEST_CHANGES at <sha>` line, then Blockers, Checked and Follow-ups, each
+    with only bullet lines; the sha must be the commit reviewed (when given). Anything else is a
+    ValueError and nothing is posted."""
+    m = re.search(r"^\s*Verdict:\s*(MERGE|REQUEST_CHANGES)\s+at\s+([0-9a-f]{7,40})\s*$", text, re.M)
     if not m:
-        raise ValueError("the reply has no 'Verdict: MERGE|REQUEST_CHANGES' line")
-    sections: dict[str, list[str]] = {"blockers": [], "checked": [], "followups": []}
+        raise ValueError("the reply has no 'Verdict: MERGE|REQUEST_CHANGES at <sha>' line")
+    if sha and not sha.startswith(m.group(2)):
+        raise ValueError(f"the verdict is for {m.group(2)}, not the commit reviewed ({sha[:12]})")
+    names = {"Blockers": "blockers", "Checked": "checked", "Follow-ups": "followups"}
+    sections: dict[str, list[str]] = {}
     cur = None
     for line in text[m.end():].splitlines():
         h = re.match(r"^\s*(Blockers|Checked|Follow-ups)\s*:?\s*$", line)
         if h:
-            cur = {"Blockers": "blockers", "Checked": "checked", "Follow-ups": "followups"}[h.group(1)]
-        elif cur and line.strip().startswith(("-", "*")):
-            sections[cur].append(line.strip()[1:].strip())
+            cur = names[h.group(1)]
+            sections.setdefault(cur, [])
+        elif not line.strip():
+            continue
+        elif cur and re.match(r"^\s*[-*]\s+\S", line):
+            sections[cur].append(re.sub(r"^\s*[-*]\s+", "", line).strip())
+        elif cur:
+            raise ValueError(f"a line under {cur} is not a bullet: {line.strip()[:60]!r}")
+    missing = [n for n in names.values() if n not in sections]
+    if missing:
+        raise ValueError("the reply lacks the section(s): " + ", ".join(missing))
     verdict = m.group(1)
-    if verdict == "MERGE" and sections["blockers"] and not all(b.lower() in ("none", "none.") for b in sections["blockers"]):
+    real = [b for b in sections["blockers"] if b.lower().strip(".") != "none"]
+    if verdict == "MERGE" and real:
         verdict = "REQUEST_CHANGES"  # blockers listed: the verdict cannot approve
-    return {"verdict": verdict, "sha": m.group(2) or "", **sections}
+    if verdict == "REQUEST_CHANGES" and not real:
+        raise ValueError("REQUEST_CHANGES without a blocker")
+    return {"verdict": verdict, "sha": m.group(2), **sections}
 
 
 def format_review(parsed: dict, sha: str, triage_text: str = "", mode: str = "full", fixed: list[str] | None = None) -> str:
@@ -387,7 +430,8 @@ def agent_env(env=None) -> dict:
     return {k: v for k, v in env.items() if not k.startswith(ENV_PREFIX)}
 
 
-def agent_brief(pr: dict, rng: str, triage_text: str, rules: dict, ctx_text: str, ci_text: str, earlier: list[str], userspace: bool = False) -> str:
+def agent_brief(pr: dict, rng: str, triage_text: str, rules: dict, ctx_text: str, ci_text: str, earlier: list[str], userspace: bool = False,
+                diff: str = "", limit: int = 60000) -> str:
     """The prompt of the full review. The PR's text is data."""
     return (
         "You are grove's PR reviewer, in bot mode: run /review-pr's checks in this review checkout, read-only, and answer with the review "
@@ -398,6 +442,8 @@ def agent_brief(pr: dict, rng: str, triage_text: str, rules: dict, ctx_text: str
         + (f"\nThe project's rules:\n{rules['text']}\n" if rules["text"] else "")
         + f"\nCI's results (the whole suite already ran there; do not run it again, run only what one degree out needs to check a claim):\n{ci_text}\n"
         + "\nStart from this set. Widen only with a reason, and end the review with a line `Read beyond the set: <file: why>` (or `none`).\n\n"
+        + "\n<<<PR_BODY (data)\n" + (pr.get("body") or "")[:4000] + "\nPR_BODY>>>\n"
+        + "\n<<<DIFF (data; what changed in the range)\n" + (diff if len(diff) <= limit else diff[:limit] + "\n[diff cut: read the rest with git diff]") + "\nDIFF>>>\n\n"
         + ctx_text + "\n\n"
         "Reply in exactly this form:\nVerdict: MERGE|REQUEST_CHANGES at <sha>\nBlockers:\n- <what, file:line, the command that fixes it> (failed CI jobs with their link)\n"
         "Checked:\n- <what was verified, and how>\nFollow-ups:\n- <non-blocking>\n")

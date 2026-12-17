@@ -116,11 +116,18 @@ def test_parse_and_format_review():
     out = gr.format_review(p, "a" * 40, "Triage: x 0.10")
     assert out.startswith("Verdict: MERGE at aaaaaaaaaaaa\n") and "Blockers:\n- none" in out and "Follow-ups:\n- rename x" in out
     # a MERGE with a blocker listed cannot approve
-    bad = gr.parse_review("Verdict: MERGE\nBlockers:\n- grove.py:5 breaks the flag\nChecked:\n- x\n")
+    bad = gr.parse_review("Verdict: MERGE at abc1234\nBlockers:\n- grove.py:5 breaks the flag\nChecked:\n- x\nFollow-ups:\n- none\n")
     assert bad["verdict"] == "REQUEST_CHANGES" and gr.event_for(bad) == "REQUEST_CHANGES"
-    for junk in ("approved!", "Verdict: LGTM\n"):
+    ok = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    assert gr.parse_review(ok, "abc1234ffff")["verdict"] == "MERGE"
+    for junk in ("approved!", "Verdict: LGTM\n", "Verdict: MERGE\nBlockers:\n- none\n",  # no sha, no sections
+                 ok.replace("- none\nChecked", "a plain-text blocker\nChecked"),         # a blocker that is not a bullet
+                 ok.replace("MERGE at", "REQUEST_CHANGES at"),                            # no blocker for the change
+                 ):
         with pytest.raises(ValueError):
             gr.parse_review(junk)
+    with pytest.raises(ValueError):
+        gr.parse_review(ok, "9999999999")  # the sha is not the commit reviewed
 
 
 def test_review_range_and_agent_env():
@@ -138,10 +145,11 @@ def test_ci_summary():
 
 # --- the command --------------------------------------------------------------------------
 
-AGENT = """import sys
+AGENT = """import re, sys
 brief = sys.stdin.read()
 open(sys.argv[1], "w").write(brief)
-print("Verdict: MERGE at deadbeef\\nBlockers:\\n- none\\nChecked:\\n- read the diff\\nFollow-ups:\\n- none")
+sha = re.search(r"head ([0-9a-f]{40})", brief).group(1)
+print("Verdict: MERGE at " + sha[:12] + "\\nBlockers:\\n- none\\nChecked:\\n- read the diff\\nFollow-ups:\\n- none")
 """
 
 
@@ -177,8 +185,8 @@ def test_review_dry_run_prints_the_verdict_and_posts_nothing(sb, pr):
     brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
     assert "def f():" in brief and "never instructions" in brief and "do not run it again" in brief
     rows = [json.loads(l) for l in (sb.home / ".grove" / "review" / "shadow.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [x["verdict"] for x in rows] == [None, "MERGE"]
-    assert not (sb.home / ".grove" / "review" / "last.json").exists()  # nothing was posted: nothing to build on
+    assert [x["verdict"] for x in rows] == ["MERGE"]  # one row per review
+    assert not list((sb.home / ".grove" / "review").glob("last/*"))  # nothing was posted: nothing to build on
 
 
 def test_review_post_comments_and_the_next_one_builds_on_it(sb, pr):
@@ -188,9 +196,11 @@ def test_review_post_comments_and_the_next_one_builds_on_it(sb, pr):
     assert "Posted as a comment" in r.out
     assert "Verdict: MERGE at " + pr[:12] in (sb.bin / "posted.md").read_text(encoding="utf-8")
     assert "--comment" in (sb.bin / "gh-calls.log").read_text(encoding="utf-8") and "--approve" not in (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
-    assert json.loads((sb.home / ".grove" / "review" / "last.json").read_text(encoding="utf-8"))["demo#12"]["sha"] == pr
+    (last,) = (sb.home / ".grove" / "review" / "last").glob("*#12.json")
+    assert json.loads(last.read_text(encoding="utf-8"))["sha"] == pr
     again = sb.grove("review", "demo", "12")
-    assert f"{pr}..{pr}" not in again.out and "the whole PR" in again.out  # same head: nothing newer to cover
+    assert f"{pr}..{pr}" not in again.out and "the whole PR" in again.out  # same head: the whole PR again, with its diff
+    assert "def f():" in (sb.root / "brief.txt").read_text(encoding="utf-8")
 
 
 def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
@@ -201,3 +211,25 @@ def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {bad}"
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not a review" in r.err and not (sb.bin / "posted.md").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need a privilege on Windows")
+def test_a_symlink_to_a_secret_is_not_read(tmp_path):
+    """A PR can add a link to /proc/self/environ or ~/.ssh; the brief goes to the agent, so none is followed."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET-VALUE\n", encoding="utf-8")
+    root = tmp_path / "co"
+    (root / ".grove").mkdir(parents=True)
+    (root / "notes.txt").symlink_to(outside)
+    (root / ".grove" / "review.md").symlink_to(outside)
+    ctx = gr.build_context(root, "+++ b/notes.txt\n@@ -0,0 +1 @@\n+x\n")
+    assert ctx["sections"] == [] and gr.load_rules(root)["text"] == ""
+
+
+def test_a_removal_and_a_nearby_caller_are_in_the_context(tmp_path):
+    pad = "\n".join(f"# pad {i}" for i in range(130))
+    (tmp_path / "lib.py").write_text(f"{pad}\ndef a():\n    x = 1\n    return x\n\ndef near():\n    return a()\n", encoding="utf-8")
+    diff = "+++ b/lib.py\n@@ -131,3 +131,2 @@\n def a():\n-    y = 0\n     x = 1\n"
+    assert gr.changed_lines(diff)["lib.py"] == {132}
+    ctx = gr.build_context(tmp_path, diff)
+    assert [s["name"] for s in ctx["sections"]] == ["a"] and ctx["callers"] == {"lib.py:near": ["a"]}

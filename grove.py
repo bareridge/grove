@@ -6300,7 +6300,7 @@ def cmd_new_review(a) -> None:
     assert_base_on_clean_main(base)
     setup = worktree_setup(a.repo)
     check_copies(base, setup)
-    steps = 6 if herdr_bin() else 5
+    steps = 6 if herdr_bin() and not getattr(a, "no_open", False) else 5  # no_open: grove review opens no workspace or agent
     step(f"1/{steps} git pull  ({base})")
     git("pull", "--ff-only", cwd=base, check=True)
     step(f"2/{steps} fetch PR #{n}'s head ({pr['headRefName']})")
@@ -6359,23 +6359,25 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: 
 REVIEW_DIR = STATE_DIR / "review"
 
 
-def bot_review_last(repo: str, n: str) -> dict:
+def bot_review_file(slug: str, n: str) -> Path:
+    """One file per PR (so two reviews finishing together never overwrite each other's), named by the GitHub repo."""
+    return REVIEW_DIR / "last" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.json")
+
+
+def bot_review_last(slug: str, n: str) -> dict:
     """What the last posted review of this PR covered: {"sha", "blockers"}."""
     try:
-        return json.loads((REVIEW_DIR / "last.json").read_text(encoding="utf-8")).get(f"{repo}#{n}", {})
+        return json.loads(bot_review_file(slug, n).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def bot_review_remember(repo: str, n: str, sha: str, blockers: list[str]) -> None:
-    path = REVIEW_DIR / "last.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    data[f"{repo}#{n}"] = {"sha": sha, "blockers": blockers}
+def bot_review_remember(slug: str, n: str, sha: str, blockers: list[str]) -> None:
+    path = bot_review_file(slug, n)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"sha": sha, "blockers": blockers}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def cmd_review(a) -> None:
@@ -6389,19 +6391,19 @@ def cmd_review(a) -> None:
     if not (entry and policy(entry)["autoReview"]):
         raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
     path = review_path(a.repo, n)
-    cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None))
-    where, _ = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
+    cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True))
+    where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
     pr, why = gh_json(["pr", "view", n, "-R", where, "--json",
                        "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"], cwd=base)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
     head = git_out("rev-parse", "HEAD", cwd=path)
-    git("fetch", "--quiet", "origin", pr["baseRefName"], cwd=path)
-    last = bot_review_last(a.repo, n)
+    git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
+    last = bot_review_last(where, n)
     rng_from = last.get("sha", "")
-    if rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path):
-        rng_from = ""  # rebased: the whole PR again
-    diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"origin/{pr['baseRefName']}...{head}", cwd=path)
+    if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
+        rng_from = ""  # the same head again, or rebased: the whole PR
+    diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
     facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
              "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": [f["path"] for f in pr.get("files") or []],
              "lines": pr.get("additions", 0) + pr.get("deletions", 0), "labels": [l["name"] for l in pr.get("labels") or []]}
@@ -6410,34 +6412,39 @@ def cmd_review(a) -> None:
     tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules)
     owner = where.split("/")[0]
     decision = gr.effort(facts, tri["scores"], owners=(owner,))
-    gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision)
     triage_text = gr.triage_line(tri)
     step(f"PR #{n} {pr['title']}  ({gr.review_range(rng_from, head)})")
     print(f"  {triage_text}")
     print(f"  shadow: would be a {decision[0]} review ({decision[1]}); the full review runs regardless")
     ctx = gr.build_context(path, diff)
     brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"))
+                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff)
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     agent = [t.strip("\"'") if os.name == "nt" else t
              for t in shlex.split(os.environ.get("GROVE_REVIEW_AGENT") or "claude -p", posix=os.name != "nt")]
-    r = subprocess.run(agent, cwd=path, input=brief, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, encoding="utf-8", errors="replace")
-    if r.returncode:
-        raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]}")
+    verdict = None
     try:
-        parsed = gr.parse_review(r.stdout)
-    except ValueError as e:
-        raise Fail(f"The agent's reply is not a review ({e}); nothing is posted.")
+        r = subprocess.run(agent, cwd=path, input=brief, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace")
+        if r.returncode:
+            raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]}")
+        try:
+            parsed = gr.parse_review(r.stdout, head)
+        except ValueError as e:
+            raise Fail(f"The agent's reply is not a review ({e}); nothing is posted.")
+        verdict = parsed["verdict"]
+    finally:
+        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"])  # one row per review
     body = gr.format_review(parsed, head, triage_text if tri["ok"] else "")
-    gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, parsed["verdict"])
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")
         return
-    tmp = REVIEW_DIR / f"post-{n}.md"
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(body, encoding="utf-8")
+    import tempfile
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", dir=REVIEW_DIR, delete=False, encoding="utf-8") as f:
+        f.write(body)
+        tmp = Path(f.name)
     try:
         p = subprocess.run([gh_exe() or "gh", "pr", "review", n, "-R", where, "--comment", "--body-file", str(tmp)],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -6445,7 +6452,7 @@ def cmd_review(a) -> None:
         tmp.unlink(missing_ok=True)
     if p.returncode:
         raise Fail(f"gh could not post the review: {(p.stderr or '').strip()[-300:]}")
-    bot_review_remember(a.repo, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+    bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
     ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
 
 
