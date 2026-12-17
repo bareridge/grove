@@ -20,6 +20,7 @@ typically; GROVE_DEV_ROOT overrides it):
                       check a change is clean and pushed, and print the command that continues it on another machine
   grove publish       <repo> <folder>         skip the PR: push a quick change or a no-code ticket to main, or its
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
+  grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
                       remove a worktree: a ticket's or quick change's after merge, or a review checkout.
@@ -461,7 +462,7 @@ NO_PACK = (f"grove found no pack: none is named, and no folder at or above {HERE
            f" <pack>/grove. A pack is a folder with a pack.json and a repos.json (README: Packs; the engine's"
            f" examples/pack is one to start from).")
 INSTALL_HINT = (f'Install the grove command with uv (https://docs.astral.sh/uv/): uv tool install --editable '
-                f'"{ENGINE_HOME}"  (README: Setting up a new machine).')
+                f'"{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"  (README: Setting up a new machine).')
 
 
 def jira_browse(key: str) -> str:
@@ -584,11 +585,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish")
 BOOL_KEYS = ("directPush", "protected", "autoReview")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
+OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1251,6 +1252,8 @@ def policy(entry: dict) -> dict:
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
         # {"signoff": "required", "aiTrailers": "forbid"}, only the rules set; None: no commit rules.
         "commitRules": commit_rules(entry.get("commitRules")),
+        # A command run in the worktree before finish pushes anything; None: no check.
+        "preFinish": entry["preFinish"].strip() if isinstance(entry.get("preFinish"), str) and entry["preFinish"].strip() else None,
     }
 
 
@@ -6212,6 +6215,8 @@ def cmd_publish(a) -> None:
         git("rebase", "--abort", cwd=path)
         raise Fail(f"Rebase on origin/{target} hit conflicts and was aborted; nothing was pushed. Resolve with 'git rebase origin/{target}' in {path}.")
     count = git_count(f"origin/{target}..HEAD", path)
+    if count:
+        run_pre_finish(a.repo, path, bool(getattr(a, "skip_pre_finish", False)))
     if count and not getattr(a, "anyway", False) and (why := "\n".join(
             w for w in (identity_refusal(path, a.repo, [f"origin/{target}..HEAD"]),
                         commit_rules_refusal(path, a.repo, [f"origin/{target}..HEAD"], f"origin/{target}")) if w)):
@@ -6231,6 +6236,58 @@ def cmd_publish(a) -> None:
     ok(f"{pushed}. main is at {git_out('log', '--oneline', '-1', cwd=base)}. Clean up with grove remove (in it: removed once its tab closes) or grove remove {a.repo} {branch}.")
     if not quick:
         print("  No PR, so the ticket was not moved: move it as its state says (the /finish-ticket skill does).")
+
+
+# --- commands: pre-finish -------------------------------------------------------
+# A repo's "preFinish" policy is a command (style checks, a patch checker, the
+# project's own precheck) that must pass before anything is pushed. /finish-ticket
+# runs grove pre-finish before its push, grove publish runs it itself.
+
+def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
+    """Run the repo's preFinish command in path. Returns "" when there is none or
+    it passed, else the line for the PR body (skipped). A failure raises Fail,
+    its output already shown, so nothing is pushed."""
+    entry = find_repo(repo)
+    command = policy(entry)["preFinish"] if entry else None
+    if not command:
+        return ""
+    if skip:
+        warn(f"preFinish skipped (--skip-pre-finish): {command}")
+        return f"preFinish check skipped (`{command}` was not run before this push)."
+    step(f"preFinish: {command}")
+    before = git_out("status", "--porcelain", cwd=path)
+    try:
+        # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
+        code = subprocess.run(command, shell=True, cwd=path).returncode
+    except OSError as e:
+        raise Fail(f"preFinish could not start ({command}): {e}. Nothing was pushed.") from None
+    if code == 127 or (os.name == "nt" and code == 9009):
+        raise Fail(f"preFinish command not found ({command}), exit {code}. Nothing was pushed. Fix the policy (grove policy {repo} --set preFinish=...), "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if code:
+        raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if git_out("status", "--porcelain", cwd=path) != before:
+        raise Fail(f"preFinish changed the worktree ({command}): its edits are not in the commits, so they would stay behind. "
+                   f"Nothing was pushed. Review and commit them, then finish again.")
+    ok("preFinish passed")
+    return ""
+
+
+def cmd_pre_finish(a) -> None:
+    """grove pre-finish [path] [--skip-pre-finish]: the repo's preFinish check,
+    for /finish-ticket before it pushes. With --skip-pre-finish it runs nothing
+    and prints the line the PR body must carry."""
+    path = Path(a.path).resolve() if a.path else here_checkout()[1]
+    try:
+        repo = path.relative_to(os.path.realpath(DEV_ROOT)).parts[0]
+    except ValueError:
+        raise Fail(f"{path} is not under {DEV_ROOT} (<repo>/<folder>).") from None
+    line = run_pre_finish(repo, path, a.skip_pre_finish)
+    if line:
+        print(f"PR body line: {line}")
+    elif not (find_repo(repo) and policy(find_repo(repo))["preFinish"]):
+        print(f"  No preFinish check for {repo}: nothing to run.")
 
 
 # --- commands: review checkouts -----------------------------------------------
@@ -8163,6 +8220,55 @@ def grove_commands() -> list[str]:
     return out
 
 
+def engine_drift() -> list[str]:
+    """Why the engine that runs is not the one its pack pins: [] when it is, or
+    when grove is not run from a pack (a plain clone pins nothing). The install
+    is editable, so a pull or checkout inside the pack's grove/ moves the
+    engine while the pin stays where it was."""
+    if not ENGINE_IN_PACK:
+        return []
+    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
+    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
+    running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+    if not m or not running:
+        return []
+    pinned, out = m.group(1), []
+    if running != pinned:
+        out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
+    if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+        out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+    return out
+
+
+CONSTRAINTS_FILE = HERE / "constraints.txt"  # exported from uv.lock; the install pins its dependencies to it
+
+
+def pinned_version(name: str) -> str:
+    """The version constraints.txt pins name to ("" when there is no such file or line)."""
+    try:
+        text = CONSTRAINTS_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(rf"(?mi)^{re.escape(name)}==([^\s;]+)", text)
+    return m.group(1) if m else ""
+
+
+def dependency_drift(name: str = "textual") -> tuple[str, str, str]:
+    """(installed, pinned, warning) for one dependency: the warning is "" when
+    they agree or either is unknown."""
+    try:
+        from importlib import metadata
+        have = metadata.version(name)
+    except Exception:
+        have = ""
+    want = pinned_version(name)
+    warning = ""
+    if have and want and have != want:
+        warning = (f"{name} {have} is installed, but constraints.txt pins {want}: reinstall with"
+                   f' uv tool install --editable --reinstall "{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"')
+    return have, want, warning
+
+
 def cmd_info(a) -> None:
     """grove info: who this grove is (its name, environment, machine, <dev>,
     pack, version, contracts and features); --json as one document on stdout;
@@ -8206,9 +8312,14 @@ def cmd_info(a) -> None:
                                           for p in f["plugins"]) or "-"])
     except Fail as e:
         rows.append(["plugins", f"no: {e}"])
+    have, want, dep_warning = dependency_drift("textual")
+    if have or want:
+        rows.append(["textual", f"{have or '?'} (pinned {want or 'none'})"])
     width = max(len(k) for k, _ in rows)
     for k, v in rows:
         print(f"{k:<{width}}  {v}")
+    for why in [*engine_drift(), *([dep_warning] if dep_warning else [])]:
+        warn(why)
 
 # --- triage ----------------------------------------------------------------------
 # grove triage [<text>]: when grove misbehaves, an agent finds out why. grove
@@ -8363,6 +8474,8 @@ def policy_problems() -> list[str]:
                                    + ", ".join(f'{n}: {"|".join(vs)}' for n, vs in COMMIT_RULE_VALUES.items()) + "): ignored.")
         if "ticketsFolder" in e and e["ticketsFolder"] is not None and not isinstance(e["ticketsFolder"], str):
             out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
+        if "preFinish" in e and e["preFinish"] is not None and not isinstance(e["preFinish"], str):
+            out.append(f'{at}: "preFinish" is a command (a string) or null, not {json.dumps(e["preFinish"])}: grove reads it as no check.')
 
     for path in (REPOS_PATH, REPOS_LOCAL_PATH):
         items = entries(path)
@@ -10066,7 +10179,9 @@ def policy_fields(sets: list[str]) -> dict:
         k, sep, v = s.partition("=")
         if not sep or k not in POLICY_KEYS:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
-        if k in ("tracker", "ticketsFolder", "commitRules"):
+        if k == "preFinish":
+            out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
+        elif k in ("tracker", "ticketsFolder", "commitRules"):
             try:
                 out[k] = (parse_tracker(v) if k == "tracker" else parse_tickets_folder(v) if k == "ticketsFolder"
                           else parse_commit_rules(v))
@@ -10218,14 +10333,15 @@ def cmd_policy(a) -> None:
             raise Fail(f"{a.repo} is in neither {REPOS_LOCAL_PATH} nor {REPOS_PATH}. grove add-repo {a.repo} adds it.")
     rows = [policy(r) for r in repos]
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
+    pres = any(p["preFinish"] for p in rows)
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
     head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else [])]
+            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
              str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
-             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else [])] for p in rows]
+             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
@@ -10889,6 +11005,12 @@ def setup_status() -> None:
             note("  install writes them: grove's skills and CLAUDE.md for agy.")
     print()
     explain_submodules()
+    drift = [*engine_drift(), *([dependency_drift("textual")[2]] if dependency_drift("textual")[2] else [])]
+    if drift:
+        step("Engine")
+        for why in drift:
+            warn(f"  {why}")
+        print()
     step("Global git config")
     table(["STATE", "KEY", "WANTED", "CURRENT"], git_config_rows(), "  ")
     print()
@@ -12054,14 +12176,20 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
         if name == "remove-ticket":
             sp.add_argument("--no-jira", action="store_true", help=jira_help)
+    skip_pre_help = "do not run the repo's preFinish check (only when the user says so); it is recorded in the PR body"
     anyway_help = "push although a commit is not by the repo's identity (only when the user says so)"
     sp = add("publish", cmd_publish, "push a quick change or a no-code ticket straight to main (or its recorded base), no PR: directPush repos only")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("folder", help="quick-<Name>, or a no-code ticket's PROJ-XXXX[-Name] / GH-12[-Name]")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("publish-quick", cmd_publish_quick, "the same as publish, for a quick change by its ShortName")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the quick change's ShortName")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp = add("pre-finish", cmd_pre_finish, "run the repo's preFinish check (policy) in a worktree before pushing; non-zero when it fails")
+    sp.add_argument("path", nargs="?", help="the worktree (default: the current folder's checkout)")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\"), or that breaks its policy commitRules (sign-off, no AI trailers)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")
@@ -12203,7 +12331,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode or commitRules in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules or preFinish (a command, or none) in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
