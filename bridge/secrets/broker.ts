@@ -117,6 +117,9 @@ interface Waiting {
 
 const REF = /^op:\/\/([^/\s]{1,100})\/([^/\s]{1,100})(\/[^/\s]{1,100}){1,2}$/;
 
+/** The refusal for a deny whose signature doesn't check out: the request is untouched and still waiting. */
+export const DENY_UNSIGNED = "That deny's signature is missing or doesn't fit this request, so the request is still waiting. Deny it again from the card.";
+
 export class Broker {
   private waiting = new Map<string, Waiting>();
   /** `ref\0worktree` to when the approval for it runs out. Holds no value: a grant lets a fresh read through. */
@@ -265,7 +268,10 @@ export class Broker {
     const scope: Scope = m.scope === "worktree" ? "worktree" : m.scope === "once" || m.scope === undefined ? "once" : ("bad" as Scope);
     if ((scope as string) === "bad") return refuse("The scope is once or worktree.", w, device.id);
     const text = approvalText({ request: w.req.id, ref: w.req.ref, nonce: w.req.nonce, expires: w.req.expires, decision: m.decision, scope });
-    if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
+    if (!verifySignature(device, text, m.signature)) {
+      // A deny still has to be signed (an unsigned one settles nothing), but the note says what a person can do.
+      return refuse(m.decision === "deny" ? DENY_UNSIGNED : "The signature doesn't match this request.", w, device.id);
+    }
     if (m.decision === "approve" && w.req.kind === "input") return refuse("That request wants a typed value: answer it with secrets.provide.", w, device.id);
     if (m.decision === "approve" && w.req.kind === "vault") return refuse("That request unseals the vault: answer it with vault.unseal.", w, device.id);
     if (m.decision === "approve" && scope === "worktree" && !w.worktree) return refuse("This request has no worktree to scope an approval to.", w, device.id);
