@@ -583,6 +583,64 @@ The first machine's worktree is left as it is. Leave it idle; once the work goes
 {"t":"grove.do","id":"8","action":"continue","grove":"home","command":["grove","new-ticket","app","GH-12","Widget","--from-branch","--note","Tests for the empty state are left."]}
 ```
 
+## Tasks for a linked machine
+
+A repo's [task](../README.md#grove-task) can run on a linked machine's grove, for a build that machine has the cores for: `grove task --on <machine> <task>`. It is opt-in on both ends: nothing sends `task.run` unless asked, and a bridge that doesn't know it answers `error` (`unknown message task.run`) with the same `id`. The commit travels through origin, never a folder: grove there keeps one checkout per branch (`build-<branch>`, detached at the commit, made the first time and reused, so a build there is incremental), runs the task in it, and sends back the files the task was asked to make. The run stops when the connection closes. Up to two run at once per bridge.
+
+### `task.run` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed in every answer |
+| `grove` | `string?` | The grove to run it in (required when the bridge serves more than one) |
+| `repo` | `string` | A repo that grove lists |
+| `commit` | `string` | The full 40-character hash, pushed to origin |
+| `name` | `string` | The task's name |
+| `args` | `string[]?` | Passed to the task (up to 32, each up to 500 characters) |
+| `outputs` | `string[]?` | Files the task makes, relative to its checkout (up to 32; no `..`, no drive or backslash), sent back when it succeeds |
+| `branch` | `string?` | Names the checkout (`build-<branch>`); default the commit's first 8 characters |
+
+Runs `grove remote-task [--output=<path>]... [--branch=<branch>] <repo> <commit> <name> -- <args>`. Refused (a `task.end` with `ok: false` and the reason, nothing run): a grove that isn't served or is unsupported, a repo grove doesn't list, a field that doesn't fit, a third task at once.
+
+### `task.out` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | The request's `id` |
+| `text` | `string` | The next piece of the task's output, stdout and stderr together, as it came (a line, or the part of one so far) |
+
+### `task.file` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | The request's `id` |
+| `path` | `string` | The output's path, as asked |
+| `offset` | `number` | Where this piece starts in the file (pieces come in order) |
+| `size` | `number` | The file's whole size in bytes |
+| `data` | `string` | The piece, base64 (up to 192 KiB of file) |
+| `last` | `boolean` | This is the file's last piece |
+
+Sent only after the task exited 0. A client keeps each file apart until `task.end` says `ok`.
+
+### `task.end` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | The request's `id` |
+| `ok` | `boolean` | The task exited 0 and made every output |
+| `code` | `number?` | The task's exit code |
+| `missing` | `string[]?` | Outputs the task didn't make |
+| `message` | `string?` | Why not, when not `ok` |
+
+Every `task.run` ends with exactly one, unless the connection closes first (then the client knows the run is lost and its files are partial).
+
+```json
+{"t":"task.run","id":"b1","grove":"local","repo":"app","commit":"0123456789abcdef0123456789abcdef01234567","name":"build","args":["-j8"],"outputs":["out/Image"]}
+{"t":"task.out","id":"b1","text":"  CC  init/main.o\n"}
+{"t":"task.file","id":"b1","path":"out/Image","offset":0,"size":5,"data":"aGVsbG8=","last":true}
+{"t":"task.end","id":"b1","ok":true,"code":0}
+```
+
 ## Plugins
 
 A grove's pack can declare plugins (grove plugin contract 1): programs that add badges and links to worktree rows, a panel of their own, and actions. grove only lists them (`grove info --json`, `features.plugins`: `id`, `name`, `command`, `contract`, `available`, `why`) and never runs one. The bridge does, per grove, with no shell and a timeout:

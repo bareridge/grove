@@ -1,0 +1,9 @@
+{
+  "t": "task.file",
+  "id": "b1",
+  "path": "out/Image",
+  "offset": 0,
+  "size": 5,
+  "data": "aGVsbG8=",
+  "last": true
+}
