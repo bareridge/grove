@@ -6418,7 +6418,9 @@ def cmd_review(a) -> None:
     ctx = gr.build_context(path, diff)
     brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
                            last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"))
-    agent = shlex.split(os.environ.get("GROVE_REVIEW_AGENT") or "claude -p")
+    # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
+    agent = [t.strip("\"'") if os.name == "nt" else t
+             for t in shlex.split(os.environ.get("GROVE_REVIEW_AGENT") or "claude -p", posix=os.name != "nt")]
     r = subprocess.run(agent, cwd=path, input=brief, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, encoding="utf-8", errors="replace")
     if r.returncode:

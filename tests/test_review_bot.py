@@ -196,6 +196,8 @@ def test_review_post_comments_and_the_next_one_builds_on_it(sb, pr):
 def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
     sb.repos[0]["autoReview"] = True
     sb.save_repos()
-    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} -c \"import sys; sys.stdin.read(); print('I approve!')\""
+    bad = sb.root / "bad_agent.py"
+    bad.write_text("import sys\nsys.stdin.read()\nprint('I approve!')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {bad}"
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not a review" in r.err and not (sb.bin / "posted.md").exists()
