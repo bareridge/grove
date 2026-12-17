@@ -47,7 +47,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove model         [<model> [[<repo>] <folder>]] [--default <model>|none]   the model each claude runs; switch one; the default
   grove mode          [[<repo>] <folder>] [ask|edits|auto|full]   each agent's permission mode; switch one
   grove deps          [[<repo>] <folder>]     apply the worktree setup again: finish a .venv, copies, npm install
-  grove task          [<name> [args...]]      run one of this repo's tasks in the checkout it runs in; no name: list them
+  grove task          [--on <machine>] [<name> [args...]]   run one of this repo's tasks in the checkout it runs in (or on a linked machine); no name: list them
   grove serve         [args...]               start the checkout's app: its serve task, or the repo's own way to run
   grove stop          [[<repo>] <folder>] [--task <name>]   stop what grove task / serve runs there (Ctrl+C in its herdr pane)
 
@@ -596,6 +596,36 @@ FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+# The state files grove writes under ~/.grove carry "format": N, the shape of that file. An
+# engine that meets a newer N than it knows (a development build wrote it, or a newer grove
+# on this machine) says so in one line and leaves the file alone: it reads as absent and is
+# never rewritten, so what the newer engine kept is not lost to a guess. A file with no
+# "format" is format 1 (every file written before the key existed).
+STATE_FORMAT = 1
+
+
+def stamped(data: dict) -> dict:
+    """data with "format" first: what a state file is written as."""
+    return {"format": STATE_FORMAT, **{k: v for k, v in data.items() if k != "format"}}
+
+
+def state_newer(path: Path, data=None) -> bool:
+    """True, with one line the first time, when path (or data, as read from it) says a
+    format newer than this engine's STATE_FORMAT. Absent or unreadable: False (the file's
+    own readers already cope)."""
+    if data is None:
+        try:
+            data = read_json(path)
+        except (OSError, ValueError):
+            return False
+    n = data.get("format") if isinstance(data, dict) else None
+    if isinstance(n, int) and not isinstance(n, bool) and n > STATE_FORMAT:
+        warn_once(f"{path} is state format {n}, newer than this grove's {STATE_FORMAT} (a newer or development build wrote it): "
+                  "left alone, not read or changed.")
+        return True
+    return False
 
 
 def committed_repos() -> list[dict]:
@@ -5024,11 +5054,14 @@ def write_running(record: dict, child: int) -> Path | None:
         d.mkdir(parents=True, exist_ok=True)
         for old in d.glob("*.json"):
             try:
-                if not is_live(read_json(old)):
+                rec_old = read_json(old)
+                if state_newer(old, rec_old):
+                    continue
+                if not is_live(rec_old):
                     old.unlink(missing_ok=True)
             except (OSError, ValueError):
                 old.unlink(missing_ok=True)
-        rec = {**record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
+        rec = {"format": STATE_FORMAT, **record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
                "started": time.time(), "pane": os.environ.get("HERDR_PANE_ID") if os.environ.get("HERDR_ENV") == "1" else None,
                "own_pane": os.environ.get("GROVE_OWN_PANE") == "1"}
         path = d / f"{record['repo']}--{Path(record['checkout']).name}--{record['task']}--{os.getpid()}.json"
@@ -5154,7 +5187,7 @@ def running_tasks(checkout: Path | None = None) -> list[dict]:
             rec = read_json(f)
         except (OSError, ValueError):
             continue
-        if not isinstance(rec, dict) or not is_live(rec):
+        if not isinstance(rec, dict) or state_newer(f, rec) or not is_live(rec):
             continue
         if checkout is not None and os.path.normcase(os.path.realpath(rec.get("checkout", ""))) != os.path.normcase(os.path.realpath(checkout)):
             continue
@@ -5255,23 +5288,226 @@ def cmd_task(a) -> None:
             note(f"  running: {rec['task']}  {ports}  pid {rec['child']}, for {int(time.time() - rec['started'])} s"
                  f"{'  (herdr pane ' + rec['pane'] + ')' if rec.get('pane') else ''}: grove stop ends it")
         return
-    name = a.name.lower()
-    if name in tasks:
-        script, label = tasks[name]
-        argv, what = task_argv(script) + a.args, f"{script} ({label})"
-    elif name == "serve" and serve:
-        argv, what = serve[0] + a.args, serve[1]
-    else:
-        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
-        raise Fail(f"{repo} has no task '{a.name}' (its tasks: {have}; grove task lists them)."
-                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
-                      if name == "serve" else ""))
-    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
-    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    argv, what, name = task_command(repo, path, a.name, a.args)
+    if getattr(a, "on", None):
+        return task_on(a, repo, path, name)
+    env = task_env(repo, path, name)
     dim(f"grove task {name}: {what}, in {path}")
     code = run_foreground(argv, path, env, {"repo": repo, "checkout": str(path), "task": name, "what": what})
     if code:
         sys.exit(code)
+
+
+def task_command(repo: str, path: Path, task: str, args: list[str]) -> tuple[list[str], str, str]:
+    """(argv, what it is, the task's lowercase name) for one of the repo's tasks in a checkout."""
+    tasks = repo_tasks(repo)
+    serve = None if "serve" in tasks else convention_serve(path)
+    name = task.lower()
+    if name in tasks:
+        script, label = tasks[name]
+        argv, what = task_argv(script) + args, f"{script} ({label})"
+    elif name == "serve" and serve:
+        argv, what = serve[0] + args, serve[1]
+    else:
+        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
+        raise Fail(f"{repo} has no task '{task}' (its tasks: {have}; grove task lists them)."
+                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
+                      if name == "serve" else ""))
+    return argv, what, name
+
+
+def task_env(repo: str, path: Path, name: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    return env
+
+
+# --- grove task --on: a task on a linked machine ------------------------------------
+# A build the machine at hand is slow at (a kernel, a GPU driver) runs on a linked
+# machine with more cores (peers.local.json, through its bridge): the pushed commit
+# travels through origin, grove there keeps a checkout of it and runs the task, the
+# output streams back, and the files the task's sidecar names come back into main's
+# data folder. Opt-in: nothing here runs without --on.
+
+REMOTE_OUTPUT_CHUNK = 192 * 1024
+RESULT_MARK = "\x1e"  # starts a line grove remote-task prints for the bridge, not for a reader
+
+
+def task_outputs(script: Path) -> list[str]:
+    """The files a task makes, from the sidecar beside its script (<name>.json,
+    {"outputs": ["out/Image"]}): relative paths inside the checkout. [] without one."""
+    side = script.with_suffix(".json")
+    if not side.is_file():
+        return []
+    try:
+        outputs = read_json(side).get("outputs", [])
+    except (OSError, ValueError, AttributeError) as e:
+        raise Fail(f'{side}: could not be read ({e}); it should be {{"outputs": ["out/Image"]}}.')
+    if not (isinstance(outputs, list) and len(outputs) <= 32 and all(isinstance(x, str) and safe_output_path(x) for x in outputs)):
+        raise Fail(f'{side}: "outputs" is a list of up to 32 paths inside the checkout (relative, no "..", no drive or backslash).')
+    return outputs
+
+
+def safe_output_path(path: str) -> bool:
+    return bool(path) and len(path) <= 200 and not path.startswith("/") and not re.search(r"[\\:\0]", path) and ".." not in path.split("/")
+
+
+def task_on(a, repo: str, path: Path, name: str) -> None:
+    """grove task --on <machine> <name>: run the task in this checkout's commit on a linked machine."""
+    import asyncio
+    gp, peers = peers_of_machine()
+    want = a.on.strip()
+    peer = next((p for p in peers if p.name.lower() == want.lower()), None)
+    if peer is None:
+        raise Fail(f'No linked machine is called "{want}" ({", ".join(p.name for p in peers) or "none linked"}; peers.local.json links them).')
+    if git_out("status", "--porcelain", cwd=path):
+        raise Fail(f"{path} has uncommitted changes, which {peer.name} would not get. Commit and push them first.")
+    commit = git_out("rev-parse", "HEAD", cwd=path)
+    if git("fetch", "origin", "--quiet", cwd=path, quiet=True):
+        raise Fail(f"origin cannot be reached, so it cannot be checked that {commit[:10]} is there for {peer.name} to fetch.")
+    if not git_out("for-each-ref", "--contains", commit, "--count=1", "--format=%(refname)", "refs/remotes/origin", cwd=path):
+        raise Fail(f"HEAD ({commit[:10]}) is not on origin, which is where {peer.name} gets it: push it first (git push).")
+    script = repo_tasks(repo).get(name, (None, ""))[0]
+    outputs = task_outputs(script) if script else []
+    branch = git_out("branch", "--show-current", cwd=path)
+    fields = {"repo": repo, "commit": commit, "name": name, "args": list(a.args), **({"outputs": outputs} if outputs else {}),
+              **({"branch": branch} if branch else {})}
+    dest = repo_root(repo) / "main" / "data" / "remote" / path.name
+    dim(f"grove task {name}: on {peer.name}, at {commit[:10]}" + (f", copying back {', '.join(outputs)} to {dest}" if outputs else ""))
+
+    def out(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    try:
+        result = asyncio.run(gp.run_task(peer, fields, out, dest))
+    except gp.Refused as e:
+        raise Fail(str(e))
+    except KeyboardInterrupt:
+        raise Fail(f"Stopped: the connection to {peer.name} is closed, which stops the task there.")
+    if not result.ok:
+        why = result.message or (f"the task exited {result.code}" if result.code else "it failed")
+        raise Fail(f"{name} on {peer.name} did not succeed: {why}.")
+    ok(f"{name} ran on {peer.name}" + (f"; copied back to {dest}: {', '.join(result.files)}" if result.files else "") + ".")
+
+
+_HELD_LOCKS: list = []  # kept open for the life of the process: the lock goes when it does
+
+
+def lock_checkout(path: Path) -> None:
+    """One run at a time in a build checkout: a second would switch its files under the first
+    and share its output folders. The lock is a file beside the checkout; the OS drops it
+    when the run ends, however it ends. Raises Fail when another run holds it."""
+    f = open(path.parent / f"{path.name}.lock", "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Fail(f"{path.name} is busy: another task is running in it for a linked machine. Try again when that one ends.")
+    _HELD_LOCKS.append(f)
+
+
+def stop_tree(child: subprocess.Popen) -> None:
+    """End a task and everything it started (make, compilers): its whole process group, or on
+    Windows its tree; SIGKILL if it is still up after 5 seconds."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.killpg(child.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def remote_task_checkout(repo: str, commit: str, branch: str | None) -> Path:
+    """The checkout grove keeps here for tasks run for a linked machine: one per
+    branch (build-<branch>), detached at the commit, made on first use and reused,
+    so what the build left behind makes the next one incremental."""
+    base = repo_root(repo) / "main"
+    if not (base / ".git").exists():
+        raise Fail(f"{repo} has no base clone here ({base}).")
+    if not re.match(r"^[0-9a-f]{40}$", commit):
+        raise Fail("A commit is its full 40-character hash.")
+    if git("fetch", "origin", "--quiet", cwd=base, quiet=True) or not git_ok("cat-file", "-e", f"{commit}^{{commit}}", cwd=base):
+        raise Fail(f"{commit[:10]} is not on origin (or origin cannot be reached): push it first.")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch or commit[:8]).strip("-.")[:60] or commit[:8]
+    path = repo_root(repo) / f"build-{slug}"
+    lock_checkout(path)
+    if (path / ".git").exists():
+        git("checkout", "--quiet", "--detach", "--force", commit, cwd=path, check=True)
+    else:
+        git("worktree", "add", "--quiet", "--detach", str(path), commit, cwd=base, check=True)
+    return path
+
+
+def cmd_remote_task(a) -> None:
+    """grove remote-task [--output P]... [--branch B] <repo> <commit> <name> [-- args]: what a
+    linked machine's `grove task --on` runs here, through the bridge (bridge protocol: task.run):
+    the task in the commit's checkout, its output on stdout, then the outputs it was asked for and
+    a result, as lines that start with RESULT_MARK."""
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    path = remote_task_checkout(a.repo, a.commit, a.branch)
+    argv, what, name = task_command(a.repo, path, a.name, args)
+    env = task_env(a.repo, path, name)
+    for rel in a.output:
+        if not safe_output_path(rel):
+            raise Fail(f"{rel!r} is not a path inside the checkout.")
+    print(f"grove task {name}: {what}, in {path}", flush=True)
+    ctrl_c_on()
+    try:
+        child = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}))
+    except OSError as e:
+        raise Fail(f"Could not start {argv[0]}: {e}")
+    if hasattr(signal, "SIGTERM"):  # the bridge ends us when the other machine hangs up: end the task with us
+        signal.signal(signal.SIGTERM, lambda *_: (stop_tree(child), sys.exit(143)))
+    out = sys.stdout.buffer
+    tail = b"\n"
+    for chunk in iter(lambda: child.stdout.read1(65536), b""):
+        # The task's text can never pass for a result line: the mark is replaced where it prints one.
+        chunk = chunk.replace(RESULT_MARK.encode(), "\ufffd".encode())
+        out.write(chunk)
+        out.flush()
+        tail = chunk[-1:]
+    code = child.wait()
+    if tail != b"\n":
+        out.write(b"\n")
+    missing = []
+    if code == 0:
+        root = path.resolve()
+        for rel in a.output:
+            f = (path / rel).resolve()
+            if root not in f.parents or not f.is_file():
+                missing.append(rel)
+                continue
+            size, offset = f.stat().st_size, 0
+            with open(f, "rb") as fh:
+                while True:
+                    piece = fh.read(REMOTE_OUTPUT_CHUNK)
+                    offset += len(piece)
+                    last = offset >= size
+                    msg = {"path": rel, "offset": offset - len(piece), "size": size, "data": base64.b64encode(piece).decode(), "last": last}
+                    out.write(f"{RESULT_MARK}grove-file {json.dumps(msg)}\n".encode())
+                    if last:
+                        break
+    out.write(f"{RESULT_MARK}grove-end {json.dumps({'code': code, 'missing': missing})}\n".encode())
+    out.flush()
 
 
 def cmd_serve(a) -> None:
@@ -5549,6 +5785,8 @@ def pending_marker(repo: str, path: Path) -> tuple[Path, dict] | None:
         job = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if state_newer(marker, job):  # a newer format: not ours to read, stop or drop
+        return None
     if os.path.realpath(job.get("path", "")) == os.path.realpath(path):
         return marker, job
     return None
@@ -5644,6 +5882,8 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     """Start the reaper that removes the worktree once nothing holds it, and say so."""
     step(f"{step_label} remove {path.name} once this tab closes")
     marker, log = pending_files(repo, path.name)
+    if state_newer(marker):  # before a reaper is started that could not record itself
+        raise Fail(f"{marker} was written by a newer grove: its pending removal is left as it is, and nothing was started.")
     job = {"repo": repo, "base": str(base), "path": str(path), "head": git_out("rev-parse", "HEAD", cwd=path),
            "herdr": plan["herdr"], "again": again, "log": str(log), "token": os.urandom(8).hex(), **extra}
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -5659,7 +5899,7 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
         started = psutil.Process(p.pid).create_time()
     except psutil.Error:
         started = 0
-    marker.write_text(json.dumps({**job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
+    marker.write_text(json.dumps({"format": STATE_FORMAT, **job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
     print(f"  reaper pid {p.pid}, log {log}")
     what = ("the checkout and its review branches" if job.get("pr") else
             f"the worktree and branch {job['branch']}, then main is pulled")
@@ -5684,7 +5924,8 @@ def cmd_reap(a) -> None:
         reap_log(f"failed: {type(e).__name__}: {e}. Nothing more is removed; {job['again']} from another folder finishes it.")
     finally:
         try:
-            if json.loads(marker.read_text(encoding="utf-8")).get("token") == job["token"]:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+            if rec.get("token") == job["token"] and not state_newer(marker, rec):
                 marker.unlink()
         except (OSError, ValueError):
             pass
@@ -6754,14 +6995,17 @@ def auto_review_due(requests: list[dict]) -> list[tuple[str, dict]]:
     turning autoReview on starts the requests that arrive from then on."""
     asking = sorted(p["url"] for p in requests if not p.get("isDraft"))
     try:
-        seen = set(read_json(REVIEW_SEEN_PATH)["asking"])
+        data = read_json(REVIEW_SEEN_PATH)
+        if state_newer(REVIEW_SEEN_PATH, data):
+            return []  # a newer format: left alone, nothing due
+        seen = set(data["asking"])
     except FileNotFoundError:
         seen = None
     except Exception:  # noqa: BLE001 - unreadable: start over, as the first read does
         seen = None
     if seen is None or set(asking) != seen:
         REVIEW_SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        REVIEW_SEEN_PATH.write_text(json.dumps({"asking": asking}, indent=2) + "\n", encoding="utf-8")
+        REVIEW_SEEN_PATH.write_text(json.dumps(stamped({"asking": asking}), indent=2) + "\n", encoding="utf-8")
     if seen is None:
         return []
     auto = {}
@@ -6976,6 +7220,8 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
     unreadable, which starts over; {url: when} of the nudges sent)."""
     try:
         data = read_json(MY_PRS_PATH)
+        if state_newer(MY_PRS_PATH, data):
+            return None, {}
         seen = data.get("prs")
         nudged = data.get("nudged") or {}
         return (seen if isinstance(seen, dict) else None), (nudged if isinstance(nudged, dict) else {})
@@ -6984,8 +7230,10 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
 
 
 def write_my_prs(record: dict, nudged: dict[str, str]) -> None:
+    if state_newer(MY_PRS_PATH):
+        return
     MY_PRS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MY_PRS_PATH.write_text(json.dumps({"prs": record, "nudged": nudged}, indent=2) + "\n", encoding="utf-8")
+    MY_PRS_PATH.write_text(json.dumps(stamped({"prs": record, "nudged": nudged}), indent=2) + "\n", encoding="utf-8")
 
 
 # --- the review nudge: a PR nobody has looked at in reviewNudgeDays working days ---
@@ -7425,6 +7673,8 @@ def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
 def queue_read() -> dict:
     try:
         data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        if state_newer(QUEUE_FILE, data):
+            return {"next": 1, "items": []}
         if isinstance(data, dict) and isinstance(data.get("items"), list):
             return data
     except (OSError, ValueError):
@@ -7433,9 +7683,11 @@ def queue_read() -> dict:
 
 
 def queue_write(q: dict) -> None:
+    if state_newer(QUEUE_FILE):
+        return
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = QUEUE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(q, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(stamped(q), indent=2), encoding="utf-8")
     os.replace(tmp, QUEUE_FILE)
 
 
@@ -7457,6 +7709,8 @@ RAW_ARGV: list[str] = []  # the command line main() was given, for queue_argv
 
 
 def queue_add(a) -> dict:
+    if state_newer(QUEUE_FILE):
+        raise Fail(f"{QUEUE_FILE} was written by a newer grove: nothing was queued, and the file is left as it is.")
     q = queue_read()
     item = {"id": q["next"], "argv": queue_argv(a), "at": int(time.time()), "machine": machine_name()}
     q["next"] += 1
@@ -11543,6 +11797,151 @@ def cmd_ui(a) -> None:
         pass
 
 
+# --- dev-sandbox: this engine against a world of its own ------------------------
+
+# Never passed into the sandbox: whatever points grove, git, gh, Jira, herdr or an agent at this
+# machine's real accounts, folders or sessions.
+SANDBOX_DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "JIRA_", "GH_", "XDG_")
+SANDBOX_DROP = ("GITHUB_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OneDrive", "OneDriveCommercial", "VIRTUAL_ENV")
+SANDBOX_HERDR_STUB = (
+    "import json, sys\n"
+    "print(json.dumps({'error': {'code': 'server_not_running', 'message': 'grove dev-sandbox: no herdr here'}}), file=sys.stderr)\n"
+    "sys.exit(1)\n")
+
+
+def sandbox_git(env: dict, *args: str, cwd: Path) -> None:
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise Fail(f"git {' '.join(args)} (building the sandbox): {(r.stderr or r.stdout).strip()}")
+
+
+def sandbox_rmtree(path: Path) -> None:
+    """Remove a sandbox, git's read-only object files on Windows included."""
+    def writable(fn, p, exc):
+        os.chmod(p, stat.S_IWRITE)
+        fn(p)
+    shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+
+
+def sandbox_build(root: Path) -> dict:
+    """The world under root, and the environment to run this engine in. Built once: a kept sandbox
+    is reused as it is. Its repos are the engine's example pack's (examples/pack/repos.example.json),
+    each a bare origin of its own with one commit and a base clone under <dev>, so no URL is ever
+    contacted and no real repo is touched."""
+    dev, origin, home, bin_, pack = (root / n for n in ("dev", "origin", "home", "bin", "pack"))
+    gitconfig = root / "gitconfig"
+    env = {k: v for k, v in os.environ.items() if k not in SANDBOX_DROP and not k.startswith(SANDBOX_DROP_PREFIXES)}
+    env.update({"GROVE_PACK": str(pack), "GROVE_DEV_ROOT": str(dev), "GROVE_USER_ENV": "0",
+                "HOME": str(home), "USERPROFILE": str(home),
+                "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                "GH_CONFIG_DIR": str(root / "gh-config"), "GH_NO_UPDATE_NOTIFIER": "1",
+                "PATH": str(bin_) + os.pathsep + os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"})
+    if not env.get("UV_CACHE_DIR") and (uv := shutil.which("uv")):  # HOME moves, uv's cache stays where it was
+        r = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 and r.stdout.strip():
+            env["UV_CACHE_DIR"] = r.stdout.strip()
+    if (root / "ready").exists():
+        return env
+    example = ENGINE_DIR / "examples" / "pack"
+    if not (example / "repos.example.json").is_file():
+        raise Fail(f"{example} has no repos.example.json: the sandbox's repos are made from it. Run this from a checkout of the engine.")
+    for d in (dev, origin, home, bin_):
+        d.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(example, pack, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "grove"))
+    gitconfig.write_text("[user]\n\tname = grove dev-sandbox\n\temail = dev-sandbox@example.invalid\n"
+                         "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+    (bin_ / "herdr_stub.py").write_text(SANDBOX_HERDR_STUB, encoding="utf-8")
+    if os.name == "nt":
+        (bin_ / "herdr.bat").write_text(f'@"{sys.executable}" "%~dp0herdr_stub.py" %*\r\n', encoding="utf-8")
+    else:
+        (bin_ / "herdr").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/herdr_stub.py" "$@"\n', encoding="utf-8")
+        (bin_ / "herdr").chmod(0o755)
+    entries = []
+    for e in read_json(example / "repos.example.json")["repos"]:
+        name, bare, base = e["name"], origin / f"{e['name']}.git", dev / e["name"] / "main"
+        sandbox_git(env, "init", "-q", "--bare", str(bare), cwd=root)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        sandbox_git(env, "clone", "-q", str(bare), str(base), cwd=root)
+        (base / "README.md").write_text(f"# {name}\n\nA repo of grove dev-sandbox: nothing here is real.\n", encoding="utf-8")
+        (base / ".gitignore").write_text(".venv\n", encoding="utf-8")
+        sandbox_git(env, "add", "-A", cwd=base)
+        sandbox_git(env, "commit", "-q", "-m", "initial", cwd=base)
+        sandbox_git(env, "push", "-q", "-u", "origin", "main", cwd=base)
+        entries.append({**e, "url": str(bare)})
+    (pack / "repos.json").write_text(json.dumps({"repos": entries}, indent=2) + "\n", encoding="utf-8")
+    (root / "ready").write_text("1\n", encoding="utf-8")
+    return env
+
+
+def sandbox_home() -> Path:
+    """Where kept sandboxes live: the user's own cache folder, never the shared temporary one, where
+    another user could plant a folder of the predictable name."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "grove-dev-sandbox"
+
+
+def sandbox_safe(path: Path) -> None:
+    """Refuse a kept sandbox that is a link, or (POSIX) not this user's own."""
+    if path.is_symlink():
+        raise Fail(f"{path} is a symlink: not used as a sandbox. Remove it.")
+    if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+        raise Fail(f"{path} is not yours: not used as a sandbox. Remove it.")
+
+
+def sandbox_root(keep: bool) -> tuple[Path, bool]:
+    """(the sandbox's folder, whether it is a kept one that already exists). A kept sandbox sits in
+    the user's private cache folder (0700) at a name made from this engine's folder, so the next
+    --keep run finds it; without --keep a fresh temporary folder (mkdtemp: private), removed after the run."""
+    import hashlib, tempfile  # only this command needs them: not every command's start
+    if keep:
+        home = sandbox_home()
+        sandbox_safe(home)
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sandbox_safe(home)
+        tag = hashlib.sha1(str(ENGINE_DIR).encode("utf-8")).hexdigest()[:8]
+        root = home / tag
+        sandbox_safe(root)
+        return root, (root / "ready").exists()
+    return Path(tempfile.mkdtemp(prefix="grove-dev-sandbox-")), False
+
+
+def cmd_dev_sandbox(a) -> None:
+    """Run this engine (the grove.py this is) against a throwaway dev root, state folder, git
+    config and herdr, with example repos: the real ~/.grove, repos, git config and herdr session
+    are never read or written. The arguments after -- are grove's own (default: info)."""
+    root, reused = sandbox_root(a.keep)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    code = 0
+    try:
+        env = sandbox_build(root)
+    except BaseException:
+        if not reused:  # half built: it has no "ready" mark, so a kept one would never be reused
+            sandbox_rmtree(root)
+        raise
+    try:
+        args = list(a.args or []) or ["info"]
+        engine = ENGINE_DIR / Path(__file__).name
+        print(f"dev-sandbox: {'reusing' if reused else 'built'} {root}", flush=True)
+        for what, where in (("engine", engine), ("pack", root / "pack"), ("dev root", root / "dev"),
+                            ("state", root / "home" / ".grove"), ("git config", root / "gitconfig"),
+                            ("repos' origins", root / "origin")):
+            print(f"  {what + ':':<15}{where}", flush=True)
+        print("  herdr:         none (a stub answers that no server runs)", flush=True)
+        print(f"  running:       grove {' '.join(args)}", flush=True)
+        code = subprocess.run([sys.executable, str(engine), *args], env=env, cwd=root / "dev").returncode
+    finally:
+        if a.keep:
+            print(f"dev-sandbox: kept {root}; the next `grove dev-sandbox --keep` reuses it, and deleting the folder ends it.", flush=True)
+        else:
+            sandbox_rmtree(root)
+    if code:
+        sys.exit(code)
+
+
 # --- arguments ----------------------------------------------------------------
 
 def parser() -> argparse.ArgumentParser:
@@ -11758,7 +12157,16 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
     sp = add("task", cmd_task, "run one of this repo's tasks in the checkout it runs in; with no name, list them")
+    sp.add_argument("--on", metavar="<machine>", help="run it on a linked machine (peers.local.json) at this checkout's pushed commit: its output streams back, "
+                                                     "and the files its sidecar <name>.json lists (\"outputs\") are copied into main's data/remote/<folder>/. Before the name")
     sp.add_argument("name", nargs="?", help="the task: a script <repo>/<name>.<ext> in config.json's \"tasks\" folders or the pack's tasks/")
+    sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
+    sp = add("remote-task", cmd_remote_task, "what a linked machine's grove task --on runs here, through the bridge: the task in a checkout of a pushed commit, output and files on stdout")
+    sp.add_argument("repo", help="the repo")
+    sp.add_argument("commit", help="the full 40-character hash")
+    sp.add_argument("name", help="the task")
+    sp.add_argument("--output", action="append", default=[], metavar="<path>", help="a file the task makes, sent back when it succeeds (repeatable)")
+    sp.add_argument("--branch", metavar="<branch>", help="names the checkout (build-<branch>)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
     sp = add("serve", cmd_serve, "start this checkout's app: its serve task, or the repo's own (.wp-env.json, compose file, package.json dev)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to it")
@@ -11869,6 +12277,9 @@ def parser() -> argparse.ArgumentParser:
     sp = add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
     sp.add_argument("--simple", action="store_true", help=SIMPLE_HELP)
+    sp = add("dev-sandbox", cmd_dev_sandbox, "run this engine against a throwaway dev root, state folder and herdr, with example repos (a development build's trial; never your real ones)")
+    sp.add_argument("--keep", action="store_true", help="keep the sandbox folder for the next run (a kept one is reused as it is)")
+    sp.add_argument("args", nargs="*", help="after --: the grove command to run in it (default: info)")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
@@ -11886,15 +12297,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
+    sandbox_args: list[str] | None = None
+    if raw[:1] == ["dev-sandbox"] and "--" in raw:  # what follows -- is grove's own, options included
+        sandbox_args = raw[raw.index("--") + 1:]
+        raw = raw[:raw.index("--")]
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
+    if keep == 2 and raw[1:2] == ["--on"]:
+        keep = 4  # task --on <machine> <name>
+    elif keep == 2 and raw[1:2] and raw[1].startswith("--on="):
+        keep = 3
     passthru = raw[keep:] if keep and len(raw) > keep and raw[1:2] not in (["-h"], ["--help"]) else []
     a = p.parse_args(raw[:keep] if passthru else raw)
     if passthru:
         a.args = passthru
+    if sandbox_args is not None:
+        a.args = sandbox_args
     if not getattr(a, "fn", None):
         p.print_help()
         return 0
     try:
+        if a.fn is cmd_dev_sandbox:
+            a.fn(a)  # before the pack checks below: an engine checkout with no pack above it runs this
+            return 0
         if a.fn is cmd_triage:
             # triage is for when grove is broken, a broken pack included: it reports
             # what the check below would refuse instead of refusing.

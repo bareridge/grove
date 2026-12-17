@@ -381,7 +381,10 @@ class Board:
             if not self.unmoved_read:
                 self.unmoved_read = True
                 try:
-                    kept = self.g.read_json(path)["tickets"]
+                    data = self.g.read_json(path)
+                    if self.g.state_newer(path, data):
+                        raise ValueError("a newer format")
+                    kept = data["tickets"]
                     self.unmoved = {k: pr for k, pr in kept.items() if pr["repo"] and pr["number"]}
                 except Exception:  # noqa: BLE001 - none yet, or unreadable: start over
                     self.unmoved = {}
@@ -391,9 +394,11 @@ class Board:
             if now == self.unmoved:
                 return
             self.unmoved = now
+            if self.g.state_newer(path):
+                return  # a newer format on disk, now or since: kept for this run, the file left alone
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({"tickets": now}, indent=2) + "\n", encoding="utf-8")
+                path.write_text(json.dumps(self.g.stamped({"tickets": now}), indent=2) + "\n", encoding="utf-8")
             except OSError:
                 pass  # kept for this run at least
 
