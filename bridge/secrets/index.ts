@@ -50,6 +50,7 @@ export interface SecretsConfig {
   notify?: (n: SecretNotice) => void;
   ttlMs?: number;
   inputTtlMs?: number;
+  approveTtlMs?: number;
   grantMs?: number;
   /** The vault (bridge/secrets/vault/), given by main.ts only when GM_VAULT=on: absent, none of its code is loaded. */
   sealed?: VaultFactory;
@@ -106,8 +107,8 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
           grove: "",
           groveName: "",
           // Where and who and which reference: never a value, and not the agent's own reason text.
-          title: `Secret requested: ${added.worktree || "an agent"}`,
-          body: `${added.agent || "An agent"} wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`,
+          title: `${added.kind === "approve" ? "Approval requested" : "Secret requested"}: ${added.worktree || "an agent"}`,
+          body: `${added.agent || "An agent"} ${added.kind === "approve" ? `asks to ${added.what}` : `wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`}`,
           tag: `secret:${added.id}`,
           at: Date.now(),
         });
@@ -121,6 +122,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       vault: cfg.vault ?? host.env.GM_SECRETS_VAULT ?? "Grove",
       op: () => cfg.op ?? /^(on|1|true|yes)$/i.test(host.env.GM_SECRETS_OP ?? ""),
       inputTtlMs: cfg.inputTtlMs,
+      approveTtlMs: cfg.approveTtlMs,
       ttlMs: cfg.ttlMs,
       grantMs: cfg.grantMs,
       enabled: () => cfg.enabled !== false,
