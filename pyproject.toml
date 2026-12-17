@@ -31,7 +31,7 @@ build-backend = "setuptools.build_meta"
 # the command runs that checkout's grove.py and reads the pack around it:
 # pulling the pack (with submodule.recurse) updates both. A pack's logo is a
 # file of the pack's, loaded by path (pack.json's "logo"), not a module here.
-py-modules = ["grove", "grove_tui", "grove_peers", "grove_secret", "grove_notify", "grove_schedule", "grove_bridge", "grove_device"]
+py-modules = ["grove", "grove_tui", "grove_peers", "grove_secret", "grove_notify", "grove_schedule", "grove_bridge", "grove_device", "grove_fs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
