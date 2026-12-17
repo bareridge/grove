@@ -999,7 +999,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.decide` (to the bridge)
 
-`id`, `request: string`, `device: string`, `decision: "approve" | "deny"`, `scope?: "once" | "worktree"` (default `once`), `signature: string` (base64 Ed25519 over the lines above). Answered by `ok` once the answer was taken (for an approval, once the value was handed over or its read failed: the asking process learns which), or `error` with the reason (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`).
+`id`, `request: string`, `device: string`, `decision: "approve" | "deny"`, `scope?: "once" | "worktree"` (default `once`), `signature: string` (base64 Ed25519 over the lines above). Answered by `ok` once the answer was taken (for an approval, once the value was handed over or its read failed: the asking process learns which), or `error` with the reason (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`, for a deny `That deny's signature is missing or doesn't fit this request, so the request is still waiting. Deny it again from the card.`).
 
 ### `secrets.provide` (to the bridge)
 
