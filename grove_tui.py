@@ -238,7 +238,7 @@ class Board:
         self.mine_lock = threading.Lock()
         self.hdr = g.jira_headers()
         self.when: dict[str, float] = {}
-        self.sessions = Sessions()
+        self.sessions = Sessions(extra=g.claude_homes()[1:])
         self.models: dict[tuple[str, Path], list[dict]] = {}
         self.default_model: str | None = None  # config.json's "model": what every claude grove starts gets
         self.running: dict[str, list[dict]] = {}
@@ -977,8 +977,9 @@ class Sessions:
     sent. Read again only when the file changes. None, never a guess, whenever
     any of it is missing: no id, no file, no reply in its last TAIL bytes."""
 
-    def __init__(self, home: Path | None = None):
+    def __init__(self, home: Path | None = None, extra: list[Path] | None = None):
         self.home = home
+        self.extra = list(extra or [])  # more Claude Code folders to look in: config.json's accounts'
         self.paths: dict[str, Path] = {}
         self.seen: dict[str, tuple[tuple, dict | None]] = {}
         self.modes: dict[str, tuple[tuple, str | None, float]] = {}
@@ -987,8 +988,8 @@ class Sessions:
         path = self.paths.get(session)
         if path and path.is_file():
             return path
-        home = self.home or claude_home()
-        path = next((p for p in (home / "projects").glob(f"*/{session}.jsonl") if p.is_file()), None)
+        homes = [self.home or claude_home(), *self.extra]
+        path = next((p for h in homes for p in (h / "projects").glob(f"*/{session}.jsonl") if p.is_file()), None)
         if path:
             self.paths[session] = path
         return path
