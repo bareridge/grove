@@ -61,6 +61,8 @@ export interface AuditEntry {
   name?: string;
   /** Approval requests: what was to be approved (the asker's words, cut), never anything secret. */
   what?: string;
+  /** Approval requests: the detail the card showed; with `ref` (the signed hash of what and detail) it ties a decision to exactly what the person saw. */
+  detail?: string;
   /** Vault requests: what was done (`setup`, `store`, `read`, `list`, `forget`). */
   op?: string;
   worktree?: string;
@@ -79,6 +81,9 @@ export interface Asker {
   agent: string;
   command: string;
 }
+
+export const APPROVE_WHAT_MAX = 120;
+export const APPROVE_DETAIL_MAX = 600;
 
 /** An agent's request for a person's yes before a risky step. */
 export interface ApproveAsker {
@@ -217,14 +222,17 @@ export class Broker {
    * device signs an approval (`decide`, or a desktop passkey), or an error: denied, expired, refused or cancelled.
    */
   approve(a: ApproveAsker): { id: string; done: Promise<Outcome>; cancel: () => void } {
-    const clean = (v: unknown, n: number) => (typeof v === "string" ? v.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, n) : "");
-    const what = clean(a.what, 120).replace(/\s+/g, " ");
-    const detail = clean(a.detail, 600);
-    const none = (error: string) => this.none(error, { ...a, what, ref: "" });
+    const clean = (v: unknown) => (typeof v === "string" ? v.replace(/[\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f]/g, " ").trim() : "");
+    const what = clean(a.what).replace(/\s+/g, " ");
+    const detail = clean(a.detail);
+    const none = (error: string) => this.none(error, { ...a, what: what.slice(0, 120), ref: "" });
     if (this.o.enabled && !this.o.enabled()) return none("Secrets are switched off on this bridge.");
     if (!what) return none("Say what is to be approved.");
+    // Never cut: an approval covers exactly what the card shows.
+    if (what.length > APPROVE_WHAT_MAX) return none(`What is to be approved is at most ${APPROVE_WHAT_MAX} characters; this is ${what.length}. Shorten it and put the rest in the detail.`);
+    if (detail.length > APPROVE_DETAIL_MAX) return none(`The detail is at most ${APPROVE_DETAIL_MAX} characters; this is ${detail.length}.`);
     if (!this.o.keys.list.length) return none("No phone is paired to approve on this bridge.");
-    const ms = Math.min(3600000, Math.max(10000, typeof a.timeoutMs === "number" && Number.isFinite(a.timeoutMs) ? a.timeoutMs : this.approveTtl));
+    const ms = typeof a.timeoutMs === "number" && Number.isFinite(a.timeoutMs) ? Math.min(3600000, Math.max(10000, a.timeoutMs)) : this.approveTtl;
     return this.enqueue({ kind: "approve", ref: approveRef(what, detail), what, detail, reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command }, ms);
   }
 
@@ -251,11 +259,11 @@ export class Broker {
     const timer = setTimeout(() => {
       if (!this.waiting.has(id)) return;
       this.drop(id);
-      this.o.audit({ at: this.now(), event: "expired", request: id, ref: req.kind === "approve" ? undefined : req.ref || undefined, name: req.name, what: req.what, worktree: req.worktree });
+      this.o.audit({ at: this.now(), event: "expired", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, worktree: req.worktree });
       settle({ ok: false, error: "Nobody approved it in time." });
     }, ttl);
     this.waiting.set(id, { req, worktree: b.worktree, settle, timer });
-    this.o.audit({ at: this.now(), event: "requested", request: id, ref: req.kind === "approve" ? undefined : req.ref || undefined, name: req.name, what: req.what, op: req.op, worktree: req.worktree, agent: req.agent, command: req.command, reason: req.reason });
+    this.o.audit({ at: this.now(), event: "requested", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, op: req.op, worktree: req.worktree, agent: req.agent, command: req.command, reason: req.reason });
     this.o.onChange(this.pending(), tell ? req : undefined);
     return {
       id,
@@ -264,7 +272,7 @@ export class Broker {
         const w = this.waiting.get(id);
         if (!w) return;
         this.drop(id);
-        this.o.audit({ at: this.now(), event: "cancelled", request: id, ref: req.kind === "approve" ? undefined : req.ref || undefined, name: req.name, what: req.what, worktree: req.worktree });
+        this.o.audit({ at: this.now(), event: "cancelled", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, worktree: req.worktree });
         w.settle({ ok: false, error: "The request was cancelled." });
       },
     };
@@ -316,12 +324,12 @@ export class Broker {
 
     this.drop(w.req.id);
     if (m.decision === "deny") {
-      this.o.audit({ at: this.now(), event: "denied", request: w.req.id, ref: w.req.kind === "approve" ? undefined : w.req.ref || undefined, name: w.req.name, what: w.req.what, worktree: w.worktree, device: device.id });
+      this.o.audit({ at: this.now(), event: "denied", request: w.req.id, ref: w.req.ref || undefined, name: w.req.name, what: w.req.what, detail: w.req.detail, worktree: w.worktree, device: device.id });
       w.settle({ ok: false, error: "Denied." });
       return null;
     }
     if (w.req.kind === "approve") {
-      this.o.audit({ at: this.now(), event: "approved", request: w.req.id, what: w.req.what, worktree: w.worktree, agent: w.req.agent, command: w.req.command, device: device.id, scope });
+      this.o.audit({ at: this.now(), event: "approved", request: w.req.id, ref: w.req.ref, what: w.req.what, detail: w.req.detail, worktree: w.worktree, agent: w.req.agent, command: w.req.command, device: device.id, scope });
       w.settle({ ok: true, approved: true, device: device.id, request: w.req.id });
       return null;
     }
@@ -433,7 +441,7 @@ export class Broker {
     if (!v.ok) return refuse(v.why, w, device.id);
     this.drop(r.id);
     const saved = this.o.keys.setCounter(device.id, v.counter);
-    this.o.audit({ at: this.now(), event: "approved", request: r.id, what: r.what, worktree: w.worktree, agent: r.agent, command: r.command, device: device.id, scope: "once", note: "passkey" });
+    this.o.audit({ at: this.now(), event: "approved", request: r.id, ref: r.ref, what: r.what, detail: r.detail, worktree: w.worktree, agent: r.agent, command: r.command, device: device.id, scope: "once", note: "passkey" });
     w.settle({ ok: true, approved: true, device: device.id, request: r.id });
     await saved.catch(() => {});
     return null;

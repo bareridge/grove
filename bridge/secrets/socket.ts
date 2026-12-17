@@ -78,7 +78,7 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     if (extra) return await extra(m, { worktree: where.worktree, agent: where.agent, command: peer.command, reason: "" }, cancelOn);
     if (m.op === "approve") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
-      const r = o.broker.approve({ what: text(m.what, 400), detail: text(m.detail, 2000), reason: text(m.reason, 300), timeoutMs: typeof m.timeoutMs === "number" ? m.timeoutMs : undefined, worktree: where.worktree, agent: where.agent, command: peer.command });
+      const r = o.broker.approve({ what: text(m.what, 4000), detail: text(m.detail, 4000), reason: text(m.reason, 300), timeoutMs: typeof m.timeoutMs === "number" ? m.timeoutMs : undefined, worktree: where.worktree, agent: where.agent, command: peer.command });
       cancelOn(r.cancel);
       if (m.link === true && r.id) {
         const base = await o.baseUrl?.().catch(() => null);

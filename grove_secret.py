@@ -319,6 +319,7 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
 
 
 TIMEOUT_RE = re.compile(r"^(\d+)\s*(s|m|h)?$", re.I)
+APPROVE_WHAT_MAX, APPROVE_DETAIL_MAX = 120, 600  # what the card holds: longer is refused, never cut
 APPROVE_DEFAULT, APPROVE_MIN, APPROVE_MAX = 600, 10, 3600  # seconds: the bridge clamps to the same range
 
 
@@ -339,6 +340,10 @@ def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROV
     what = " ".join((what or "").split())
     if not what:
         raise SecretError("Say what is to be approved: grove approve \"<what>\".")
+    if len(what) > APPROVE_WHAT_MAX:
+        raise SecretError(f"What is to be approved is at most {APPROVE_WHAT_MAX} characters, got {len(what)}: shorten it and put the rest in --detail.")
+    if len(detail or "") > APPROVE_DETAIL_MAX:
+        raise SecretError(f"--detail is at most {APPROVE_DETAIL_MAX} characters, got {len(detail)}.")
     if say:
         say(f"Asking for approval: {what}")
     msg = {"op": "approve", "what": what, "detail": detail or "", "reason": reason or "", "timeoutMs": timeout * 1000,

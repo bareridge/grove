@@ -674,6 +674,14 @@ def test_approve_bad_arguments_are_refused_before_asking(sb, sockdir, bridge, ar
     assert r.code == 1 and b.requests == []
 
 
+def test_approve_refuses_text_the_card_could_not_show_whole_before_asking(sb, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True, "approved": True}])
+    assert grove_secret_approve(sb, sockdir, "w" * 121).code == 1
+    assert grove_secret_approve(sb, sockdir, "x", "--detail", "d" * 601).code == 1
+    assert b.requests == []
+    assert grove_secret_approve(sb, sockdir, "w" * 120, "--detail", "d" * 600).code == 0
+
+
 def test_approve_with_no_bridge_is_unreachable(sb, sockdir):
     assert grove_secret_approve(sb, sockdir, "x").code == 22
 
