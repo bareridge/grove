@@ -108,3 +108,74 @@ def test_open_prompt_goes_to_an_idle_agent_or_starts_one(sb, repo, grove_mod, fa
     assert "resume there" in start
     with pytest.raises(grove_mod.Fail, match="not both"):
         opened("demo", "PROJ-9", prompt="a", prompt_file="b")
+
+
+# --- review answers ----------------------------------------------------------
+
+def open_args(repo_, target, **kw):
+    return argparse.Namespace(repo=repo_, target=target, prompt=kw.get("prompt"), prompt_file=None, wait=0,
+                              no_focus=kw.get("no_focus", False), model=None, mode=None, agent=None,
+                              machine=kw.get("machine"))
+
+
+def test_a_prompt_never_goes_to_an_agent_of_another_workspace(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    # PROJ-9's own agent is working; an idle one in another workspace happens to sit in its folder.
+    fakes.panes.append({"pane_id": "p3", "workspace_id": "w2", "tab_id": "t2", "tab": "2", "agent": "claude",
+                        "agent_status": "idle", "cwd": str(sb.dev / "demo" / "PROJ-9-Feature")})
+    with pytest.raises(grove_mod.Fail, match="working: nothing was sent"):
+        grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume"))
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")]
+
+
+def test_a_custom_herdr_agent_receives_a_prompt(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    (sb.tool / "config.json").write_text(json.dumps({"customAgents": {"kiro": {
+        "name": "Kiro", "command": ["kiro-cli", "chat"], "herdrKind": "kiro"}}}), encoding="utf-8")
+    fakes.panes[0].update(agent="kiro", agent_status="idle")
+    grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume"))
+    assert [c[3:] for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")] == [("p1", "resume")]
+
+
+def test_a_prompt_to_an_open_workspace_still_switches_to_it_unless_no_focus(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    fakes.panes[0]["agent_status"] = "idle"
+
+    def focused() -> list:
+        return [c[3:] for c in fakes.calls if c[:3] == ("herdr", "workspace", "focus")]
+    grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="a", no_focus=True))
+    assert focused() == []
+    grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="b"))
+    assert focused() == [("w1",)]
+
+
+def test_a_prompt_with_machine_is_refused_before_anything_happens(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    with pytest.raises(grove_mod.Fail, match="--prompt works on this machine only"):
+        grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume", machine="laptop"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="signals and shell scripts")
+def test_a_plugin_killed_by_a_signal_exits_as_a_shell_would(sb, repo):
+    install_hello(sb)
+    (sb.bin / "grove-hello").write_text("#!/bin/sh\nkill -TERM $$\n", encoding="utf-8")
+    assert sb.grove("hello", ok=None).code == 143
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shell scripts")
+def test_a_plugin_that_cannot_start_is_reported_not_a_traceback(sb, repo):
+    install_hello(sb)
+    (sb.bin / "grove-hello").write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+    run = sb.grove("hello", ok=None)
+    assert run.code == 1 and "could not start" in run.err and "Traceback" not in run.err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_help_does_not_list_a_plugin_command_grove_already_has(sb, repo):
+    install_hello(sb, {"tickets": "mine now", "hello": "say hello"})
+    out = sb.grove("--help").out
+    assert "say hello" in out and "mine now" not in out
