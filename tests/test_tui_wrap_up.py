@@ -235,7 +235,7 @@ def test_off_does_nothing_until_x_and_a_restart_remembers(sb, grove_mod, fakes, 
     assert drive(grove_mod, [merges]).argv == []
     assert drive(grove_mod, [later]).argv == []
     assert seen["rows"] == {"PROJ-100": ("[x]", "PROJ-100 → Done")}
-    assert json.loads((grove_mod.STATE_DIR / grove_tui.UNMOVED_FILE).read_text(encoding="utf-8")) == {"tickets": {}}
+    assert json.loads((grove_mod.STATE_DIR / grove_tui.UNMOVED_FILE).read_text(encoding="utf-8")) == {"format": 1, "tickets": {}}
 
 
 def test_ask_declined_is_listed_by_x(sb, grove_mod, fakes, herdr_env, monkeypatch):
