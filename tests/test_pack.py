@@ -603,6 +603,42 @@ def test_constraints_txt_matches_the_lock():
         "constraints.txt is out of date: uv export --no-hashes --no-dev --no-emit-project -o constraints.txt"
 
 
+def test_the_dependency_pin_warning(sb, repo, monkeypatch):
+    """dependency_drift: quiet when the installed version is the pinned one or
+    either is unknown; otherwise the versions and the reinstall command with
+    the constraints file. grove info shows both versions."""
+    import importlib.metadata
+    import importlib.util
+    for k in list(os.environ):
+        if k not in sb.env:
+            monkeypatch.delenv(k)
+    for k, v in sb.env.items():
+        monkeypatch.setenv(k, v)
+    spec = importlib.util.spec_from_file_location(f"grove_pin_{id(sb)}", sb.tool / "grove.py")
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    pins = sb.root / "constraints.txt"
+    monkeypatch.setattr(g, "CONSTRAINTS_FILE", pins)
+    installed = {"v": "8.2.8"}
+
+    def fake_version(name):
+        if installed["v"] is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed["v"]
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    assert g.dependency_drift() == ("8.2.8", "", "")  # no constraints file: nothing to compare
+    pins.write_text("# header\ncolorama==0.4.6\ntextual==8.2.8\n    # via grove\n", encoding="utf-8")
+    assert g.dependency_drift() == ("8.2.8", "8.2.8", "")
+    installed["v"] = "9.0.0"
+    have, want, warning = g.dependency_drift()
+    assert (have, want) == ("9.0.0", "8.2.8")
+    assert "textual 9.0.0 is installed, but constraints.txt pins 8.2.8" in warning
+    assert "--reinstall" in warning and "--constraints" in warning
+    installed["v"] = None  # not installed: nothing to say
+    assert g.dependency_drift() == ("", "8.2.8", "")
+
+
 def test_the_install_steps_use_the_constraints():
     readme = (CHECKOUT / "README.md").read_text(encoding="utf-8")
     assert "--constraints" in readme and "constraints.txt" in readme
