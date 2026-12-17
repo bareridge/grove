@@ -448,8 +448,10 @@ class Release:
         self.git("push", "-u", "origin", branch, cwd=wt)
         notes = release_notes(p["prs"], p["version"], p["tag"])
         body = pr_body(notes, p["prs"], held)
+        body_file = self.state_path.with_suffix(".body.md")  # a file, not --body: a multi-line argument does not survive every shell
+        body_file.write_text(body, encoding="utf-8")
         code, out = g.gh_run(["pr", "create", *self.R, "--base", self.policy["stable"], "--head", branch,
-                              "--title", f"Release {p['tag']}", "--body", body], cwd=wt)
+                              "--title", f"Release {p['tag']}", "--body-file", str(body_file)], cwd=wt)
         if code:
             raise ReleaseError(f"gh pr create failed: {out.strip()}")
         url = next((l.strip() for l in out.splitlines() if l.strip().startswith("http")), "")

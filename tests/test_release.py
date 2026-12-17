@@ -115,7 +115,13 @@ def world(sb, **release):
 
 
 def creates(sb):
-    return [json.loads(l) for l in sb.calls("gh") if json.loads(l)[:2] == ["pr", "create"]]
+    """Each gh pr create call, its --body-file's text standing in for a --body argument."""
+    out = []
+    for l in sb.calls("gh"):
+        call = json.loads(l)
+        if call[:2] == ["pr", "create"]:
+            out.append(call + ["--body", Path(call[call.index("--body-file") + 1]).read_text(encoding="utf-8")])
+    return out
 
 
 def test_dry_run_plans_and_changes_nothing(sb):
