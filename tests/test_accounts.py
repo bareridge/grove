@@ -276,6 +276,7 @@ def test_policy_board_info_and_account_show_each_repos_account(sb, work, fakes):
     assert " yes " in sb.grove("account").out
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the fake claude is a shell script")
 def test_login_runs_the_agents_sign_in_in_the_accounts_own_folder(sb, work):
     fake_program(sb, "claude", 'echo "$CLAUDE_CONFIG_DIR $@" > "$CLAUDE_CONFIG_DIR/.login-ran"\n'
                                'echo "{}" > "$CLAUDE_CONFIG_DIR/.credentials.json"\n')
