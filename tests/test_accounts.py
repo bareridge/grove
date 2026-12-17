@@ -164,6 +164,7 @@ def test_an_env_account_never_puts_a_secret_on_a_command_line(sb, repo, grove_mo
     assert TOKEN not in seen.out + seen.err
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the fake agy is a shell script")
 def test_a_shim_never_runs_another_accounts_shim(sb, repo, grove_mod, monkeypatch):
     """agy for account B is found past account A's generated agy, never A's script."""
     monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
