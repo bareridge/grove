@@ -111,3 +111,24 @@ def test_the_command_in_it_decides_the_exit_code_and_its_options_are_its_own(sb,
 def test_with_no_command_it_runs_info(sb, engine):
     r = run(sb, engine, "dev-sandbox")
     assert "grove info" in r.stdout and "dev root" in r.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership and symlinks")
+def test_a_kept_sandbox_is_private_and_a_planted_one_is_refused(sb, engine):
+    first = run(sb, engine, "dev-sandbox", "--keep", "--", "info")
+    root = root_of(first.stdout)
+    try:
+        assert not str(root).startswith(str(sb.root / "tmp")) and str(root).startswith(str(sb.home))  # the user's cache, not the shared temporary folder
+        assert (root.stat().st_mode & 0o077) == 0
+        target = sb.root / "victim.txt"
+        target.write_text("mine", encoding="utf-8")
+        shutil.rmtree(root)
+        root.symlink_to(sb.root / "elsewhere", target_is_directory=True)  # a planted folder
+        (sb.root / "elsewhere").mkdir()
+        r = run(sb, engine, "dev-sandbox", "--keep", "--", "info", ok=None)
+        assert r.returncode == 1 and "symlink" in r.stderr and target.read_text(encoding="utf-8") == "mine"
+        assert list((sb.root / "elsewhere").iterdir()) == []
+    finally:
+        if root.is_symlink():
+            root.unlink()
+        shutil.rmtree(root, ignore_errors=True)

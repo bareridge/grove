@@ -5579,6 +5579,8 @@ def pending_marker(repo: str, path: Path) -> tuple[Path, dict] | None:
         job = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if state_newer(marker, job):  # a newer format: not ours to read, stop or drop
+        return None
     if os.path.realpath(job.get("path", "")) == os.path.realpath(path):
         return marker, job
     return None
@@ -5674,6 +5676,8 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     """Start the reaper that removes the worktree once nothing holds it, and say so."""
     step(f"{step_label} remove {path.name} once this tab closes")
     marker, log = pending_files(repo, path.name)
+    if state_newer(marker):  # before a reaper is started that could not record itself
+        raise Fail(f"{marker} was written by a newer grove: its pending removal is left as it is, and nothing was started.")
     job = {"repo": repo, "base": str(base), "path": str(path), "head": git_out("rev-parse", "HEAD", cwd=path),
            "herdr": plan["herdr"], "again": again, "log": str(log), "token": os.urandom(8).hex(), **extra}
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -5714,7 +5718,8 @@ def cmd_reap(a) -> None:
         reap_log(f"failed: {type(e).__name__}: {e}. Nothing more is removed; {job['again']} from another folder finishes it.")
     finally:
         try:
-            if json.loads(marker.read_text(encoding="utf-8")).get("token") == job["token"]:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+            if rec.get("token") == job["token"] and not state_newer(marker, rec):
                 marker.unlink()
         except (OSError, ValueError):
             pass
@@ -11604,15 +11609,37 @@ def sandbox_build(root: Path) -> dict:
     return env
 
 
+def sandbox_home() -> Path:
+    """Where kept sandboxes live: the user's own cache folder, never the shared temporary one, where
+    another user could plant a folder of the predictable name."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "grove-dev-sandbox"
+
+
+def sandbox_safe(path: Path) -> None:
+    """Refuse a kept sandbox that is a link, or (POSIX) not this user's own."""
+    if path.is_symlink():
+        raise Fail(f"{path} is a symlink: not used as a sandbox. Remove it.")
+    if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+        raise Fail(f"{path} is not yours: not used as a sandbox. Remove it.")
+
+
 def sandbox_root(keep: bool) -> tuple[Path, bool]:
-    """(the sandbox's folder, whether it is a kept one that already exists). A kept sandbox sits at
-    a name made from this engine's folder, so the next --keep run finds it; without --keep a fresh
-    temporary folder, removed after the run."""
+    """(the sandbox's folder, whether it is a kept one that already exists). A kept sandbox sits in
+    the user's private cache folder (0700) at a name made from this engine's folder, so the next
+    --keep run finds it; without --keep a fresh temporary folder (mkdtemp: private), removed after the run."""
     import hashlib, tempfile  # only this command needs them: not every command's start
-    tmp = Path(tempfile.gettempdir())
     if keep:
+        home = sandbox_home()
+        sandbox_safe(home)
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sandbox_safe(home)
         tag = hashlib.sha1(str(ENGINE_DIR).encode("utf-8")).hexdigest()[:8]
-        root = tmp / f"grove-dev-sandbox-{tag}"
+        root = home / tag
+        sandbox_safe(root)
         return root, (root / "ready").exists()
     return Path(tempfile.mkdtemp(prefix="grove-dev-sandbox-")), False
 
@@ -11622,7 +11649,7 @@ def cmd_dev_sandbox(a) -> None:
     config and herdr, with example repos: the real ~/.grove, repos, git config and herdr session
     are never read or written. The arguments after -- are grove's own (default: info)."""
     root, reused = sandbox_root(a.keep)
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     code = 0
     try:
         env = sandbox_build(root)

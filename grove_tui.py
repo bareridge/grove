@@ -248,7 +248,6 @@ class Board:
         self.done_mode = done_on_merge(g)
         self.unmoved: dict[str, dict] = {}   # Jira key -> its merged PR: tickets not moved to Done since (keep_unmoved)
         self.unmoved_read = False
-        self.unmoved_newer = False  # the record on disk is a newer format: never rewritten
         self.unmoved_lock = threading.Lock()
         self.open_prs: dict[str, list[dict]] = {}  # Jira key -> anyone's open PRs naming it (open_ticket_prs)
         self.open_why = ""
@@ -384,7 +383,6 @@ class Board:
                 try:
                     data = self.g.read_json(path)
                     if self.g.state_newer(path, data):
-                        self.unmoved_newer = True
                         raise ValueError("a newer format")
                     kept = data["tickets"]
                     self.unmoved = {k: pr for k, pr in kept.items() if pr["repo"] and pr["number"]}
@@ -396,8 +394,8 @@ class Board:
             if now == self.unmoved:
                 return
             self.unmoved = now
-            if self.unmoved_newer:
-                return  # a newer format on disk: kept for this run, the file left alone
+            if self.g.state_newer(path):
+                return  # a newer format on disk, now or since: kept for this run, the file left alone
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(self.g.stamped({"tickets": now}), indent=2) + "\n", encoding="utf-8")

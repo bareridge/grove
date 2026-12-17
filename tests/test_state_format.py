@@ -116,3 +116,51 @@ def test_the_schedule_state_says_its_format_and_a_newer_one_is_left_alone(sb, gr
     assert s.state_read(g)["fired"] == {}
     s.state_write(g, {"fired": {}})
     assert state.read_bytes() == before
+
+
+# --- review of #69 ------------------------------------------------------------------------------
+
+def test_a_newer_pending_record_is_neither_found_nor_cancelled_nor_replaced(grove_mod, tmp_path):
+    g = grove_mod
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    marker, _ = g.pending_files("demo", "wt")
+    before = write(marker, {"format": 2, "path": str(wt), "pid": 99999999, "started": 0, "token": "t"})
+    assert g.pending_marker("demo", wt) is None and g.pending_job("demo", wt) is None
+    g.cancel_pending("demo", wt)
+    assert marker.read_bytes() == before
+    with pytest.raises(g.Fail, match="newer grove"):  # before any reaper is started
+        g.remove_on_close("demo", tmp_path, wt, {"herdr": None}, "x", "again")
+    assert marker.read_bytes() == before
+
+
+def test_the_tui_rechecks_the_unmoved_record_before_every_write(grove_mod):
+    import threading
+    import types
+    sys_path = str(grove_mod.HERE)
+    import sys
+    sys.path.insert(0, sys_path)
+    try:
+        import grove_tui
+    finally:
+        sys.path.remove(sys_path)
+    g = grove_mod
+    path = g.STATE_DIR / grove_tui.UNMOVED_FILE
+    board = types.SimpleNamespace(g=g, unmoved_lock=threading.Lock(), unmoved_read=False, unmoved={})
+    pr = {"repo": "a/b", "number": 1, "title": "t", "url": "u", "branch": "b"}
+    grove_tui.Board.keep_unmoved(board, add={"PROJ-1": pr})  # read when it was not newer: written, format 1
+    assert json.loads(path.read_text(encoding="utf-8"))["format"] == 1
+    before = write(path, {"format": 2, "tickets": {"X": 1}})  # a newer engine writes while the TUI is open
+    grove_tui.Board.keep_unmoved(board, add={"PROJ-2": pr})
+    assert path.read_bytes() == before and set(board.unmoved) == {"PROJ-1", "PROJ-2"}  # kept for this run
+
+
+def test_a_schedule_run_is_refused_when_its_record_cannot_be_saved(sb, grove_mod):
+    g, s = grove_mod, schedule_mod(sb, grove_mod)
+    runs = s.state_dir(g) / "runs.json"
+    before = write(runs, {"format": 2, "next": 7, "runs": []})
+    sched = {"name": "n", "steps": [{"do": "x"}]}
+    with pytest.raises(s.ScheduleError, match="newer"):
+        s.start_run(g, sched, "by hand", {})
+    assert runs.read_bytes() == before
+    assert "newer grove" in " ".join(s.tick(g, now=1.0))  # tick does not raise either

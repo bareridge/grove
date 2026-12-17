@@ -295,6 +295,8 @@ def pascal(name: str) -> str:
 # --- firing -----------------------------------------------------------------------------
 
 def start_run(g, s: dict, trigger: str, ctx: dict) -> dict:
+    if _newer(g, "runs.json"):  # its record could not be saved, so no step would ever run
+        raise ScheduleError(f"{state_dir(g) / 'runs.json'} was written by a newer grove: nothing was started, and the file is left as it is.")
     data = runs_read(g)
     run = {"id": data["next"], "schedule": s["name"], "at": int(time.time()), "trigger": trigger, "status": "running",
            "ctx": {**{k: v for k, v in ctx.items() if v not in (None, "")}, "repo": ctx.get("repo") or s.get("repo") or ""},
@@ -499,6 +501,8 @@ def tick(g, now: float | None = None, force_events: bool = False) -> list[str]:
     """One look: fire what is due, advance the runs. The lines that say what happened."""
     now = time.time() if now is None else now
     out: list[str] = []
+    if _newer(g, "runs.json"):
+        return [f"{state_dir(g) / 'runs.json'} was written by a newer grove: nothing fired."]
     state = state_read(g)
     shared: dict = {}
     for s, _ in all_defs(g):
