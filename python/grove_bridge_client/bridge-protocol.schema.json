@@ -3058,6 +3058,12 @@
           "$ref": "#/$defs/to.secrets.unwatch"
         },
         {
+          "$ref": "#/$defs/to.secrets.passkeys"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.passkey.remove"
+        },
+        {
           "$ref": "#/$defs/to.secrets.decide"
         },
         {
@@ -3116,6 +3122,9 @@
         },
         {
           "$ref": "#/$defs/to.diff.get"
+        },
+        {
+          "$ref": "#/$defs/to.task.run"
         }
       ]
     },
@@ -3192,6 +3201,9 @@
           "$ref": "#/$defs/from.secrets.pending"
         },
         {
+          "$ref": "#/$defs/from.secrets.passkeys"
+        },
+        {
           "$ref": "#/$defs/from.vault.status"
         },
         {
@@ -3229,6 +3241,15 @@
         },
         {
           "$ref": "#/$defs/from.diff"
+        },
+        {
+          "$ref": "#/$defs/from.task.out"
+        },
+        {
+          "$ref": "#/$defs/from.task.file"
+        },
+        {
+          "$ref": "#/$defs/from.task.end"
         }
       ]
     },
@@ -4557,6 +4578,7 @@
           "enum": [
             "setup",
             "store",
+            "reveal",
             "list",
             "forget"
           ]
@@ -4569,7 +4591,7 @@
         "t",
         "op"
       ],
-      "description": "secrets extension, with the vault on. Opens a request for the phone to answer with vault.unseal: set the vault up, remember a secret, list the names, or forget one. A read is an agent's."
+      "description": "secrets extension, with the vault on. Opens a request for the phone to answer with vault.unseal: set the vault up, remember a secret, show one to the phone itself (reveal), list the names, or forget one. A read is an agent's."
     },
     "to.vault.unseal": {
       "type": "object",
@@ -4618,7 +4640,7 @@
         "device",
         "signature"
       ],
-      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
+      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup or a reveal, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
     },
     "from.vault.status": {
       "type": "object",
@@ -4635,6 +4657,9 @@
         },
         "together": {
           "type": "boolean"
+        },
+        "reveal": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4642,7 +4667,7 @@
         "installed",
         "setup"
       ],
-      "description": "secrets extension, with the vault on. Whether the vault's binary is installed and the vault is set up. together: the bridge takes a store's typed input in the same signed vault.unseal."
+      "description": "secrets extension, with the vault on. Whether the vault's binary is installed and the vault is set up. together: the bridge takes a store's typed input in the same signed vault.unseal. reveal: the bridge takes the reveal op."
     },
     "from.vault.requested": {
       "type": "object",
@@ -4676,6 +4701,7 @@
             "setup",
             "store",
             "read",
+            "reveal",
             "list",
             "forget"
           ]
@@ -4695,6 +4721,9 @@
         "key": {
           "type": "string"
         },
+        "value": {
+          "type": "string"
+        },
         "error": {
           "type": "string"
         },
@@ -4708,7 +4737,7 @@
         "op",
         "ok"
       ],
-      "description": "secrets extension, with the vault on. How a vault.unseal went. Never a value: a setup's new unseal key comes sealed to the phone's key."
+      "description": "secrets extension, with the vault on. How a vault.unseal went. Never a plain value: a setup's new unseal key and a reveal's value come sealed to the phone's key."
     },
     "FileError": {
       "description": "JSON error body returned by GET /file when a request is refused.",
@@ -4880,6 +4909,205 @@
         }
       ],
       "description": "What a pane's agent changed in its worktree."
+    },
+    "to.secrets.passkeys": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkeys"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "secrets extension. Asks for the passkeys registered from a desktop browser; answered by secrets.passkeys."
+    },
+    "to.secrets.passkey.remove": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkey.remove"
+        },
+        "id": {},
+        "device": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "device"
+      ],
+      "description": "secrets extension. Removes a registered passkey by its device id (never a phone)."
+    },
+    "from.secrets.passkeys": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.passkeys"
+        },
+        "id": {},
+        "passkeys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "created": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "created"
+            ]
+          }
+        }
+      },
+      "required": [
+        "t",
+        "passkeys"
+      ],
+      "description": "secrets extension. The registered passkeys: id, name and when registered (ms), never key material."
+    },
+    "to.task.run": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.run"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 32
+        },
+        "branch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "repo",
+        "commit",
+        "name"
+      ],
+      "description": "Runs a repo's task on a pushed commit, here, for a linked machine: streamed as `task.out` and `task.file`, ended by one `task.end`."
+    },
+    "from.task.out": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.out"
+        },
+        "id": {},
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "text"
+      ],
+      "description": "A piece of a running task's output (stdout and stderr together)."
+    },
+    "from.task.file": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.file"
+        },
+        "id": {},
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "data": {
+          "type": "string"
+        },
+        "last": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "path",
+        "data",
+        "last"
+      ],
+      "description": "A piece of a finished task's output file, base64, in order; `last` ends that file."
+    },
+    "from.task.end": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "task.end"
+        },
+        "id": {},
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "integer"
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "description": "A task run ended, or was refused: `ok` is true when the task exited 0 and made every output."
     }
   }
 }

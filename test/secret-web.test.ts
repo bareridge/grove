@@ -1,0 +1,244 @@
+// The desktop page's routes and its sealing. The page's own seal.js is loaded here and its output
+// opened the way the asker does, so the browser and grove agree byte for byte; the routes are
+// called with Request objects. Values are made up and never appear in a response.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Broker, type AuditEntry } from "../bridge/secrets/broker";
+import { hashOf, inputText } from "../bridge/secrets/input";
+import { DeviceKeys } from "../bridge/secrets/keys";
+import { challengeOf, PASSKEY_REFUSED } from "../bridge/secrets/passkey";
+import { secretWeb } from "../bridge/secrets/web";
+import { challengeFor, seal } from "../bridge/secrets/page/seal.js";
+import { authenticator, ORIGIN } from "./passkey-fixture";
+
+const VALUE = "not-a-real-token-4242";
+const SPKI = Buffer.from("302a300506032b656e032100", "hex");
+const PKCS8 = Buffer.from("302e020100300506032b656e04220420", "hex");
+
+function asker() {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const priv = privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
+  return {
+    pubkey: pub.toString("base64"),
+    open(r: { id: string; nonce: string }, ciphertext: string): string {
+      const b = Buffer.from(ciphertext, "base64");
+      const epk = b.subarray(0, 32), iv = b.subarray(32, 44), sealed = b.subarray(44);
+      const shared = diffieHellman({ privateKey: createPrivateKey({ key: Buffer.concat([PKCS8, priv]), format: "der", type: "pkcs8" }), publicKey: createPublicKey({ key: Buffer.concat([SPKI, epk]), format: "der", type: "spki" }) });
+      const key = Buffer.from(hkdfSync("sha256", shared, Buffer.concat([epk, pub]), `grove-input-v1\n${r.id}`, 32));
+      const d = createDecipheriv("aes-256-gcm", key, iv);
+      d.setAAD(Buffer.from(`${r.id}\n${r.nonce}`));
+      d.setAuthTag(sealed.subarray(-16));
+      return Buffer.concat([d.update(sealed.subarray(0, -16)), d.final()]).toString("utf8");
+    },
+  };
+}
+
+let dir: string;
+beforeEach(() => void (dir = mkdtempSync(join(tmpdir(), "gm-web-"))));
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+async function setup() {
+  let t = 1_000_000;
+  const keys = new DeviceKeys(join(dir, "devices.json"), () => t);
+  const auth = authenticator();
+  await keys.addPasskey({ credentialId: auth.credentialId, publicKey: auth.publicKey, alg: -7, counter: 0, name: "Desk" });
+  const audit: AuditEntry[] = [];
+  const broker = new Broker({ keys, machine: "node", vault: "Grove", now: () => t, audit: (e) => void audit.push(e), onChange: () => {}, readSecret: async () => "unused" });
+  const handler = secretWeb({ broker, keys, now: () => t });
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const req = new Request(`${ORIGIN}${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body), headers });
+    const res = await handler(req, { url: new URL(req.url), user: "u", cors: {}, origin: ORIGIN });
+    return res!;
+  };
+  const a = asker();
+  const r = broker.ask({ name: "TOKEN", label: "API token", reason: "deploy", pubkey: a.pubkey, worktree: "repo/GH-5-x", agent: "claude", command: "grove secret run" });
+  return { keys, auth, broker, audit, call, a, r, req: broker.pending()[0], advance: (ms: number) => void (t += ms) };
+}
+
+describe("the page's sealing", () => {
+  test("opens with the asker's key to the typed value, bound to the request", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    expect(s.a.open(s.req, ct)).toBe(VALUE);
+    expect(ct).not.toContain(VALUE);
+    // Bound to its request: another id or nonce doesn't open it.
+    expect(() => s.a.open({ id: s.req.id, nonce: "other" }, ct)).toThrow();
+    expect(() => s.a.open({ id: "other", nonce: s.req.nonce }, ct)).toThrow();
+  });
+  test("a multi-byte value and the size limits", async () => {
+    const s = await setup();
+    const text = "pässwörd-日本語-🔑";
+    expect(s.a.open(s.req, await seal(text, s.req.pubkey!, s.req.id, s.req.nonce))).toBe(text);
+    await expect(seal("", s.req.pubkey!, s.req.id, s.req.nonce)).rejects.toThrow();
+    await expect(seal("x".repeat(4097), s.req.pubkey!, s.req.id, s.req.nonce)).rejects.toThrow();
+    expect(s.a.open(s.req, await seal("x".repeat(4096), s.req.pubkey!, s.req.id, s.req.nonce))).toBe("x".repeat(4096));
+  });
+  test("the text and challenge are the bridge's, byte for byte", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const page = await challengeFor(s.req, ct);
+    const text = inputText({ request: s.req.id, name: s.req.name!, nonce: s.req.nonce, expires: s.req.expires, fingerprint: s.req.fingerprint!, ciphertextHash: hashOf(Buffer.from(ct, "base64")) });
+    expect(page.text).toBe(text);
+    expect(page.challenge).toBe(challengeOf(text));
+    expect(page.challenge).toBe(createHash("sha256").update(text).digest("base64url"));
+  });
+});
+
+describe("routes", () => {
+  test("pages and assets carry a strict CSP, no caching, and no third-party code", async () => {
+    const s = await setup();
+    for (const path of [`/secret/${s.req.id}`, "/secret/pair", "/secret/_/page.js", "/secret/_/seal.js", "/secret/_/pair.js", "/secret/_/page.css"]) {
+      const res = await s.call("GET", path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      const csp = res.headers.get("content-security-policy")!;
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("script-src 'self'");
+      expect(csp).not.toContain("unsafe-inline");
+      expect(csp).not.toContain("unsafe-eval");
+    }
+    for (const f of ["request.html", "pair.html", "page.js", "pair.js", "seal.js", "page.css"]) {
+      const text = readFileSync(join(import.meta.dir, "..", "bridge/secrets/page", f), "utf8");
+      expect(text).not.toMatch(/https?:\/\/(?!localhost)/);
+      expect(text).not.toMatch(/\son[a-z]+=|<script(?![^>]*src=)|<style|style=/);
+      if (f.endsWith(".js")) expect(text).not.toMatch(/console\.|localStorage|sessionStorage|innerHTML|eval\(|document\.cookie/);
+    }
+    // The URL parser folds `..` away, so this isn't a secret route at all and falls through to the server; only the whitelist serves files.
+    expect(await s.call("GET", "/secret/_/../../etc/passwd")).toBeNull();
+    expect((await s.call("GET", "/secret/_/..%2f..%2fetc%2fpasswd")).status).toBe(404);
+    expect((await s.call("GET", "/secret/_/secrets.json")).status).toBe(404);
+  });
+  test("info is what a phone sees, plus the credential ids, and no secret", async () => {
+    const s = await setup();
+    const res = await s.call("GET", `/secret/${s.req.id}/info`);
+    const info = await res.json();
+    expect(info).toMatchObject({ id: s.req.id, name: "TOKEN", label: "API token", worktree: "repo/GH-5-x", agent: "claude", machine: "node", fingerprint: s.req.fingerprint, credentials: [s.auth.credentialId] });
+    expect(Object.keys(info).sort()).toEqual(["agent", "credentials", "expires", "fingerprint", "id", "label", "machine", "name", "nonce", "pubkey", "reason", "worktree"]);
+    expect((await s.call("GET", "/secret/00000000-0000-0000-0000-000000000000/info")).status).toBe(404);
+    expect((await s.call("GET", "/secret/not-an-id/info")).status).toBe(404);
+  });
+  test("an agent's command, the other requests' details and the pending list don't leak through info", async () => {
+    const s = await setup();
+    const info = JSON.stringify(await (await s.call("GET", `/secret/${s.req.id}/info`)).json());
+    expect(info).not.toContain("grove secret run");
+  });
+  test("a sealed value approved by a passkey runs the asker, once", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct);
+    const post = (over = {}) => s.call("POST", `/secret/${s.req.id}/provide`, { ciphertext: ct, ...s.auth.assert(text, { counter: 1 }), ...over }, { origin: ORIGIN });
+    const res = await post();
+    expect(res.status).toBe(200);
+    const done = await s.r.done;
+    expect(done).toMatchObject({ ok: true, ciphertext: ct });
+    expect(s.a.open(s.req, (done as any).ciphertext)).toBe(VALUE);
+    // A replay finds nothing waiting, and says only the fixed message.
+    const again = await post();
+    expect(again.status).toBe(400);
+    expect(await again.json()).toEqual({ error: PASSKEY_REFUSED });
+    expect(s.audit.filter((e) => e.event === "provided")).toHaveLength(1);
+  });
+  test("nothing the page sends or the bridge answers or audits holds the plain value", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct);
+    const sent = { ciphertext: ct, ...s.auth.assert(text, { counter: 1 }) };
+    const res = await s.call("POST", `/secret/${s.req.id}/provide`, sent, { origin: ORIGIN });
+    for (const seen of [JSON.stringify(sent), await res.text(), JSON.stringify(s.audit), JSON.stringify(s.broker.pending()), JSON.stringify(s.keys.list)]) expect(seen).not.toContain(VALUE);
+  });
+  test("refusals answer 400 with the fixed message, and nothing is handed over", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct);
+    const url = `/secret/${s.req.id}/provide`;
+    const bodies: unknown[] = [
+      { ciphertext: ct, ...s.auth.assert("another text") }, // another request's text
+      { ciphertext: ct, ...s.auth.assert(text, { flags: 1 }) }, // no user verification
+      { ciphertext: ct, ...s.auth.assert(text, { clientOrigin: "https://evil.example.com" }) }, // wrong origin
+      { ciphertext: await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce), ...s.auth.assert(text) }, // other bytes than signed
+      { ciphertext: ct }, // no assertion
+      {},
+    ];
+    for (const b of bodies) {
+      const res = await s.call("POST", url, b, { origin: ORIGIN });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: PASSKEY_REFUSED });
+    }
+    expect(s.broker.pending()).toHaveLength(1); // still waiting
+    expect(s.audit.some((e) => e.event === "provided")).toBe(false);
+  });
+  test("a page of another site, or a body that isn't JSON or is too big, is refused before the broker", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct);
+    const good = { ciphertext: ct, ...s.auth.assert(text, { counter: 1 }) };
+    expect((await s.call("POST", `/secret/${s.req.id}/provide`, good, { origin: "https://evil.example.com" })).status).toBe(400);
+    const raw = new Request(`${ORIGIN}/secret/${s.req.id}/provide`, { method: "POST", body: "not json" });
+    expect((await secretWeb({ broker: s.broker, keys: s.keys })(raw, { url: new URL(raw.url), user: "u", cors: {}, origin: ORIGIN }))!.status).toBe(400);
+    expect((await s.call("POST", `/secret/${s.req.id}/provide`, { ciphertext: "A".repeat(20000) }, { origin: ORIGIN })).status).toBe(400);
+    expect(s.broker.pending()).toHaveLength(1);
+  });
+  test("a lapsed request has no page data and takes no answer", async () => {
+    const s = await setup();
+    const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct);
+    const good = { ciphertext: ct, ...s.auth.assert(text, { counter: 1 }) };
+    s.advance(10 * 60000);
+    expect((await s.call("GET", `/secret/${s.req.id}/info`)).status).toBe(404);
+    expect((await s.call("POST", `/secret/${s.req.id}/provide`, good, { origin: ORIGIN })).status).toBe(400);
+  });
+});
+
+describe("registering a passkey", () => {
+  const fresh = async () => {
+    const s = await setup();
+    const other = authenticator(-8);
+    const { code } = s.keys.newCode();
+    return { s, other, code };
+  };
+  const begin = (s: Awaited<ReturnType<typeof setup>>, code: string) => s.call("POST", "/secret/pair/begin", { code }, { origin: ORIGIN });
+  test("a live code registers the passkey, once, and it can then approve", async () => {
+    const { s, other, code } = await fresh();
+    const b = await (await begin(s, code)).json();
+    const reg = other.register(b.challenge);
+    const done = await s.call("POST", "/secret/pair/finish", { code, name: "Laptop", ...reg }, { origin: ORIGIN });
+    expect(done.status).toBe(200);
+    expect(s.keys.passkeyByCredential(other.credentialId)).toMatchObject({ kind: "passkey", name: "Laptop", alg: -8 });
+    expect(s.audit.some((e) => e.event === "paired")).toBe(true);
+    // The code is spent.
+    expect((await begin(s, code)).status).toBe(400);
+    const retry = await s.call("POST", "/secret/pair/finish", { code, ...reg }, { origin: ORIGIN });
+    expect(retry.status).toBe(400);
+  });
+  test("a wrong, lapsed or reused code, another challenge, or no user verification registers nothing", async () => {
+    const { s, other, code } = await fresh();
+    expect((await begin(s, "00000000")).status).toBe(400);
+    const b = await (await begin(s, code)).json();
+    const post = (reg: object, c = code) => s.call("POST", "/secret/pair/finish", { code: c, ...reg }, { origin: ORIGIN });
+    expect((await post(other.register("another-challenge"))).status).toBe(400);
+    expect((await post(other.register(b.challenge, { flags: 0x41 }))).status).toBe(400);
+    expect((await post(other.register(b.challenge, { origin: "https://evil.example.com" }))).status).toBe(400);
+    expect((await post(other.register(b.challenge), "11111111")).status).toBe(400);
+    expect(s.keys.passkeyByCredential(other.credentialId)).toBeUndefined();
+    s.advance(6 * 60000);
+    expect((await post(other.register(b.challenge))).status).toBe(400);
+    expect(s.keys.list).toHaveLength(1);
+  });
+  test("finishing without beginning, and a page of another site, register nothing", async () => {
+    const { s, other, code } = await fresh();
+    expect((await s.call("POST", "/secret/pair/finish", { code, ...other.register("x") }, { origin: ORIGIN })).status).toBe(400);
+    expect((await s.call("POST", "/secret/pair/begin", { code }, { origin: "https://evil.example.com" })).status).toBe(400);
+  });
+  test("guessing codes is cut off after a few misses, the live code included", async () => {
+    const { s, code } = await fresh();
+    for (let i = 0; i < 5; i++) expect((await begin(s, String(i).repeat(8))).status).toBe(400);
+    expect((await begin(s, code)).status).toBe(400);
+    s.advance(6 * 60000);
+    const { code: later } = s.keys.newCode();
+    expect((await begin(s, later)).status).toBe(200);
+  });
+});

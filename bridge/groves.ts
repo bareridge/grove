@@ -5,6 +5,7 @@
 // gets (the worktree is on the board, the epic is shown, the repo is known) is made by
 // that grove's own GroveActions against that grove's own board, so a folder that only
 // grove A has is refused for grove B.
+import { MAX_RUNNING, planTask, spawnGrove, streamTask, type StreamGrove } from "./remote-task";
 import { ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
 import { execGh, GroveActions, type ActionResult, type Fetch, type JiraAuth, type RepoRow, type RunGh, type TicketRow } from "./grove-actions";
 import type { EpicPlan } from "./epic";
@@ -145,6 +146,7 @@ interface Entry {
   run: RunGrove;
   board: GroveBoard;
   actions: GroveActions;
+  stream: StreamGrove;
   latest: BoardUpdate | null;
   /** The grove's name for itself, from its last board that said. */
   ownName: string;
@@ -166,6 +168,8 @@ export interface GrovesOptions {
   herdrError?: (id: string) => string;
   /** How to run each grove's plugins (tests give their own); default execFile, inside WSL for a WSL grove. */
   runPlugin?: (spec: GroveSpec) => RunPlugin;
+  /** How to stream each grove's remote tasks (tests give their own); default its command. */
+  stream?: (spec: GroveSpec) => StreamGrove;
   /** A plugin's status is read at most this often while a phone watches (default 15 s). */
   pluginMs?: number;
 }
@@ -202,7 +206,7 @@ export class Groves {
       const run = o.run ? o.run(spec) : execGrove(spec.command);
       const board = new GroveBoard({ run, localMs: o.localMs, fullMs: o.fullMs });
       const plugins = new GrovePlugins(o.runPlugin ? o.runPlugin(spec) : execPlugin(pluginPrefix(spec)), () => this.republish(), o.pluginMs);
-      return { spec, run, board, actions: new GroveActions(run, board, o.gh ?? execGh, o.jira ?? null, o.http ?? fetch), latest: null, ownName: "", self: null, plugins };
+      return { spec, run, board, actions: new GroveActions(run, board, o.gh ?? execGh, o.jira ?? null, o.http ?? fetch), stream: o.stream ? o.stream(spec) : spawnGrove(spec.command), latest: null, ownName: "", self: null, plugins };
     });
   }
 
@@ -445,6 +449,57 @@ export class Groves {
     if (/^epic-/.test(String(m?.action)) && this.epicsWhy(e)) return { ok: false, out: this.epicsWhy(e) };
     if ((m?.action === "handoff" || m?.action === "continue") && this.handoffWhy(e)) return { ok: false, out: this.handoffWhy(e) };
     return e.actions.perform(m);
+  }
+
+  private tasksRunning = 0;
+
+  /**
+   * `task.run`: a repo's task on a commit of its origin, run by this grove for a linked
+   * machine. Everything it says goes to emit (task.out, task.file, then one task.end); the
+   * returned function stops it (the connection closed). Refusals are a task.end, nothing run.
+   */
+  startTask(m: any, emit: (msg: object) => void): () => void {
+    const refuse = (message: string) => {
+      emit({ t: "task.end", id: m?.id, ok: false, message });
+      return () => {};
+    };
+    const e = this.pick(m?.grove);
+    if (typeof e === "string") return refuse(e);
+    if (this.unsupported(e)) return refuse((e.latest as { error: string }).error);
+    const plan = planTask(m);
+    if (typeof plan === "string") return refuse(plan);
+    if (this.tasksRunning >= MAX_RUNNING) return refuse(`${this.nameOf(e)} is running ${MAX_RUNNING} tasks for linked machines already: try again when one ends.`);
+    this.tasksRunning++;
+    let held = true;
+    const release = () => {
+      if (held) this.tasksRunning--;
+      held = false;
+    };
+    let stop = () => {};
+    let gone = false;
+    void e.actions.knownRepos().then(
+      (known) => {
+        if (gone) return;
+        if (!known.has(m.repo)) {
+          release();
+          refuse("Unknown repo.");
+          return;
+        }
+        stop = streamTask(m.id, e.stream, plan.args, (msg) => {
+          if ((msg as { t: string }).t === "task.end") release();
+          emit(msg);
+        });
+      },
+      (err) => {
+        release();
+        refuse(`grove policy failed: ${firstLine(err)}`);
+      },
+    );
+    return () => {
+      gone = true;
+      release();
+      stop();
+    };
   }
 
   private chosen(id: unknown): Entry[] | string {

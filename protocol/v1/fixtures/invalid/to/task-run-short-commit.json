@@ -1,0 +1,7 @@
+{
+  "t": "task.run",
+  "id": "b1",
+  "repo": "app",
+  "commit": "0123456",
+  "name": "build"
+}

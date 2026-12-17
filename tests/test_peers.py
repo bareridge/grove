@@ -13,6 +13,7 @@ import base64
 import json
 import sys
 import threading
+import threading
 
 import pytest
 import websockets
@@ -113,7 +114,8 @@ class FakeBridge:
     """A grove bridge on 127.0.0.1, from data: bridge first, then session; grove
     on grove.watch; frame on watch; ok / grove.result for requests, recorded."""
 
-    def __init__(self, rows=None, panes=None, protocol=1, results=None, load=None):
+    def __init__(self, rows=None, panes=None, protocol=1, results=None, load=None, task=None):
+        self.task = task  # task.run: a function of the message, returning what to answer (a dict each, or "close"); None: unknown, as a bridge before tasks
         self.load = load  # the machine's load, in its board (grove load --json)
         self.rows = rows if rows is not None else [bridge_row()]
         self.panes = panes if panes is not None else [
@@ -142,6 +144,9 @@ class FakeBridge:
         return [{"id": "local", "name": "Lab box", "color": "", "herdr": True, "herdrError": "", "error": "", "read": True,
                  "unsupported": False, "features": {}, "version": "1.0.0", "contracts": {"board": 1}}]
 
+    def repos_listed(self) -> list[dict]:
+        return [{"grove": "local", "name": "app", "tracker": "github:me/app", "defaultChange": "ticket"}]
+
     async def handle(self, ws):
         self.conns.add(ws)
         try:
@@ -164,11 +169,16 @@ class FakeBridge:
                                               "ok": ok, "out": out}))
                 elif t in ("send", "keys"):
                     await ws.send(json.dumps({"t": "ok", "id": msg["id"]}))
+                elif t == "task.run" and self.task:
+                    for reply in self.task(msg):
+                        if reply == "close":
+                            await ws.close()
+                            return
+                        await ws.send(json.dumps({"id": msg["id"], **reply}))
                 elif t == "repos.list":
-                    await ws.send(json.dumps({"t": "repos", "repos": [{"grove": "local", "name": "app", "tracker": "github:me/app",
-                                                                       "defaultChange": "ticket"}], "error": ""}))
+                    await ws.send(json.dumps({"t": "repos", "repos": self.repos_listed(), "error": ""}))
                 else:
-                    await ws.send(json.dumps({"t": "error", "message": f"unknown message {t}"}))
+                    await ws.send(json.dumps({"t": "error", "id": msg.get("id"), "message": f"unknown message {t}"}))
         except websockets.ConnectionClosed:
             pass
         finally:
@@ -610,3 +620,27 @@ def test_m_with_no_machine_asks_for_an_address_and_links_it(sb, grove_mod, fakes
     asyncio.run(go())
     assert "tailnet address" in seen["title"] and seen["links"] == ["Lab"]
     assert [p["name"] for p in json.loads(peers.read_text())["peers"]] == ["Lab"]
+
+
+def test_enter_focuses_a_machine_saved_in_herdr_off_the_ui_thread(sb, grove_mod, fakes, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    seen = {}
+
+    def opened(label, repo, folder):
+        seen["thread"] = threading.current_thread()
+        seen["args"] = (label, repo, folder)
+        return True
+    monkeypatch.setattr(grove_mod, "herdr_bin", lambda: "herdr")
+    monkeypatch.setattr(grove_mod, "herdr_machine_of", lambda name, labels=None: name)
+    monkeypatch.setattr(grove_mod, "herdr_machine_open", opened)
+
+    async def go(app, pilot, bridge):
+        select_key(app, LAB_ROW)
+        await pilot.press("enter")
+        await until(pilot, lambda: "thread" in seen, "herdr asked")
+        await pilot.pause(0.2)
+        assert not isinstance(app.screen, grove_tui.PaneScreen)  # no pane streamed
+        seen["ui"] = threading.current_thread()
+    drive_linked(sb, grove_mod, monkeypatch, [go])
+    assert seen["args"] == ("Lab", "app", "GH-12-Widget")
+    assert seen["thread"] is not seen["ui"]

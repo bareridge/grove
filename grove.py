@@ -35,6 +35,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove policy        [<repo>] [--init-local]   each repo's policy and worktree setup, defaults filled in
                       (--init-local: write repos.local.json from repos.example.json, or bring it up to date)
                       <repo> --set key=value [--share] | --reset | --here on|off   change it (repos.local.json, config.json, or a PR)
+  grove device        [add|list|remove|take|release] [<name>] [--for 30m] [--no-wait]   a test machine one agent holds at a time (opt-in)
   grove info          [--json] [--name <text>|none]   who this grove is: name, environment, machine, pack, version, features
   grove triage        [<text>] [--no-agent] [--json]   grove misbehaves: snapshot its state and logs, and start an
                       agent that finds the cause and drafts an issue (it asks before posting or changing anything)
@@ -45,7 +46,7 @@ typically; GROVE_DEV_ROOT overrides it):
   grove model         [<model> [[<repo>] <folder>]] [--default <model>|none]   the model each claude runs; switch one; the default
   grove mode          [[<repo>] <folder>] [ask|edits|auto|full]   each agent's permission mode; switch one
   grove deps          [[<repo>] <folder>]     apply the worktree setup again: finish a .venv, copies, npm install
-  grove task          [<name> [args...]]      run one of this repo's tasks in the checkout it runs in; no name: list them
+  grove task          [--on <machine>] [<name> [args...]]   run one of this repo's tasks in the checkout it runs in (or on a linked machine); no name: list them
   grove serve         [args...]               start the checkout's app: its serve task, or the repo's own way to run
   grove stop          [[<repo>] <folder>] [--task <name>]   stop what grove task / serve runs there (Ctrl+C in its herdr pane)
 
@@ -572,7 +573,7 @@ def git_count(rng: str, cwd: Path) -> int:
 # --- repo policy: repos.local.json, repos.json and config.json ---------------
 # repos.local.json (local, never committed) is this developer's list of repos:
 # one full entry per repo, {"name", "url", "scope", "tracker", "defaultChange",
-# "directPush", "autoReview", "ticketsFolder", "agentMode"}. repos.json (committed, empty unless the team shares an entry)
+# "directPush", "autoReview", "ticketsFolder", "agentMode", "commitRules"}. repos.json (committed, empty unless the team shares an entry)
 # holds entries the same for everyone, changed by PR; a repos.local.json entry
 # of a repos.json repo's name overrides it key by key, in this environment
 # only. A repo in either one is known here. repos.example.json (committed)
@@ -583,17 +584,47 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
 BOOL_KEYS = ("directPush", "protected", "autoReview")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode")
+OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+# The state files grove writes under ~/.grove carry "format": N, the shape of that file. An
+# engine that meets a newer N than it knows (a development build wrote it, or a newer grove
+# on this machine) says so in one line and leaves the file alone: it reads as absent and is
+# never rewritten, so what the newer engine kept is not lost to a guess. A file with no
+# "format" is format 1 (every file written before the key existed).
+STATE_FORMAT = 1
+
+
+def stamped(data: dict) -> dict:
+    """data with "format" first: what a state file is written as."""
+    return {"format": STATE_FORMAT, **{k: v for k, v in data.items() if k != "format"}}
+
+
+def state_newer(path: Path, data=None) -> bool:
+    """True, with one line the first time, when path (or data, as read from it) says a
+    format newer than this engine's STATE_FORMAT. Absent or unreadable: False (the file's
+    own readers already cope)."""
+    if data is None:
+        try:
+            data = read_json(path)
+        except (OSError, ValueError):
+            return False
+    n = data.get("format") if isinstance(data, dict) else None
+    if isinstance(n, int) and not isinstance(n, bool) and n > STATE_FORMAT:
+        warn_once(f"{path} is state format {n}, newer than this grove's {STATE_FORMAT} (a newer or development build wrote it): "
+                  "left alone, not read or changed.")
+        return True
+    return False
 
 
 def committed_repos() -> list[dict]:
@@ -704,7 +735,7 @@ def known_repos() -> list[dict]:
 def override_notes(entry: dict) -> list[str]:
     """One "key value (repos.json: value)" per key repos.local.json overrides."""
     def show(v) -> str:
-        return str(v).lower() if isinstance(v, bool) else str(v)
+        return str(v).lower() if isinstance(v, bool) else commit_rules_label(v) if isinstance(v, dict) and set(v) <= set(COMMIT_RULE_VALUES) else str(v)
 
     base = entry["_base"]
     out = []
@@ -1188,6 +1219,8 @@ def policy(entry: dict) -> dict:
         "ticketsFolder": entry.get("ticketsFolder") or None,
         # The permission mode its agents start in (MODES); None: each agent's own default.
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
+        # {"signoff": "required", "aiTrailers": "forbid"}, only the rules set; None: no commit rules.
+        "commitRules": commit_rules(entry.get("commitRules")),
     }
 
 
@@ -1323,6 +1356,87 @@ def apply_identity(entry: dict, base: Path) -> None:
         ok(f"  set        identity of {label}: {ident['name']} <{ident['email']}> ({ident['from']})")
 
 
+# --- commit rules ---------------------------------------------------------------
+# A repo's policy "commitRules" ({"signoff": "required", "aiTrailers": "forbid"})
+# is what some projects demand of every commit: a human Signed-off-by line and no
+# AI attribution trailers. Off unless set. grove check-identity (run by
+# /finish-ticket) and grove publish refuse a branch that breaks one.
+
+COMMIT_RULE_VALUES = {"signoff": ("required",), "aiTrailers": ("forbid",)}
+# A name or email in a Co-Authored-By or Signed-off-by line that is an AI tool, not a person.
+# Known tool identities only, so a person who shares a first name with one (Devin, Cursor) is not taken for it.
+AI_NAME_RE = re.compile(r"\bclaude\b|anthropic|copilot|openai|chatgpt|\bgpt-\d|\bcodex\b|gemini[- ](?:cli|code)|aider|devin\.ai|cognition\.ai"
+                        r"|cursor(?:agent|\.com)|\[bot\]|-bot\b", re.I)
+AI_TOOL_RE = re.compile(AI_NAME_RE.pattern + r"|\bAI\b|\bLLM\b|\bgemini\b|\bcursor\b", re.I)
+# "Generated with/by" only when it names an AI tool: "generated by protoc" is a description, not attribution.
+AI_TRAILER_RES = (re.compile(r"^\s*Claude-Session:", re.I), re.compile(r"\bGenerated (?:with|by)\b.*(?:" + AI_TOOL_RE.pattern + r")", re.I))
+
+
+def commit_rules(v) -> dict | None:
+    """A policy's commitRules, normalized: only the known rules with a known value; None when none is set."""
+    if not isinstance(v, dict):
+        return None
+    out = {k: v[k] for k in COMMIT_RULE_VALUES if v.get(k) in COMMIT_RULE_VALUES[k]}
+    return out or None
+
+
+def commit_rules_label(v: dict | None) -> str:
+    return ",".join(f"{k}={x}" for k, x in v.items()) if v else "-"
+
+
+def parse_commit_rules(v: str) -> dict | None:
+    """--set commitRules=...: "signoff=required,aiTrailers=forbid", the same as JSON, or none."""
+    v = v.strip()
+    if v.lower() in ("", "none", "null"):
+        return None
+    try:
+        raw = json.loads(v) if v.startswith("{") else dict(p.strip().split("=", 1) for p in v.split(","))
+        if not isinstance(raw, dict):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"'{v}' is not signoff=required,aiTrailers=forbid (either one alone is fine), or none") from None
+    for k, x in raw.items():
+        if k not in COMMIT_RULE_VALUES or x not in COMMIT_RULE_VALUES[k]:
+            raise ValueError("commitRules takes " + " and ".join(f"{k}={'|'.join(vs)}" for k, vs in COMMIT_RULE_VALUES.items()) + f", not {k}={x}")
+    return commit_rules(raw)
+
+
+def commit_rules_refusal(path: Path, repo: str, rng: list[str], base: str = "origin/main") -> str:
+    """Why the commits in rng (in the worktree at path) break the repo's commitRules: each commit by its hash
+    and subject, what is wrong and the fix. "" when they all keep them, or the repo has no rules."""
+    entry = find_repo(repo)
+    rules = policy(entry)["commitRules"] if entry else None
+    if not rules:
+        return ""
+    bad = []
+    raw = git_out("log", "--no-merges", "--format=%h%x1f%s%x1f%B%x1e", *rng, cwd=path)
+    for rec in raw.split("\x1e"):
+        if not rec.strip():
+            continue
+        sha, subject, body = (rec.strip("\n").split("\x1f", 2) + ["", ""])[:3]
+        lines = body.splitlines()
+        why = []
+        if rules.get("signoff") == "required":
+            humans = [l for l in lines if re.match(r"^\s*Signed-off-by:\s*\S", l, re.I) and not AI_NAME_RE.search(l)]
+            if not humans:
+                why.append("no Signed-off-by from a person")
+        if rules.get("aiTrailers") == "forbid":
+            for l in lines:
+                if (re.match(r"^\s*Co-Authored-By:", l, re.I) and AI_NAME_RE.search(l)) or any(r.search(l) for r in AI_TRAILER_RES):
+                    why.append(f"AI attribution: {l.strip()}")
+        if why:
+            bad.append(f"  {sha.strip()} {subject}\n" + "\n".join(f"      {w}" for w in why))
+    if not bad:
+        return ""
+    fix = []
+    if rules.get("signoff") == "required":
+        fix.append(f"a missing sign-off: git commit --amend -s (the last commit), or git rebase --exec 'git commit --amend --no-edit -s' {base}")
+    if rules.get("aiTrailers") == "forbid":
+        fix.append(f"an AI trailer: reword it away with git rebase -i {base} (mark the commit reword and delete the line)")
+    return (f"{len(bad)} commit(s) break the commit rules of {repo} ({commit_rules_label(rules)}):\n" + "\n".join(bad)
+            + "\nNothing was pushed. Fix " + "; ".join(fix) + ". When the user says so, push with --anyway.")
+
+
 def identity_refusal(path: Path, repo: str, rng: list[str]) -> str:
     """Why the commits in rng (git log's revision arguments, in the worktree at path) may not be pushed: each
     whose author or committer email is not the repo's identity. "" when they
@@ -1357,20 +1471,25 @@ def cmd_check_identity(a) -> None:
     if not branch:
         raise Fail(f"{path} is not on a branch.")
     entry = find_repo(repo)
-    if not entry or not identity_for(entry):
-        print(f"No identity is configured for {repo} (config.json \"identities\"): nothing to check.")
+    ident = identity_for(entry) if entry else None
+    rules = policy(entry)["commitRules"] if entry else None
+    if not ident and not rules:
+        print(f"No identity (config.json \"identities\") or commit rules (policy commitRules) are configured for {repo}: nothing to check.")
         return
     target = base_branch(ticket_base(repo), branch)
     git("fetch", "origin", "--quiet", cwd=path)
     rng = ([f"origin/{target}..HEAD"] if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}", cwd=path)
            else ["HEAD", "--not", "--remotes"])
-    why = identity_refusal(path, repo, rng)
-    if why and not a.anyway:
-        raise Fail(why)
-    if why:
+    problems = [w for w in (identity_refusal(path, repo, rng), commit_rules_refusal(path, repo, rng, f"origin/{target}")) if w]
+    if problems and not a.anyway:
+        raise Fail("\n".join(problems))
+    for why in problems:
         warn(why.split("\nNothing was pushed")[0] + "\n  Going on: --anyway.")
-    else:
-        ok(f"Every commit of {branch} is by {identity_for(entry)['email']}.")
+    if not problems:
+        what = [f"by {ident['email']}"] if ident else []
+        if rules:
+            what.append(f"within the commit rules ({commit_rules_label(rules)})")
+        ok(f"Every commit of {branch} is " + " and ".join(what) + ".")
 
 
 def repo_line(r: dict | str) -> str:
@@ -1598,7 +1717,7 @@ def base_branch(base: Path, branch: str) -> str:
     return base_branches(base).get(branch) or "main"
 
 
-def resolve_base(base: Path, name: str, branch: str) -> str:
+def resolve_base(base: Path, name: str, branch: str, remote: str = "origin") -> str:
     """The start point for a worktree cut with --base <name>, after the base
     clone's pull fetched origin: origin/<name>, or a local branch of that
     name (an integration branch worked on in a worktree beside it, not pushed
@@ -1607,8 +1726,9 @@ def resolve_base(base: Path, name: str, branch: str) -> str:
         raise Fail(f"'{name}' is not a valid branch name.")
     if name == branch:
         raise Fail(f"{branch} cannot be its own base.")
-    if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", cwd=base):
-        return f"origin/{name}"
+    for rem in dict.fromkeys((remote, "origin")):  # the remote its PRs go through (a fork's) first
+        if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/{rem}/{name}", cwd=base):
+            return f"{rem}/{name}"
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", cwd=base):
         return name
     raise Fail(f"No branch {name} on origin or in {base}: --base takes an existing branch (push it first, or spell it as git has it).")
@@ -2013,7 +2133,10 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
     git("pull", "--ff-only", cwd=base, check=True)
     if base_name == "main":
         base_name = None
-    start = resolve_base(base, base_name, branch) if base_name else "main"
+    remote = pr_home(repo)[1] if base_name else "origin"
+    if remote != "origin":
+        git("fetch", "-q", remote, cwd=base, quiet=True)  # a fork's branches, as the pull fetched origin's
+    start = resolve_base(base, base_name, branch, remote) if base_name else "main"
     tag = f"   (base {base_name}{f', from epic {epic}' if epic else ''})" if base_name else ""
     if from_branch:
         continue_remote_branch(base, path, branch, steps, tag)
@@ -2838,6 +2961,44 @@ def herdr_label(repo: str, folder: str) -> str:
 
 def herdr_workspaces(label: str) -> list[dict]:
     return [w for w in herdr("workspace", "list")["workspaces"] if w.get("label") == label]
+
+
+def herdr_machines() -> list[str] | None:
+    """The labels of herdr's saved SSH machines (herdr machine list --json), or
+    None when there is no herdr or its herdr lacks `machine` (before 0.9.5)."""
+    exe = herdr_cli()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "machine", "list", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        data = json.loads(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("result", data)
+        data = data.get("machines") if isinstance(data, dict) else data
+    if not isinstance(data, list):
+        return None
+    return [str(m.get("label") or m.get("name")) for m in data if isinstance(m, dict) and (m.get("label") or m.get("name"))]
+
+
+def herdr_machine_of(name: str, labels: list[str] | None = None) -> str | None:
+    """The herdr machine label that is the linked machine `name` (same name,
+    case aside): grove keeps no second list, the label is the link. labels:
+    herdr_machines() already read, for a caller asking about several."""
+    labels = herdr_machines() if labels is None else labels
+    return next((m for m in labels or [] if m.lower() == name.strip().lower()), None)
+
+
+def herdr_machine_open(label: str, repo: str, folder: str) -> bool:
+    """Switch herdr to a worktree's workspace on its saved machine: True when
+    one is open there and was focused, False when none is."""
+    want = herdr_label(repo, folder)
+    spaces = [w for w in herdr("--machine", label, "workspace", "list")["workspaces"] if w.get("label") == want]
+    if not spaces:
+        return False
+    herdr("--machine", label, "workspace", "focus", spaces[0]["workspace_id"])
+    return True
 
 
 def herdr_panes() -> list[dict]:
@@ -3875,6 +4036,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
     the epic are issues, read with gh, and nothing needs moving."""
     key, epic = row["key"], epic_info["key"]
     folder = folder or key
+    remote = pr_home(repo)[1]  # the remote the integration branch's PRs go through (a fork's, not origin)
     if tracker and tracker["type"] == "github":
         slug, n, en = tracker["repo"], issue_number(key), issue_number(epic)
         eslug = epic_slug or slug
@@ -3893,7 +4055,7 @@ def step_brief(repo: str, epic_info: dict, row: dict, branch: str, merged_steps:
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -3913,7 +4075,7 @@ The epic tab (the integration branch's own) is herdr workspace "{epic_label}", i
 3. Already merged into {branch}, so build on them and do not redo them:
 {merged}
 4. Say in a few lines how you will do the step, then do it. Keep it small: one step, one PR.
-5. Commit as you go, and push the branch (git push -u origin {folder}) before you stop for the day: a step in flight is never only on this machine.
+5. Commit as you go, and push the branch (git push -u {remote} {folder}) before you stop for the day: a step in flight is never only on this machine.
 6. When it is done, say so; /finish-ticket then opens its PR into {branch}.
 
 The epic tab (the integration branch's own) is herdr workspace "{epic_label}", if it is open: what concerns the epic as a whole goes there, not here.
@@ -4625,6 +4787,26 @@ def cmd_open(a) -> None:
     one without switching to it, and leave one already open as it is."""
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
+    if getattr(a, "machine", None):
+        if not a.repo or not a.target:
+            raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
+        label = herdr_machine_of(a.machine)
+        if not label:
+            raise Fail(f'"{a.machine}" is not in herdr\'s sidebar (herdr machine add --label {a.machine} <ssh target>; '
+                       "grove machine add offers it).")
+        try:
+            if getattr(a, "no_focus", False):
+                spaces = herdr("--machine", label, "workspace", "list")["workspaces"]
+                if any(w.get("label") == herdr_label(a.repo, a.target) for w in spaces):
+                    ok(f'"{herdr_label(a.repo, a.target)}" is open on {label}; left as it is (--no-focus).')
+                    return
+            elif herdr_machine_open(label, a.repo, a.target):
+                ok(f'Focused "{herdr_label(a.repo, a.target)}" on {label}: select {label} in herdr\'s sidebar to see it.')
+                return
+        except HerdrError as e:
+            raise Fail(f"herdr could not reach {label}: {e}") from None
+        raise Fail(f'No workspace "{herdr_label(a.repo, a.target)}" is open on {label}: start it there '
+                   f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
@@ -4869,11 +5051,14 @@ def write_running(record: dict, child: int) -> Path | None:
         d.mkdir(parents=True, exist_ok=True)
         for old in d.glob("*.json"):
             try:
-                if not is_live(read_json(old)):
+                rec_old = read_json(old)
+                if state_newer(old, rec_old):
+                    continue
+                if not is_live(rec_old):
                     old.unlink(missing_ok=True)
             except (OSError, ValueError):
                 old.unlink(missing_ok=True)
-        rec = {**record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
+        rec = {"format": STATE_FORMAT, **record, "pid": os.getpid(), "created": proc_started(os.getpid()) or time.time(), "child": child,
                "started": time.time(), "pane": os.environ.get("HERDR_PANE_ID") if os.environ.get("HERDR_ENV") == "1" else None,
                "own_pane": os.environ.get("GROVE_OWN_PANE") == "1"}
         path = d / f"{record['repo']}--{Path(record['checkout']).name}--{record['task']}--{os.getpid()}.json"
@@ -4999,7 +5184,7 @@ def running_tasks(checkout: Path | None = None) -> list[dict]:
             rec = read_json(f)
         except (OSError, ValueError):
             continue
-        if not isinstance(rec, dict) or not is_live(rec):
+        if not isinstance(rec, dict) or state_newer(f, rec) or not is_live(rec):
             continue
         if checkout is not None and os.path.normcase(os.path.realpath(rec.get("checkout", ""))) != os.path.normcase(os.path.realpath(checkout)):
             continue
@@ -5100,23 +5285,226 @@ def cmd_task(a) -> None:
             note(f"  running: {rec['task']}  {ports}  pid {rec['child']}, for {int(time.time() - rec['started'])} s"
                  f"{'  (herdr pane ' + rec['pane'] + ')' if rec.get('pane') else ''}: grove stop ends it")
         return
-    name = a.name.lower()
-    if name in tasks:
-        script, label = tasks[name]
-        argv, what = task_argv(script) + a.args, f"{script} ({label})"
-    elif name == "serve" and serve:
-        argv, what = serve[0] + a.args, serve[1]
-    else:
-        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
-        raise Fail(f"{repo} has no task '{a.name}' (its tasks: {have}; grove task lists them)."
-                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
-                      if name == "serve" else ""))
-    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
-    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    argv, what, name = task_command(repo, path, a.name, a.args)
+    if getattr(a, "on", None):
+        return task_on(a, repo, path, name)
+    env = task_env(repo, path, name)
     dim(f"grove task {name}: {what}, in {path}")
     code = run_foreground(argv, path, env, {"repo": repo, "checkout": str(path), "task": name, "what": what})
     if code:
         sys.exit(code)
+
+
+def task_command(repo: str, path: Path, task: str, args: list[str]) -> tuple[list[str], str, str]:
+    """(argv, what it is, the task's lowercase name) for one of the repo's tasks in a checkout."""
+    tasks = repo_tasks(repo)
+    serve = None if "serve" in tasks else convention_serve(path)
+    name = task.lower()
+    if name in tasks:
+        script, label = tasks[name]
+        argv, what = task_argv(script) + args, f"{script} ({label})"
+    elif name == "serve" and serve:
+        argv, what = serve[0] + args, serve[1]
+    else:
+        have = ", ".join(sorted(tasks) + (["serve"] if serve else [])) or "none"
+        raise Fail(f"{repo} has no task '{task}' (its tasks: {have}; grove task lists them)."
+                   + (" serve: no serve task, and the checkout has no .wp-env.json, compose file or package.json dev/start script."
+                      if name == "serve" else ""))
+    return argv, what, name
+
+
+def task_env(repo: str, path: Path, name: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+    env.update({"GROVE_REPO": repo, "GROVE_CHECKOUT": str(path), "GROVE_BASE": str(repo_root(repo) / "main"), "GROVE_TASK": name})
+    return env
+
+
+# --- grove task --on: a task on a linked machine ------------------------------------
+# A build the machine at hand is slow at (a kernel, a GPU driver) runs on a linked
+# machine with more cores (peers.local.json, through its bridge): the pushed commit
+# travels through origin, grove there keeps a checkout of it and runs the task, the
+# output streams back, and the files the task's sidecar names come back into main's
+# data folder. Opt-in: nothing here runs without --on.
+
+REMOTE_OUTPUT_CHUNK = 192 * 1024
+RESULT_MARK = "\x1e"  # starts a line grove remote-task prints for the bridge, not for a reader
+
+
+def task_outputs(script: Path) -> list[str]:
+    """The files a task makes, from the sidecar beside its script (<name>.json,
+    {"outputs": ["out/Image"]}): relative paths inside the checkout. [] without one."""
+    side = script.with_suffix(".json")
+    if not side.is_file():
+        return []
+    try:
+        outputs = read_json(side).get("outputs", [])
+    except (OSError, ValueError, AttributeError) as e:
+        raise Fail(f'{side}: could not be read ({e}); it should be {{"outputs": ["out/Image"]}}.')
+    if not (isinstance(outputs, list) and len(outputs) <= 32 and all(isinstance(x, str) and safe_output_path(x) for x in outputs)):
+        raise Fail(f'{side}: "outputs" is a list of up to 32 paths inside the checkout (relative, no "..", no drive or backslash).')
+    return outputs
+
+
+def safe_output_path(path: str) -> bool:
+    return bool(path) and len(path) <= 200 and not path.startswith("/") and not re.search(r"[\\:\0]", path) and ".." not in path.split("/")
+
+
+def task_on(a, repo: str, path: Path, name: str) -> None:
+    """grove task --on <machine> <name>: run the task in this checkout's commit on a linked machine."""
+    import asyncio
+    gp, peers = peers_of_machine()
+    want = a.on.strip()
+    peer = next((p for p in peers if p.name.lower() == want.lower()), None)
+    if peer is None:
+        raise Fail(f'No linked machine is called "{want}" ({", ".join(p.name for p in peers) or "none linked"}; peers.local.json links them).')
+    if git_out("status", "--porcelain", cwd=path):
+        raise Fail(f"{path} has uncommitted changes, which {peer.name} would not get. Commit and push them first.")
+    commit = git_out("rev-parse", "HEAD", cwd=path)
+    if git("fetch", "origin", "--quiet", cwd=path, quiet=True):
+        raise Fail(f"origin cannot be reached, so it cannot be checked that {commit[:10]} is there for {peer.name} to fetch.")
+    if not git_out("for-each-ref", "--contains", commit, "--count=1", "--format=%(refname)", "refs/remotes/origin", cwd=path):
+        raise Fail(f"HEAD ({commit[:10]}) is not on origin, which is where {peer.name} gets it: push it first (git push).")
+    script = repo_tasks(repo).get(name, (None, ""))[0]
+    outputs = task_outputs(script) if script else []
+    branch = git_out("branch", "--show-current", cwd=path)
+    fields = {"repo": repo, "commit": commit, "name": name, "args": list(a.args), **({"outputs": outputs} if outputs else {}),
+              **({"branch": branch} if branch else {})}
+    dest = repo_root(repo) / "main" / "data" / "remote" / path.name
+    dim(f"grove task {name}: on {peer.name}, at {commit[:10]}" + (f", copying back {', '.join(outputs)} to {dest}" if outputs else ""))
+
+    def out(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    try:
+        result = asyncio.run(gp.run_task(peer, fields, out, dest))
+    except gp.Refused as e:
+        raise Fail(str(e))
+    except KeyboardInterrupt:
+        raise Fail(f"Stopped: the connection to {peer.name} is closed, which stops the task there.")
+    if not result.ok:
+        why = result.message or (f"the task exited {result.code}" if result.code else "it failed")
+        raise Fail(f"{name} on {peer.name} did not succeed: {why}.")
+    ok(f"{name} ran on {peer.name}" + (f"; copied back to {dest}: {', '.join(result.files)}" if result.files else "") + ".")
+
+
+_HELD_LOCKS: list = []  # kept open for the life of the process: the lock goes when it does
+
+
+def lock_checkout(path: Path) -> None:
+    """One run at a time in a build checkout: a second would switch its files under the first
+    and share its output folders. The lock is a file beside the checkout; the OS drops it
+    when the run ends, however it ends. Raises Fail when another run holds it."""
+    f = open(path.parent / f"{path.name}.lock", "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Fail(f"{path.name} is busy: another task is running in it for a linked machine. Try again when that one ends.")
+    _HELD_LOCKS.append(f)
+
+
+def stop_tree(child: subprocess.Popen) -> None:
+    """End a task and everything it started (make, compilers): its whole process group, or on
+    Windows its tree; SIGKILL if it is still up after 5 seconds."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.killpg(child.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def remote_task_checkout(repo: str, commit: str, branch: str | None) -> Path:
+    """The checkout grove keeps here for tasks run for a linked machine: one per
+    branch (build-<branch>), detached at the commit, made on first use and reused,
+    so what the build left behind makes the next one incremental."""
+    base = repo_root(repo) / "main"
+    if not (base / ".git").exists():
+        raise Fail(f"{repo} has no base clone here ({base}).")
+    if not re.match(r"^[0-9a-f]{40}$", commit):
+        raise Fail("A commit is its full 40-character hash.")
+    if git("fetch", "origin", "--quiet", cwd=base, quiet=True) or not git_ok("cat-file", "-e", f"{commit}^{{commit}}", cwd=base):
+        raise Fail(f"{commit[:10]} is not on origin (or origin cannot be reached): push it first.")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch or commit[:8]).strip("-.")[:60] or commit[:8]
+    path = repo_root(repo) / f"build-{slug}"
+    lock_checkout(path)
+    if (path / ".git").exists():
+        git("checkout", "--quiet", "--detach", "--force", commit, cwd=path, check=True)
+    else:
+        git("worktree", "add", "--quiet", "--detach", str(path), commit, cwd=base, check=True)
+    return path
+
+
+def cmd_remote_task(a) -> None:
+    """grove remote-task [--output P]... [--branch B] <repo> <commit> <name> [-- args]: what a
+    linked machine's `grove task --on` runs here, through the bridge (bridge protocol: task.run):
+    the task in the commit's checkout, its output on stdout, then the outputs it was asked for and
+    a result, as lines that start with RESULT_MARK."""
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    path = remote_task_checkout(a.repo, a.commit, a.branch)
+    argv, what, name = task_command(a.repo, path, a.name, args)
+    env = task_env(a.repo, path, name)
+    for rel in a.output:
+        if not safe_output_path(rel):
+            raise Fail(f"{rel!r} is not a path inside the checkout.")
+    print(f"grove task {name}: {what}, in {path}", flush=True)
+    ctrl_c_on()
+    try:
+        child = subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}))
+    except OSError as e:
+        raise Fail(f"Could not start {argv[0]}: {e}")
+    if hasattr(signal, "SIGTERM"):  # the bridge ends us when the other machine hangs up: end the task with us
+        signal.signal(signal.SIGTERM, lambda *_: (stop_tree(child), sys.exit(143)))
+    out = sys.stdout.buffer
+    tail = b"\n"
+    for chunk in iter(lambda: child.stdout.read1(65536), b""):
+        # The task's text can never pass for a result line: the mark is replaced where it prints one.
+        chunk = chunk.replace(RESULT_MARK.encode(), "\ufffd".encode())
+        out.write(chunk)
+        out.flush()
+        tail = chunk[-1:]
+    code = child.wait()
+    if tail != b"\n":
+        out.write(b"\n")
+    missing = []
+    if code == 0:
+        root = path.resolve()
+        for rel in a.output:
+            f = (path / rel).resolve()
+            if root not in f.parents or not f.is_file():
+                missing.append(rel)
+                continue
+            size, offset = f.stat().st_size, 0
+            with open(f, "rb") as fh:
+                while True:
+                    piece = fh.read(REMOTE_OUTPUT_CHUNK)
+                    offset += len(piece)
+                    last = offset >= size
+                    msg = {"path": rel, "offset": offset - len(piece), "size": size, "data": base64.b64encode(piece).decode(), "last": last}
+                    out.write(f"{RESULT_MARK}grove-file {json.dumps(msg)}\n".encode())
+                    if last:
+                        break
+    out.write(f"{RESULT_MARK}grove-end {json.dumps({'code': code, 'missing': missing})}\n".encode())
+    out.flush()
 
 
 def cmd_serve(a) -> None:
@@ -5174,7 +5562,7 @@ def cmd_remove_ticket(a) -> None:
     prs = []
     gh = gh_exe()
     if gh:
-        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
+        r = subprocess.run([gh, "pr", "list", *pr_repo_args(repo), "--head", branch, "--state", "merged", "--json", "number", "--jq", ".[].number"],
                            cwd=base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         prs = r.stdout.split()
     merged = bool(prs)
@@ -5394,6 +5782,8 @@ def pending_marker(repo: str, path: Path) -> tuple[Path, dict] | None:
         job = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if state_newer(marker, job):  # a newer format: not ours to read, stop or drop
+        return None
     if os.path.realpath(job.get("path", "")) == os.path.realpath(path):
         return marker, job
     return None
@@ -5489,6 +5879,8 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     """Start the reaper that removes the worktree once nothing holds it, and say so."""
     step(f"{step_label} remove {path.name} once this tab closes")
     marker, log = pending_files(repo, path.name)
+    if state_newer(marker):  # before a reaper is started that could not record itself
+        raise Fail(f"{marker} was written by a newer grove: its pending removal is left as it is, and nothing was started.")
     job = {"repo": repo, "base": str(base), "path": str(path), "head": git_out("rev-parse", "HEAD", cwd=path),
            "herdr": plan["herdr"], "again": again, "log": str(log), "token": os.urandom(8).hex(), **extra}
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -5504,7 +5896,7 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
         started = psutil.Process(p.pid).create_time()
     except psutil.Error:
         started = 0
-    marker.write_text(json.dumps({**job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
+    marker.write_text(json.dumps({"format": STATE_FORMAT, **job, "pid": p.pid, "started": started}, indent=2), encoding="utf-8")
     print(f"  reaper pid {p.pid}, log {log}")
     what = ("the checkout and its review branches" if job.get("pr") else
             f"the worktree and branch {job['branch']}, then main is pulled")
@@ -5529,7 +5921,8 @@ def cmd_reap(a) -> None:
         reap_log(f"failed: {type(e).__name__}: {e}. Nothing more is removed; {job['again']} from another folder finishes it.")
     finally:
         try:
-            if json.loads(marker.read_text(encoding="utf-8")).get("token") == job["token"]:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+            if rec.get("token") == job["token"] and not state_newer(marker, rec):
                 marker.unlink()
         except (OSError, ValueError):
             pass
@@ -5739,7 +6132,9 @@ def cmd_publish(a) -> None:
         git("rebase", "--abort", cwd=path)
         raise Fail(f"Rebase on origin/{target} hit conflicts and was aborted; nothing was pushed. Resolve with 'git rebase origin/{target}' in {path}.")
     count = git_count(f"origin/{target}..HEAD", path)
-    if count and not getattr(a, "anyway", False) and (why := identity_refusal(path, a.repo, [f"origin/{target}..HEAD"])):
+    if count and not getattr(a, "anyway", False) and (why := "\n".join(
+            w for w in (identity_refusal(path, a.repo, [f"origin/{target}..HEAD"]),
+                        commit_rules_refusal(path, a.repo, [f"origin/{target}..HEAD"], f"origin/{target}")) if w)):
         raise Fail(why)
     if count == 0:
         step(f"2/3 nothing to push: {branch} has no commits that {target} lacks")
@@ -5779,11 +6174,13 @@ def review_path(repo: str, n: str) -> Path:
     return repo_root(repo) / f"review-PR{n}"
 
 
-def gh_pr(base: Path, n: str) -> tuple[dict | None, str]:
+def gh_pr(base: Path, n: str, repo: str | None = None, slug: str = "") -> tuple[dict | None, str]:
     """(pr, "") with number, title, state (OPEN/CLOSED/MERGED), isDraft,
     reviewDecision, headRefOid, headRefName and url, or (None, why). gh finds
-    the repo from the base clone's origin."""
-    return gh_json(["pr", "view", n, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
+    the repo from the base clone's origin, unless repo's PRs are elsewhere
+    (pr_home: a fork) or slug names the GitHub repo the PR is on."""
+    where = ["-R", slug] if slug else pr_repo_args(repo)
+    return gh_json(["pr", "view", n, *where, "--json", "number,title,state,isDraft,reviewDecision,headRefOid,headRefName,url"], cwd=base)
 
 
 def pr_state(pr: dict) -> str:
@@ -5800,10 +6197,21 @@ def review_status(pr: dict, path: Path) -> str:
     return pr_state(pr) + (", new commits: grove new-review again" if moved else "")
 
 
-def fetch_pr_head(base: Path, n: str, pr: dict) -> str:
+def review_home(repo: str, base: Path, slug: str = "") -> tuple[str, str]:
+    """(GitHub repo, remote of the base clone) a PR to review is on: slug's, when
+    the request names one and a remote reaches it; else repo's PRs' (pr_home)."""
+    home_slug, home_remote = pr_home(repo)
+    if not slug or slug.lower() == home_slug.lower():
+        return home_slug, home_remote
+    slugs, _ = clone_remotes(base)
+    named = [r for r, sl in slugs.items() if sl.lower() == slug.lower()]
+    return slug, "origin" if "origin" in named or not named else named[0]
+
+
+def fetch_pr_head(base: Path, n: str, pr: dict, remote: str = "origin") -> str:
     """Fetch the PR's head (refs/pull/<N>/head, which works for a fork's PR too)
-    without making a local branch. Returns the commit."""
-    if git("fetch", "--quiet", "origin", f"refs/pull/{n}/head", cwd=base):
+    from the remote its repo is, without making a local branch. Returns the commit."""
+    if git("fetch", "--quiet", remote, f"refs/pull/{n}/head", cwd=base):
         raise Fail(f"git fetch of PR #{n}'s head failed.")
     sha = git_out("rev-parse", "FETCH_HEAD", cwd=base)
     if sha != pr["headRefOid"]:
@@ -5822,11 +6230,12 @@ def cmd_new_review(a) -> None:
     n = pr_number(a.pr)
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
-    pr, why = gh_pr(base, n)
+    where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
+    pr, why = gh_pr(base, n, slug=where)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
     if path.exists():
-        refresh_review(a.repo, base, path, n, pr)
+        refresh_review(a.repo, base, path, n, pr, remote)
         return
     if pr["state"] != "OPEN":
         warn(f"PR #{n} is {pr['state'].lower()}; checking it out anyway.")
@@ -5837,7 +6246,7 @@ def cmd_new_review(a) -> None:
     step(f"1/{steps} git pull  ({base})")
     git("pull", "--ff-only", cwd=base, check=True)
     step(f"2/{steps} fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"3/{steps} git worktree add --detach {path} {sha[:8]}   (no local branch)")
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
@@ -5850,7 +6259,7 @@ def cmd_new_review(a) -> None:
     review_ready_notes(a.repo, n, pr)
 
 
-def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
+def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin") -> None:
     """new-review for a checkout that exists: move it to the PR's current head,
     for a second look after the author pushed."""
     if not any(os.path.realpath(p) == os.path.realpath(path) for p, _ in open_worktrees(repo)):
@@ -5865,7 +6274,7 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict) -> None:
     if git_out("status", "--porcelain", "--untracked-files=no", cwd=path):
         raise Fail(f"{path} has changes to tracked files, and a review checkout is read-only. Look at them (git -C \"{path}\" status) and discard them first.")
     step(f"1/2 fetch PR #{n}'s head ({pr['headRefName']})")
-    sha = fetch_pr_head(base, n, pr)
+    sha = fetch_pr_head(base, n, pr, remote)
     step(f"2/2 move the checkout {head[:8]} -> {sha[:8]}")
     git("checkout", "--quiet", "--detach", sha, cwd=path, check=True)
     if git_ok("merge-base", "--is-ancestor", head, sha, cwd=path):
@@ -6209,7 +6618,7 @@ def cmd_tickets(a) -> None:
                 print(f"  {p.name}: base {target} (cut from it; its PR goes there)")
             m = REVIEW_RE.match(p.name)
             if m:
-                pr, why = gh_pr(base, m.group(1))
+                pr, why = gh_pr(base, m.group(1), r)
                 print(f"  {p.name}: " + (f"PR #{pr['number']} {review_status(pr, p)}: {pr['title']}" if pr else f"PR not read ({why})"))
 
 
@@ -6328,7 +6737,7 @@ def ticket_lookup(k: tuple[str, ...], hdr: dict | None) -> tuple[str, str]:
     """(status, summary) for one ticket_keys key: Jira by REST, a GitHub issue or a review's PR by gh."""
     kind = k[0]
     if kind == "pr":
-        pr, why = gh_pr(repo_root(k[1]) / "main", k[2])
+        pr, why = gh_pr(repo_root(k[1]) / "main", k[2], k[1])
         return (f"PR {review_status(pr, Path(k[3]))}", pr["title"]) if pr else (f"PR: {why}", "")
     if kind == "jira":
         return jira_status(k[2], hdr)
@@ -6351,10 +6760,69 @@ def ticket_statuses(keys: dict, hdr: dict | None) -> dict[tuple[str, ...], tuple
 PR_LIST_FIELDS = "number,title,state,isDraft,reviewDecision,headRefName,headRefOid,baseRefName,url,statusCheckRollup"
 
 
+def url_slug(url: str) -> str:
+    """<owner>/<name> of a GitHub URL; "" when it is not a GitHub one."""
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else ""
+
+
 def repo_slug(repo: str) -> str:
     """<owner>/<name> on GitHub, from the repo's URL; "" when it is not a GitHub one."""
-    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", (find_repo(repo) or {}).get("url", ""))
-    return f"{m.group(1)}/{m.group(2)}" if m else ""
+    return url_slug((find_repo(repo) or {}).get("url", ""))
+
+
+def clone_remotes(base: Path) -> tuple[dict[str, str], str]:
+    """A clone's remotes ({name: GitHub slug, "" when not GitHub}) and the one
+    gh resolves as base (remote.<name>.gh-resolved = base, which gh repo
+    set-default writes), "" for none: one git call."""
+    slugs, resolved = {}, ""
+    for line in git_out("config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$", cwd=base).splitlines():
+        key, _, value = line.partition(" ")
+        name, var = key[len("remote."):].rsplit(".", 1)
+        if var == "url":
+            slugs[name] = url_slug(value.strip())
+        elif value.strip() == "base":
+            resolved = name
+    return slugs, resolved
+
+
+def pr_home(repo: str) -> tuple[str, str]:
+    """Where repo's PRs live: (<owner>/<name>, the remote of its base clone that
+    reaches it). A repo worked through a fork has them on the fork, not on the
+    upstream its URL names: the tracker's GitHub repo when a remote points to it
+    (github:<owner>/<name>), else the remote gh resolves as base, else the URL,
+    pushed to through origin. ("", "origin") when none is on GitHub."""
+    base = repo_root(repo) / "main"
+    slugs, resolved = clone_remotes(base) if (base / ".git").exists() else ({}, "")
+    by_slug = {}
+    for name, slug in slugs.items():  # origin first, so it wins a tie
+        if slug and (slug.lower() not in by_slug or name == "origin"):
+            by_slug[slug.lower()] = name
+    tracked = (github_slug(repo) or "").lower()
+    if tracked in by_slug:
+        return slugs[by_slug[tracked]], by_slug[tracked]
+    if resolved and slugs.get(resolved):
+        return slugs[resolved], resolved
+    url = repo_slug(repo) or slugs.get("origin", "")
+    return url, by_slug.get(url.lower(), "origin")
+
+
+def pr_slug(repo: str) -> str:
+    """The GitHub repo (<owner>/<name>) of repo's PRs (pr_home), "" for none."""
+    return pr_home(repo)[0]
+
+
+def repo_slugs(repo: str) -> list[str]:
+    """The GitHub repos a PR of repo may be on: its PRs' (pr_home), then its
+    URL's when that differs (a fork's upstream). What maps a PR found by a
+    GitHub search back to the repo here."""
+    return list(dict.fromkeys(x for x in (pr_slug(repo), repo_slug(repo)) if x))
+
+
+def pr_repo_args(repo: str | None) -> list[str]:
+    """gh's -R for repo's PRs, or nothing (gh then finds the repo itself)."""
+    slug = pr_slug(repo) if repo else ""
+    return ["-R", slug] if slug else []
 
 
 PR_GRAPHQL_FIELDS = """number title state isDraft reviewDecision mergeable headRefName headRefOid baseRefName url
@@ -6391,11 +6859,12 @@ def repo_prs(repo: str, branches: list[str] | None = None) -> tuple[dict[str, di
     under a second, where listing the newest 200 PRs takes several. Otherwise,
     or for a repo not on GitHub, gh pr list's newest 200. An open PR wins over
     closed ones on the same branch, then the newest."""
-    slug = repo_slug(repo) if branches else ""
-    if slug:
+    slug = pr_slug(repo)
+    if slug and branches:
         prs, why = branch_prs(slug, branches)
     else:
-        prs, why = gh_json(["pr", "list", "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS], cwd=repo_root(repo) / "main")
+        prs, why = gh_json(["pr", "list", *(["-R", slug] if slug else []), "--state", "all", "--limit", "200", "--json", PR_LIST_FIELDS],
+                           cwd=repo_root(repo) / "main")
     if prs is None:
         return {}, why
     out: dict[str, dict] = {}
@@ -6469,21 +6938,24 @@ def auto_review_due(requests: list[dict]) -> list[tuple[str, dict]]:
     turning autoReview on starts the requests that arrive from then on."""
     asking = sorted(p["url"] for p in requests if not p.get("isDraft"))
     try:
-        seen = set(read_json(REVIEW_SEEN_PATH)["asking"])
+        data = read_json(REVIEW_SEEN_PATH)
+        if state_newer(REVIEW_SEEN_PATH, data):
+            return []  # a newer format: left alone, nothing due
+        seen = set(data["asking"])
     except FileNotFoundError:
         seen = None
     except Exception:  # noqa: BLE001 - unreadable: start over, as the first read does
         seen = None
     if seen is None or set(asking) != seen:
         REVIEW_SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        REVIEW_SEEN_PATH.write_text(json.dumps({"asking": asking}, indent=2) + "\n", encoding="utf-8")
+        REVIEW_SEEN_PATH.write_text(json.dumps(stamped({"asking": asking}), indent=2) + "\n", encoding="utf-8")
     if seen is None:
         return []
     auto = {}
     for name in board_repos(None):
         entry = find_repo(name)
-        if entry and policy(entry)["autoReview"] and (slug := repo_slug(name)):
-            auto[slug.lower()] = name
+        if entry and policy(entry)["autoReview"]:
+            auto.update((slug.lower(), name) for slug in repo_slugs(name))
     return [(auto[p["repo"].lower()], p) for p in requests
             if not p.get("isDraft") and p["url"] not in seen and p["repo"].lower() in auto]
 
@@ -6691,6 +7163,8 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
     unreadable, which starts over; {url: when} of the nudges sent)."""
     try:
         data = read_json(MY_PRS_PATH)
+        if state_newer(MY_PRS_PATH, data):
+            return None, {}
         seen = data.get("prs")
         nudged = data.get("nudged") or {}
         return (seen if isinstance(seen, dict) else None), (nudged if isinstance(nudged, dict) else {})
@@ -6699,8 +7173,10 @@ def read_my_prs() -> tuple[dict | None, dict[str, str]]:
 
 
 def write_my_prs(record: dict, nudged: dict[str, str]) -> None:
+    if state_newer(MY_PRS_PATH):
+        return
     MY_PRS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MY_PRS_PATH.write_text(json.dumps({"prs": record, "nudged": nudged}, indent=2) + "\n", encoding="utf-8")
+    MY_PRS_PATH.write_text(json.dumps(stamped({"prs": record, "nudged": nudged}), indent=2) + "\n", encoding="utf-8")
 
 
 # --- the review nudge: a PR nobody has looked at in reviewNudgeDays working days ---
@@ -6780,7 +7256,7 @@ def cmd_nudge(a) -> None:
     a comment on my PR (gh pr comment) and record when, so grove tui's flag
     says "nudged" and waits reviewNudgeDays again before flagging it. grove
     tui drafts the message (nudge_text) and runs this once you confirm it."""
-    slug = a.repo if "/" in a.repo else repo_slug(a.repo)
+    slug = a.repo if "/" in a.repo else pr_slug(a.repo)
     if not slug:
         raise Fail(f"{a.repo} is not a GitHub repo known here: give <owner>/<name>.")
     text = (a.message or "").strip()
@@ -6985,6 +7461,7 @@ def cmd_board(a) -> None:
     trees = board_trees(board_repos(a.repo))
     if not trees:
         print("No open worktrees.")
+        show_devices()
         return
     spaces, panes, no_herdr = herdr_state()
     keys = ticket_keys(trees)
@@ -7000,10 +7477,26 @@ def cmd_board(a) -> None:
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
     table(["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"], rows)
+    show_devices()
     if panes is None:
         dim(f"No workspace or agent state ({no_herdr}).")
     if not hdr and any(k[0] == "jira" for k in keys.values()):
         dim(f"Jira status needs JIRA_EMAIL and JIRA_API_TOKEN: {JIRA_HINT}")
+
+
+def device_rows(with_status: bool = True) -> list[dict]:
+    """The devices added (grove device), none for most: a board with no device is as it was."""
+    try:
+        return sibling_module("grove_device").device_rows(grove_module(), with_status)
+    except Exception:  # noqa: BLE001 - a surprise in an optional part never stops the board
+        return []
+
+
+def show_devices() -> None:
+    if devs := device_rows():
+        gd = sibling_module("grove_device")
+        for r in devs:
+            dim("device " + gd.summary(r))
 
 
 def board_json(repo: str | None, local: bool) -> None:
@@ -7020,6 +7513,8 @@ def board_json(repo: str | None, local: bool) -> None:
         except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
             load = None
         doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
+        if devs := device_rows(not local):  # only where a device was added: the document is as it was otherwise
+            doc["devices"] = devs
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
     out.write(text + "\n")
     out.flush()
@@ -7121,6 +7616,8 @@ def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
 def queue_read() -> dict:
     try:
         data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        if state_newer(QUEUE_FILE, data):
+            return {"next": 1, "items": []}
         if isinstance(data, dict) and isinstance(data.get("items"), list):
             return data
     except (OSError, ValueError):
@@ -7129,9 +7626,11 @@ def queue_read() -> dict:
 
 
 def queue_write(q: dict) -> None:
+    if state_newer(QUEUE_FILE):
+        return
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = QUEUE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(q, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(stamped(q), indent=2), encoding="utf-8")
     os.replace(tmp, QUEUE_FILE)
 
 
@@ -7153,6 +7652,8 @@ RAW_ARGV: list[str] = []  # the command line main() was given, for queue_argv
 
 
 def queue_add(a) -> dict:
+    if state_newer(QUEUE_FILE):
+        raise Fail(f"{QUEUE_FILE} was written by a newer grove: nothing was queued, and the file is left as it is.")
     q = queue_read()
     item = {"id": q["next"], "argv": queue_argv(a), "at": int(time.time()), "machine": machine_name()}
     q["next"] += 1
@@ -7365,6 +7866,10 @@ def remote_start(gp, peers: list, a, kind: str, only: bool) -> bool:
     ok(f"Started on {where}.")
     for line in out.splitlines():
         print(f"  {line}")
+    if label := herdr_machine_of(where):
+        m = re.search(rf"[/\\]{re.escape(repo)}[/\\]((?:quick|review|[A-Za-z]+)-[^/\\\s]+)", out)
+        print(f'  In herdr: select the machine "{label}" in the sidebar'
+              + (f', workspace "{herdr_label(repo, m.group(1))}".' if m else "."))
     return True
 
 
@@ -7767,6 +8272,15 @@ def policy_problems() -> list[str]:
             if k in e and not isinstance(e[k], bool) and e[k] is not None:
                 out.append(f'{at}: "{k}" is true or false, not {json.dumps(e[k])}: grove reads it as '
                            f'{str(bool(e[k])).lower()}' + (" (a non-empty string is true, even \"false\")" if isinstance(e[k], str) else "") + ".")
+        if "commitRules" in e and e["commitRules"] is not None:
+            cr = e["commitRules"]
+            if not isinstance(cr, dict):
+                out.append(f'{at}: "commitRules" is an object like {{"signoff": "required", "aiTrailers": "forbid"}} or null, not {json.dumps(cr)}: grove reads it as no rules.')
+            else:
+                for k, x in cr.items():
+                    if k not in COMMIT_RULE_VALUES or x not in COMMIT_RULE_VALUES[k]:
+                        out.append(f'{at}: commitRules "{k}": {json.dumps(x)} is not a rule grove knows ('
+                                   + ", ".join(f'{n}: {"|".join(vs)}' for n, vs in COMMIT_RULE_VALUES.items()) + "): ignored.")
         if "ticketsFolder" in e and e["ticketsFolder"] is not None and not isinstance(e["ticketsFolder"], str):
             out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
 
@@ -8221,7 +8735,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     GitHub), jira_why, tracker ("jira" or "github") and tracker_repo (the
     GitHub repo, owner/name, or ""). Its repo and
     integration branch: repo, branch, branch_key (the branch ticket),
-    branch_folder (that branch's worktree here), ahead / behind origin/main as
+    branch_folder (that branch's worktree here), ahead / behind <pr_remote>/main as
     last fetched, and the integration PR, pr (epic_pr's shape). rows: one per
     child in the epic's order (key, is_branch_ticket, status, summary,
     worktrees: [{repo, path, folder, branch, elsewhere, agent, pending}], pr,
@@ -8309,7 +8823,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         prs[r] = got
         into[r] = []
         if b:
-            listed, why_into = gh_json(["pr", "list", "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
+            listed, why_into = gh_json(["pr", "list", *pr_repo_args(r), "--base", b, "--state", "all", "--limit", "100", "--json", EPIC_PR_FIELDS],
                                        cwd=ticket_base(r))
             into[r] = [pr for pr in listed or [] if pr.get("baseRefName") == b]
             why_of[r] = why_of[r] or why_into
@@ -8354,7 +8868,7 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     repos_out = []
     for r, b in branches.items():
         cloned = r == home or (repo_root(r) / "main" / ".git").exists()
-        ra, rbh = branch_counts(ticket_base(r), b) if b and cloned else (None, None)
+        ra, rbh = branch_counts(ticket_base(r), b, pr_home(r)[1]) if b and cloned else (None, None)
         repos_out.append({"repo": r, "slug": slugs.get(r, ""), "branch": b, "how": how.get(r, ""),
                           "branch_folder": next((p.name for r_, p, b_ in trees if r_ == r and b_ == b), b or ""),
                           "ahead": ra, "behind": rbh, "pr": epic_pr(prs[r].get(b), "main") if b else None,
@@ -8373,14 +8887,15 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
         repos_out = None
         for r in rows:
             r.pop("repo"), r.pop("ref")
-    ahead, behind = branch_counts(base, branch) if branch else (None, None)
+    remote = pr_home(repo)[1] if repo else "origin"
+    ahead, behind = branch_counts(base, branch, remote) if branch else (None, None)
     steps = [c for c in children if c["key"] != branch_key]
     plan = {"epic": epic, "summary": info["summary"] if info else "", "status": info["status"] if info else "",
             "jira": bool(info), "jira_why": "" if info else jira_why,
             "tracker": kind, "tracker_repo": (github_slug(read_repo) or "") if kind == "github" else "",
             "repo": repo, "branch": branch, "branch_key": branch_key,
             "branch_folder": next((p.name for r, p, b in trees if r == repo and b == branch), branch or ""),
-            "ahead": ahead, "behind": behind, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
+            "ahead": ahead, "behind": behind, "pr_remote": remote, "pr": epic_pr(prs.get(repo, {}).get(branch), "main") if branch else None, "pr_why": pr_why,
             "rows": rows, "steps": len(steps), "done": sum(c["status"].lower() in CLOSED_STATUSES for c in steps),
             "open": [c["key"] for c in steps if c["status"].lower() not in CLOSED_STATUSES],
             "branch_open": any(c["key"] == branch_key and c["status"].lower() not in CLOSED_STATUSES for c in children),
@@ -8390,11 +8905,13 @@ def epic_plan(epic: str, repo_opt: str | None = None) -> dict:
     return plan
 
 
-def branch_counts(base: Path, branch: str) -> tuple[int | None, int | None]:
-    """(ahead, behind) of an integration branch against origin/main as last
-    fetched: the local branch, else origin/<branch>; (None, None) for neither."""
-    for ref in (branch, f"origin/{branch}"):
-        counts = git_out("rev-list", "--left-right", "--count", f"origin/main...{ref}", cwd=base).split()
+def branch_counts(base: Path, branch: str, remote: str = "origin") -> tuple[int | None, int | None]:
+    """(ahead, behind) of an integration branch against the main its PR goes
+    to, as last fetched: <remote>/main, where remote is the one its PRs go
+    through (pr_home: a fork's, else origin). The local branch, else
+    <remote>/<branch>; (None, None) for neither."""
+    for ref in (branch, f"{remote}/{branch}"):
+        counts = git_out("rev-list", "--left-right", "--count", f"{remote}/main...{ref}", cwd=base).split()
         if len(counts) == 2:
             return int(counts[1]), int(counts[0])
     return None, None
@@ -8435,7 +8952,7 @@ def show_epic(epic: str, repo_opt: str | None) -> None:
     if branch:
         line = f"integration branch  {branch} ({repo})"
         if plan["ahead"] is not None:
-            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind (origin/main as last fetched)"
+            line += f": {plan['ahead']} ahead of main, {plan['behind']} behind ({plan.get('pr_remote') or 'origin'}/main as last fetched)"
         print(line)
         ipr, why = plan["pr"], plan["pr_why"]
         print("integration PR      " + (f"#{ipr['number']} {ipr['state']} -> {ipr['base']}  {ipr['url']}" if ipr
@@ -8986,7 +9503,7 @@ def epic_merge(epic: str, a) -> None:
         if (why := merge_refusal(pr, a.anyway)):
             raise Fail(why)
         step(f"1/4 merging #{n} into {branch} (a merge commit; its branch is kept)")
-        code, out = gh_run(["pr", "merge", str(n), "--merge"], cwd=base)
+        code, out = gh_run(["pr", "merge", str(n), *pr_repo_args(repo), "--merge"], cwd=base)
         if code:
             raise Fail(f"GitHub did not merge #{n}: {last_line(out) or f'gh exit {code}'}")
         print(f"  #{n} merged into {branch}: {pr['url']}")
@@ -9008,6 +9525,7 @@ def pull_integration(repo: str, branch: str) -> None:
     (fast-forward only) in its worktree, else its local branch fetched; said
     when it could not be, never forced."""
     base = ticket_base(repo)
+    remote = pr_home(repo)[1]
     path = next((p for r, p, b in board_trees([repo]) if b == branch), None)
     if path:
         if git("pull", "-q", "--ff-only", cwd=path, quiet=True):
@@ -9016,13 +9534,13 @@ def pull_integration(repo: str, branch: str) -> None:
             print(f"  {path.name} pulled")
         return
     if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=base):
-        if git("fetch", "-q", "origin", f"{branch}:{branch}", cwd=base, quiet=True):
-            warn(f"{branch} (no worktree here) did not fast-forward to origin/{branch}: update it by hand.")
+        if git("fetch", "-q", remote, f"{branch}:{branch}", cwd=base, quiet=True):
+            warn(f"{branch} (no worktree here) did not fast-forward to {remote}/{branch}: update it by hand.")
         else:
             print(f"  {branch} fetched (no worktree here)")
     else:
-        git("fetch", "-q", "origin", cwd=base, quiet=True)
-        print(f"  origin/{branch} fetched (no worktree or local branch here)")
+        git("fetch", "-q", remote, cwd=base, quiet=True)
+        print(f"  {remote}/{branch} fetched (no worktree or local branch here)")
 
 
 def sync_after(epic: str, repo: str | None) -> None:
@@ -9130,7 +9648,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if pr["gh_state"] != "OPEN":
         raise Fail(f"#{n} is {pr['state']}: its body is left as it is.")
     base = ticket_base(plan["repo"])
-    d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+    d, why = gh_json(["pr", "view", str(n), *pr_repo_args(plan["repo"]), "--json", "body"], cwd=base)
     if d is None:
         raise Fail(f"cannot read #{n}'s body ({why}).")
     body = d.get("body") or ""
@@ -9138,7 +9656,7 @@ def epic_sync_pr(epic: str, repo_opt: str | None, plan: dict | None = None) -> N
     if new.strip() == body.strip():
         print(f"  #{n}'s Plan is current")
         return
-    code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+    code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(plan["repo"]), "--body-file", "-"], cwd=base, input=new)
     if code:
         raise Fail(f"gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
     print(f"  #{n}'s Plan updated: {plan['done']} of {plan['steps']} steps done, {pr['url']}")
@@ -9163,7 +9681,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
             dim(f"  {o['repo']}: #{n} is {pr['state']}: its body is left as it is.")
             continue
         base = ticket_base(o["repo"])
-        d, why = gh_json(["pr", "view", str(n), "--json", "body"], cwd=base)
+        d, why = gh_json(["pr", "view", str(n), *pr_repo_args(o["repo"]), "--json", "body"], cwd=base)
         if d is None:
             warn(f"{o['repo']}: cannot read #{n}'s body ({why}).")
             continue
@@ -9173,7 +9691,7 @@ def sync_prs_across(epic: str, plan: dict) -> None:
         if new.strip() == body.strip():
             print(f"  {o['repo']}: #{n}'s Plan is current")
             continue
-        code, out = gh_run(["pr", "edit", str(n), "--body-file", "-"], cwd=base, input=new)
+        code, out = gh_run(["pr", "edit", str(n), *pr_repo_args(o["repo"]), "--body-file", "-"], cwd=base, input=new)
         if code:
             warn(f"{o['repo']}: gh pr edit #{n} failed: {last_line(out) or f'gh exit {code}'}")
             continue
@@ -9462,15 +9980,16 @@ def parse_tickets_folder(v: str) -> str | None:
 def policy_fields(sets: list[str]) -> dict:
     """--set key=value ... as entry fields: a tracker as repos.json writes it,
     directPush, protected and autoReview bools, ticketsFolder a folder or None,
-    agentMode a permission mode or None (none)."""
+    agentMode a permission mode or None (none), commitRules rules or None."""
     out = {}
     for s in sets:
         k, sep, v = s.partition("=")
         if not sep or k not in POLICY_KEYS:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
-        if k in ("tracker", "ticketsFolder"):
+        if k in ("tracker", "ticketsFolder", "commitRules"):
             try:
-                out[k] = parse_tracker(v) if k == "tracker" else parse_tickets_folder(v)
+                out[k] = (parse_tracker(v) if k == "tracker" else parse_tickets_folder(v) if k == "ticketsFolder"
+                          else parse_commit_rules(v))
             except ValueError as e:
                 raise Fail(f"--set {s}: {e}.") from None
         elif (v := v.lower() if k == "agentMode" else v) not in POLICY_VALUES[k]:
@@ -9580,7 +10099,7 @@ def change_policy(a) -> None:
             save_own_policy(entry, fields)
         return
     if a.share:
-        what = ", ".join(f"{k} {tracker_label(v) if k == 'tracker' else str(v).lower()}" for k, v in fields.items())
+        what = ", ".join(f"{k} {tracker_label(v) if k == 'tracker' else commit_rules_label(v) if k == 'commitRules' else str(v).lower()}" for k, v in fields.items())
 
         def change(items: list[dict]) -> bool:
             e = find_repo(name, items)
@@ -9621,11 +10140,12 @@ def cmd_policy(a) -> None:
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
+    rules = any(p["commitRules"] for p in rows)  # likewise
     head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else [])]
+            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
              str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
-             *([p["agentMode"] or "-"] if modes else [])] for p in rows]
+             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
@@ -9638,6 +10158,13 @@ def cmd_policy(a) -> None:
         note(f"Overridden in {REPOS_LOCAL_PATH} (this environment only):")
         for r in over:
             print(f"  {r['name']}: " + "; ".join(override_notes(r)))
+    forks = [(r["name"], *pr_home(r["name"])) for r in repos]
+    forks = [(n, slug, remote) for n, slug, remote in forks if remote != "origin" or slug.lower() != repo_slug(n).lower()]
+    if forks:
+        print()
+        note("PRs not on the repo's URL (worked through a fork): /finish-ticket and /epic push there and pass gh -R:")
+        for n, slug, remote in forks:
+            print(f"  {n}: PRs on {slug}, pushed through remote {remote}" + (f" (the URL is {repo_slug(n)})" if repo_slug(n) else ""))
     if any((entry_tracker(r) or {}).get("type") == "jira" for r in repos):
         print()
         show_jira()
@@ -11106,7 +11633,9 @@ def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup}[a.action](a)
+            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
+            "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
     if code:
         raise SystemExit(code)
 
@@ -11116,9 +11645,36 @@ def cmd_schedule(a) -> None:
     sibling_module("grove_schedule").main(grove_module(), a)
 
 
+def cmd_device(a) -> None:
+    """grove device add|list|remove|take|release: one agent at a time holds a test machine (grove_device.py)."""
+    sibling_module("grove_device").main(grove_module(), a)
+
+
 def cmd_bridge(a) -> None:
     """grove bridge setup|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
     sibling_module("grove_bridge").main(grove_module(), a)
+
+
+def offer_herdr_machine(name: str, address: str) -> None:
+    """After linking: ask once whether herdr's sidebar gets the machine too
+    (herdr machine add, run here in the user's terminal: it may ask for SSH
+    authentication). Silent without herdr or its `machine` command."""
+    labels = herdr_machines()
+    if labels is None or herdr_machine_of(name, labels):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        dim(f"  To show it in herdr's sidebar too: herdr machine add --label {name} <ssh target>")
+        return
+    host = re.sub(r"^\w+://", "", address.strip()).split("/")[0].split(":")[0]
+    try:
+        answer = input(f"Also add {name} to herdr's sidebar (herdr machine add --label {name} {host}, over SSH)? [y/N] ")
+    except EOFError:
+        return
+    if answer.strip().lower() not in ("y", "yes"):
+        return
+    code = subprocess.run([herdr_cli(), "machine", "add", "--label", name, host]).returncode
+    (ok if code == 0 else warn)(f"{name} is in herdr's sidebar." if code == 0 else
+                                f"herdr machine add failed (exit {code}); the bridge link is unaffected.")
 
 
 def cmd_machine(a) -> None:
@@ -11134,6 +11690,7 @@ def cmd_machine(a) -> None:
             peer = gp.add_machine(path, a.target, info, url, a.name)
             ok(f"Linked {peer.name} ({peer.url}), bridge protocol {info.get('protocol')}.")
             dim(f"  Saved in {path}; grove tui shows its rows.")
+            offer_herdr_machine(peer.name, a.target)
         elif a.action == "remove":
             if not a.target:
                 raise Fail("grove machine remove <name>")
@@ -11146,9 +11703,11 @@ def cmd_machine(a) -> None:
                 print("No machine is linked. grove machine add <address> links one.")
                 return
             seen = asyncio.run(gp.reachable([p for p in peers if p.enabled]))
+            labels = herdr_machines()
             for p in peers:
                 state = "unlinked (enabled: false)" if not p.enabled else ("reachable" if not seen[p.name] else "not reachable: " + seen[p.name])
-                print(f"{p.name}  {p.url}  {state}")
+                sidebar = "" if labels is None else ("  in herdr's sidebar" if herdr_machine_of(p.name, labels) else "  not in herdr's sidebar")
+                print(f"{p.name}  {p.url}  {state}{sidebar}")
     except gp.Refused as e:
         raise Fail(str(e)) from None
 
@@ -11174,6 +11733,151 @@ def cmd_ui(a) -> None:
         ui_home()
     except UiQuit:
         pass
+
+
+# --- dev-sandbox: this engine against a world of its own ------------------------
+
+# Never passed into the sandbox: whatever points grove, git, gh, Jira, herdr or an agent at this
+# machine's real accounts, folders or sessions.
+SANDBOX_DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "JIRA_", "GH_", "XDG_")
+SANDBOX_DROP = ("GITHUB_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OneDrive", "OneDriveCommercial", "VIRTUAL_ENV")
+SANDBOX_HERDR_STUB = (
+    "import json, sys\n"
+    "print(json.dumps({'error': {'code': 'server_not_running', 'message': 'grove dev-sandbox: no herdr here'}}), file=sys.stderr)\n"
+    "sys.exit(1)\n")
+
+
+def sandbox_git(env: dict, *args: str, cwd: Path) -> None:
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise Fail(f"git {' '.join(args)} (building the sandbox): {(r.stderr or r.stdout).strip()}")
+
+
+def sandbox_rmtree(path: Path) -> None:
+    """Remove a sandbox, git's read-only object files on Windows included."""
+    def writable(fn, p, exc):
+        os.chmod(p, stat.S_IWRITE)
+        fn(p)
+    shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+
+
+def sandbox_build(root: Path) -> dict:
+    """The world under root, and the environment to run this engine in. Built once: a kept sandbox
+    is reused as it is. Its repos are the engine's example pack's (examples/pack/repos.example.json),
+    each a bare origin of its own with one commit and a base clone under <dev>, so no URL is ever
+    contacted and no real repo is touched."""
+    dev, origin, home, bin_, pack = (root / n for n in ("dev", "origin", "home", "bin", "pack"))
+    gitconfig = root / "gitconfig"
+    env = {k: v for k, v in os.environ.items() if k not in SANDBOX_DROP and not k.startswith(SANDBOX_DROP_PREFIXES)}
+    env.update({"GROVE_PACK": str(pack), "GROVE_DEV_ROOT": str(dev), "GROVE_USER_ENV": "0",
+                "HOME": str(home), "USERPROFILE": str(home),
+                "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                "GH_CONFIG_DIR": str(root / "gh-config"), "GH_NO_UPDATE_NOTIFIER": "1",
+                "PATH": str(bin_) + os.pathsep + os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"})
+    if not env.get("UV_CACHE_DIR") and (uv := shutil.which("uv")):  # HOME moves, uv's cache stays where it was
+        r = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 and r.stdout.strip():
+            env["UV_CACHE_DIR"] = r.stdout.strip()
+    if (root / "ready").exists():
+        return env
+    example = ENGINE_DIR / "examples" / "pack"
+    if not (example / "repos.example.json").is_file():
+        raise Fail(f"{example} has no repos.example.json: the sandbox's repos are made from it. Run this from a checkout of the engine.")
+    for d in (dev, origin, home, bin_):
+        d.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(example, pack, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "grove"))
+    gitconfig.write_text("[user]\n\tname = grove dev-sandbox\n\temail = dev-sandbox@example.invalid\n"
+                         "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+    (bin_ / "herdr_stub.py").write_text(SANDBOX_HERDR_STUB, encoding="utf-8")
+    if os.name == "nt":
+        (bin_ / "herdr.bat").write_text(f'@"{sys.executable}" "%~dp0herdr_stub.py" %*\r\n', encoding="utf-8")
+    else:
+        (bin_ / "herdr").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/herdr_stub.py" "$@"\n', encoding="utf-8")
+        (bin_ / "herdr").chmod(0o755)
+    entries = []
+    for e in read_json(example / "repos.example.json")["repos"]:
+        name, bare, base = e["name"], origin / f"{e['name']}.git", dev / e["name"] / "main"
+        sandbox_git(env, "init", "-q", "--bare", str(bare), cwd=root)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        sandbox_git(env, "clone", "-q", str(bare), str(base), cwd=root)
+        (base / "README.md").write_text(f"# {name}\n\nA repo of grove dev-sandbox: nothing here is real.\n", encoding="utf-8")
+        (base / ".gitignore").write_text(".venv\n", encoding="utf-8")
+        sandbox_git(env, "add", "-A", cwd=base)
+        sandbox_git(env, "commit", "-q", "-m", "initial", cwd=base)
+        sandbox_git(env, "push", "-q", "-u", "origin", "main", cwd=base)
+        entries.append({**e, "url": str(bare)})
+    (pack / "repos.json").write_text(json.dumps({"repos": entries}, indent=2) + "\n", encoding="utf-8")
+    (root / "ready").write_text("1\n", encoding="utf-8")
+    return env
+
+
+def sandbox_home() -> Path:
+    """Where kept sandboxes live: the user's own cache folder, never the shared temporary one, where
+    another user could plant a folder of the predictable name."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "grove-dev-sandbox"
+
+
+def sandbox_safe(path: Path) -> None:
+    """Refuse a kept sandbox that is a link, or (POSIX) not this user's own."""
+    if path.is_symlink():
+        raise Fail(f"{path} is a symlink: not used as a sandbox. Remove it.")
+    if path.exists() and hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+        raise Fail(f"{path} is not yours: not used as a sandbox. Remove it.")
+
+
+def sandbox_root(keep: bool) -> tuple[Path, bool]:
+    """(the sandbox's folder, whether it is a kept one that already exists). A kept sandbox sits in
+    the user's private cache folder (0700) at a name made from this engine's folder, so the next
+    --keep run finds it; without --keep a fresh temporary folder (mkdtemp: private), removed after the run."""
+    import hashlib, tempfile  # only this command needs them: not every command's start
+    if keep:
+        home = sandbox_home()
+        sandbox_safe(home)
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sandbox_safe(home)
+        tag = hashlib.sha1(str(ENGINE_DIR).encode("utf-8")).hexdigest()[:8]
+        root = home / tag
+        sandbox_safe(root)
+        return root, (root / "ready").exists()
+    return Path(tempfile.mkdtemp(prefix="grove-dev-sandbox-")), False
+
+
+def cmd_dev_sandbox(a) -> None:
+    """Run this engine (the grove.py this is) against a throwaway dev root, state folder, git
+    config and herdr, with example repos: the real ~/.grove, repos, git config and herdr session
+    are never read or written. The arguments after -- are grove's own (default: info)."""
+    root, reused = sandbox_root(a.keep)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    code = 0
+    try:
+        env = sandbox_build(root)
+    except BaseException:
+        if not reused:  # half built: it has no "ready" mark, so a kept one would never be reused
+            sandbox_rmtree(root)
+        raise
+    try:
+        args = list(a.args or []) or ["info"]
+        engine = ENGINE_DIR / Path(__file__).name
+        print(f"dev-sandbox: {'reusing' if reused else 'built'} {root}", flush=True)
+        for what, where in (("engine", engine), ("pack", root / "pack"), ("dev root", root / "dev"),
+                            ("state", root / "home" / ".grove"), ("git config", root / "gitconfig"),
+                            ("repos' origins", root / "origin")):
+            print(f"  {what + ':':<15}{where}", flush=True)
+        print("  herdr:         none (a stub answers that no server runs)", flush=True)
+        print(f"  running:       grove {' '.join(args)}", flush=True)
+        code = subprocess.run([sys.executable, str(engine), *args], env=env, cwd=root / "dev").returncode
+    finally:
+        if a.keep:
+            print(f"dev-sandbox: kept {root}; the next `grove dev-sandbox --keep` reuses it, and deleting the folder ends it.", flush=True)
+        else:
+            sandbox_rmtree(root)
+    if code:
+        sys.exit(code)
 
 
 # --- arguments ----------------------------------------------------------------
@@ -11272,12 +11976,13 @@ def parser() -> argparse.ArgumentParser:
     sp = add("publish-quick", cmd_publish_quick, "the same as publish, for a quick change by its ShortName")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the quick change's ShortName")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
-    sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\")")
+    sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\"), or that breaks its policy commitRules (sign-off, no AI trailers)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
     sp = add("new-review", cmd_new_review, "check out someone else's PR to review it (again: move it to the PR's new head)")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
+    sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs' (a fork's, or its upstream)")
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
@@ -11360,6 +12065,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
     sp.add_argument("number", type=int, help="the PR's number")
@@ -11383,7 +12089,16 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder", help="the worktree's folder, or a ticket key naming one (PROJ-9756)")
     sp = add("task", cmd_task, "run one of this repo's tasks in the checkout it runs in; with no name, list them")
+    sp.add_argument("--on", metavar="<machine>", help="run it on a linked machine (peers.local.json) at this checkout's pushed commit: its output streams back, "
+                                                     "and the files its sidecar <name>.json lists (\"outputs\") are copied into main's data/remote/<folder>/. Before the name")
     sp.add_argument("name", nargs="?", help="the task: a script <repo>/<name>.<ext> in config.json's \"tasks\" folders or the pack's tasks/")
+    sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
+    sp = add("remote-task", cmd_remote_task, "what a linked machine's grove task --on runs here, through the bridge: the task in a checkout of a pushed commit, output and files on stdout")
+    sp.add_argument("repo", help="the repo")
+    sp.add_argument("commit", help="the full 40-character hash")
+    sp.add_argument("name", help="the task")
+    sp.add_argument("--output", action="append", default=[], metavar="<path>", help="a file the task makes, sent back when it succeeds (repeatable)")
+    sp.add_argument("--branch", metavar="<branch>", help="names the checkout (build-<branch>)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to the task")
     sp = add("serve", cmd_serve, "start this checkout's app: its serve task, or the repo's own (.wp-env.json, compose file, package.json dev)")
     sp.add_argument("args", nargs=argparse.REMAINDER, help="passed to it")
@@ -11399,7 +12114,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder or agentMode in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode or commitRules in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
@@ -11419,7 +12134,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -11435,6 +12150,10 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("list", allow_abbrev=False, help="the names the Grove vault remembers (never a value)")
     ssp = ssub.add_parser("forget", allow_abbrev=False, help="forget a remembered secret (the phone approves)")
     ssp.add_argument("name", metavar="NAME")
+    ssub.add_parser("pair-browser", allow_abbrev=False, help="print a one-time code to register a passkey in a desktop browser, which then approves typed secrets")
+    ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
+    ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
+    ssp.add_argument("id", metavar="ID")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
@@ -11453,16 +12172,30 @@ def parser() -> argparse.ArgumentParser:
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
     sp.add_argument("name", nargs="?", help="the schedule (add, run, pause, resume, remove, runs), or the run's number (approve, deny)")
     sp.add_argument("--cron", metavar="'m h dom mon dow'", help="add: fire on this cron line (local time)")
-    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label> or pr-checks-failed")
+    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label>, pr-checks-failed or console")
     sp.add_argument("--repo", metavar="<repo>", help="add: the repo it works in (review-requested: any here); run: the repo of the event")
     sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|nudge", help="add: one step to do")
     sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, nudge, wait-pr, ask=<question>); repeatable")
     sp.add_argument("--prompt", metavar="<text>", help="add: the text of the first step (the task its agent is told)")
     sp.add_argument("--ticket", metavar="<key>", help="add: the ticket a ticket step starts; run: the key of the event")
     sp.add_argument("--number", metavar="<n>", help="run: the PR or issue number of the event")
+    sp.add_argument("--file", metavar="<path>", help="add --on console: follow this log file")
+    sp.add_argument("--device", metavar="<path>", help="add --on console: read this serial device (opened read-only)")
+    sp.add_argument("--cmd", metavar="<command>", help="add --on console: read this command's output (run again if it ends)")
+    sp.add_argument("--pattern", action="append", metavar="<regex>[=title]", help="add --on console: a line that matches sends a notification with the last lines; repeatable")
+    sp.add_argument("--silence", type=float, metavar="<minutes>", help="add --on console: a notification when nothing was written for this long")
+    sp.add_argument("--redact", action="append", metavar="<regex>", help="add --on console: text to blank out of the lines sent; repeatable")
+    sp.add_argument("--lines", type=int, metavar="<n>", help="add --on console: lines of context in a notification (default 20)")
     sp.add_argument("--share", action="store_true", help="add, remove: the pack's schedules.json (by PR) instead of schedules.local.json")
     sp.add_argument("--watch", action="store_true", help="tick: keep going (what add starts in the background)")
     sp.add_argument("--json", action="store_true", help="list, runs: as JSON, for a program such as grove-mobile (with the approvals waiting for you)")
+    sp = add("device", cmd_device, "a test machine one agent at a time holds (opt-in): add, list, remove, take [--for 30m], release")
+    sp.add_argument("action", nargs="?", choices=["list", "add", "remove", "take", "release"],
+                    help="list (default), add <name> [--status <cmd>], remove <name>, take <name> [--for 30m] [--no-wait], release <name>")
+    sp.add_argument("name", nargs="?", help="the device")
+    sp.add_argument("--status", metavar="<cmd>", help="add: a command whose output (JSON, or key: value lines) is shown beside the device")
+    sp.add_argument("--for", dest="duration", metavar="30m", help="take: how long the lease lasts (default 30m); the holder taking it again renews it")
+    sp.add_argument("--no-wait", action="store_true", help="take: exit 24 at once when another agent holds it, instead of waiting")
     sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, status, logs, restart, uninstall")
     sp.add_argument("action", choices=["setup", "status", "logs", "restart", "uninstall", "run"],
                     help="setup (check Bun and herdr, bun install, settings, install and start), status, logs, restart, uninstall; run is what the service runs")
@@ -11476,6 +12209,9 @@ def parser() -> argparse.ArgumentParser:
     sp = add("ui", cmd_ui, "interactive: repos, up to date?, settings")
     sp.add_argument("--classic", action="store_true", help=CLASSIC_HELP)
     sp.add_argument("--simple", action="store_true", help=SIMPLE_HELP)
+    sp = add("dev-sandbox", cmd_dev_sandbox, "run this engine against a throwaway dev root, state folder and herdr, with example repos (a development build's trial; never your real ones)")
+    sp.add_argument("--keep", action="store_true", help="keep the sandbox folder for the next run (a kept one is reused as it is)")
+    sp.add_argument("args", nargs="*", help="after --: the grove command to run in it (default: info)")
     # The reaper remove-* starts from inside a worktree (remove on close); no help, so not listed.
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
@@ -11493,15 +12229,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     # What follows serve, or task <name>, is the task's own, options included:
     # argparse would take a --port for grove's.
+    sandbox_args: list[str] | None = None
+    if raw[:1] == ["dev-sandbox"] and "--" in raw:  # what follows -- is grove's own, options included
+        sandbox_args = raw[raw.index("--") + 1:]
+        raw = raw[:raw.index("--")]
     keep = {"serve": 1, "task": 2}.get(raw[0] if raw else "", 0)
+    if keep == 2 and raw[1:2] == ["--on"]:
+        keep = 4  # task --on <machine> <name>
+    elif keep == 2 and raw[1:2] and raw[1].startswith("--on="):
+        keep = 3
     passthru = raw[keep:] if keep and len(raw) > keep and raw[1:2] not in (["-h"], ["--help"]) else []
     a = p.parse_args(raw[:keep] if passthru else raw)
     if passthru:
         a.args = passthru
+    if sandbox_args is not None:
+        a.args = sandbox_args
     if not getattr(a, "fn", None):
         p.print_help()
         return 0
     try:
+        if a.fn is cmd_dev_sandbox:
+            a.fn(a)  # before the pack checks below: an engine checkout with no pack above it runs this
+            return 0
         if a.fn is cmd_triage:
             # triage is for when grove is broken, a broken pack included: it reports
             # what the check below would refuse instead of refusing.

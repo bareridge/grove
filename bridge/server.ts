@@ -2,6 +2,7 @@
 // machine's groves, its herdr session state, live pane frames and typed input, plus a few
 // HTTP endpoints. Optional parts (bridge/mobile/) plug in as extensions; bridge/main.ts
 // is the daemon's entry point.
+import { trackTask } from "./remote-task";
 import { isAbsolute, join, normalize } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { resolveSocketPath } from "./herdr";
@@ -164,7 +165,7 @@ interface ChatState {
   status?: string;
 }
 
-type WsData = { user: string; origin: string; stopWatch: (() => void) | null; watching: string | null; chat: ChatState | null; groveStop: (() => void) | null; typing?: Promise<void>; conn?: Conn; ext?: Record<string, unknown> };
+type WsData = { user: string; origin: string; stopWatch: (() => void) | null; watching: string | null; chat: ChatState | null; groveStop: (() => void) | null; tasks?: Set<() => void>; typing?: Promise<void>; conn?: Conn; ext?: Record<string, unknown> };
 
 /** Messages that type into a pane. One connection's are run one after another, in the order they came. */
 const TYPING = new Set(["send", "keys", "choose"]);
@@ -239,6 +240,8 @@ export function startBridge(cfg: BridgeConfig) {
   const extHandlers = new Map(extensions.flatMap((x) => Object.entries(x.messages)));
   /** Each HTTP path an extension handles, to its handler. The core's own paths come first. */
   const extHttp = new Map(extensions.flatMap((x) => Object.entries(x.http ?? {})));
+  /** Each HTTP path prefix an extension serves (a page at /secret/<id>), to its handler. */
+  const extPrefix = extensions.flatMap((x) => Object.entries(x.httpPrefix ?? {}));
   /** Each HTTP path an extension serves to any tailnet login (a watch link's viewer), to its handler. */
   const extGuest = new Map(extensions.flatMap((x) => Object.entries(x.guestHttp ?? {})));
   const CORE_PATHS = new Set(["/ws", "/upload", "/healthz", "/info"]);
@@ -468,6 +471,12 @@ export function startBridge(cfg: BridgeConfig) {
           const r = await groves.perform(m);
           return send(ws, { t: "grove.result", id: m.id, action: m.action, grove: m.grove, ...r });
         }
+        // A task for a linked machine: streamed back as task.out / task.file, then task.end.
+        // The run stops with the connection, and an unfinished one's counter is released.
+        case "task.run": {
+          trackTask((ws.data.tasks ??= new Set()), (emit) => groves.startTask(m, emit), (msg) => send(ws, msg));
+          return;
+        }
         case "plugin.do": {
           const r = await groves.pluginDo(m);
           return send(ws, { t: "plugin.result", id: m.id, grove: m.grove, plugin: m.plugin, action: m.action, ...r });
@@ -618,7 +627,7 @@ export function startBridge(cfg: BridgeConfig) {
       }
       if (url.pathname === "/healthz") return Response.json({ ok: true, herdr: herdrs.own.state.view.connected });
       if (url.pathname === "/info") return Response.json(info());
-      const extRoute = extHttp.get(url.pathname);
+      const extRoute = extHttp.get(url.pathname) ?? (CORE_PATHS.has(url.pathname) ? undefined : extPrefix.find(([p]) => url.pathname.startsWith(p))?.[1]);
       if (extRoute) {
         const res = await extRoute(req, { url, user: auth.user, cors, origin: requestOrigin(req) });
         if (res) return res;
@@ -647,6 +656,7 @@ export function startBridge(cfg: BridgeConfig) {
         handle(ws, typeof msg === "string" ? msg : msg.toString());
       },
       close(ws) {
+        for (const stop of ws.data.tasks ?? []) stop();
         ws.data.groveStop?.();
         ws.data.stopWatch?.();
         if (ws.data.conn) for (const x of extensions) x.close?.(ws.data.conn);
