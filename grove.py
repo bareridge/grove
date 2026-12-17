@@ -3768,35 +3768,76 @@ def bwrap_argv(acct: dict, real: list[str]) -> list[str]:
     return [*argv, "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--chdir", os.getcwd(), "--", *real]
 
 
-def agy_shim(acct: dict) -> Path:
-    """Write <account>/bin/agy, a script that runs the real agy under bwrap in the
-    account's isolation (herdr, resume and /model switches all run "agy", so they
-    run inside it), and return its folder. Idempotent."""
+def account_bin_dirs() -> list[Path]:
+    """Every account's folder of generated programs (<account>/bin), which a real program is never looked up in."""
+    try:
+        cfg = accounts_config()
+    except Fail:
+        return []
+    return [account_dir({"name": n, **a}) / "bin" for n, a in (cfg.get("accounts") or {}).items()]
+
+
+def real_program(name: str) -> str | None:
+    """The program name resolves to on PATH, leaving out every account's generated ones: a
+    shim of one account must never run another's."""
+    skip = {os.path.normcase(os.path.abspath(d)) for d in account_bin_dirs()}
+    path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.normcase(os.path.abspath(p)) not in skip)
+    return shutil.which(name, path=path)
+
+
+def write_shim(acct: dict, kind: str, prefix: list[str]) -> Path:
+    """Write <account>/bin/<kind>, a script that runs the real program with prefix (a
+    command, shell-quoted here) in front of it, and return its folder. Idempotent."""
     import shlex
-    bindir = account_dir(acct) / "bin"
-    path_without = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if Path(p) != bindir)
-    real = shutil.which("agy", path=path_without)
+    real = real_program(kind)
     if not real:
-        raise Fail(f"Account {acct['name']}: agy is not installed (not on PATH).")
-    state, gemini = agy_state(acct), Path.home() / ".gemini" / "antigravity-cli"
-    state.mkdir(parents=True, exist_ok=True)
-    gemini.mkdir(parents=True, exist_ok=True)  # the mount point
-    base = f"--dev-bind / / --bind {shlex.quote(str(state))} {shlex.quote(str(gemini))}"
-    tail = f'--unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"'
-    text = "\n".join([
-        "#!/bin/sh",
-        f"# grove account {acct['name']}: Antigravity with its own state folder and no desktop keyring.",
-        'if [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then',
-        f'  exec bwrap {base} --ro-bind /dev/null "$XDG_RUNTIME_DIR/bus" {tail}',
-        "fi",
-        f"exec bwrap {base} {tail}",
-        ""])
+        raise Fail(f"Account {acct['name']}: {kind} is not installed (not on PATH).")
+    bindir = account_dir(acct) / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
-    shim = bindir / "agy"
+    text = "\n".join(["#!/bin/sh", f"# grove account {acct['name']}: written by grove, rewritten at every start.",
+                      f'exec {shlex.join(prefix)} -- {shlex.quote(real)} "$@"', ""])
+    shim = bindir / kind
     if not shim.exists() or shim.read_text(encoding="utf-8") != text:
         shim.write_text(text, encoding="utf-8")
         shim.chmod(0o755)
     return bindir
+
+
+def agy_shim(acct: dict) -> Path:
+    """The shim folder that runs the real agy under bwrap in the account's isolation (herdr,
+    resume and /model switches all run "agy", so they run inside it)."""
+    state, gemini = agy_state(acct), Path.home() / ".gemini" / "antigravity-cli"
+    state.mkdir(parents=True, exist_ok=True)
+    gemini.mkdir(parents=True, exist_ok=True)  # the mount point
+    prefix = ["bwrap", "--dev-bind", "/", "/", "--bind", str(state), str(gemini)]
+    shim = account_dir(acct) / "bin" / "agy"
+    import shlex
+    real = real_program("agy")
+    if not real:
+        raise Fail(f"Account {acct['name']}: agy is not installed (not on PATH).")
+    text = "\n".join([
+        "#!/bin/sh", f"# grove account {acct['name']}: Antigravity with its own state folder and no desktop keyring.",
+        'if [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then',
+        f'  exec {shlex.join(prefix)} --ro-bind /dev/null "$XDG_RUNTIME_DIR/bus" --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"',
+        "fi",
+        f'exec {shlex.join(prefix)} --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"', ""])
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+    return shim.parent
+
+
+def env_shim(acct: dict, kind: str) -> Path:
+    """The shim folder whose program for kind asks the secrets broker for the account's variables as
+    it starts and runs the real one with them in its own environment only: a value never goes on a
+    command line (herdr's, a process listing) or into a message, and is not kept anywhere."""
+    if os.name == "nt":
+        raise Fail(f"Account {acct['name']}: an environment account needs a POSIX shell, which Windows has not.")
+    prefix = [sys.executable, str(Path(__file__).resolve()), "secret", "run"]
+    for var, src in acct["env"].items():
+        prefix += ["--env", f"{var}={src['secret']}"]
+    return write_shim(acct, kind, prefix)
 
 
 def account_env(entry: dict, kind: str) -> list[str]:
@@ -3811,14 +3852,8 @@ def account_env(entry: dict, kind: str) -> list[str]:
     if refusal:
         raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), but {refusal}.")
     iso = account_isolation(acct)
-    if iso == "env":
-        env = []
-        for var, src in acct["env"].items():
-            try:
-                env.append(f"{var}={secret_module().request(src['secret'], f"{var} for account {acct['name']}")}")
-            except Exception as e:  # noqa: BLE001 - never echo what a secret broker said
-                raise Fail(f"Account {acct['name']}: could not get {var} from grove secret ({type(e).__name__}).") from None
-        return env
+    if iso == "env":  # no value is read here: the shim asks for them as the agent starts
+        return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
     if iso == "claude-config":
         link_shared_claude(acct)
     signed, todo = account_signed_in(acct)
@@ -10647,7 +10682,7 @@ def cmd_account(a) -> None:
         argv, env = ["claude", *login], {**os.environ, "CLAUDE_CONFIG_DIR": str(account_claude_dir(acct))}
     else:
         agy_shim(acct)  # makes the state folder and the mount point
-        argv = bwrap_argv(acct, [shutil.which("agy") or "agy", *login])
+        argv = bwrap_argv(acct, [real_program("agy") or "agy", *login])
         env = dict(os.environ)
     step(f"sign in account {a.name}: {agent_name_of(kind)} in its own " + ("config folder" if iso == "claude-config" else "isolation"))
     code = subprocess.run(argv, env=env).returncode

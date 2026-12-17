@@ -139,22 +139,46 @@ def test_the_accounts_agent_is_started_and_agent_still_wins(sb, repo, grove_mod,
     assert grove_mod.worktree_agent(path) == grove_mod.default_agent()
 
 
-def test_the_secrets_broker_gives_an_env_account_its_value_and_nothing_prints_it(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+@pytest.mark.skipif(os.name == "nt", reason="an environment account needs a POSIX shell")
+def test_an_env_account_never_puts_a_secret_on_a_command_line(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+    """The value is fetched by `grove secret run` as the agent starts, inside the shim: herdr's
+    arguments (and so a process listing or an error naming them) hold only the shim's folder."""
     monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
-    configure(sb, accounts={"org": {"agent": "opencode", "env": {"MY_KEY": {"secret": "org-key"}}}}, accountFor={"repos": {"demo": "org"}})
+    configure(sb, accounts={"org": {"agent": "opencode", "env": {"MY_KEY": {"secret": "op://v/i/f"}}}}, accountFor={"repos": {"demo": "org"}})
+    fake_program(sb, "opencode", "echo real\n")
 
     class Broker:
-        def request(self, ref, reason="", **kw):
-            assert ref == "org-key"
+        def request(self, *a, **k):
             return TOKEN
+        obtain = ask = vault_read = request
     monkeypatch.setattr(grove_mod, "secret_module", lambda: Broker())
     sb.grove("new-quick", "demo", "Plain")
     assert grove_mod.herdr_open("demo", sb.dev / "demo" / "quick-Plain", "1/1")
+    assert TOKEN not in json.dumps(fakes.calls)
     create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
-    assert f"MY_KEY={TOKEN}" in create
+    bindir = next(x for x in create if x.startswith("PATH="))[5:].split(os.pathsep)[0]
+    shim = (sb.home / ".grove" / "accounts" / "org" / "bin" / "opencode").read_text(encoding="utf-8")
+    assert bindir == str(sb.home / ".grove" / "accounts" / "org" / "bin")
+    assert " secret run --env MY_KEY=op://v/i/f -- " in shim and str(sb.bin / "opencode") in shim and TOKEN not in shim
     seen = capsys.readouterr()
     assert TOKEN not in seen.out + seen.err
-    assert TOKEN not in sb.grove("account").text and TOKEN not in sb.grove("policy").text
+
+
+def test_a_shim_never_runs_another_accounts_shim(sb, repo, grove_mod, monkeypatch):
+    """agy for account B is found past account A's generated agy, never A's script."""
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    configure(sb, accounts={"a": {"agent": "agy"}, "b": {"agent": "agy"}}, accountFor={})
+    fake_program(sb, "agy", "echo real\n")
+    a_bin = sb.home / ".grove" / "accounts" / "a" / "bin"
+    a_bin.mkdir(parents=True)
+    fake_program(sb, "placeholder", "")
+    (a_bin / "agy").write_text("#!/bin/sh\necho account-a\n", encoding="utf-8")
+    (a_bin / "agy").chmod(0o755)
+    monkeypatch.setenv("PATH", str(a_bin) + os.pathsep + os.environ["PATH"])  # as in an account A workspace
+    assert grove_mod.real_program("agy") == str(sb.bin / "agy")
+    bindir = grove_mod.agy_shim({"name": "b", "agent": "agy"})
+    assert str(sb.bin / "agy") in (bindir / "agy").read_text(encoding="utf-8")
+    assert str(a_bin) not in (bindir / "agy").read_text(encoding="utf-8")
 
 
 def test_an_account_for_another_agent_refuses_this_one(sb, work, fakes):
