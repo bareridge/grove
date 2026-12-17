@@ -791,7 +791,7 @@ def pack_plugins() -> list[dict]:
     shape = '{"id", "name", "command": [program, args...], "contract": 1}'
     if not isinstance(plugins, list):
         raise Fail(f"{where} is a list of plugins, each {shape}, not {json.dumps(plugins)}.")
-    out, seen = [], set()
+    out, seen, claimed = [], set(), {}
     for i, p in enumerate(plugins):
         at = f"{where}[{i}]"
         if not isinstance(p, dict):
@@ -811,8 +811,42 @@ def pack_plugins() -> list[dict]:
         if isinstance(contract, bool) or not isinstance(contract, int) or contract < 1:
             raise Fail(f'{at}: "contract" is the grove plugin contract it speaks, a whole number '
                        f'({CONTRACTS["plugins"]} here), not {json.dumps(contract)}.')
-        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract})
+        cmds = p.get("commands", {})
+        if (not isinstance(cmds, dict) or not all(re.fullmatch(r"[a-z][a-z0-9-]*", c) and isinstance(h, str) and h.strip()
+                                                  for c, h in cmds.items())):
+            raise Fail(f'{at}: "commands" is the grove subcommands the plugin provides, each a lowercase name and its help '
+                       f'(such as {{"boot": "resume work after a reboot"}}), not {json.dumps(cmds)}.')
+        for c in cmds:
+            if c in claimed:
+                raise Fail(f'{at}: "commands" "{c}" is already provided by plugin "{claimed[c]}".')
+            claimed[c] = pid
+        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract,
+                    **({"commands": dict(cmds)} if cmds else {})})
     return out
+
+
+def plugin_command(name: str) -> dict | None:
+    """The pack's plugin that provides grove subcommand name, or None."""
+    try:
+        return next((p for p in pack_plugins() if name in p.get("commands", {})), None)
+    except Fail:
+        return None
+
+
+def run_plugin_command(plugin: dict, name: str, args: list[str]) -> int:
+    """grove <name> <args...> for a subcommand a plugin provides: runs
+    <command> grove-plugin run <name> <args...> with the terminal as it is,
+    GROVE_DEV (the dev folder), GROVE_PACK (the pack's folder) and GROVE_PLUGIN set, and returns its exit code."""
+    if plugin["contract"] != CONTRACTS["plugins"]:
+        raise Fail(f"grove {name}: plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+    if not shutil.which(plugin["command"][0]):
+        raise Fail(f"grove {name}: plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+    env = {**os.environ, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
+    try:
+        code = subprocess.call([*plugin["command"], "grove-plugin", "run", name, *args], env=env)
+    except OSError as e:
+        raise Fail(f"grove {name}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+    return 128 - code if code < 0 else code  # killed by a signal: the shell's 128 + signal
 
 
 def plugins_feature() -> list[dict]:
@@ -4791,6 +4825,8 @@ def cmd_open(a) -> None:
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
     if getattr(a, "machine", None):
+        if getattr(a, "prompt", None) is not None or getattr(a, "prompt_file", None) is not None:
+            raise Fail("grove open --prompt works on this machine only: run grove open there to deliver it.")
         if not a.repo or not a.target:
             raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
         label = herdr_machine_of(a.machine)
@@ -4812,9 +4848,63 @@ def cmd_open(a) -> None:
                    f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
+    prompt = open_prompt(a)
+    if prompt and open_prompt_to_running(repo, path, prompt, max(0, getattr(a, "wait", 0) or 0), focus=not getattr(a, "no_focus", False)):
+        return
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
-                      agent=asked_agent(a), mode=getattr(a, "mode", None)):
+                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt):
         raise Fail(f"herdr would not open a workspace for {path}.")
+
+
+def open_prompt(a) -> str | None:
+    """grove open's --prompt text, or --prompt-file's contents (- reads stdin); None without either."""
+    text, file = getattr(a, "prompt", None), getattr(a, "prompt_file", None)
+    if text is not None and file is not None:
+        raise Fail("grove open: give --prompt or --prompt-file, not both.")
+    if file is not None:
+        try:
+            text = sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8")
+        except OSError as e:
+            raise Fail(f"grove open --prompt-file {file}: {e}") from None
+    if text is not None and not text.strip():
+        raise Fail("grove open: the prompt is empty.")
+    return text.strip() if text is not None else None
+
+
+def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, focus: bool = False) -> bool:
+    """Type prompt into the idle agent of the worktree's open herdr workspace, as its next
+    message. False when no workspace is open there (herdr_open then starts the agent with
+    it as its first message); Fail while the agent is working or waiting on a prompt, or
+    when the workspace has no agent, nothing sent."""
+    scan = herdr_scan(repo, path)
+    if scan is None:
+        raise Fail(f"herdr could not say what runs in {path}.")
+    spaces, panes = scan
+    if not spaces:
+        return False
+    own = {w["workspace_id"] for w in spaces}  # its workspace's agents only, not another's that works in its folder
+    kinds = {k for k in (herdr_start_kind(k) for k in agent_specs()) if k}
+    agents = [p for p in panes if p["workspace_id"] in own and p.get("agent") in kinds]
+    if not agents:
+        raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
+                   f"then grove open {repo} {path.name} --prompt ... starts one with it.")
+    agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+    pane = agents[-1]  # the one that least needs you
+    deadline = time.time() + wait
+    while pane["status"] not in ("idle", "done"):
+        if time.time() >= deadline:
+            raise Fail(f"The {pane['agent']} in {pane['workspace'] or pane['pane_id']} is {pane['status']}: nothing was sent; "
+                       "try again when it is idle (grove open --wait <seconds> waits for it).")
+        time.sleep(1)
+        scan = herdr_scan(repo, path)
+        now = [p for p in (scan[1] if scan else []) if p["pane_id"] == pane["pane_id"]]
+        pane = now[0] if now else pane
+    herdr("pane", "send-text", pane["pane_id"], prompt)
+    herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    if focus:
+        herdr("workspace", "focus", pane["workspace_id"])
+    ok(f"Sent the prompt to the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}).")
+    return True
 
 
 def cmd_close(a) -> None:
@@ -7969,7 +8059,7 @@ def gate_start(a, kind: str) -> bool:
 # The JSON documents grove speaks and their versions. A new field is no new
 # version; a field that goes or changes its meaning is.
 # plugins: the grove plugin contract a pack.json "plugins" entry declares and
-# grove info publishes (features.plugins); grove itself never runs a plugin.
+# grove info publishes (features.plugins); grove runs a plugin only for a subcommand it provides.
 CONTRACTS = {"board": 1, "epic": 1, "info": 1, "handoff": 1, "plugins": 1}
 ENVIRONMENTS = {"windows": "Windows", "wsl": "WSL", "linux": "Linux", "macos": "macOS"}
 
@@ -12200,6 +12290,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--prompt", metavar="<text>", help="a message for its agent: its first one when it starts, else typed into the idle agent already there")
+    sp.add_argument("--prompt-file", metavar="<file>", help="--prompt from a file (- for stdin), for a plugin delivering a resume prompt")
+    sp.add_argument("--wait", type=int, metavar="<seconds>", default=0, help="with a prompt: wait up to this long for a busy agent to be idle, instead of refusing")
     sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
@@ -12356,6 +12449,13 @@ def parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
     sp.add_argument("job")
+    try:  # a plugin's subcommands are listed with grove's own, except one named like a grove command (that runs grove's)
+        own = set(sub.choices)
+        listed = [f"  {c:<12}{h}  [{pl['id']}]" for pl in pack_plugins() for c, h in pl.get("commands", {}).items() if c not in own]
+        if listed:
+            p.epilog = "\n".join(["plugin commands (grove plugins in the README):", *listed])
+    except Fail:
+        pass
     return p
 
 
@@ -12364,6 +12464,15 @@ def main(argv: list[str] | None = None) -> int:
     p = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     RAW_ARGV[:] = raw
+    if raw and not raw[0].startswith("-"):
+        builtin = {n for act in p._actions if isinstance(act, argparse._SubParsersAction) for n in act.choices}
+        plugin = plugin_command(raw[0]) if raw[0] not in builtin else None
+        if plugin:
+            try:
+                return run_plugin_command(plugin, raw[0], raw[1:])
+            except Fail as e:
+                print(_c("31", str(e)), file=sys.stderr)
+                return 1
     if raw == ["--version"]:
         print(f"grove {grove_build_version()}")
         return 0
