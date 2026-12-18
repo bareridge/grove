@@ -329,7 +329,40 @@ describe("one passkey for linked machines", () => {
     c.s.send(JSON.stringify({ t: "secrets.link.provide", id: 3, origin: ORIGIN, request: s.req.id, credentialId: asr.credentialId, ciphertext: ct, authenticatorData: asr.authenticatorData, clientDataJSON: asr.clientDataJSON, signature: asr.signature }));
     expect(await c.next((m) => m.id === 3)).toMatchObject({ t: "error", message: PASSKEY_REFUSED });
     expect(t.key).toBe(key);
+    // L's page stops offering it, and offers to ask again.
+    await until(async () => {
+      const info = await (await s.callL("GET", `/secret/link/${key}/${s.req.id}/info`)).json();
+      return info.credentials.length === 0 && info.untrusted.length === 1;
+    }, "L's page to drop the removed passkey");
     c.s.close();
+  });
+
+  test("the page polling for P's phone is never rate limited by L; P limits new asks itself", async () => {
+    const s = await setup();
+    const key = await keyOf(s);
+    const post = async () => (await s.callL("POST", `/secret/link/${key}/trust`, { credentialId: s.auth.credentialId })).status;
+    for (let i = 0; i < 40; i++) expect(await post()).toBe(200);
+    expect(s.px.broker.pending().filter((r) => r.kind === "pair")).toHaveLength(1); // polls didn't make more cards
+  });
+
+  test("grove secret unpair-browser on L (the socket) tells P too", async () => {
+    const s = await setup();
+    await trustIt(s);
+    const id = s.lx.keys.list.find((d) => d.kind === "passkey")!.id;
+    expect(await sockAsk(s.sockL, { op: "passkey-remove", id })).toEqual({ ok: true });
+    await until(() => JSON.parse(readFileSync(join(s.dirP, "linked-passkeys.json"), "utf8")).length === 0, "P to drop it");
+  });
+
+  test("a peer stopped while its address is looked up never connects", async () => {
+    let opened = 0;
+    class FakeWS { constructor() { opened++; } close() {} }
+    let release!: (v: string) => void;
+    const peer = new LinkPeer("ws://127.0.0.1:9/ws", { origin: () => new Promise((r) => (release = r)), log: () => {}, WS: FakeWS as unknown as typeof WebSocket });
+    peer.start();
+    peer.stop();
+    release(ORIGIN);
+    await Bun.sleep(20);
+    expect(opened).toBe(0);
   });
 
   test("removing the passkey on L tells P to stop trusting it", async () => {

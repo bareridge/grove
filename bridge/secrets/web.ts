@@ -205,7 +205,6 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
     return null;
   }
 
-  let linkAsks: number[] = [];
   /** The routes for a linked peer's requests: null when none of them is this request's. */
   async function linkRoutes(req: Request, ctx: HttpContext, parts: string[]): Promise<Response | null> {
     const [, , key, a, b] = parts;
@@ -252,9 +251,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
     // isTrust: ask the peer's phone to trust one of this bridge's passkeys.
     const d = o.keys.passkeyByCredential(m.credentialId);
     if (!d) return fixed(400, "That passkey isn't registered here.");
-    linkAsks = linkAsks.filter((t) => t > now() - PAIR_WINDOW);
-    if (linkAsks.length >= 30) return fixed(429, "Too many asks. Wait a few minutes.");
-    linkAsks.push(now());
+    // No limit here: the page polls this route while the peer's phone decides, and the peer limits new asks itself.
     const r = await peer.ask("secrets.link.trust", { origin: peer.origin, credentialId: d.credentialId, publicKey: d.publicKey, alg: d.alg, name: d.name });
     if (r.t !== "secrets.link.trust") return fixed(409, typeof r.message === "string" ? r.message.slice(0, 200) : "That didn't go through.");
     // The peer's own code (derived from the key it was sent) must equal this bridge's: a peer that was sent another key shows another code.

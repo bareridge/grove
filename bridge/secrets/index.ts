@@ -198,6 +198,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         "secrets.passkey.remove": async (conn, m) => {
           if (linkTrust && (await linkTrust.remove(m.device))) {
             broker.record({ event: "unpaired", device: m.device, note: "linked passkey" });
+            link?.changed(); // the watching bridges' pages stop offering it
             return conn.send({ t: "ok", id: m.id });
           }
           const credentialId = keys.get(m.device)?.credentialId;
@@ -222,7 +223,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         for (const bad of trustList(host.env.GM_SECRETS_TRUST).bad) host.log(`secrets: GM_SECRETS_TRUST: "${bad.slice(0, 60)}" isn't an https origin; ignored`);
         for (const bad of linkTargets(host.env.GM_SECRETS_LINKS).bad) host.log(`secrets: GM_SECRETS_LINKS: "${bad.slice(0, 60)}" isn't a bridge address; ignored`);
         linkClient?.start();
-        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? (id) => linkTrust.remove(id) : undefined });
+        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere });
         host.log(`secrets: asking on ${socketPath}; ${keys.list.length} paired device${keys.list.length === 1 ? "" : "s"}`);
       },
       stop: () => {

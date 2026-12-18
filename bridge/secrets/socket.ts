@@ -44,6 +44,8 @@ export interface SocketOptions {
   /** Passkeys of linked bridges this bridge's phone approved (GM_SECRETS_TRUST), and removing one. */
   linkedPasskeys?: () => { id: string; name: string; created: number; origin: string }[];
   removeLinked?: (id: unknown) => Promise<boolean>;
+  /** A passkey of this bridge was removed (by its credential id): tell the linked peers that trusted it. */
+  passkeyRemoved?: (credentialId: string) => void;
   log?: (line: string) => void;
 }
 
@@ -77,8 +79,10 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
         o.broker.record({ event: "unpaired", device: m.id, note: "linked passkey" });
         return { ok: true };
       }
+      const credentialId = o.keys.get(m.id)?.credentialId;
       if (!(await o.keys.removePasskey(m.id))) return { ok: false, error: "No passkey has that id." };
       o.broker.record({ event: "unpaired", device: m.id, note: "passkey" });
+      if (credentialId) o.passkeyRemoved?.(credentialId);
       return { ok: true };
     }
     const extra = typeof m?.op === "string" && o.ops && Object.hasOwn(o.ops, m.op) ? o.ops[m.op] : undefined;

@@ -136,6 +136,8 @@ export class LinkPeer {
     try {
       origin = await this.o.origin();
     } catch {}
+    // Stopped while the address was being looked up: don't open a connection after shutdown.
+    if (this.stopped) return;
     if (!origin) {
       this.o.log("secrets: a linked peer needs this bridge's own address (GM_PUBLIC_URL or tailscale serve); will try again");
       return this.retry();
