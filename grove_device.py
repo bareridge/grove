@@ -88,7 +88,7 @@ def write_devices(path: Path, devices: list[dict]) -> None:
 
 
 @contextmanager
-def locked(path: Path, wait: float = 10.0, stale: float = 30.0):
+def locked(path: Path, wait: float = 60.0, stale: float = 30.0):
     """One at a time across processes: a directory made beside path (mkdir is atomic).
     A lock older than `stale` seconds is its owner's crash and is broken."""
     lock = path.with_name(path.name + ".lock")
@@ -98,7 +98,7 @@ def locked(path: Path, wait: float = 10.0, stale: float = 30.0):
         try:
             lock.mkdir()
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):  # Windows: a lock being removed refuses mkdir with PermissionError
             try:
                 if time.time() - lock.stat().st_mtime > stale:
                     lock.rmdir()
