@@ -54,7 +54,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
   /** The challenge handed out for a pairing code, so the registration answers this one. */
   const challenges = new Map<string, { challenge: string; user: string }>();
   /** The one registration waiting on a phone: while it waits, or is approved and unspent, no other ask is taken. `state` follows the phone's answer. */
-  let phone: { id: string; challenge: string; match: string; user: string; expires: number; state: "waiting" | "approved" | "denied"; cancel: () => void } | null = null;
+  let phone: { id: string; challenge: string; match: string; user: string; expires: number; state: "waiting" | "approved" | "denied" | "expired"; name: string; cancel: () => void } | null = null;
   let asks: number[] = [];
   let fails: number[] = [];
   const tooMany = () => {
@@ -79,7 +79,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
 
   /** A short browser name from the User-Agent, for the card (it is only a label). */
   const browserOf = (ua: string | null) => {
-    const m = /(Edg|OPR|Firefox|Chrome|Safari)\/[\d.]+/.exec(ua ?? "");
+    const m = /(Edg|OPR|Firefox)\/[\d.]+/.exec(ua ?? "") ?? /(Chrome|Safari)\/[\d.]+/.exec(ua ?? "");
     const n = m ? { Edg: "Edge", OPR: "Opera" }[m[1] as string] ?? m[1] : "a browser";
     const os = /Windows|Android|iPhone|iPad|Mac OS X|Linux/.exec(ua ?? "")?.[0];
     return os ? `${n} on ${os}` : n;
@@ -159,17 +159,17 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       const r = o.broker.pairRequest({ browser: browserOf(req.headers.get("user-agent")), name, match });
       if (!r.id) return fixed(409, "No phone is paired to approve this. Use the code from the terminal.");
       asks.push(now());
-      const mine = { id: r.id, challenge, match, user: randomBytes(16).toString("base64url"), expires: r.expires, state: "waiting" as "waiting" | "approved" | "denied", cancel: r.cancel };
+      const mine = { id: r.id, challenge, match, user: randomBytes(16).toString("base64url"), expires: r.expires, state: "waiting" as "waiting" | "approved" | "denied" | "expired", name, cancel: r.cancel };
       phone = mine;
       void r.done.then((out) => {
-        if (mine.state === "waiting") mine.state = out.ok ? "approved" : "denied";
+        if (mine.state === "waiting") mine.state = out.ok ? "approved" : /in time/.test(out.error) ? "expired" : "denied";
       });
       return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match });
     }
 
     if (req.method === "GET" && a === "pair" && b === "phone" && parts.length === 4) {
       if (!phone || phone.id !== parts[3]) return json({ state: "expired" });
-      if (phone.state === "waiting" && phone.expires <= now()) return json({ state: "expired" });
+      if (phone.state !== "denied" && phone.expires <= now()) return json({ state: "expired" });
       return json({ state: phone.state });
     }
 
@@ -202,7 +202,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
         o.keys.spendCode(m.code);
         challenges.delete(m.code as string);
       }
-      const err = await o.keys.addPasskey({ ...r.passkey, name: typeof m.name === "string" ? m.name : "" });
+      const err = await o.keys.addPasskey({ ...r.passkey, name: byPhone ? (asked as { name: string }).name : typeof m.name === "string" ? m.name : "" });
       if (err) return fixed(400, err);
       o.broker.record({ event: "paired", device: o.keys.passkeyByCredential(r.passkey.credentialId)?.id, note: byPhone ? "passkey, approved on a phone" : "passkey" });
       return json({ ok: true });

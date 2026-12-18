@@ -278,8 +278,9 @@ describe("registering a passkey from a paired phone", () => {
     expect((await finish(b.id, b.challenge)).status).toBe(400);
     expect(await answer("approve")).toBeNull();
     expect(await state(b.id)).toBe("approved");
+    // The name saved is the one the phone approved, not whatever the page sends later.
     expect((await finish(b.id, b.challenge)).status).toBe(200);
-    expect(s.keys.passkeyByCredential(other.credentialId)).toMatchObject({ kind: "passkey", name: "Laptop" });
+    expect(s.keys.passkeyByCredential(other.credentialId)).toMatchObject({ kind: "passkey", name: "Desk browser" });
     expect(s.audit.some((e) => e.event === "paired" && e.note === "passkey, approved on a phone")).toBe(true);
     // Spent: a second finish with the same request is refused.
     expect((await finish(b.id, b.challenge)).status).toBe(400);
@@ -332,6 +333,22 @@ describe("registering a passkey from a paired phone", () => {
     }
     expect((await ask()).status).toBe(429);
     expect((await s.call("POST", "/secret/pair/phone", { name: "x" }, { origin: "https://evil.example.com" })).status).toBe(400);
+  });
+  test("an unanswered ask reads as expired, not denied, and an approved one lapses too; Edge and Opera are named as themselves", async () => {
+    const { s, ask, answer, state } = await withPhone();
+    let b = await (await ask()).json();
+    s.advance(6 * 60000);
+    expect(await state(b.id)).toBe("expired");
+    b = await (await ask()).json();
+    expect(await answer("approve")).toBeNull();
+    s.advance(6 * 60000);
+    expect(await state(b.id)).toBe("expired");
+    for (const [ua, name] of [["Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36 Edg/120.0", "Edge on Windows"], ["Mozilla/5.0 (X11; Linux) Chrome/120.0 Safari/537.36 OPR/105.0", "Opera on Linux"]]) {
+      s.advance(6 * 60000);
+      await s.call("POST", "/secret/pair/phone", { name: "n" }, { origin: ORIGIN, "user-agent": ua });
+      expect(s.broker.pending().find((p) => p.kind === "pair")!.detail).toContain(`Browser: ${name}`);
+      await answer("deny");
+    }
   });
   test("two asks over time get different match codes", async () => {
     const { ask, answer } = await withPhone();
