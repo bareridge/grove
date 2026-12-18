@@ -7006,8 +7006,16 @@ def review_pr(a, gr, poster) -> None:
             except (gr.GitHubError, ValueError) as e:
                 raise Fail(f"The App could not post the note: {e}. It is printed above.")
         else:
-            p = subprocess.run([gh_exe() or "gh", "pr", "comment", n, "-R", where, "--body", note_text],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            import tempfile
+            REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", suffix=".md", dir=REVIEW_DIR, delete=False, encoding="utf-8") as f:
+                f.write(note_text)
+                tmp = Path(f.name)
+            try:
+                p = subprocess.run([gh_exe() or "gh", "pr", "comment", n, "-R", where, "--body-file", str(tmp)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            finally:
+                tmp.unlink(missing_ok=True)
             if p.returncode:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
@@ -12957,7 +12965,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp = add("review-record", cmd_review_record, "per repo: PRs triage would have skipped or light-reviewed, and how many the full review requested changes on")
-    sp.add_argument("repo", nargs="?")
+    sp.add_argument("repo", nargs="?", help="only this repo (default: every repo in the record)")
     sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")

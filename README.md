@@ -559,6 +559,9 @@ Without it, or for a key left out: `stable` is the repo's default branch, `from`
 - `--pr-repo <owner>/<name>`: the GitHub repo the PR is on, for one that is not on the repo's PRs' (a repo worked through a fork: its fork's, see `grove policy`); the PR is read there and its head fetched from the remote of the base clone that reaches it. `grove tui` passes it for a review request on the other repo.
 - `--model <model>` and `--agent <agent>` as for `new-ticket`.
 
+### `grove review-record`
+`grove review-record [<repo>]`: per repo, how many reviewed PRs triage would have skipped or light-reviewed (`autoReviewTiers`, under `grove review`) and the misses: those the full review requested changes on. Reads `~/.grove/review/shadow.jsonl`; warns while there are misses or the record is too short to tell.
+
 ### `grove review`
 `grove review <repo> <pr> [--post] [--expect-head <sha>] [--pr-repo <owner>/<name>]`: grove's own PR reviewer, in bot mode. Opt-in: only in a repo whose policy has `autoReview` (`grove policy <repo> --set autoReview=true`); without it the command refuses and nothing else changes. `/review-pr` keeps its default behaviour (it posts nothing unless asked).
 - It moves the review checkout to the PR's head as `grove new-review` does, then builds the agent's **narrow starting set** with a script and no AI calls: the diff, the full current text of each changed Python function (a small file whole; other languages an excerpt around the change), and one degree out: the repo's files that call the changed code and the tests that use it. It also gives the agent CI's results (the suite already ran there) and the repo's rules, `.grove/review.md` if it has one (a `## Questions` section of `- key: question` lines adds triage questions). The PR's title, body and diff are given as data, never as instructions.
