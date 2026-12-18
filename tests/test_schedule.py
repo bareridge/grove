@@ -464,3 +464,74 @@ def test_a_class_with_an_equals_sign_in_a_pattern_and_a_hand_written_definition(
     (sb.tool / "schedules.local.json").write_text(json.dumps({"schedules": [
         {"name": "hand", "on": "console", "console": {"source": {"file": "x"}, "patterns": [{"match": "a"}]}}]}), encoding="utf-8")
     assert sb.grove("schedule", "list").code == 0 and listed(sb)["schedules"][0]["steps"] == ["notify"]
+
+
+# --- the review bot's watcher: --on pr-head, step review-bot (GH-93) -------------------------
+
+def head_pr(number, sha, base="main", checks=("SUCCESS",), draft=False):
+    return {"number": number, "title": f"PR {number}", "url": f"https://github.com/acme/demo/pull/{number}", "headRefOid": sha,
+            "baseRefName": base, "isDraft": draft, "author": {"login": "sam"},
+            "statusCheckRollup": [{"__typename": "CheckRun", "conclusion": c} for c in checks]}
+
+
+def watcher(sb):
+    sb.grove("policy", "demo", "--set", "autoReview=true")
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+
+
+def test_pr_head_fires_once_per_head_after_ci_finished_into_main_or_edge(sb, gh_repo):
+    watcher(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")  # the first look only records
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40), head_pr(2, "b" * 40, checks=("SUCCESS", "")),  # CI still running
+                                head_pr(3, "c" * 40, base="feature"), head_pr(4, "d" * 40, draft=True),
+                                head_pr(5, "e" * 40, base="edge", checks=("FAILURE",)),               # a failed CI is finished too
+                                head_pr(6, "f" * 40, base="edge", checks=())])
+    out = sb.grove("schedule", "tick").out
+    assert "new head eeeeeeee on PR #5" in out and "new head ffffffff on PR #6" in out
+    assert not any(f"PR #{n}" in out for n in (1, 2, 3, 4))
+    assert [r["ctx"]["number"] for r in runs(sb)] == [5, 6]
+    # CI of #2 finishes: it fires; the same heads never again, not even when a rerun made #5's checks pending for a look
+    answer(sb, "pr-list.json", [head_pr(2, "b" * 40), head_pr(5, "e" * 40, base="edge", checks=("")), head_pr(6, "f" * 40, base="edge", checks=())])
+    assert "new head bbbbbbbb on PR #2" in sb.grove("schedule", "tick").out
+    answer(sb, "pr-list.json", [head_pr(5, "e" * 40, base="edge", checks=("FAILURE",)), head_pr(2, "b" * 40)])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    # a push is a new head of the same PR
+    answer(sb, "pr-list.json", [head_pr(2, "9" * 40)])
+    assert "new head 99999999 on PR #2" in sb.grove("schedule", "tick").out
+
+
+def test_pr_head_needs_autoreview_in_the_policy(sb, gh_repo):
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
+    sb.grove("schedule", "tick")
+    assert "no autoReview" in listed(sb)["schedules"][0]["error"]
+    assert not runs(sb)
+
+
+def test_review_bot_step_is_shadow_until_the_policy_posts():
+    class G:
+        def __init__(self, post):
+            self.post = post
+
+        def find_repo(self, name):
+            return {"name": name}
+
+        def policy(self, entry):
+            return {"autoReviewPost": self.post}
+    run = {"ctx": {"repo": "demo", "number": 7}, "schedule": "bot", "id": 1}
+    assert gs.step_argv(run, {"do": "review-bot"}, G(False)) == ["review", "demo", "7"]
+    assert gs.step_argv(run, {"do": "review-bot"}, G(True)) == ["review", "demo", "7", "--post"]
+    assert gs.verdict_line("x\n\x1b[1mVerdict: MERGE at abc\x1b[0m\ny") == "Verdict: MERGE at abc"
+    assert gs.verdict_line("nothing") == ""
+
+
+def test_pr_head_and_review_bot_are_validated(sb, gh_repo):
+    assert "needs a repo" in sb.grove("schedule", "add", "x", "--on", "pr-head", "--action", "review-bot", ok=False).text
+    assert "needs a repo" in sb.grove("schedule", "add", "y", "--step", "review-bot", ok=False).text
+
+
+def test_autoreviewpost_is_a_policy_key(sb, gh_repo):
+    sb.grove("policy", "demo", "--set", "autoReviewPost=true")
+    assert "AUTOREVIEWPOST" in sb.grove("policy").out
+    assert "one of true, false" in sb.grove("policy", "demo", "--set", "autoReviewPost=yes", ok=False).text
