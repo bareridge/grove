@@ -473,6 +473,23 @@ def test_app_jwt_is_rs256_signed_by_the_key():
     assert "not a key" not in str(e.value)
 
 
+def test_app_jwt_takes_the_key_in_openssh_form_too():
+    """1Password hands out a stored .pem as an OpenSSH key: the same key, so the same signature check passes."""
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding
+    k, _ = make_key()
+    ssh = k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()).decode()
+    assert "OPENSSH PRIVATE KEY" in ssh.splitlines()[0]
+    h, c, s = gr.app_jwt("123", ssh, now=1000).split(".")
+    pad = lambda x: x + "=" * (-len(x) % 4)  # noqa: E731
+    k.public_key().verify(base64.urlsafe_b64decode(pad(s)), f"{h}.{c}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    other = ed25519.Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()).decode()
+    with pytest.raises(ValueError) as e:  # an SSH key that is not RSA can't sign an App JWT: refused plainly
+        gr.app_jwt("1", other)
+    assert "not an RSA key" in str(e.value) and other.splitlines()[1] not in str(e.value)
+
+
 def test_app_config_needs_both_ids_and_inline_comments_only_for_pr_files():
     assert gr.app_config({}) is None and gr.app_config({"reviewApp": {"appId": 1}}) is None
     assert gr.app_config({"reviewApp": {"appId": 1, "installationId": 2}}) == {"appId": "1", "installationId": "2", "apiUrl": gr.API_URL}

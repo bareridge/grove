@@ -655,13 +655,19 @@ def app_jwt(app_id: str, pem: str, now: float | None = None) -> str:
     """The App's JWT (RS256): issued a minute back for clock drift, good for ten minutes at most."""
     try:
         from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
     except ImportError:
         raise ValueError("The cryptography package is missing: reinstall grove.") from None
     try:
-        key = serialization.load_pem_private_key(pem.strip().encode(), password=None)
+        text = pem.strip().encode()
+        if b"OPENSSH PRIVATE KEY" in text.split(b"\n", 1)[0]:  # 1Password keeps a .pem it stores as an SSH key in this form
+            key = serialization.load_ssh_private_key(text, password=None)
+        else:
+            key = serialization.load_pem_private_key(text, password=None)
     except (ValueError, TypeError) as e:
         raise ValueError(f"The App's private key is not a PEM key ({type(e).__name__}).") from None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ValueError("The App's private key is not an RSA key: use the key GitHub generated for the App.")
     now = int(time.time() if now is None else now)
     head = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
     claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")).encode())
