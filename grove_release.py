@@ -328,24 +328,39 @@ def set_version(path: Path, new: str) -> str | None:
     return text[hit[0]:hit[1]]
 
 
-def replace_pin(path: Path, names: list[str], old_tag: str | None, new_tag: str) -> int:
-    """Move a downstream's pin: on every line that names the upstream repo (any of names), the old tag
-    (or, with none known, any X.Y.Z tag after a '#', '@' or '/') becomes new_tag. How many lines changed."""
-    lines = read_text(path).splitlines(keepends=True)
-    changed = 0
-    for i, line in enumerate(lines):
-        if not any(n.lower() in line.lower() for n in names):
+PIN_TOKEN_RE = re.compile(r"[^\s\"',;()\[\]{}]+")
+PIN_TAG_RE = re.compile(r"(?<=[#@=/])v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
+
+
+def pin_spans(text: str, names: list[str]) -> list[tuple[int, int]]:
+    """Where the tags are of every dependency reference to the upstream: a reference is one whitespace, quote or comma
+    delimited word that names the upstream (as a whole name, so `demo-other` is not `demo`) and carries a tag after
+    '#', '@', '=' or '/'. One span per tag in such a word; a word that merely names the upstream (a key) has none."""
+    out = []
+    for m in PIN_TOKEN_RE.finditer(text):
+        word = m.group()
+        if not any(re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w.-])", word, re.I) for n in names):
             continue
-        if old_tag and old_tag in line:
-            new = line.replace(old_tag, new_tag)
-        else:
-            new = re.sub(r"(?<=[#@/=])v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", new_tag, line, count=1)
-        if new != line:
-            lines[i] = new
-            changed += 1
-    if changed:
-        write_text(path, "".join(lines))
-    return changed
+        out += [(m.start() + t.start(), m.start() + t.end()) for t in PIN_TAG_RE.finditer(word)]
+    return out
+
+
+def replace_pin(path: Path, names: list[str], new_tag: str) -> int:
+    """Move a downstream's pin: the one reference to the upstream (any of names) in the file gets new_tag in place of the
+    tag it carries. 1 when it changed, 0 when it carried new_tag already. Anything but exactly one reference with one tag
+    is a ReleaseError and the file is not written: another dependency's tag is never touched, and a file that names the
+    upstream in several places is for a `prepare` command or two entries, not a guess."""
+    text = read_text(path)
+    spans = pin_spans(text, names)
+    if len(spans) != 1:
+        raise ReleaseError(f"{path.name} has {len(spans)} tagged references to {names[0]}, not exactly one: grove release moves "
+                           "one pin per file and writes nothing. Point the entry's 'pin' at the file that holds it, or move "
+                           "the rest in its 'prepare' commands.")
+    start, end = spans[0]
+    if text[start:end] == new_tag:
+        return 0
+    write_text(path, text[:start] + new_tag + text[end:])
+    return 1
 
 
 # --- the PRs, the notes, the test list -----------------------------------------------
@@ -826,7 +841,9 @@ class Release:
         why = g.commit_rules_refusal(wt, name, rng, base=base_ref) or g.identity_refusal(wt, name, rng)
         if why:
             raise ReleaseError(why)
-        g.run_pre_finish(name, wt, bool(getattr(self.a, "skip_pre_finish", False)))
+        skipped = g.run_pre_finish(name, wt, bool(getattr(self.a, "skip_pre_finish", False)))
+        if skipped:
+            body += f"\n{skipped}\n"
         self.git("push", "-u", remote, branch, cwd=wt)
         body_file = self.state_path.with_name(f"{self.repo}.{key}.body.md")
         body_file.write_text(body, encoding="utf-8")
@@ -850,9 +867,12 @@ class Release:
     def downstreams(self, p: dict) -> None:
         g = self.g
         done = dict(self.state.get("downstream") or {})
-        for d in self.policy["downstream"]:
-            name = d["repo"]
-            if name in done:
+        groups: dict[str, list[dict]] = {}
+        for d in self.policy["downstream"]:  # a repo's entries are one PR: its pin files, its prepare commands
+            groups.setdefault(d["repo"], []).append(d)
+        names = [n for n in dict.fromkeys([self.repo, self.slug, self.slug.rsplit("/", 1)[-1] if self.slug else ""]) if n]
+        for name, entries in groups.items():
+            if name in done:  # recorded only once every pin file of the repo was moved and its PR is open
                 g.ok(f"downstream {name}: {done[name] or 'already pinned'}")
                 continue
             entry = g.find_repo(name)
@@ -871,17 +891,18 @@ class Release:
             branch = f"quick-Pin-{self.repo}-{p['version']}"
             wt = base.parent / branch
             self.fresh_worktree(base, remote, wt, branch, ref)
-            pin = wt / d["pin"]
-            if not pin.resolve().is_relative_to(wt.resolve()) or not pin.is_file():
-                raise ReleaseError(f"downstream {name}: {d['pin']} is not a file in {target} (policy release.downstream.pin).")
-            names = [n for n in dict.fromkeys([self.repo, self.slug, self.slug.rsplit("/", 1)[-1] if self.slug else ""]) if n]
-            changed = replace_pin(pin, names, p["last"], p["tag"])
-            if not changed and p["tag"] not in read_text(pin):
-                raise ReleaseError(f"downstream {name}: no line of {d['pin']} that names {self.repo} has a tag to move to {p['tag']}.")
-            for c in d.get("prepare") or []:
+            for pin_file in dict.fromkeys(d["pin"] for d in entries):
+                pin = wt / pin_file
+                if not pin.resolve().is_relative_to(wt.resolve()) or not pin.is_file():
+                    raise ReleaseError(f"downstream {name}: {pin_file} is not a file in {target} (policy release.downstream.pin).")
+                try:
+                    replace_pin(pin, names, p["tag"])
+                except ReleaseError as e:
+                    raise ReleaseError(f"downstream {name}: {e}") from None
+            for c in dict.fromkeys(c for d in entries for c in d.get("prepare") or []):
                 self.shell(c, wt)
             body = (f"Moves the pin on {self.slug or self.repo} to {p['tag']}"
-                    f"{' (from ' + p['last'] + ')' if p['last'] else ''}.\n\n"
+                    f"{' (from ' + p['last'] + ')' if p['last'] else ''} in {', '.join(dict.fromkeys(d['pin'] for d in entries))}.\n\n"
                     f"{self.state.get('release_url') or ''}\n\nOpened by grove release; it is for a person to review and merge.\n")
             url = self.branch_pr(name, entry, wt, branch, ref, target, f"Pin {self.repo} {p['tag']}",
                                  f"Pin {self.repo} {p['tag']}", body, f"pin-{name}")
@@ -900,7 +921,7 @@ class Release:
         branch = f"quick-Next{pre}"
         wt = self.base.parent / branch
         self.fresh_worktree(self.base, self.remote, wt, branch, ref)
-        for f in self.policy["versionFiles"]:
+        for f in p["versionFiles"]:  # the plan's own list, read from the source branch: not what the base clone detects now
             if not (wt / f).resolve().is_relative_to(wt.resolve()) or not (wt / f).is_file():
                 raise ReleaseError(f"{f} is not a file in {self.policy['from']} (policy release.versionFiles).")
             if set_version(wt / f, pre) is None:

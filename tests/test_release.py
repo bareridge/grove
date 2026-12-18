@@ -283,7 +283,7 @@ def test_files_are_written_exactly_and_without_the_python_310_newline_argument(t
     assert gr.set_version(p, "0.1.1") == "0.1.0"
     assert p.read_bytes() == b'[project]\r\nversion = "0.1.1"\r\n'
     (tmp_path / "pin.txt").write_bytes(b"app: demo#v0.1.0\r\n")
-    assert gr.replace_pin(tmp_path / "pin.txt", ["demo"], "v0.1.0", "v0.1.1") == 1
+    assert gr.replace_pin(tmp_path / "pin.txt", ["demo"], "v0.1.1") == 1
     assert (tmp_path / "pin.txt").read_bytes() == b"app: demo#v0.1.1\r\n"
 
 
@@ -992,7 +992,7 @@ def test_a_downstream_whose_pin_cannot_be_moved_stops_and_resumes(sb):
     merge_world(sb, downstream=[{"repo": "app", "pin": "package.json"}])
     sb.add_repo("app", files={"package.json": '{"name": "app"}\n'}, tracker=None)
     code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
-    assert code == 1 and "no line of package.json that names demo" in err
+    assert code == 1 and "package.json has 0 tagged references to demo" in err
     assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git")
     wt = sb.dev / "app" / "quick-Pin-demo-0.1.1"
     (wt / "package.json").write_text(APP_PIN)
@@ -1084,3 +1084,68 @@ def test_announce_notify_goes_to_the_bridge(sb):
         shutil.rmtree(d, ignore_errors=True)
     assert code == 0, err
     assert got and got[0]["title"] == "Released v0.1.1 of demo"
+
+
+def test_a_pin_moves_only_the_named_dependency_and_exactly_one_reference(tmp_path):
+    f = tmp_path / "package.json"
+    f.write_text('{"d": {"demo": "github:acme/demo#v0.1.0", "other": "github:acme/other#v0.1.0", "demo-x": "github:acme/demo-x#v0.1.0"}}')
+    assert gr.replace_pin(f, ["demo", "acme/demo"], "v0.1.1") == 1
+    assert f.read_text() == '{"d": {"demo": "github:acme/demo#v0.1.1", "other": "github:acme/other#v0.1.0", "demo-x": "github:acme/demo-x#v0.1.0"}}'
+    assert gr.replace_pin(f, ["demo"], "v0.1.1") == 0
+    one_line = tmp_path / "pins.txt"
+    one_line.write_text("demo#v0.1.0 other#v0.1.0\n")  # a first version on the line that is not demo's is not touched, nor is the line's other
+    gr.replace_pin(one_line, ["demo"], "v0.1.1")
+    assert one_line.read_text() == "demo#v0.1.1 other#v0.1.0\n"
+    two = tmp_path / "two.txt"
+    two.write_text("demo#v0.1.0\ndemo@v0.1.0\n")
+    for text in ("demo#v0.1.0\ndemo@v0.1.0\n", "other#v0.1.0\n", "demo only\n"):
+        two.write_text(text)
+        with pytest.raises(gr.ReleaseError):
+            gr.replace_pin(two, ["demo"], "v0.1.1")
+        assert two.read_text() == text
+
+
+@needs_tty
+def test_every_pin_file_of_a_repo_is_moved_in_one_pr_and_done_only_after_all(sb):
+    merge_world(sb, downstream=[{"repo": "app", "pin": "package.json"}, {"repo": "app", "pin": "deps.txt"}])
+    sb.add_repo("app", files={"package.json": APP_PIN, "deps.txt": "no pin here\n"}, tracker=None)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "deps.txt" in err and "not exactly one" in err
+    state = json.loads((sb.home / ".grove" / "release" / "demo.json").read_text())
+    assert "app" not in (state.get("downstream") or {}) and len(pr_creates(sb)) == 1
+    wt = sb.dev / "app" / "quick-Pin-demo-0.1.1"
+    (wt / "deps.txt").write_text("demo @ git+https://github.com/acme/demo@v0.1.0#subdirectory=python\n")
+    sb.grove("release", "demo", "--merge")
+    assert "demo@v0.1.1#subdirectory=python" in (wt / "deps.txt").read_text() and "demo#v0.1.1" in (wt / "package.json").read_text()
+    pins = [c for c in pr_creates(sb) if c[c.index("--head") + 1] == "quick-Pin-demo-0.1.1"]
+    assert len(pins) == 1
+
+
+@needs_tty
+def test_the_next_pre_release_uses_the_plans_version_files(sb):
+    merge_world(sb, edge=True, preRelease="{version}-edge.0", **{"from": "edge"})
+    # the policy's detection changes after the plan (the base clone gains a manifest): the plan's list is what is set
+    sb.grove("release", "demo", "--merge", ok=None, input="")  # no terminal: stops at the merge, plan saved
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    state = json.loads(state_path.read_text())
+    assert state["plan"]["versionFiles"] == ["pyproject.toml"]
+    base = sb.dev / "demo" / "main"
+    sb.commit(base, {"package.json": '{"version": "0.1.0"}\n'}, "local manifest")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert not (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "package.json").exists()
+    assert 'version = "0.1.2-edge.0"' in (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "pyproject.toml").read_text()
+
+
+@needs_tty
+def test_a_skipped_pre_finish_is_recorded_in_the_afterwards_prs(sb):
+    merge_world(sb, edge=True, preRelease="{version}-edge.0", downstream=[{"repo": "app", "pin": "package.json"}], **{"from": "edge"})
+    app_repo(sb)
+    for r in sb.repos:
+        r["preFinish"] = f'"{sys.executable}" -c "import sys; sys.exit(4)"'
+    sb.save_repos()
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge", "--skip-pre-finish")
+    assert code == 0, err
+    assert len(pr_creates(sb)) == 3
+    for c in pr_creates(sb)[1:]:
+        assert "preFinish check skipped" in Path(c[c.index("--body-file") + 1]).read_text()
