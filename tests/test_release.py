@@ -418,9 +418,12 @@ def test_the_plan_shows_each_prs_test_line(sb):
 BOXES = "- [x] #3 Add a: ran a\n- [x] #4 Fix b\n"
 
 
-def merge_world(sb, body=BOXES, review="", **release):
-    """The release PR opened and, as GitHub would have, ready to merge: its merge commit made in the base clone."""
+def merge_world(sb, body=BOXES, review="", edge=False, **release):
+    """The release PR opened and, as GitHub would have, ready to merge: its merge commit made in the base clone.
+    edge: an integration branch `edge` too (at main), for a release policy that releases from it."""
     base = world(sb, **release)
+    if edge:
+        sb.git("push", "-q", "origin", "main:edge", cwd=base)
     sb.grove("release", "demo")
     sb.git("fetch", "-q", "origin", cwd=base)
     sb.git("merge", "-q", "--no-ff", "-m", "Merge pull request #99 from acme/quick-Release0.1.1", "origin/quick-Release0.1.1", cwd=base)
@@ -941,3 +944,143 @@ def test_a_non_standard_runtime_dir_with_no_bridge_refuses_and_says_what_to_do_t
     code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
     assert code == 0, err
     assert "no grove bridge on this machine" in err
+
+
+# --- afterwards: downstream pins, the next pre-release, the announcement --------------------------
+
+APP_PIN = '{\n  "name": "app",\n  "dependencies": {"demo": "github:acme/demo#v0.1.0", "other": "1.0.0"}\n}\n'
+
+
+def app_repo(sb):
+    return sb.add_repo("app", files={"package.json": APP_PIN}, tracker=None)
+
+
+def pr_creates(sb):
+    return [c for c in (json.loads(l) for l in sb.calls("gh")) if c[:2] == ["pr", "create"]]
+
+
+@needs_tty
+def test_nothing_afterwards_runs_unless_the_policy_names_it(sb):
+    merge_world(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert len(pr_creates(sb)) == 1 and len(merges(sb)) == 1  # the release PR only
+
+
+@needs_tty
+def test_a_downstream_gets_a_pin_pr_that_is_opened_and_never_merged(sb):
+    marker = f'"{sys.executable}" -c "open(\'prepared.txt\', \'w\').write(\'ok\')"'
+    merge_world(sb, downstream=[{"repo": "app", "pin": "package.json", "prepare": [marker]}])
+    app_repo(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    wt = sb.dev / "app" / "quick-Pin-demo-0.1.1"
+    text = (wt / "package.json").read_text()
+    assert "github:acme/demo#v0.1.1" in text and '"other": "1.0.0"' in text and (wt / "prepared.txt").read_text() == "ok"
+    assert "quick-Pin-demo-0.1.1" in sb.git("branch", cwd=sb.origin / "app.git")
+    assert sb.git("log", "-1", "--format=%s", cwd=wt) == "Pin demo v0.1.1"
+    assert "Co-Authored" not in sb.git("log", "-1", "--format=%B", cwd=wt)
+    pins = [c for c in pr_creates(sb) if c[c.index("--head") + 1] == "quick-Pin-demo-0.1.1"]
+    assert len(pins) == 1 and pins[0][pins[0].index("--base") + 1] == "main"
+    assert len(merges(sb)) == 1  # the release PR; the pin PR is for a person
+    r = sb.grove("release", "demo", "--merge")
+    assert "done already" in r.out and len(pr_creates(sb)) == 2
+
+
+@needs_tty
+def test_a_downstream_whose_pin_cannot_be_moved_stops_and_resumes(sb):
+    merge_world(sb, downstream=[{"repo": "app", "pin": "package.json"}])
+    sb.add_repo("app", files={"package.json": '{"name": "app"}\n'}, tracker=None)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "no line of package.json that names demo" in err
+    assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git")
+    wt = sb.dev / "app" / "quick-Pin-demo-0.1.1"
+    (wt / "package.json").write_text(APP_PIN)
+    r = sb.grove("release", "demo", "--merge")
+    assert "github:acme/demo#v0.1.1" in (wt / "package.json").read_text() and len(merges(sb)) == 1
+    assert "done already" in r.out
+
+
+@needs_tty
+def test_the_integration_branch_moves_to_the_next_pre_release(sb):
+    merge_world(sb, edge=True, preRelease="{version}-edge.0", **{"from": "edge"})
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    branch = "quick-Next0.1.2-edge.0"
+    wt = sb.dev / "demo" / branch
+    assert 'version = "0.1.2-edge.0"' in (wt / "pyproject.toml").read_text() and 'version = "9.9.9"' in (wt / "pyproject.toml").read_text()
+    assert branch in sb.git("branch", cwd=sb.origin / "demo.git")
+    [nxt] = [c for c in pr_creates(sb) if c[c.index("--head") + 1] == branch]
+    assert nxt[nxt.index("--base") + 1] == "edge"
+    assert len(merges(sb)) == 1
+
+
+@needs_tty
+def test_a_pre_release_without_an_integration_branch_is_skipped(sb):
+    merge_world(sb, preRelease="{version}-edge.0")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert len(pr_creates(sb)) == 1 and not (sb.dev / "demo" / "quick-Next0.1.2-edge.0").exists()
+
+
+@needs_tty
+def test_an_announce_command_gets_the_release_in_its_environment(sb):
+    out = sb.root / "announced.txt"
+    cmd = f'"{sys.executable}" -c "import os; open({str(out)!r}, \'w\').write(os.environ[\'GROVE_RELEASE_TAG\'] + \' \' + os.environ[\'GROVE_RELEASE_REPO\'])"'
+    merge_world(sb, announce=cmd)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert out.read_text() == "v0.1.1 demo"
+
+
+@needs_tty
+def test_a_failing_announce_command_is_repeated_on_the_next_run_only(sb):
+    merge_world(sb, announce=f'"{sys.executable}" -c "import sys; sys.exit(5)"')
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "announce command failed (exit 5)" in err and len(merges(sb)) == 1
+    sb.repos[0]["release"]["announce"] = None
+    sb.save_repos()
+    r = sb.grove("release", "demo", "--merge")
+    assert "published: done already" in r.out and len(merges(sb)) == 1
+
+
+@needs_tty
+def test_a_missing_bridge_does_not_fail_an_announce_through_notify(sb):
+    merge_world(sb, announce="notify")
+    sb.env["GROVE_NOTIFY_SOCKET"] = str(sb.root / "nowhere.sock")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0 and "announcement was not sent" in err
+
+
+@needs_tty
+def test_announce_notify_goes_to_the_bridge(sb):
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    if not hasattr(socket, "AF_UNIX") or sys.platform == "win32":
+        pytest.skip("the bridge's local socket is a Unix socket")
+    merge_world(sb, announce="notify")
+    d = Path(tempfile.mkdtemp(prefix="grn", dir="/tmp"))
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(d / "n.sock"))
+    srv.listen(2)
+    got = []
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            data = b""
+            while b"\n" not in data:
+                data += conn.recv(4096)
+            got.append(json.loads(data))
+            conn.sendall(b'{"ok": true, "devices": 1}\n')
+    threading.Thread(target=serve, daemon=True).start()
+    sb.env["GROVE_NOTIFY_SOCKET"] = str(d / "n.sock")
+    try:
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    finally:
+        srv.close()
+        shutil.rmtree(d, ignore_errors=True)
+    assert code == 0, err
+    assert got and got[0]["title"] == "Released v0.1.1 of demo"
