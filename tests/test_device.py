@@ -2,6 +2,7 @@
 nothing is shown and nothing changes; the lease lapses with its holder's process or its time."""
 from __future__ import annotations
 
+from pathlib import Path
 import json
 import subprocess
 import sys
@@ -230,3 +231,41 @@ def test_a_sharing_violation_is_retried_then_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(grove_fs.os, "replace", always)
     with pytest.raises(PermissionError):
         grove_fs.replace("a", "b")
+
+
+def test_a_denied_read_is_retried_then_reported(tmp_path, monkeypatch):
+    import grove_fs
+    f = tmp_path / "x.lease"
+    f.write_text("{}", encoding="utf-8")
+    real, calls = Path.read_text, []
+
+    def flaky(self, *a, **k):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(13, "sharing violation")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(grove_fs, "WAIT", 0)
+    assert grove_fs.read_text(f) == "{}"
+    assert len(calls) == 3
+
+    def always(self, *a, **k):
+        raise PermissionError(13, "sharing violation")
+    monkeypatch.setattr(Path, "read_text", always)
+    with pytest.raises(PermissionError):
+        grove_fs.read_text(f)
+
+
+def test_read_lease_survives_a_denied_read(g_mod, holder, monkeypatch):
+    gd.try_take(g_mod, "bench", 600, holder.pid, "/tree")
+    real, calls = Path.read_text, []
+
+    def flaky(self, *a, **k):
+        if self.suffix == ".lease":
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(13, "sharing violation")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", flaky)
+    assert gd.read_lease(g_mod, "bench")["pid"] == holder.pid
+    assert len(calls) == 3
