@@ -60,11 +60,26 @@ sys.exit(1)
 
 @pytest.fixture(autouse=True)
 def no_real_bridge(sb):
-    """grove release --merge asks the grove bridge's phone: never this machine's own. No socket named and none at the default
-    place (under the sandbox) unless a test makes a fake one."""
+    """grove release --merge asks the grove bridge's phone: never this machine's own. The "real default place" of the bridge's
+    socket is a short folder of the test's (grove_release.real_default_sockets is replaced in the grove it runs, by a
+    sitecustomize on PYTHONPATH: code, not an environment variable a caller could set), the environment gives that same
+    place, and nothing is there until a test makes a fake bridge at it."""
+    import shutil
+    import tempfile
     for k in ("GROVE_SECRETS_SOCKET", "GM_SECRETS_SOCKET", "GM_SECRETS_DIR"):
         sb.env.pop(k, None)
-    sb.env["XDG_RUNTIME_DIR"] = str(sb.root / "run")
+    real = Path(tempfile.mkdtemp(prefix="grr", dir="/tmp" if sys.platform != "win32" else None))
+    hook = real / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(sb.tool)!r})\nimport grove_release as gr\nfrom pathlib import Path\n"
+        f"gr.real_default_sockets = lambda: [Path({str(real / 'grove-bridge' / 'secrets.sock')!r}), "
+        f"Path({str(real / 'home' / '.config' / 'grove-bridge' / 'secrets' / 'secrets.sock')!r})]\n", encoding="utf-8")
+    sb.env["PYTHONPATH"] = str(hook) + os.pathsep + sb.env.get("PYTHONPATH", "")
+    sb.env["XDG_RUNTIME_DIR"] = str(real)
+    sb.real_bridge_dir = real
+    yield
+    shutil.rmtree(real, ignore_errors=True)
 
 
 # --- the pure parts -------------------------------------------------------------
@@ -618,6 +633,7 @@ def test_a_phones_yes_merges_without_any_terminal_and_names_what_it_approves(sb,
     head = sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base)
     assert q["op"] == "approve" and "demo" in q["what"] and "#99" in q["what"] and "main" in q["what"] and head[:9] in q["what"]
     assert head in q["detail"] and "main" in q["detail"]
+    assert "tag" in q["what"] and "publish" in q["what"] and "tags the merge commit v0.1.1 and publishes the release" in q["detail"]
     assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
     assert "cannot tell a person from a script" not in r.err
 
@@ -845,3 +861,63 @@ def test_a_remote_tag_elsewhere_that_the_fetch_did_not_see_is_refused(sb, bridge
     assert "is on origin at" in r.err and "not treating it as done" in r.err
     assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sb.git("rev-parse", "v0.1.0^{commit}", cwd=sb.origin / "demo.git")
     assert sb.git("tag", "--list", "v0.1.1", cwd=base) == "" and not (sb.bin / "releases.txt").exists()
+
+
+# --- the default place is worked out from the account, not from variables a caller can set -----------------------
+
+def a_bridge_at_the_real_default_place(sb, bridge_cls=None):
+    """A fake bridge, listening where the real one would, that approves."""
+    d = sb.real_bridge_dir / "grove-bridge"
+    d.mkdir(parents=True, exist_ok=True)
+    return FakeBridge(d / "secrets.sock", lambda q: [{"ok": True, "approved": True, "device": "pixel"}])
+
+
+@needs_tty
+@pytest.mark.parametrize("moved", ["XDG_RUNTIME_DIR", "GM_SECRETS_DIR", "HOME"])
+def test_pointing_a_variable_at_an_empty_folder_does_not_make_the_bridge_vanish(sb, tmp_path, moved):
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    b = a_bridge_at_the_real_default_place(sb)
+    try:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        if moved == "HOME":  # grove's own state (~/.grove) moves with it; the bridge's socket does not
+            import shutil
+            shutil.copytree(sb.home / ".grove", empty / ".grove")
+        if moved != "XDG_RUNTIME_DIR":
+            sb.env.pop("XDG_RUNTIME_DIR")  # it comes first, so the later ones only show with it out of the way
+        sb.env[moved] = str(empty)
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+        assert code == 1 and "not approved on the phone" in err and "points the socket at" in err
+        assert "cannot tell a person" not in err and "no grove bridge" not in err and not merges(sb)
+        assert not b.requests
+    finally:
+        b.srv.close()
+
+
+@needs_tty
+def test_unsetting_the_runtime_dir_does_not_hide_a_bridge_that_exists_there(sb):
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    b = a_bridge_at_the_real_default_place(sb)
+    try:
+        sb.env.pop("XDG_RUNTIME_DIR")
+        sb.env["HOME"] = str(sb.real_bridge_dir / "home")  # the real home default: nothing there, but the runtime one has a socket
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+        assert code == 1 and "cannot tell a person" not in err and "no grove bridge" not in err and not merges(sb)
+    finally:
+        b.srv.close()
+
+
+def test_real_defaults_come_from_the_account(monkeypatch):
+    if not hasattr(os, "getuid"):
+        pytest.skip("no user ids")
+    import pwd
+    monkeypatch.setenv("HOME", "/nowhere")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/nowhere")
+    real = [str(x) for x in gr.real_default_sockets()]
+    assert f"/run/user/{os.getuid()}/grove-bridge/secrets.sock" in real
+    assert str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".config/grove-bridge/secrets/secrets.sock") in real
+    assert not any("/nowhere" in x for x in real)

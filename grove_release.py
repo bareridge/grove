@@ -60,11 +60,32 @@ def person_says_yes(question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def real_default_sockets() -> list[Path]:
+    """Where the bridge's socket is by default, worked out from the account and not from the environment (which a caller
+    can point anywhere): the user's runtime directory and the home directory the account database names. Empty where
+    the OS has no user ids (Windows), where the environment is all there is."""
+    if not hasattr(os, "getuid"):
+        return []
+    uid, out = os.getuid(), [Path(f"/run/user/{os.getuid()}/grove-bridge/secrets.sock")]
+    try:
+        import pwd
+        out.append(Path(pwd.getpwuid(uid).pw_dir) / ".config" / "grove-bridge" / "secrets" / "secrets.sock")
+    except (ImportError, KeyError):
+        pass
+    return out
+
+
+def _same(a: Path, b: Path) -> bool:
+    return os.path.normpath(str(a)) == os.path.normpath(str(b))
+
+
 def phone_approval(secret, what: str, detail: str, say) -> str:
     """Asks the paired phone for its yes to this exact step. "approved"; "unpaired" when the bridge itself answered that
-    no phone is paired; "no-bridge" when no socket was named and the default one does not exist (nothing runs here).
-    Every other failure (denied, no answer, a socket that refuses or hangs up, a bridge that is off) is a ReleaseError:
-    a phone may be paired behind it, so it is never a reason to fall back to a terminal."""
+    no phone is paired; "no-bridge" when there is provably no bridge here: no socket is named, the environment gives the
+    default place (XDG_RUNTIME_DIR, GM_SECRETS_DIR and HOME cannot move it away from where the bridge really is) and
+    nothing is there. Every other failure (denied, no answer, a socket that refuses or hangs up, a bridge that is off,
+    an environment that points elsewhere) is a ReleaseError: a phone may be paired behind it, so it is never a reason to
+    fall back to a terminal."""
     named = os.environ.get("GROVE_SECRETS_SOCKET") or os.environ.get("GM_SECRETS_SOCKET")
     try:
         secret.approve(what, detail, "grove release --merge", 600, say=say)
@@ -72,9 +93,19 @@ def phone_approval(secret, what: str, detail: str, say) -> str:
     except secret.SecretError as e:
         if getattr(e, "unpaired", False):
             return "unpaired"
-        if e.code == secret.EXIT_UNREACHABLE and not named and not Path(secret.socket_path()).exists():
-            return "no-bridge"
-        raise ReleaseError(f"The step was not approved on the phone: {e}") from None
+        extra = ""
+        if e.code == secret.EXIT_UNREACHABLE and not named:
+            here, real = Path(secret.socket_path()), real_default_sockets()
+            if not real:  # no user ids: the environment's default place is all there is
+                if not here.exists():
+                    return "no-bridge"
+            elif any(_same(here, r) for r in real):
+                if not any(r.exists() for r in real):
+                    return "no-bridge"
+            else:
+                extra = (f" (the environment points the socket at {here}, not at the bridge's default place: "
+                         "XDG_RUNTIME_DIR, GM_SECRETS_DIR or HOME has been changed)")
+        raise ReleaseError(f"The step was not approved on the phone: {e}{extra}") from None
 
 
 def remote_tag_commit(ls_remote: str, tag: str) -> str | None:
@@ -640,9 +671,10 @@ class Release:
             raise ReleaseError(f"#{n} still needs its required review ({pr['reviewDecision'].lower().replace('_', ' ')}): "
                                "get it, or merge past it with an explicit --admin.")
         protected = self.protected()
-        what = f"Merge {self.repo} #{n} into {self.policy['stable']} at {head[:9]}"
+        what = f"Merge, tag, publish {self.repo} #{n} to {self.policy['stable']} @{head[:9]}"
         detail = (f"Release {p['tag']} of {self.slug or self.repo}: PR #{n} ({pr.get('url') or ''}) into {pr['baseRefName']}, "
-                  f"head commit {head}{', past the required review (--admin)' if admin else ''}.")
+                  f"head commit {head}{', past the required review (--admin)' if admin else ''}. "
+                  f"Approving merges it, then tags the merge commit {p['tag']} and publishes the release.")
         self.approve(what, detail, f"Merge release PR #{n} ({head[:9]}) into {self.policy['stable']}"
                      f"{' (protected)' if protected else ''}{' with --admin' if admin else ''}?")
         # Only the commit that was checked and approved: a push since makes gh refuse, and a fresh check and yes are needed.
