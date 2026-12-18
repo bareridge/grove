@@ -149,10 +149,10 @@ async function switchOff(p) {
 
 // ---- answering a vault request ---------------------------------------------------------------------------------------
 /** Unseals request `id` with the passkey: `value` for a store. Returns the bridge's answer (a reveal's value opened, a list's names). */
-async function answer(id, value) {
-  return exclusive(() => answerOnce(id, value));
+async function answer(id, value, file) {
+  return exclusive(() => answerOnce(id, value, file));
 }
-async function answerOnce(id, value) {
+async function answerOnce(id, value, file) {
   const req = await api(`/secret/${encodeURIComponent(id)}/info`);
   const mine = (await copyIds()).filter((c) => req.credentials.includes(c));
   if (!mine.length) throw new Error("no copy");
@@ -160,11 +160,14 @@ async function answerOnce(id, value) {
   const got = await assertion(step.challenge, mine, true);
   if (!got.prf) throw new Error("prf");
   let unsealKey = await unwrap(await loadCopy(got.credentialId), got.prf, got.credentialId, location.origin);
-  const parts = await finishAnswer(req, step, unsealKey, value);
+  const parts = await finishAnswer(req, step, unsealKey, value, file);
   unsealKey = "";
   const res = await api(`/secret/${encodeURIComponent(id)}/unseal`, { credentialId: got.credentialId, ...parts, ...got.proof });
   if (!res.ok) throw new Error(res.error || "refused");
-  if (res.value && step.back) res.value = dec.decode(await openBox(res.value, step.back, req.id, req.nonce));
+  if (res.value && step.back) {
+    const opened = await openBox(res.value, step.back, req.id, req.nonce);
+    res.value = res.kind === "file" ? opened : dec.decode(opened); // a file stays bytes
+  }
   return res;
 }
 
@@ -175,12 +178,25 @@ const show = (text) => {
   shownTimer = setTimeout(() => ($("shown").textContent = ""), 30000);
 };
 
-async function run(op, name, value) {
+// A revealed file is offered as a download made in this page, and its address is dropped with the text after 30 seconds.
+const showFile = (bytes, filename) => {
+  const url = URL.createObjectURL(new Blob([bytes]));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = String(filename || "file").split(/[\\/]/).pop();
+  a.textContent = `Save ${a.download} (${bytes.length} bytes)`;
+  $("shown").replaceChildren(a);
+  clearTimeout(shownTimer);
+  shownTimer = setTimeout(() => (URL.revokeObjectURL(url), $("shown").replaceChildren()), 30000);
+};
+
+async function run(op, name, value, file) {
   try {
     say("Touch your passkey...");
     const r = await api("/secret/vault/request", { op, ...(name ? { name } : {}) });
-    const res = await answer(r.id, value);
-    if (op === "reveal") show(res.value);
+    const res = await answer(r.id, value, file);
+    if (op === "reveal" && res.kind === "file") showFile(res.value, res.filename);
+    else if (op === "reveal") show(res.value);
     else if (op === "list") show(res.names.length ? res.names.join(", ") : "Nothing is remembered yet.");
     say(op === "store" ? `Remembered ${name}.` : op === "forget" ? `Forgot ${name}.` : "Done.");
   } catch {
@@ -189,12 +205,21 @@ async function run(op, name, value) {
   await load();
 }
 
+$("file").addEventListener("change", () => ($("value").required = !$("file").files.length));
 $("store").addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = $("name").value.trim();
-  const value = $("value").value;
+  const picked = $("file").files[0] ?? null;
+  let value = $("value").value;
+  let file;
+  if (picked) {
+    // A file: read into memory only, sealed as its raw bytes, its name signed with it.
+    value = new Uint8Array(await picked.arrayBuffer());
+    file = { filename: picked.name.split(/[\\/]/).pop() };
+  }
   $("value").value = ""; // the plain value leaves the box here
-  await run("store", name, value);
+  $("file").value = "";
+  await run("store", name, value, file);
 });
 for (const b of document.querySelectorAll("[data-op]")) b.addEventListener("click", () => run(b.dataset.op, $("who").value.trim()));
 

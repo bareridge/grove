@@ -4,7 +4,7 @@
 //   -> {"op":"read","ref":"op://Grove/item/field","reason":"why","pid":1234,"cwd":"/path"}
 //   <- {"ok":true,"value":"..."}  or  {"ok":false,"error":"..."}
 //   -> {"op":"ask","name":"TOKEN","label":"API token","reason":"why","pid":1234,"cwd":"/path","pubkey":"<X25519, base64>"}
-//   <- {"ok":true,"ciphertext":"<base64>","fingerprint":"A1B2-C3D4-E5F6-0789","device":"pixel","request":"<id>","nonce":"<nonce>"}  (only the asker can open it)
+//   <- {"ok":true,"ciphertext":"<base64>","fingerprint":"A1B2-C3D4-E5F6-0789","device":"pixel","request":"<id>","nonce":"<nonce>"}  (only the asker can open it; a file adds "kind":"file","filename":"<base name">; an ask may add "want":"file")
 //   An ask with "link":true is first answered with one line {"pending":true,"id":"<request id>","url":"https://<bridge>/secret/<id>"} (the url only
 //   when the bridge knows its address), then the answer above; a client that doesn't send it sees one line, as before.
 //   -> {"op":"approve","what":"boot a test kernel","detail":"...","reason":"why","timeoutMs":600000,"pid":1234,"cwd":"/path"}
@@ -107,7 +107,7 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     }
     if (m.op === "ask") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
-      const r = o.broker.ask({ name: m.name, label: text(m.label, 60), reason: text(m.reason, 300), pubkey: m.pubkey, worktree: where.worktree, agent: where.agent, command: peer.command });
+      const r = o.broker.ask({ name: m.name, label: text(m.label, 60), reason: text(m.reason, 300), pubkey: m.pubkey, want: m.want, worktree: where.worktree, agent: where.agent, command: peer.command });
       cancelOn(r.cancel);
       if (m.link === true && r.id) {
         const base = await o.baseUrl?.().catch(() => null);

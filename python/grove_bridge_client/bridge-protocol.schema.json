@@ -3336,6 +3336,11 @@
         },
         "recipient": {
           "type": "string"
+        },
+        "want": {
+          "enum": [
+            "file"
+          ]
         }
       },
       "required": [
@@ -3461,6 +3466,14 @@
         },
         "signature": {
           "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
         }
       },
       "required": [
@@ -3483,6 +3496,9 @@
           "items": {
             "$ref": "#/$defs/PendingSecretRequest"
           }
+        },
+        "files": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4655,12 +4671,28 @@
             },
             "ciphertext": {
               "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "file"
+              ]
+            },
+            "filename": {
+              "type": "string"
             }
           },
           "required": [
             "request",
             "ciphertext"
           ]
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
         }
       },
       "required": [
@@ -4688,6 +4720,9 @@
           "type": "boolean"
         },
         "reveal": {
+          "type": "boolean"
+        },
+        "files": {
           "type": "boolean"
         }
       },
@@ -4759,6 +4794,14 @@
         },
         "provided": {
           "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
         }
       },
       "required": [

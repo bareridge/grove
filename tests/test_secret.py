@@ -702,3 +702,85 @@ def test_parse_timeout():
     sys.path.insert(0, str(CHECKOUT))
     import grove_secret
     assert [grove_secret.parse_timeout(t) for t in ("90", "90s", "10m", "1h", " 15 M ")] == [90, 90, 600, 3600, 900]
+
+
+# --- files as secrets (GH-113): kind "file" beside the ciphertext, up to 64 KiB, exact bytes ---
+
+BINARY = b"-----BEGIN KEY-----\n\x00\x01\x02\xff\xfe\n-----END KEY-----\n"
+
+
+def file_phone(data, filename="app-key.pem", kind="file"):
+    """A phone that sends a file: sealed raw bytes, `kind` and `filename` beside the ciphertext."""
+    sys.path.insert(0, str(CHECKOUT))
+    import base64
+
+    import grove_secret
+
+    def replies(q):
+        assert q["op"] == "ask"
+        reply = {"ok": True, "ciphertext": base64.b64encode(grove_secret.seal(data, base64.b64decode(q["pubkey"]), "req-1", "non-1")).decode(), "request": "req-1", "nonce": "non-1"}
+        if kind:
+            reply.update(kind=kind, filename=filename)
+        return [reply]
+    return replies
+
+
+def test_get_to_file_writes_a_binary_file_byte_for_byte(sb, tmp_path, sockdir, bridge):
+    b = bridge(file_phone(BINARY))
+    dest = tmp_path / "out.bin"
+    r = grove_secret(sb, sockdir, "get", "APP_KEY", "--file", "--to-file", str(dest))
+    assert r.code == 0, r
+    assert dest.read_bytes() == BINARY and stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert b.requests[0]["want"] == "file"
+    assert "app-key" not in r.out + r.err and "BEGIN KEY" not in r.out + r.err
+
+
+def test_a_plain_ask_does_not_say_want(sb, tmp_path, sockdir, bridge, value):
+    b = bridge(fake_phone(value))
+    assert grove_secret(sb, sockdir, "run", "--env", "TOKEN", "--", sys.executable, "-c", "pass").code == 0
+    assert "want" not in b.requests[0]
+
+
+def test_run_puts_a_text_file_in_the_environment_and_refuses_a_binary_one(sb, tmp_path, sockdir, bridge):
+    text = b"line one\nline two\n"
+    cur = [file_phone(text)]
+    bridge(lambda q: cur[0](q))
+    out = tmp_path / "seen"
+    r = grove_secret(sb, sockdir, "run", "--env", "APP_KEY", "--file", "--", sys.executable, "-c", f"import os; open({str(out)!r}, 'wb').write(os.environ['APP_KEY'].encode())")
+    assert r.code == 0, r
+    assert out.read_bytes() == text
+    cur[0] = file_phone(BINARY)
+    marker = tmp_path / "ran"
+    r = grove_secret(sb, sockdir, "run", "--env", "APP_KEY", "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+    assert r.code == 1 and "binary file" in r.err and "get APP_KEY --to-file" in r.err
+    assert not marker.exists() and "BEGIN KEY" not in r.out + r.err
+
+
+def test_a_file_over_64_kib_is_refused(sb, tmp_path, sockdir, bridge):
+    dest = tmp_path / "big"
+    cur = [file_phone(b"x" * (64 * 1024))]
+    bridge(lambda q: cur[0](q))
+    assert grove_secret(sb, sockdir, "get", "BIG", "--file", "--to-file", str(dest)).code == 0
+    assert len(dest.read_bytes()) == 64 * 1024
+    dest2 = tmp_path / "bigger"
+    cur[0] = file_phone(b"x" * (64 * 1024 + 1))
+    r = grove_secret(sb, sockdir, "get", "BIG", "--file", "--to-file", str(dest2))
+    assert r.code == 1 and "64 KiB" in r.err and not dest2.exists()
+
+
+def test_get_reads_a_remembered_file_from_the_vault_byte_for_byte(sb, tmp_path, sockdir, bridge, vault):
+    import base64
+    remember(vault, "APP_KEY")
+    reply = [{"ok": True, "value": base64.b64encode(BINARY).decode(), "kind": "file", "filename": "app-key.pem"}]
+    bridge(lambda q: reply)
+    dest = tmp_path / "k"
+    r = grove_vault(sb, sockdir, vault, "get", "APP_KEY", "--to-file", str(dest))
+    assert r.code == 0, r
+    assert dest.read_bytes() == BINARY
+    # as a text file it goes in the environment; as binary it is refused
+    out = tmp_path / "seen"
+    reply[0] = {"ok": True, "value": base64.b64encode(b"hello\n").decode(), "kind": "file", "filename": "n.txt"}
+    r = grove_vault(sb, sockdir, vault, "run", "--env", "APP_KEY", "--", sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(os.environ['APP_KEY'])")
+    assert r.code == 0 and out.read_text() == "hello\n"
+    reply[0] = {"ok": True, "value": base64.b64encode(BINARY).decode(), "kind": "file", "filename": "k"}
+    assert grove_vault(sb, sockdir, vault, "run", "--env", "APP_KEY", "--", "true").code == 1

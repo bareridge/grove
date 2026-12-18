@@ -304,7 +304,7 @@ describe.skipIf(!FAKE_RUNS)("the vault runner, against a fake bao", () => {
 function phone() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
-  const seal = (plain: string, vaultKey: string, request: string, nonce: string) => {
+  const seal = (plain: string | Buffer, vaultKey: string, request: string, nonce: string) => {
     const rawKey = Buffer.from(vaultKey, "base64");
     const eph = generateKeyPairSync("x25519");
     const epk = eph.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
@@ -320,15 +320,15 @@ function phone() {
   const recipientPub = recipient.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
   const recipientPriv = recipient.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
   /** The signed `vault.unseal` for a request, with whatever it carries. */
-  const unseal = (r: any, parts: { key?: string; value?: string; recipient?: boolean } = {}, over: Partial<Parameters<typeof vaultText>[0]> = {}, signer = privateKey) => {
+  const unseal = (r: any, parts: { key?: string; value?: string | Buffer; recipient?: boolean; file?: { kind: "file"; filename: string } } = {}, over: Partial<Parameters<typeof vaultText>[0]> = {}, signer = privateKey) => {
     const k = parts.key === undefined ? undefined : seal(parts.key, r.vaultKey, r.id, r.nonce);
     const v = parts.value === undefined ? undefined : seal(parts.value, r.vaultKey, r.id, r.nonce);
     const rc = parts.recipient ? recipientPub.toString("base64") : undefined;
     const text = vaultText({
       request: r.id, op: r.op, name: r.name ?? "", nonce: r.nonce, expires: r.expires, fingerprint: r.fingerprint,
-      keyHash: k ? hashOf(Buffer.from(k, "base64")) : "", valueHash: v ? hashOf(Buffer.from(v, "base64")) : "", recipient: rc ?? "", ...over,
+      keyHash: k ? hashOf(Buffer.from(k, "base64")) : "", valueHash: v ? hashOf(Buffer.from(v, "base64")) : "", recipient: rc ?? "", file: parts.file ?? null, ...over,
     });
-    return { request: r.id, device: "pixel", key: k, value: v, recipient: rc, signature: sign(null, Buffer.from(text), signer).toString("base64") };
+    return { request: r.id, device: "pixel", key: k, value: v, recipient: rc, ...(parts.file ?? {}), signature: sign(null, Buffer.from(text), signer).toString("base64") };
   };
   /** A `store` unseal that also carries the typed input it remembers, under one signature over both texts (or over `signOnly`). */
   const together = (r: any, input: any, parts: { key: string; value: string }, ciphertext: string, signOnly?: "vault" | "input") => {
@@ -530,6 +530,59 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
       // A wrong unseal key (sealed right, signed right): the vault stays sealed and the error is fixed text.
       const bad = (await h.call({ t: "vault.request", op: "list" })).request;
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(bad, { key: "d3Jvbmcta2V5LXdyb25nLWtleS13cm9uZy1rZXk=" }) })).toMatchObject({ t: "vault.result", ok: false, error: "The vault wouldn't unseal with that key." });
+    } finally {
+      h.close();
+    }
+  });
+
+  test("a file: stored as bytes, read back by an agent and revealed to the phone byte for byte, 64 KiB at most", async () => {
+    const h = await bridgeWith();
+    try {
+      expect(await h.call({ t: "vault.status" })).toMatchObject({ files: true });
+      expect((await h.next((m) => m.t === "secrets.pending")).files).toBe(true);
+      const key = await setUp(h);
+      const FILE = Buffer.concat([Buffer.from("-----BEGIN KEY-----\n"), Buffer.from([0, 1, 2, 255, 254]), Buffer.from("\n-----END KEY-----\n")]);
+      const file = { kind: "file" as const, filename: "app-key.pem" };
+      const store = async () => (await h.call({ t: "vault.request", op: "store", name: "APP_KEY" })).request;
+
+      // Over the limit (and a file's name that isn't a base name) is refused, and nothing is stored.
+      let r = await store();
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(65537, 1), file }) })).toMatchObject({ t: "error", message: expect.stringContaining("value") });
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file: { kind: "file", filename: "a/b" } }) })).toMatchObject({ t: "error", message: expect.stringContaining("base name") });
+      // The kind and name are signed: stripped or renamed is refused.
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file }), filename: "x.pem" })).toMatchObject({ t: "error", message: expect.stringContaining("signature") });
+      const stripped: any = h.p.unseal(r, { key, value: FILE, file });
+      delete stripped.kind;
+      delete stripped.filename;
+      expect(await h.call({ t: "vault.unseal", ...stripped })).toMatchObject({ t: "error", message: expect.stringContaining("signature") });
+      // A text value over 4096 is still refused.
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: "x".repeat(4097) }) })).toMatchObject({ t: "error" });
+      expect(await ask(h.socketPath, { op: "vault-has", name: "APP_KEY", pid: 1 })).toMatchObject({ remembered: false });
+
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(65536, 9), file }) })).toMatchObject({ ok: true, op: "store" });
+      r = await store();
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file }) })).toMatchObject({ ok: true, op: "store", name: "APP_KEY" });
+
+      // The agent gets the bytes (base64) with the kind and name.
+      const answer = ask(h.socketPath, { op: "vault-read", name: "APP_KEY", reason: "deploy", pid: 4242 });
+      const read = await h.pending((x) => x.kind === "vault" && x.op === "read");
+      const done = await h.call({ t: "vault.unseal", ...h.p.unseal(read, { key }) });
+      expect(JSON.stringify(done)).not.toContain(FILE.toString("base64"));
+      expect(await answer).toEqual({ ok: true, value: FILE.toString("base64"), kind: "file", filename: "app-key.pem" });
+
+      // The phone reveals it: sealed, with the kind and name beside it.
+      const rv = (await h.call({ t: "vault.request", op: "reveal", name: "APP_KEY" })).request;
+      const out = await h.call({ t: "vault.unseal", ...h.p.unseal(rv, { key, recipient: true }) });
+      expect(out).toMatchObject({ ok: true, op: "reveal", kind: "file", filename: "app-key.pem" });
+      expect(openFor(out.value, h.p.recipientPriv, h.p.recipientPub, rv.id, rv.nonce)!.equals(FILE)).toBe(true);
+
+      // No bytes or name in the audit trail, the log or the notices.
+      const audit = readFileSync(join(h.sdir, "audit.log"), "utf8");
+      for (const x of [FILE.toString("base64"), "app-key"]) {
+        expect(audit).not.toContain(x);
+        expect(h.logs.join("\n")).not.toContain(x);
+        expect(JSON.stringify(h.notices)).not.toContain(x);
+      }
     } finally {
       h.close();
     }

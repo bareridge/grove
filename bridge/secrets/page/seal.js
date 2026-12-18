@@ -5,6 +5,7 @@
 const enc = new TextEncoder();
 export const VERSION = "grove-input-v1";
 export const MAX_VALUE = 4096;
+export const MAX_FILE = 64 * 1024;
 
 export function b64(bytes) {
   let s = "";
@@ -26,10 +27,13 @@ const concat = (...parts) => {
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const sha256 = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 
-/** Seals `value` (text, at most 4096 bytes of UTF-8) to the request's key: base64 of epk || iv || encrypted || tag. */
+/**
+ * Seals `value` to the request's key: base64 of epk || iv || encrypted || tag. Text is at most 4096 bytes of UTF-8;
+ * a file (`value` is the Uint8Array of its bytes) is 1 to 65536 bytes.
+ */
 export async function seal(value, pubkeyB64, requestId, nonce) {
-  const plain = enc.encode(value);
-  if (plain.length === 0 || plain.length > MAX_VALUE) throw new Error("size");
+  const plain = typeof value === "string" ? enc.encode(value) : value;
+  if (plain.length === 0 || plain.length > (typeof value === "string" ? MAX_VALUE : MAX_FILE)) throw new Error("size");
   const pub = unb64(pubkeyB64);
   const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
   const epk = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
@@ -49,8 +53,9 @@ export async function seal(value, pubkeyB64, requestId, nonce) {
 }
 
 /** The text a device signs for this request and these sealed bytes (bridge/secrets/input.ts `inputText`), and the passkey's challenge: base64url SHA-256 of it. */
-export async function challengeFor(req, ciphertextB64) {
+export async function challengeFor(req, ciphertextB64, file) {
   const hash = hex(await sha256(unb64(ciphertextB64)));
-  const text = [VERSION, req.id, req.name, req.nonce, String(req.expires), req.fingerprint, hash].join("\n");
+  // A file adds its kind and name, as for a phone (docs/bridge-protocol.md, "Files as secrets").
+  const text = [VERSION, req.id, req.name, req.nonce, String(req.expires), req.fingerprint, hash, ...(file ? ["file", file.filename] : [])].join("\n");
   return { text, challenge: b64url(await sha256(enc.encode(text))) };
 }
