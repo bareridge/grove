@@ -194,13 +194,45 @@ def test_parse_and_format_review():
     ok = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
     assert gr.parse_review(ok, "abc1234ffff")["verdict"] == "MERGE"
     for junk in ("approved!", "Verdict: LGTM\n", "Verdict: MERGE\nBlockers:\n- none\n",  # no sha, no sections
-                 ok.replace("- none\nChecked", "a plain-text blocker\nChecked"),         # a blocker that is not a bullet
                  ok.replace("MERGE at", "REQUEST_CHANGES at"),                            # no blocker for the change
                  ):
         with pytest.raises(ValueError):
             gr.parse_review(junk)
     with pytest.raises(ValueError):
         gr.parse_review(ok, "9999999999")  # the sha is not the commit reviewed
+
+
+def test_a_line_that_is_not_a_bullet_is_folded_not_refused():
+    # the real reply from grove-aurora #2: a followup line that is not a bullet
+    text = ("Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- ran the tests\n  with more detail\n"
+            "Follow-ups:\n- rename x\nRead beyond the set: none (grove's source was out of reach)\n")
+    p = gr.parse_review(text)
+    assert p["verdict"] == "MERGE" and p["checked"] == ["ran the tests with more detail"]
+    assert p["followups"] == ["rename x Read beyond the set: none (grove's source was out of reach)"]
+    # no bullet above: the line is a bullet; a plain blocker still blocks
+    q = gr.parse_review("Verdict: MERGE at abc1234\nBlockers:\nbreaks the flag\nChecked:\n- x\nFollow-ups:\n- none\n")
+    assert q["blockers"] == ["breaks the flag"] and q["verdict"] == "REQUEST_CHANGES"
+
+
+def test_restate_brief_carries_the_reply_as_data():
+    b = gr.restate_brief("my review", "no sections", "a" * 40)
+    assert "my review" in b and "<<<REVIEW" in b and "Verdict: MERGE|REQUEST_CHANGES at aaaaaaaaaaaa" in b
+
+
+def test_related_repos_are_only_the_named_ones(tmp_path):
+    (tmp_path / ".grove").mkdir()
+    (tmp_path / ".grove" / "review.md").write_text("# Rules\n## Related repos\n- grove: v1.2\n- other\n- ghost\n## Questions\n- q1: Is it?\n", encoding="utf-8")
+    rules = gr.load_rules(tmp_path)
+    assert rules["related"] == [{"repo": "grove", "ref": "v1.2"}, {"repo": "other", "ref": ""}, {"repo": "ghost", "ref": ""}]
+    assert rules["questions"]["q1"] == "Is it?"
+    bases = {"grove": "/b/grove", "other": "/b/other", "unnamed": "/b/unnamed"}
+    got = gr.related_repos(rules, bases.get)
+    assert got == [{"repo": "grove", "ref": "v1.2", "path": "/b/grove"}, {"repo": "other", "ref": "HEAD", "path": "/b/other"}]
+    assert gr.related_repos(gr.load_rules("/nonexistent"), bases.get) == []
+    pr = {"number": 1, "title": "T", "headRefOid": "a" * 40, "body": ""}
+    brief = gr.agent_brief(pr, "r", "t", {"text": ""}, "c", "ci", [], related=got)
+    assert "/b/grove at v1.2" in brief and "unnamed" not in brief
+    assert "built on" not in gr.agent_brief(pr, "r", "t", {"text": ""}, "c", "ci", [])
 
 
 def test_review_range_and_agent_env():
@@ -284,6 +316,33 @@ def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {bad}"
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not a review" in r.err and not (sb.bin / "posted.md").exists()
+
+
+def test_an_unparseable_reply_is_asked_again_once_and_the_raw_reply_is_saved(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    agent = sb.root / "twice_agent.py"
+    agent.write_text("import sys, os\nsys.stdin.read()\nf = sys.argv[1]\nn = int(open(f).read()) if os.path.exists(f) else 0\nopen(f, 'w').write(str(n + 1))\n"
+                     "if n == 0:\n    print('Looks fine to me, no format here')\nelse:\n"
+                     "    print('Verdict: MERGE at " + pr[:12] + "\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+    counter = sb.root / "calls.txt"
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent} {counter}"
+    r = sb.grove("review", "demo", "12")
+    assert "Verdict: MERGE at " + pr[:12] in r.out and counter.read_text() == "2"
+    raw = sorted((sb.home / ".grove" / "review" / "raw").glob("*"))
+    assert [x.name.rsplit("-", 1)[1] for x in raw] == ["reply.txt", "restated.txt"]
+    assert "no format here" in raw[0].read_text(encoding="utf-8")
+
+
+def test_a_reply_that_stays_unreadable_is_printed_and_saved(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    bad = sb.root / "bad_agent.py"
+    bad.write_text("import sys\nsys.stdin.read()\nprint('I approve, truly!')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {bad}"
+    r = sb.grove("review", "demo", "12", ok=False)
+    assert "I approve, truly!" in r.out and "still not a review" in r.err
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 2
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need a privilege on Windows")
