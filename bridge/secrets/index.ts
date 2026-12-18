@@ -107,8 +107,8 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
           grove: "",
           groveName: "",
           // Where and who and which reference: never a value, and not the agent's own reason text.
-          title: `${added.kind === "approve" ? "Approval requested" : "Secret requested"}: ${added.worktree || "an agent"}`,
-          body: `${added.agent || "An agent"} ${added.kind === "approve" ? `asks to ${added.what}` : `wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`}`,
+          title: `${added.kind === "pair" ? "Browser passkey" : added.kind === "approve" ? "Approval requested" : "Secret requested"}: ${added.kind === "pair" ? "approve on this phone" : added.worktree || "an agent"}`,
+          body: added.kind === "pair" ? `A browser asks to register a passkey (${(added.detail ?? "").split("\n").join(", ")})` : `${added.agent || "An agent"} ${added.kind === "approve" ? `asks to ${added.what}` : `wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`}`,
           tag: `secret:${added.id}`,
           at: Date.now(),
         });

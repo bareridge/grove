@@ -3264,7 +3264,8 @@
             "read",
             "input",
             "vault",
-            "approve"
+            "approve",
+            "pair"
           ]
         },
         "ref": {
@@ -3327,7 +3328,7 @@
         "agent",
         "command"
       ],
-      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, and `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`."
+      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, and `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`. (kind pair) a browser asks to register a passkey: `what` is `register a browser passkey`, `detail` names the browser and the passkey, and the answer is the same signed `secrets.decide`."
     },
     "to.secrets.register": {
       "type": "object",

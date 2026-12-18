@@ -2,13 +2,13 @@
 // opened the way the asker does, so the browser and grove agree byte for byte; the routes are
 // called with Request objects. Values are made up and never appear in a response.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from "node:crypto";
+import { createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, sign } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Broker, type AuditEntry } from "../bridge/secrets/broker";
 import { hashOf, inputText } from "../bridge/secrets/input";
-import { DeviceKeys } from "../bridge/secrets/keys";
+import { approvalText, DeviceKeys } from "../bridge/secrets/keys";
 import { challengeOf, PASSKEY_REFUSED } from "../bridge/secrets/passkey";
 import { secretWeb } from "../bridge/secrets/web";
 import { challengeFor, seal } from "../bridge/secrets/page/seal.js";
@@ -240,5 +240,121 @@ describe("registering a passkey", () => {
     s.advance(6 * 60000);
     const { code: later } = s.keys.newCode();
     expect((await begin(s, later)).status).toBe(200);
+  });
+});
+
+describe("registering a passkey from a paired phone", () => {
+  /** A setup with a paired phone, whose answer to a pending request is signed like the real one. */
+  const withPhone = async (paired = true) => {
+    const s = await setup();
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    if (paired) {
+      const { code } = s.keys.newCode();
+      expect(await s.keys.register({ code, device: "pixel", name: "Pixel", publicKey: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64") })).toBeNull();
+    }
+    const answer = async (decision: "approve" | "deny", over: { scope?: string } = {}) => {
+      const r = s.broker.pending().filter((p) => p.kind === "pair").at(-1)!;
+      const scope = over.scope ?? "once";
+      const signature = sign(null, Buffer.from(approvalText({ request: r.id, ref: r.ref, nonce: r.nonce, expires: r.expires, decision, scope })), privateKey).toString("base64");
+      return s.broker.decide({ request: r.id, device: "pixel", decision, scope, signature });
+    };
+    const ask = (name = "Desk browser") => s.call("POST", "/secret/pair/phone", { name }, { origin: ORIGIN, "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0 Safari/537.36" });
+    const state = async (id: string) => (await (await s.call("GET", `/secret/pair/phone/${id}`)).json()).state;
+    const other = authenticator(-8);
+    const finish = (id: string, challenge: string, extra: object = {}) => s.call("POST", "/secret/pair/finish", { request: id, name: "Laptop", ...other.register(challenge), ...extra }, { origin: ORIGIN });
+    return { s, answer, ask, state, other, finish };
+  };
+
+  test("the phone's signed approval registers the passkey, once; the card names the browser and the passkey", async () => {
+    const { s, answer, ask, state, other, finish } = await withPhone();
+    const b = await (await ask()).json();
+    expect(b.id).toBeTruthy();
+    const card = s.broker.pending().find((p) => p.kind === "pair")!;
+    expect(card.what).toBe("register a browser passkey");
+    expect(card.detail).toBe(`Browser: Chrome on Linux\nPasskey name: Desk browser\nMatch code: ${b.match}`);
+    expect(b.match).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}$/);
+    expect(await state(b.id)).toBe("waiting");
+    // Not approved yet: finishing registers nothing.
+    expect((await finish(b.id, b.challenge)).status).toBe(400);
+    expect(await answer("approve")).toBeNull();
+    expect(await state(b.id)).toBe("approved");
+    // The name saved is the one the phone approved, not whatever the page sends later.
+    expect((await finish(b.id, b.challenge)).status).toBe(200);
+    expect(s.keys.passkeyByCredential(other.credentialId)).toMatchObject({ kind: "passkey", name: "Desk browser" });
+    expect(s.audit.some((e) => e.event === "paired" && e.note === "passkey, approved on a phone")).toBe(true);
+    // Spent: a second finish with the same request is refused.
+    expect((await finish(b.id, b.challenge)).status).toBe(400);
+  });
+  test("a deny, an expiry, a wrong challenge or a bad scope registers nothing", async () => {
+    const { s, answer, ask, state, finish } = await withPhone();
+    let b = await (await ask()).json();
+    expect(await answer("deny")).toBeNull();
+    expect(await state(b.id)).toBe("denied");
+    expect((await finish(b.id, b.challenge)).status).toBe(400);
+    b = await (await ask()).json();
+    expect(await answer("approve", { scope: "worktree" })).toMatch(/once|worktree/);
+    expect(await answer("approve")).toBeNull();
+    expect((await finish(b.id, "another-challenge")).status).toBe(400);
+    expect((await finish("not-the-request", b.challenge)).status).toBe(400);
+    b = await (await ask()).json();
+    s.advance(6 * 60000);
+    expect(await state(b.id)).toBe("expired");
+    expect((await finish(b.id, b.challenge)).status).toBe(400);
+    expect(s.keys.list.filter((d) => d.kind === "passkey")).toHaveLength(1);
+  });
+  test("with no phone paired it is refused and the code path still works", async () => {
+    const { s, ask, other } = await withPhone(false);
+    expect((await ask()).status).toBe(409);
+    expect(s.broker.pending().filter((p) => p.kind === "pair")).toHaveLength(0);
+    const { code } = s.keys.newCode();
+    const b = await (await s.call("POST", "/secret/pair/begin", { code }, { origin: ORIGIN })).json();
+    expect((await s.call("POST", "/secret/pair/finish", { code, ...other.register(b.challenge) }, { origin: ORIGIN })).status).toBe(200);
+  });
+  test("a second ask is refused while one waits, its own page and card carry different match codes, and asks are rate-limited", async () => {
+    const { s, ask, answer, state } = await withPhone();
+    const first = await (await ask("Mine")).json();
+    const second = await ask("Attacker");
+    expect(second.status).toBe(409);
+    const cards = s.broker.pending().filter((p) => p.kind === "pair");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].id).toBe(first.id);
+    expect(cards[0].detail).toContain(`Match code: ${first.match}`);
+    expect(cards[0].detail).toContain("Mine");
+    // Approved and not yet used still holds the place.
+    expect(await answer("approve")).toBeNull();
+    expect((await ask()).status).toBe(409);
+    expect(await state(first.id)).toBe("approved");
+    s.advance(6 * 60000);
+    // Denials free the place but count against the limit.
+    for (let i = 0; i < 5; i++) {
+      const r = await ask();
+      expect(r.status).toBe(200);
+      expect(await answer("deny")).toBeNull();
+    }
+    expect((await ask()).status).toBe(429);
+    expect((await s.call("POST", "/secret/pair/phone", { name: "x" }, { origin: "https://evil.example.com" })).status).toBe(400);
+  });
+  test("an unanswered ask reads as expired, not denied, and an approved one lapses too; Edge and Opera are named as themselves", async () => {
+    const { s, ask, answer, state } = await withPhone();
+    let b = await (await ask()).json();
+    s.advance(6 * 60000);
+    expect(await state(b.id)).toBe("expired");
+    b = await (await ask()).json();
+    expect(await answer("approve")).toBeNull();
+    s.advance(6 * 60000);
+    expect(await state(b.id)).toBe("expired");
+    for (const [ua, name] of [["Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36 Edg/120.0", "Edge on Windows"], ["Mozilla/5.0 (X11; Linux) Chrome/120.0 Safari/537.36 OPR/105.0", "Opera on Linux"]]) {
+      s.advance(6 * 60000);
+      await s.call("POST", "/secret/pair/phone", { name: "n" }, { origin: ORIGIN, "user-agent": ua });
+      expect(s.broker.pending().filter((p) => p.kind === "pair").at(-1)!.detail).toContain(`Browser: ${name}`);
+      await answer("deny");
+    }
+  });
+  test("two asks over time get different match codes", async () => {
+    const { ask, answer } = await withPhone();
+    const a = await (await ask()).json();
+    await answer("deny");
+    const b = await (await ask()).json();
+    expect(a.match).not.toBe(b.match);
   });
 });
