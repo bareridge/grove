@@ -267,7 +267,8 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         const r = broker.waitingVault(id);
         return r && r.op !== "enroll" && r.op !== "setup" ? r : null;
       },
-      pending: () => broker.pending().filter((r) => r.kind === "vault" && r.op !== "enroll" && r.op !== "setup" && broker.waitingVault(r.id)),
+      // What the page may list to answer: not a setup or enroll (a phone's), nor a store (its value is typed in the page's own form).
+      pending: () => broker.pending().filter((r) => r.kind === "vault" && r.op !== "enroll" && r.op !== "setup" && r.op !== "store" && broker.waitingVault(r.id)),
 
       open: async (op, name) => {
         if (!BROWSER_OPS.includes(op as VaultOp)) return { error: `op is one of ${BROWSER_OPS.join(", ")} (a read is an agent's).` };

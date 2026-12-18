@@ -369,6 +369,8 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
 
       // Remember.
       const store = await open("store", "API_TOKEN");
+      // A store needs a value the page's own form holds, so the page's waiting list is never offered one.
+      expect(((await (await h.get("/secret/vault/state")).json()) as any).pending.map((x: any) => x.id)).not.toContain(store.id);
       const a = await answer(store.id, VALUE);
       expect(a.json).toEqual({ ok: true, name: "API_TOKEN" });
       expect(await socketAsk(h.socketPath, { op: "vault-has", name: "API_TOKEN", pid: 1 })).toEqual({ ok: true, setup: true, remembered: true });
@@ -427,7 +429,7 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
         expect(res.status).toBe(400);
         expect(await res.json()).toEqual({ error: "The passkey wasn't accepted." });
       };
-      const waiting = async (id: string) => expect((await (await h.get("/secret/vault/state")).json()).pending.some((p: any) => p.id === id)).toBe(true);
+      const waiting = async (id: string) => expect((await h.get(`/secret/${id}/info`)).status).toBe(200);
 
       const id = (await open()).id;
       // The assertion's challenge is for another request or text.

@@ -74,7 +74,7 @@ async function enable(p) {
     const { challenge } = await api("/secret/vault/enroll/begin", { credentialId: p.credentialId });
     const got = await assertion(await challengeOf(enrollText(p.credentialId, challenge, mine.publicKey)), [p.credentialId], true);
     // Nothing has been asked of the bridge or the phone yet: a passkey without PRF stops here, as before.
-    if (!got.prf || got.prf.byteLength !== 32) return say("This passkey or browser can't do PRF, so the vault stays on the phone.", true);
+    if (!got.prf || got.prf.byteLength !== 32) return say("This passkey or browser can't do PRF, so the vault stays on the phone. (A security key registered before Grove asked for PRF has to be registered again.)", true);
     const ask = await api("/secret/vault/enroll", { credentialId: p.credentialId, recipient: mine.publicKey, ...got.proof });
     $("match").textContent = ask.match;
     if ((await matchCode(mine.publicKey)) !== ask.match) return say("That didn't go through. Nothing was enabled.", true);
@@ -198,8 +198,8 @@ async function load() {
   $("use").hidden = !have.size || !st.setup;
   const pending = $("pending");
   pending.replaceChildren();
-  // A store waiting for a value can't be answered from this list (the value is typed into the form above).
-  for (const r of st.pending.filter((x) => x.op !== "store")) {
+  // Only what a click here can finish: with a copy of the key in this browser, and never a store (its value is typed above).
+  for (const r of have.size ? st.pending.filter((x) => x.op !== "store") : []) {
     const li = document.createElement("li");
     li.append(`${r.agent || "An agent"} wants to ${r.op}${r.name ? ` ${r.name}` : ""}${r.worktree ? ` (${r.worktree})` : ""} `);
     li.append(button("Unseal with passkey", async () => {
