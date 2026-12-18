@@ -635,3 +635,63 @@ def test_passkeys_lists_and_unpair_removes(sb, sockdir, bridge):
     assert r.code == 0 and "passkey-ab12" in r.out and "Desk" in r.out
     r = grove_secret(sb, sockdir, "unpair-browser", "passkey-ab12")
     assert r.code == 0 and b.requests[-1] == {"op": "passkey-remove", "id": "passkey-ab12"}
+
+
+# --- grove approve: a yes before a risky step --------------------------------------------------
+
+def test_approve_asks_with_what_detail_and_timeout_and_exits_0_on_a_yes(sb, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True, "approved": True, "device": "pixel", "request": "r1"}])
+    r = grove_secret_approve(sb, sockdir, "boot a test kernel", "--detail", "bench board", "--reason", "stage 1", "--timeout", "2m")
+    assert r.code == 0, r
+    assert "Approved by pixel: boot a test kernel" in r.out
+    q = b.requests[0]
+    assert q["op"] == "approve" and q["what"] == "boot a test kernel" and q["detail"] == "bench board" and q["reason"] == "stage 1"
+    assert q["timeoutMs"] == 120000 and isinstance(q["pid"], int) and q["cwd"]
+
+
+@pytest.mark.parametrize("reply,code", [({"ok": False, "error": "Denied."}, 20), ({"ok": False, "error": "Nobody approved it in time."}, 21),
+                                         ({"ok": False, "error": "Secrets are switched off on this bridge."}, 23),
+                                         ({"ok": False, "error": "No phone is paired to approve on this bridge."}, 1),
+                                         ({"ok": True}, 1), ({"ok": True, "approved": False}, 1)])
+def test_approve_exits_20_denied_21_expired_and_never_0_without_a_yes(sb, sockdir, bridge, reply, code):
+    bridge(lambda q: [reply])
+    r = grove_secret_approve(sb, sockdir, "flash firmware")
+    assert r.code == code, r
+    assert "Approved" not in r.out
+
+
+def test_approve_prints_the_desktop_link_the_bridge_offers(sb, sockdir, bridge):
+    url = "https://box.example.ts.net/secret/" + "0123abcd-0123-4abc-8def-0123456789ab"
+    bridge(lambda q: [{"pending": True, "id": "x", "url": url}, {"ok": True, "approved": True, "device": "desk"}])
+    r = grove_secret_approve(sb, sockdir, "write device registers")
+    assert r.code == 0 and url in r.err
+
+
+@pytest.mark.parametrize("args", [["  "], ["x", "--timeout", "soon"], ["x", "--timeout", "5s"], ["x", "--timeout", "2h"]])
+def test_approve_bad_arguments_are_refused_before_asking(sb, sockdir, bridge, args):
+    b = bridge(lambda q: [{"ok": True, "approved": True}])
+    r = grove_secret_approve(sb, sockdir, *args)
+    assert r.code == 1 and b.requests == []
+
+
+def test_approve_refuses_text_the_card_could_not_show_whole_before_asking(sb, sockdir, bridge):
+    b = bridge(lambda q: [{"ok": True, "approved": True}])
+    assert grove_secret_approve(sb, sockdir, "w" * 121).code == 1
+    assert grove_secret_approve(sb, sockdir, "x", "--detail", "d" * 601).code == 1
+    assert b.requests == []
+    assert grove_secret_approve(sb, sockdir, "w" * 120, "--detail", "d" * 600).code == 0
+
+
+def test_approve_with_no_bridge_is_unreachable(sb, sockdir):
+    assert grove_secret_approve(sb, sockdir, "x").code == 22
+
+
+def grove_secret_approve(sb, sockdir, *args):
+    sb.env["GROVE_SECRETS_SOCKET"] = str(sockdir / "s.sock")
+    return sb.grove("approve", *args, ok=None)
+
+
+def test_parse_timeout():
+    sys.path.insert(0, str(CHECKOUT))
+    import grove_secret
+    assert [grove_secret.parse_timeout(t) for t in ("90", "90s", "10m", "1h", " 15 M ")] == [90, 90, 600, 3600, 900]

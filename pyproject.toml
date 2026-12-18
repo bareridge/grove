@@ -1,6 +1,6 @@
 [project]
 name = "grove"
-version = "1.3.0a0"
+version = "1.2.2a0"
 description = "grove: the worktree workflow engine, one command for Windows, WSL / Linux and macOS."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -31,7 +31,7 @@ build-backend = "setuptools.build_meta"
 # the command runs that checkout's grove.py and reads the pack around it:
 # pulling the pack (with submodule.recurse) updates both. A pack's logo is a
 # file of the pack's, loaded by path (pack.json's "logo"), not a module here.
-py-modules = ["grove", "grove_tui", "grove_peers", "grove_secret", "grove_notify", "grove_schedule", "grove_bridge", "grove_device", "grove_release"]
+py-modules = ["grove", "grove_tui", "grove_peers", "grove_secret", "grove_notify", "grove_schedule", "grove_bridge", "grove_device", "grove_review", "grove_release"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

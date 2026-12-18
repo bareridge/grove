@@ -7,6 +7,8 @@
 //   <- {"ok":true,"ciphertext":"<base64>","fingerprint":"A1B2-C3D4-E5F6-0789","device":"pixel","request":"<id>","nonce":"<nonce>"}  (only the asker can open it)
 //   An ask with "link":true is first answered with one line {"pending":true,"id":"<request id>","url":"https://<bridge>/secret/<id>"} (the url only
 //   when the bridge knows its address), then the answer above; a client that doesn't send it sees one line, as before.
+//   -> {"op":"approve","what":"boot a test kernel","detail":"...","reason":"why","timeoutMs":600000,"pid":1234,"cwd":"/path"}
+//   <- {"ok":true,"approved":true,"device":"pixel","request":"<id>"}  or  {"ok":false,"error":"..."}  (a yes from a paired device, nothing else; no value)
 //   -> {"op":"pair"}   <- {"ok":true,"code":"12345678","expires":<ms>}   (a code for a phone's secrets.register)
 //   -> {"op":"passkeys"}   <- {"ok":true,"passkeys":[{"id","name","created"}]}      -> {"op":"passkey-remove","id":"<passkey id>"}   <- {"ok":true}
 //   -> {"op":"pending"}   <- {"ok":true,"requests":[{"id","name","label","worktree","agent","expires","url"?}]}   (typed requests waiting, for grove tui; never a value)
@@ -65,7 +67,7 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
       return { ok: true };
     }
     const extra = typeof m?.op === "string" && o.ops && Object.hasOwn(o.ops, m.op) ? o.ops[m.op] : undefined;
-    if (m?.op !== "read" && m?.op !== "ask" && !extra) return { ok: false, error: 'op is "ask", "read", "pair", "pair-browser", "pending", "passkeys" or "passkey-remove".' };
+    if (m?.op !== "read" && m?.op !== "ask" && m?.op !== "approve" && !extra) return { ok: false, error: 'op is "ask", "read", "approve", "pair", "pair-browser", "pending", "passkeys" or "passkey-remove".' };
     const peer = peerFor(m.pid, m.cwd);
     if (!peer) return { ok: false, error: "That pid isn't a process of this user." };
     // The asker may go away while its place is looked up: note it now, and ask nothing of the phone for a process that has gone.
@@ -74,6 +76,16 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     const where = await o.locate(peer);
     if (gone) return { ok: false, error: "The asker went away." };
     if (extra) return await extra(m, { worktree: where.worktree, agent: where.agent, command: peer.command, reason: "" }, cancelOn);
+    if (m.op === "approve") {
+      const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
+      const r = o.broker.approve({ what: text(m.what, 4000), detail: text(m.detail, 4000), reason: text(m.reason, 300), timeoutMs: typeof m.timeoutMs === "number" ? m.timeoutMs : undefined, worktree: where.worktree, agent: where.agent, command: peer.command });
+      cancelOn(r.cancel);
+      if (m.link === true && r.id) {
+        const base = await o.baseUrl?.().catch(() => null);
+        notify({ pending: true, id: r.id, ...(base ? { url: `${base}/secret/${r.id}` } : {}) });
+      }
+      return await r.done;
+    }
     if (m.op === "ask") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
       const r = o.broker.ask({ name: m.name, label: text(m.label, 60), reason: text(m.reason, 300), pubkey: m.pubkey, worktree: where.worktree, agent: where.agent, command: peer.command });

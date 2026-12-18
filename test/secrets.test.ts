@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Broker, type AuditEntry, type PendingRequest } from "../bridge/secrets/broker";
+import { Broker, DENY_UNSIGNED, type AuditEntry, type PendingRequest } from "../bridge/secrets/broker";
 import { fingerprint, hashOf, inputText } from "../bridge/secrets/input";
 import { approvalText, DeviceKeys } from "../bridge/secrets/keys";
 import { opReader } from "../bridge/secrets/op";
@@ -165,6 +165,25 @@ describe("the broker", () => {
     expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "deny") })).toBeNull();
     expect(await r.done).toEqual({ ok: false, error: "Denied." });
     expect(s.reads).toEqual([]);
+  });
+
+  test("a deny with a missing or wrong signature says it is still waiting, and a signed one settles it", async () => {
+    const s = await setup();
+    const r = s.ask();
+    const [req] = s.broker.pending();
+    const other = phone();
+    const bad = [{ ...s.p.answer(req, "deny"), signature: undefined }, s.p.answer(req, "deny", "once", {}, other.privateKey), s.p.answer(req, "deny", "once", { ref: "op://Grove/other" })];
+    for (const m of bad) {
+      const err = await s.broker.decide({ device: "pixel", ...m });
+      expect(err).toBe(DENY_UNSIGNED);
+      expect(err).not.toMatch(/doesn.t match/);
+      expect(err).toMatch(/signature/); // grove-mobile retries a deny with a signature when the refusal says "signature"
+    }
+    expect(s.broker.pending()).toHaveLength(1);
+    // An approve with a bad signature keeps the plain wording.
+    expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "approve", "once", {}, other.privateKey) })).toMatch(/signature doesn't match/);
+    expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "deny") })).toBeNull();
+    expect(await r.done).toEqual({ ok: false, error: "Denied." });
   });
 
   test("a worktree-scope approval lets that ref through for that worktree only, until it lapses", async () => {
@@ -489,6 +508,18 @@ describe("secure input", () => {
     expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "deny") })).toBeNull();
     expect(await r.done).toEqual({ ok: false, error: "Denied." });
     expect(s.audit.find((e) => e.event === "denied")).toMatchObject({ name: "TOKEN", device: "pixel" });
+  });
+
+  test("a deny of an input request with a missing or wrong signature says it is still waiting", async () => {
+    const s = await input();
+    const r = s.ask();
+    const [req] = s.broker.pending();
+    const other = phone();
+    expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "deny", "once", {}, other.privateKey) })).toBe(DENY_UNSIGNED);
+    expect(await s.broker.decide({ device: "pixel", request: req.id, decision: "deny" })).toBe(DENY_UNSIGNED);
+    expect(s.broker.pending()).toHaveLength(1);
+    expect(await s.broker.decide({ device: "pixel", ...s.p.answer(req, "deny") })).toBeNull();
+    expect(await r.done).toEqual({ ok: false, error: "Denied." });
   });
 
   test("a bad name, a bad key, no phone or switched off are refused at once", async () => {

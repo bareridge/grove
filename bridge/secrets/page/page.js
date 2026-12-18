@@ -40,6 +40,7 @@ async function load() {
   }
   if (!r.ok) return say("This request isn't waiting: it was answered, has lapsed, or never existed.", true);
   req = await r.json();
+  if (req.kind === "approve") return loadApprove();
   $("title").textContent = `Provide ${req.label || req.name}`;
   fact("Name", req.name, true);
   fact("Reason", req.reason || "none given");
@@ -58,6 +59,63 @@ async function load() {
   tick = setInterval(left, 1000);
   left();
 }
+
+// An approval request (grove approve): the same facts, no value to type; a passkey says yes.
+function loadApprove() {
+  $("title").textContent = `Approve: ${req.what}`;
+  if (req.detail) fact("Detail", req.detail);
+  fact("Reason", req.reason || "none given");
+  fact("Worktree", req.worktree || "unknown");
+  fact("Agent", req.agent || "unknown");
+  fact("Machine", req.machine);
+  const dt = document.createElement("dt");
+  dt.textContent = "Time left";
+  const dd = document.createElement("dd");
+  dd.id = "left";
+  $("facts").append(dt, dd);
+  if (!req.credentials.length) return say("No passkey is registered yet. Register one first.", true);
+  $("approve").hidden = false;
+  tick = setInterval(() => {
+    left();
+    if (Date.now() >= req.expires) $("approve").hidden = true;
+  }, 1000);
+  left();
+}
+
+$("approve").addEventListener("click", async () => {
+  $("approve").disabled = true;
+  try {
+    say("Approve with your passkey...");
+    const got = await navigator.credentials.get({
+      publicKey: {
+        challenge: unb64(req.challenge),
+        rpId: location.hostname,
+        allowCredentials: req.credentials.map((c) => ({ type: "public-key", id: unb64(c) })),
+        userVerification: "required",
+        timeout: 60000,
+      },
+    });
+    const a = got.response;
+    const res = await fetch(`/secret/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        credentialId: b64url(new Uint8Array(got.rawId)),
+        authenticatorData: b64url(new Uint8Array(a.authenticatorData)),
+        clientDataJSON: b64url(new Uint8Array(a.clientDataJSON)),
+        signature: b64url(new Uint8Array(a.signature)),
+      }),
+    });
+    if (!res.ok) throw new Error("refused");
+    clearInterval(tick);
+    $("approve").hidden = true;
+    say("Approved. The agent can go ahead.");
+  } catch {
+    say("That didn't go through. Nothing was approved.", true);
+    $("approve").disabled = false;
+  }
+});
 
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
