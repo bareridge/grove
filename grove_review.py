@@ -824,7 +824,7 @@ def last_bot_review(reviews: list[dict]) -> dict:
         try:
             body = r.get("body") or ""
             blockers = read_posted(body)["blockers"] if re.match(r"\s*\*\*grove review:", body) else parse_review(body)["blockers"]
-            blockers = [b for b in blockers if not is_nothing(b) and not nothing_with_remark(b)]  # an early body could say "None. <remark>"
+            blockers = [b for b in blockers if not is_nothing(b)]  # a posted "None. <remark>" stays an item: the body does not say what the agent concluded
         except ValueError:  # not proof of no blockers: the caller must not approve on it
             return {"sha": sha, "blockers": [], "unreadable": True}
         return {"sha": sha, "blockers": blockers}

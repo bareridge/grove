@@ -1332,10 +1332,16 @@ def test_nothing_with_a_remark_is_no_item_when_approving_only():
     assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None. But CI has not finished."]
 
 
-def test_an_early_body_saying_none_with_a_remark_is_not_an_earlier_item():
+def test_a_posted_change_request_keeps_a_none_led_line_as_an_earlier_item():
+    """A posted body does not say what the agent concluded, so "None. But CI has not finished." under a change
+    request may be a real concern: read back, in either format, it stays an earlier item that needs a fixed: answer."""
     sha = "f1463cbff48a" + "0" * 28
-    posted = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- None. All nine CI jobs passed.\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
-    assert gr.last_bot_review([{"commit_id": sha, "body": posted}]) == {"sha": sha, "blockers": []}
+    for line in ("None. All nine CI jobs passed.", "None. But CI has not finished."):
+        old = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- {line}\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
+        assert gr.last_bot_review([{"commit_id": sha, "body": old, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
+        new = f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Fix before merging**\n1. {line}\n\n**Verified**\n- x\n"
+        assert gr.last_bot_review([{"commit_id": sha, "body": new, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
+
 
 
 def test_format_slips_fold_into_the_item_above_in_the_new_words():
