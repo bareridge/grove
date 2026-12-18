@@ -106,6 +106,9 @@ class Run:
         return f"exit {self.code}\n--- stdout\n{self.out}\n--- stderr\n{self.err}"
 
 
+# git may write and remove a *.lock (maintenance.lock) in a repo while it is copied: never part of a template.
+NO_LOCKS = shutil.ignore_patterns("*.lock")
+
 class Sandbox:
     def __init__(self, root: Path):
         self.root = root
@@ -114,7 +117,8 @@ class Sandbox:
             d.mkdir()
         self.gitconfig = root / "gitconfig"
         self.gitconfig.write_text("[user]\n\tname = grove tests\n\temail = tests@example.invalid\n"
-                                  "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+                                  "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n"
+                                  "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n", encoding="utf-8")
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
         shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
         shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
@@ -231,9 +235,9 @@ class Sandbox:
             self.git("push", "-q", "-u", "origin", "main", cwd=seed)
             keep_template("repo", [name, files, clone, policy], {"origin.git": bare, "seed": seed})
         else:
-            shutil.copytree(tpl / "origin.git", bare)
+            shutil.copytree(tpl / "origin.git", bare, ignore=NO_LOCKS)
             seed.parent.mkdir(exist_ok=True)
-            shutil.copytree(tpl / "seed", seed)
+            shutil.copytree(tpl / "seed", seed, ignore=NO_LOCKS)
             self.git("remote", "set-url", "origin", str(bare), cwd=seed)
         self.repos.append({"name": name, "url": str(bare), "scope": "work", "tracker": {"type": "jira", "project": "PROJ"},
                            "defaultChange": "ticket", "directPush": False, **policy})
@@ -262,12 +266,12 @@ class Sandbox:
         for src in (tpl / "dev").iterdir():
             if (self.dev / src.name).exists():
                 rmtree(self.dev / src.name)
-            shutil.copytree(src, self.dev / src.name)
+            shutil.copytree(src, self.dev / src.name, ignore=NO_LOCKS)
         for src in (tpl / "origin").iterdir():
             if (self.origin / src.name).exists():
                 rmtree(self.origin / src.name)
-            shutil.copytree(src, self.origin / src.name)
-        shutil.copytree(tpl / "home", self.home, dirs_exist_ok=True)
+            shutil.copytree(src, self.origin / src.name, ignore=NO_LOCKS)
+        shutil.copytree(tpl / "home", self.home, dirs_exist_ok=True, ignore=NO_LOCKS)
         if (tpl / "bin" / "prs.json").exists():
             prs = json.loads((self.bin / "prs.json").read_text(encoding="utf-8")) if (self.bin / "prs.json").exists() else {}
             prs.update(json.loads((tpl / "bin" / "prs.json").read_text(encoding="utf-8")))
