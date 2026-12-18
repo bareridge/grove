@@ -75,6 +75,12 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
 if args[:2] == ["pr", "review"] and "--body-file" in args:
     (here / "posted.md").write_text(pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"), encoding="utf-8")
     sys.exit(0)
+if args[:2] == ["api", "-X"] and "/labels" in args[3]:  # the review bot's label calls: a label is new until it is created
+    if args[2] == "GET" and "/issues/" not in args[3]:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print("{}")
+    sys.exit(0)
 if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
     print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
     sys.exit(0)

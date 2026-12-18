@@ -548,6 +548,7 @@ class FakeGitHub:
         import http.server
         import threading
         self.calls, self.reviews, self.pub, self.refuse_comments = [], [], pubkey, False
+        self.repo_labels, self.pr_labels, self.labels_status = {}, [], 200
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -562,7 +563,7 @@ class FakeGitHub:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = handle_any  # noqa: N815
+            do_GET = do_POST = do_DELETE = handle_any  # noqa: N815
 
             def log_message(self, *a):
                 pass
@@ -579,6 +580,27 @@ class FakeGitHub:
             return 201, {"token": "inst-token"}
         if auth != "Bearer inst-token":
             return 401, {}
+        if "/labels" in path:
+            if self.labels_status != 200:
+                return self.labels_status, {"message": "Resource not accessible by integration"}
+            from urllib.parse import unquote
+            if method == "GET" and "/issues/" not in path:
+                name = unquote(path.rsplit("/", 1)[1])
+                return (200, self.repo_labels[name]) if name in self.repo_labels else (404, {})
+            if method == "POST" and path.endswith("/labels") and "/issues/" not in path:
+                if body["name"] in self.repo_labels:
+                    return 422, {}
+                self.repo_labels[body["name"]] = body
+                return 201, body
+            if method == "POST":
+                self.pr_labels += [l for l in body["labels"] if l not in self.pr_labels]
+                return 200, [{"name": l} for l in self.pr_labels]
+            if method == "DELETE":
+                name = unquote(path.rsplit("/", 1)[1])
+                if name not in self.pr_labels:
+                    return 404, {}
+                self.pr_labels.remove(name)
+                return 200, []
         if method == "GET" and _re.search(r"/pulls/\d+/reviews", path):
             return 200, self.reviews
         if method == "POST" and path.endswith("/reviews"):
@@ -1314,3 +1336,75 @@ def test_a_posted_change_request_keeps_a_none_led_line_as_an_earlier_blocker():
     for line in ("None. All nine CI jobs passed.", "None. But CI has not finished."):
         posted = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- {line}\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
         assert gr.last_bot_review([{"commit_id": sha, "body": posted, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
+
+
+# --- GH-119: triage's labels on the PR (a fake GitHub only) ----------------------------------
+
+def app_with_triage(sb, pr, app, scores, labels=()):
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    srv, url, _ = fake_decisions_server(lambda: (200, {"answers": {k: {"noul": v} for k, v in scores.items()}}))
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = url
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[{"name": l} for l in labels], files=[{"path": "feature.py"}], additions=2, deletions=0,
+              statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    app.pr_labels = list(labels)
+    return srv
+
+
+def test_label_names_use_the_prefix_and_the_rules_can_rename_them(tmp_path):
+    scores = {"docs": 0.9, "userspace": 0.8, "tested": 0.1, "bug": 0.2}
+    assert sorted(gr.label_names(scores)) == ["grove: docs", "grove: no-test-line", "grove: userspace-risk"]
+    (tmp_path / ".grove").mkdir()
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- docs: documentation\n", encoding="utf-8")
+    assert "documentation" in gr.label_names(scores, gr.load_rules(tmp_path))
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- post: off\n", encoding="utf-8")
+    assert gr.label_plan({"ok": True, "scores": scores}, gr.load_rules(tmp_path), []) is None
+    assert gr.label_plan({"ok": False, "scores": {}}, gr.load_rules(tmp_path / "none"), []) is None
+
+
+def test_labels_are_added_created_once_and_follow_a_re_score(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9}, labels=["full-review", "mine", "grove: bug"])
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Labels: added grove: docs; removed grove: bug" in r.out
+    assert sorted(app.pr_labels) == ["full-review", "grove: docs", "mine"]  # not a label without the prefix was touched
+    creates = [c for c in app.calls if c[0] == "POST" and c[1].endswith("/labels") and "/issues/" not in c[1]]
+    assert [c[3]["name"] for c in creates] == ["grove: docs"] and creates[0][3]["color"] and creates[0][3]["description"]
+    assert len(post_calls(app)) == 1
+
+
+def test_a_dry_run_applies_no_label(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    try:
+        r = sb.grove("review", "demo", "12")
+    finally:
+        srv.shutdown()
+    assert "would add grove: docs" in r.out and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_no_triage_key_leaves_the_labels_alone(sb, pr, app):
+    sb.env.pop("GROVE_REVIEW_TRIAGE_KEY", None)
+    app.pr_labels = ["grove: bug"]
+    sb.grove("review", "demo", "12", "--post")
+    assert app.pr_labels == ["grove: bug"] and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_a_refused_label_call_is_reported_and_the_review_is_still_posted(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    app.labels_status = 403
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Posted as the App" in r.out and len(post_calls(app)) == 1
+    assert "Labels not fully applied" in r.text and "Pull requests: read and write" in r.text
+
+
+def test_without_an_app_the_labels_go_through_gh(tiers, pr):
+    tiers.model["scores"] = {"docs": 0.9, "tested": 0.9}
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "Labels: added grove: docs" in r.out
+    calls = (tiers.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert "api -X GET /repos/" in calls and "api -X POST /repos/" in calls and "/issues/12/labels" in calls
