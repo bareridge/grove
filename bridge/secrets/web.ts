@@ -14,6 +14,12 @@
 //   (finish takes {request: <id>, ...registration} in place of {code, ...})
 //   GET  /secret/_/<file>        the page's own script and style
 //
+// With GM_SECRETS_LINKS set (and only then: otherwise none of these exist), the same page answers a linked peer's requests:
+//   GET  /secret/link/<peer>/<id>           the page (the same one)
+//   GET  /secret/link/<peer>/<id>/info      the peer's request as the page shows it, and which local passkeys the peer's phone trusts
+//   POST /secret/link/<peer>/<id>/provide   the sealed value and the passkey's assertion, forwarded untouched; the peer checks them
+//   POST /secret/link/<peer>/trust          {credentialId} -> {state, match, expires}: asks the peer's phone to trust a local passkey (post again to poll)
+//
 // With the vault on (GM_VAULT=on; absent otherwise, and then none of these exist) a passkey can use it from the browser:
 //   GET  /secret/vault                 the page
 //   GET  /secret/vault/state           {installed, setup, passkeys: [{credentialId, name, vault}], pending: [{id, op, name, worktree, agent, expires}]}
@@ -37,6 +43,8 @@ import type { DeviceKeys } from "./keys";
 import { rawRequesterKey } from "./input";
 import { challengeOf, checkRegistration, enrollText, passkeyKey, PASSKEY_REFUSED, rpIdOf, verifyAssertion } from "./passkey";
 import type { BrowserVault } from "./browser-vault";
+import type { LinkClient } from "./link-client";
+import { matchCode } from "./link";
 
 const PAGE_DIR = join(import.meta.dir, "page");
 const ASSETS: Record<string, string> = {
@@ -65,7 +73,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 const fixed = (status: number, message: string) => json({ error: message }, status);
 const file = (name: string, type: string) => new Response(Bun.file(join(PAGE_DIR, name)), { headers: { ...HEADERS, "content-type": type } });
 
-export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: BrowserVault; now?: () => number }): HttpHandler {
+export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: BrowserVault; link?: LinkClient; now?: () => number }): HttpHandler {
   const now = o.now ?? Date.now;
   /** The challenge handed out for a pairing code, so the registration answers this one. */
   const challenges = new Map<string, { challenge: string; user: string }>();
@@ -197,6 +205,60 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
     return null;
   }
 
+  /** The routes for a linked peer's requests: null when none of them is this request's. */
+  async function linkRoutes(req: Request, ctx: HttpContext, parts: string[]): Promise<Response | null> {
+    const [, , key, a, b] = parts;
+    const peer = o.link!.peer(key);
+    if (!peer) return fixed(404, "Not found.");
+    const get = req.method === "GET";
+    const post = req.method === "POST";
+    const isPage = get && ID.test(a ?? "") && parts.length === 4;
+    const isInfo = get && ID.test(a ?? "") && b === "info" && parts.length === 5;
+    const isProvide = post && ID.test(a ?? "") && b === "provide" && parts.length === 5;
+    const isTrust = post && a === "trust" && parts.length === 4;
+    if (!isPage && !isInfo && !isProvide && !isTrust) return null;
+    if (isPage) return file("request.html", "text/html; charset=utf-8");
+    // The passkey is for the address the peer was told this bridge has: a page opened at another name could not use it.
+    if (!peer.connected || !peer.origin) return fixed(409, "The link to that bridge is down.");
+    if (ctx.origin !== peer.origin) return fixed(409, `Open this page at ${peer.origin}.`);
+    const locals = o.keys.list.filter((d) => d.kind === "passkey");
+
+    if (isInfo) {
+      const r = peer.request(a);
+      if (!r) return fixed(404, "That request isn't waiting.");
+      return json({
+        ...r,
+        peer: peer.host,
+        credentials: locals.filter((d) => peer.credentials.includes(d.credentialId!)).map((d) => d.credentialId),
+        untrusted: locals.filter((d) => !peer.credentials.includes(d.credentialId!)).map((d) => ({ credentialId: d.credentialId, name: d.name })),
+      });
+    }
+
+    const m = await body(req, ctx);
+    if (!m) return fixed(400, PASSKEY_REFUSED);
+    if (isProvide) {
+      const credentialId = m.credentialId;
+      if (typeof credentialId !== "string" || !peer.credentials.includes(credentialId) || !o.keys.passkeyByCredential(credentialId) || !peer.request(a)) {
+        o.broker.record({ event: "refused", request: a, note: "linked passkey: not one the peer trusts, or the request isn't waiting" });
+        return fixed(400, PASSKEY_REFUSED);
+      }
+      // Forwarded as they came: this bridge neither opens nor changes them, and the peer checks them itself.
+      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
+      if (r.t !== "ok") o.broker.record({ event: "refused", request: a, device: o.keys.passkeyByCredential(credentialId)?.id, note: "linked passkey: the peer refused it" });
+      return r.t === "ok" ? json({ ok: true }) : fixed(400, PASSKEY_REFUSED);
+    }
+
+    // isTrust: ask the peer's phone to trust one of this bridge's passkeys.
+    const d = o.keys.passkeyByCredential(m.credentialId);
+    if (!d) return fixed(400, "That passkey isn't registered here.");
+    // No limit here: the page polls this route while the peer's phone decides, and the peer limits new asks itself.
+    const r = await peer.ask("secrets.link.trust", { origin: peer.origin, credentialId: d.credentialId, publicKey: d.publicKey, alg: d.alg, name: d.name });
+    if (r.t !== "secrets.link.trust") return fixed(409, typeof r.message === "string" ? r.message.slice(0, 200) : "That didn't go through.");
+    // The peer's own code (derived from the key it was sent) must equal this bridge's: a peer that was sent another key shows another code.
+    const match = matchCode(d.credentialId!, d.publicKey);
+    return json({ state: r.state, match: r.match === match ? match : "", expires: r.expires, error: r.error });
+  }
+
   return async (req, ctx) => {
     const path = ctx.url.pathname.replace(/\/+$/, "");
     const parts = path.split("/").filter(Boolean); // ["secret", ...]
@@ -205,6 +267,10 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
 
     if (o.vault) {
       const handled = await vaultRoutes(req, ctx, parts);
+      if (handled) return handled;
+    }
+    if (o.link && a === "link") {
+      const handled = await linkRoutes(req, ctx, parts);
       if (handled) return handled;
     }
 

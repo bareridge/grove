@@ -58,3 +58,19 @@ def test_pending_requests_keeps_only_well_formed_links(tmp_path, monkeypatch):
     assert [r["url"] for r in grove_secret.pending_requests()] == [LINK]
     monkeypatch.setattr(grove_secret, "_exchange", lambda *a, **k: (_ for _ in ()).throw(grove_secret.SecretError("down")))
     assert grove_secret.pending_requests() == []
+
+
+def test_a_linked_peers_request_keeps_its_page_on_this_bridge(monkeypatch, capsys):
+    page = "https://box.example.ts.net/secret/link/0a1b2c3d/" + REQ["id"]
+    replies = {"requests": [REQ, {**REQ, "url": page, "linked": True, "machine": "node"}, {**REQ, "url": "https://box.example.ts.net/secret/link/nothex!!/" + REQ["id"], "linked": True}]}
+    monkeypatch.setattr(grove_secret, "_exchange", lambda *a, **k: {"ok": True, **replies})
+    rows = grove_secret.pending_requests()
+    assert [r["url"] for r in rows] == [LINK, page]
+    assert "linked" not in rows[0] and rows[1]["linked"] is True and rows[1]["machine"] == "node"
+
+
+def test_secret_passkeys_names_the_origin_of_a_linked_one(monkeypatch, capsys):
+    keys = [{"id": "passkey-a", "name": "Desk"}, {"id": "linked-b", "name": "Desk", "origin": "https://box.example.ts.net"}]
+    monkeypatch.setattr(grove_secret, "_simple", lambda *a, **k: {"ok": True, "passkeys": keys})
+    assert grove_secret.main_passkeys(None) == 0
+    assert capsys.readouterr().out.splitlines() == ["passkey-a\tDesk", "linked-b\tDesk\tlinked https://box.example.ts.net"]

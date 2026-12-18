@@ -7,12 +7,14 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { join } from "node:path";
 import type { BridgeExtension, Conn, ExtensionFactory } from "../extension";
-import { Broker, type AuditEntry, type PendingRequest } from "./broker";
+import { Broker, LINK_TRUST_WHAT, type AuditEntry, type PendingRequest } from "./broker";
 import { DeviceKeys } from "./keys";
 import { opReader, tokenFile, type RunOp, runOp } from "./op";
 import { locateOnHost, worktreeName, type Where } from "../peer";
 import { listenSecrets } from "./socket";
 import { secretWeb } from "./web";
+import { linkMessages, LinkTrust, trustList } from "./link";
+import { LinkClient, linkTargets } from "./link-client";
 import type { VaultFactory } from "./vault";
 
 /** What a phone's push needs to know of a request: the shape of a mobile `Notice`, with no secret in it. */
@@ -56,6 +58,15 @@ export interface SecretsConfig {
   sealed?: VaultFactory;
   /** This bridge's address for links (`https://<name>`): given by main.ts, which knows the port. Absent: no link is printed. */
   baseUrl?: () => Promise<string | null>;
+  /**
+   * One passkey for linked machines (opt-in; both off by default, and then nothing about them exists).
+   * `links` (GM_SECRETS_LINKS): peers (WebSocket addresses) whose typed requests this bridge also shows a page for.
+   * `trust` (GM_SECRETS_TRUST): origins of linked bridges whose passkeys this bridge's phone may approve to answer here.
+   */
+  links?: string[];
+  trust?: string[];
+  /** Tests give their own WebSocket for the link to a peer. */
+  linkWS?: typeof WebSocket;
   /** Tests give their own view of /proc. */
   peer?: Parameters<typeof listenSecrets>[0]["peer"];
 }
@@ -71,6 +82,8 @@ export function secretsConfigFromEnv(env: Record<string, string | undefined> = p
     vault: env.GM_SECRETS_VAULT || "Grove",
     op: /^(on|1|true|yes)$/i.test(env.GM_SECRETS_OP ?? ""),
     tokenFile: tokenFile(env),
+    links: linkTargets(env.GM_SECRETS_LINKS).urls,
+    trust: trustList(env.GM_SECRETS_TRUST).origins,
   };
 }
 
@@ -97,7 +110,9 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         host.log(`secrets: couldn't write the audit trail: ${err?.message ?? err}`);
       }
     };
+    let link: ReturnType<typeof linkMessages> | null = null;
     const onChange = (pending: PendingRequest[], added?: PendingRequest) => {
+      link?.changed();
       for (const c of watchers) c.send({ t: "secrets.pending", requests: pending });
       if (added)
         cfg.notify?.({
@@ -107,8 +122,8 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
           grove: "",
           groveName: "",
           // Where and who and which reference: never a value, and not the agent's own reason text.
-          title: added.op === "enroll" ? "Vault in a browser: approve on this phone" : `${added.kind === "pair" ? "Browser passkey" : added.kind === "approve" ? "Approval requested" : "Secret requested"}: ${added.kind === "pair" ? "approve on this phone" : added.worktree || "an agent"}`,
-          body: added.op === "enroll" ? `A browser asks to keep a copy of the vault key behind a passkey (${(added.detail ?? "").split("\n").join(", ")})` : added.kind === "pair" ? `A browser asks to register a passkey (${(added.detail ?? "").split("\n").join(", ")})` : `${added.agent || "An agent"} ${added.kind === "approve" ? `asks to ${added.what}` : `wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`}`,
+          title: added.what === LINK_TRUST_WHAT ? "Linked bridge passkey: approve on this phone" : added.op === "enroll" ? "Vault in a browser: approve on this phone" : `${added.kind === "pair" ? "Browser passkey" : added.kind === "approve" ? "Approval requested" : "Secret requested"}: ${added.kind === "pair" ? "approve on this phone" : added.worktree || "an agent"}`,
+          body: added.what === LINK_TRUST_WHAT ? `A linked bridge asks this one to trust a passkey (${(added.detail ?? "").split("\n").join(", ")})` : added.op === "enroll" ? `A browser asks to keep a copy of the vault key behind a passkey (${(added.detail ?? "").split("\n").join(", ")})` : added.kind === "pair" ? `A browser asks to register a passkey (${(added.detail ?? "").split("\n").join(", ")})` : `${added.agent || "An agent"} ${added.kind === "approve" ? `asks to ${added.what}` : `wants ${added.kind === "input" ? `a value for ${added.name}` : added.kind === "vault" ? `to unseal the vault to ${added.op}${added.name ? ` ${added.name}` : ""}` : added.ref}`}`,
           tag: `secret:${added.id}`,
           at: Date.now(),
         });
@@ -140,7 +155,15 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
     } catch (e: any) {
       host.log(`vault: not started: ${String(e?.message ?? e).slice(0, 100)}`);
     }
-    const web = secretWeb({ broker, keys, vault: vaultPart?.browser });
+    // One passkey for linked machines: each half exists only when its own setting names something.
+    const linkTrust = cfg.trust?.length ? new LinkTrust(join(dir, "linked-passkeys.json"), cfg.trust) : null;
+    link = linkTrust ? linkMessages({ trust: linkTrust, broker }) : null;
+    const linkClient = cfg.links?.length ? new LinkClient(cfg.links, { origin: async () => (await cfg.baseUrl?.()) ?? null, log: host.log, WS: cfg.linkWS }) : null;
+    const web = secretWeb({ broker, keys, vault: vaultPart?.browser, link: linkClient ?? undefined });
+    /** A passkey of this bridge was removed: tell the peers that trusted it (best effort: a peer's own removal is what counts). */
+    const untrustEverywhere = (credentialId: string) => {
+      for (const p of linkClient?.peers ?? []) if (p.connected && p.origin) void p.ask("secrets.link.untrust", { origin: p.origin, credentialId });
+    };
     let socket: { stop(): void } | null = null;
     const stopWatching = (conn: Conn) => void watchers.delete(conn);
 
@@ -156,6 +179,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       // The messages are described in docs/bridge-protocol.md ("Secrets").
       messages: {
         ...vaultPart?.messages,
+        ...link?.messages,
         "secrets.register": async (conn, m) => {
           const err = await keys.register(m);
           conn.send(err ? { t: "error", id: m.id, message: err } : { t: "ok", id: m.id });
@@ -170,11 +194,18 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
           conn.send({ t: "ok", id: m.id });
         },
         // Passkeys registered from a desktop browser: listed and removed here (a phone has no entry in this list).
-        "secrets.passkeys": (conn, m) => conn.send({ t: "secrets.passkeys", id: m.id, passkeys: keys.passkeyList() }),
+        "secrets.passkeys": (conn, m) => conn.send({ t: "secrets.passkeys", id: m.id, passkeys: [...keys.passkeyList(), ...(linkTrust?.summary() ?? [])] }),
         "secrets.passkey.remove": async (conn, m) => {
+          if (linkTrust && (await linkTrust.remove(m.device))) {
+            broker.record({ event: "unpaired", device: m.device, note: "linked passkey" });
+            link?.changed(); // the watching bridges' pages stop offering it
+            return conn.send({ t: "ok", id: m.id });
+          }
+          const credentialId = keys.get(m.device)?.credentialId;
           if (!(await keys.removePasskey(m.device))) return conn.send({ t: "error", id: m.id, message: "No passkey has that id." });
           broker.record({ event: "unpaired", device: m.device, note: "passkey" });
           conn.send({ t: "ok", id: m.id });
+          if (credentialId) untrustEverywhere(credentialId);
         },
         "secrets.provide": (conn, m) => {
           const err = broker.provide(m);
@@ -188,16 +219,21 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       start: async () => {
         if (cfg.enabled === false) return;
         await keys.load();
-        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log });
+        await linkTrust?.load();
+        for (const bad of trustList(host.env.GM_SECRETS_TRUST).bad) host.log(`secrets: GM_SECRETS_TRUST: "${bad.slice(0, 60)}" isn't an https origin; ignored`);
+        for (const bad of linkTargets(host.env.GM_SECRETS_LINKS).bad) host.log(`secrets: GM_SECRETS_LINKS: "${bad.slice(0, 60)}" isn't a bridge address; ignored`);
+        linkClient?.start();
+        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere });
         host.log(`secrets: asking on ${socketPath}; ${keys.list.length} paired device${keys.list.length === 1 ? "" : "s"}`);
       },
       stop: () => {
         broker.stop();
+        linkClient?.stop();
         vaultPart?.stop();
         socket?.stop();
         socket = null;
       },
-      close: stopWatching,
+      close: (conn) => (stopWatching(conn), link?.close(conn)),
     };
   };
 }
