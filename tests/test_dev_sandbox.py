@@ -156,3 +156,16 @@ def test_this_machines_xdg_folders_never_reach_the_sandbox(tmp_path, monkeypatch
         assert all(list(d.iterdir()) == [] for d in decoy.iterdir())
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="XDG_RUNTIME_DIR is POSIX")
+def test_the_real_bridge_is_never_reachable_from_the_sandbox(tmp_path, monkeypatch):
+    # The bridge's secrets and notify sockets default to $XDG_RUNTIME_DIR/grove-bridge/; GM_* name them too.
+    from conftest import Sandbox
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "real-run"))
+    monkeypatch.setenv("GM_SECRETS_SOCKET", str(tmp_path / "real-run" / "secrets.sock"))
+    monkeypatch.setenv("GM_NOTIFY_SOCKET", str(tmp_path / "real-run" / "notify.sock"))
+    (tmp_path / "sb").mkdir()
+    sb = Sandbox((tmp_path / "sb").resolve())
+    assert not any(k.startswith("GM_") for k in sb.env)
+    assert Path(sb.env["XDG_RUNTIME_DIR"]).is_relative_to(sb.root) and Path(sb.env["XDG_RUNTIME_DIR"]).is_dir()

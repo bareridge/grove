@@ -57,7 +57,7 @@ WINDOWS = os.name == "nt"
 DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "JIRA_EMAIL", "JIRA_API_TOKEN",
         "JIRA_SITE", "VIRTUAL_ENV", "OneDrive", "OneDriveCommercial", "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")  # else ~/.cache etc. are the real ones, not the sandbox HOME's
-DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "UV_")  # GROVE_REAP_* is set again below
+DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "UV_", "GM_")  # GROVE_REAP_* is set again below; GM_* would point at the real bridge
 
 GH_STUB = r'''
 import json, pathlib, sys
@@ -157,6 +157,12 @@ class Sandbox:
             # Never this machine's own Jira token from the Windows user environment.
             "GROVE_USER_ENV": "0",
         })
+        if not WINDOWS:
+            # The bridge's sockets default to $XDG_RUNTIME_DIR/grove-bridge/: this machine's own would reach
+            # its real bridge, and a secret or approval request would go to the owner's phone.
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
         self.env = env
 
     def _stub(self, name: str, script: str) -> None:
