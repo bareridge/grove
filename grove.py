@@ -242,6 +242,24 @@ import time
 import unicodedata
 from pathlib import Path
 
+try:
+    import grove_fs
+except ImportError:  # an editable install made before grove_fs existed does not list it: load it from beside this file
+    import importlib.util as _ilu
+    _path = Path(__file__).with_name("grove_fs.py")
+    if _path.exists():
+        _spec = _ilu.spec_from_file_location("grove_fs", _path)
+        grove_fs = _ilu.module_from_spec(_spec)
+        sys.modules["grove_fs"] = grove_fs
+        _spec.loader.exec_module(grove_fs)
+    else:  # grove.py copied alone: plain reads and replaces, as before grove_fs
+        class grove_fs:  # noqa: N801 - stands in for the module
+            replace = staticmethod(os.replace)
+
+            @staticmethod
+            def read_text(path, encoding="utf-8"):
+                return Path(path).read_text(encoding=encoding)
+
 
 class _OnFirstUse:
     """A module imported the first time it is used: psutil (the holder checks)
@@ -596,7 +614,7 @@ FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+
 
 
 def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json.loads(grove_fs.read_text(path, "utf-8-sig"))
 
 
 # The state files grove writes under ~/.grove carry "format": N, the shape of that file. An
@@ -4008,7 +4026,7 @@ def _update_json(cfg: Path, change) -> bool:
     cfg.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg.with_name(cfg.name + ".grove-tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg)
+    grove_fs.replace(tmp, cfg)
     return True
 
 
@@ -4083,7 +4101,7 @@ def codex_trust(path: Path) -> None:
                 raise ValueError(f"it would not parse with the trust added ({e}), so grove leaves it alone")
         tmp = cfg.with_name(cfg.name + ".grove-tmp")
         tmp.write_text(new, encoding="utf-8")
-        os.replace(tmp, cfg)
+        grove_fs.replace(tmp, cfg)
         print(f"  trusted {path} for Codex")
     except (OSError, ValueError) as e:
         warn(f"could not pre-trust {path} for Codex ({cfg}): {e}")
@@ -8203,7 +8221,7 @@ def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
 
 def queue_read() -> dict:
     try:
-        data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(grove_fs.read_text(QUEUE_FILE))
         if state_newer(QUEUE_FILE, data):
             return {"next": 1, "items": []}
         if isinstance(data, dict) and isinstance(data.get("items"), list):
@@ -8219,7 +8237,7 @@ def queue_write(q: dict) -> None:
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = QUEUE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(stamped(q), indent=2), encoding="utf-8")
-    os.replace(tmp, QUEUE_FILE)
+    grove_fs.replace(tmp, QUEUE_FILE)
 
 
 def queue_argv(a) -> list[str]:

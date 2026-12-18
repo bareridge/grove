@@ -51,6 +51,15 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    import grove_fs
+except ImportError:  # an editable install made before grove_fs existed does not list it: load it from beside this file
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("grove_fs", Path(__file__).with_name("grove_fs.py"))
+    grove_fs = _ilu.module_from_spec(_spec)
+    sys.modules["grove_fs"] = grove_fs
+    _spec.loader.exec_module(grove_fs)
+
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 START_STEPS = ("quick", "ticket", "review", "nudge")
 STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
@@ -91,7 +100,7 @@ def local_path(g) -> Path:
 
 def _read(path: Path, default):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(grove_fs.read_text(path))
     except FileNotFoundError:
         return default
     except (OSError, ValueError) as e:
@@ -102,7 +111,7 @@ def _write(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    grove_fs.replace(tmp, path)
 
 
 def read_defs(path: Path) -> list[dict]:
