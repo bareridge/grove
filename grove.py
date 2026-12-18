@@ -12926,6 +12926,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="print the plan (last tag, PRs since, next version) and stop; changes nothing")
     sp.add_argument("--hold", help="PR numbers held out of the test list's blocking boxes (comma separated), behind a flag that ships off")
     sp.add_argument("--restart", action="store_true", help="forget a release in progress and plan again")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("notify", cmd_notify, "tell the user on their phone (a push through the grove bridge): a task finished, you need their input, a result; never blocks")
     sp.add_argument("title", nargs="?", help="the notification's title (one line, up to 120 characters)")
     sp.add_argument("body", nargs="?", help="more text (up to 1000 characters)")

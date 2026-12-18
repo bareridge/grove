@@ -82,29 +82,33 @@ def validate(raw) -> list[str]:
         for i, x in enumerate(d):
             if not (isinstance(x, dict) and isinstance(x.get("repo"), str) and isinstance(x.get("pin"), str)):
                 out.append(f"downstream[{i}] needs a 'repo' and a 'pin' file")
-            elif not all(isinstance(p, str) for p in x.get("prepare", [])):
+            elif "prepare" in x and not (isinstance(x["prepare"], list) and all(isinstance(p, str) for p in x["prepare"])):
                 out.append(f"downstream[{i}].prepare is a list of strings")
     return out
 
 
-def detect_version_files(root: Path) -> list[str]:
-    """The common manifests that carry a version, in root."""
+def detect_version_files(root: Path, source=None) -> list[str]:
+    """The common manifests that carry a version, in root; or, with source (a function giving a root
+    file's text, or None when it is not there), in what source reads: the branch being released."""
     found = []
     for name in MANIFESTS:
-        p = root / name
-        if p.is_file() and read_version(p) is not None:
+        if source is not None:
+            text = source(name)
+            if text is not None and version_in(name, text) is not None:
+                found.append(name)
+        elif (root / name).is_file() and read_version(root / name) is not None:
             found.append(name)
     return found
 
 
-def normalize(raw: dict | None, default_branch: str, root: Path | None = None) -> dict:
+def normalize(raw: dict | None, default_branch: str, root: Path | None = None, source=None) -> dict:
     """The release section with every default filled in. A repo with none works: the stable branch is
     its default branch, released from itself, the version files are the manifests found."""
     raw = raw if isinstance(raw, dict) else {}
     stable = raw.get("stable") or default_branch or "main"
     files = raw.get("versionFiles")
     if files is None:
-        files = detect_version_files(root) if root else []
+        files = detect_version_files(root, source) if (root or source) else []
     return {
         "stable": stable,
         "from": raw.get("from") or stable,
@@ -144,11 +148,40 @@ def version_from_tag(policy: dict, tag: str) -> str | None:
     if not (tag.startswith(pre) and tag.endswith(post)):
         return None
     v = tag[len(pre):len(tag) - len(post) if post else None]
-    return v if VERSION_RE.match(v) else None
+    m = VERSION_RE.match(v)
+    return v if m and not m[4] else None  # X.Y.Z only: an edge pre-release tag is not a release
 
 
 _TOML_VERSION = re.compile(r'^(\s*version\s*=\s*)(["\'])([^"\']+)\2', re.M)
-_JSON_VERSION = re.compile(r'(?:^|[{,])(\s*"version"\s*:\s*)"([^"]+)"', re.M)
+
+
+def json_top_version(text: str):
+    """(start, end) of the string value of the top-level "version" key of a JSON object, or None: a
+    "version" nested in another object (a config section) is not the package's own."""
+    depth, i, n = 0, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if depth == 1 and text[i + 1:j] == "version":
+                m = re.compile(r'\s*:\s*"([^"\\]*)"').match(text, j + 1)
+                if m:
+                    return m.start(1), m.end(1)
+            i = j
+        i += 1
+    return None
+
+
+def write_text(path: Path, text: str) -> None:
+    """Write text exactly (no newline translation); Path.write_text only takes newline= from Python 3.10."""
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
 _GRADLE_VERSION = re.compile(r'^(\s*version\s*=?\s*)(["\'])([^"\']+)\2', re.M)
 
 
@@ -162,49 +195,52 @@ def _table_span(text: str, headers: tuple[str, ...]) -> tuple[int, int] | None:
     return None
 
 
-def _find(path: Path, text: str):
-    """(regex match, group index of the version) of the file's own version, or None."""
-    name = path.name
+def _find(name: str, text: str):
+    """(start, end) of the file's own version in text, or None."""
     if name.endswith(".json"):
-        m = _JSON_VERSION.search(text)
-        return (m, 2) if m else None
+        return json_top_version(text)
     if name.endswith(".toml"):
         span = _table_span(text, ("project", "package", "tool.poetry"))
-        if not span:
-            return None
-        m = _TOML_VERSION.search(text, *span)
-        return (m, 3) if m else None
-    if name.endswith((".gradle", ".kts")):
+        m = _TOML_VERSION.search(text, *span) if span else None
+    elif name.endswith((".gradle", ".kts")):
         m = _GRADLE_VERSION.search(text)
-        return (m, 3) if m else None
-    m = _TOML_VERSION.search(text)
-    return (m, 3) if m else None
+    else:
+        m = _TOML_VERSION.search(text)
+    return (m.start(3), m.end(3)) if m else None
+
+
+def version_in(name: str, text: str) -> str | None:
+    hit = _find(name, text)
+    return text[hit[0]:hit[1]] if hit else None
+
+
+def read_text(path: Path) -> str:
+    """The file's text exactly as stored (no newline translation, so CRLF files stay CRLF)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
 
 
 def read_version(path: Path) -> str | None:
     try:
-        text = path.read_text(encoding="utf-8")
+        return version_in(path.name, read_text(path))
     except OSError:
         return None
-    hit = _find(path, text)
-    return hit[0].group(hit[1]) if hit else None
 
 
 def set_version(path: Path, new: str) -> str | None:
     """Write new as the file's version; the old one, or None when the file has none."""
-    text = path.read_text(encoding="utf-8")
-    hit = _find(path, text)
+    text = read_text(path)
+    hit = _find(path.name, text)
     if not hit:
         return None
-    m, g = hit
-    path.write_text(text[:m.start(g)] + new + text[m.end(g):], encoding="utf-8", newline="")
-    return m.group(g)
+    write_text(path, text[:hit[0]] + new + text[hit[1]:])
+    return text[hit[0]:hit[1]]
 
 
 def replace_pin(path: Path, names: list[str], old_tag: str | None, new_tag: str) -> int:
     """Move a downstream's pin: on every line that names the upstream repo (any of names), the old tag
     (or, with none known, any X.Y.Z tag after a '#', '@' or '/') becomes new_tag. How many lines changed."""
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = read_text(path).splitlines(keepends=True)
     changed = 0
     for i, line in enumerate(lines):
         if not any(n.lower() in line.lower() for n in names):
@@ -217,7 +253,7 @@ def replace_pin(path: Path, names: list[str], old_tag: str | None, new_tag: str)
             lines[i] = new
             changed += 1
     if changed:
-        path.write_text("".join(lines), encoding="utf-8", newline="")
+        write_text(path, "".join(lines))
     return changed
 
 
@@ -304,12 +340,13 @@ class Release:
 
     def __init__(self, g, a):
         self.g, self.a = g, a
-        self.repo = self._repo_name()
+        self.repo, self.version_arg = self._repo_and_version()
         entry = g.find_repo(self.repo)
         if not entry:
             raise ReleaseError(f"{self.repo} is not a repo grove manages (grove policy lists them).")
         self.entry = entry
-        self.slug = g.repo_slug(self.repo)
+        # Where the repo's PRs live and the remote that reaches it (a fork's, not always the URL's upstream and origin).
+        self.slug, self.remote = g.pr_home(self.repo)
         self.R = ["-R", self.slug] if self.slug else []  # no GitHub slug (a local origin): gh finds the repo from the clone
         self.base = Path(g.DEV_ROOT) / self.repo / "main"
         if not (self.base / ".git").exists():
@@ -319,14 +356,23 @@ class Release:
         self.policy = normalize(entry.get("release"), self._default_branch(), self.base)
 
     # -- plumbing
-    def _repo_name(self) -> str:
-        name = getattr(self.a, "repo", None)
-        if name and (self.g.find_repo(name)):
-            return name
+    def _repo_and_version(self) -> tuple[str, str | None]:
+        """The repo and the version asked for. `grove release minor` inside a repo's folder is that repo's
+        minor release (the first word is no repo, but a version); any other unknown name is refused."""
+        name, version = getattr(self.a, "repo", None), getattr(self.a, "version", None)
+        if name and not self.g.find_repo(name):
+            if name in ("patch", "minor", "major") or VERSION_RE.match(name.lstrip("v")):
+                if version:
+                    raise ReleaseError(f"Two versions given ({name} and {version}): name the repo first, grove release <repo> <version>.")
+                name, version = None, name
+            else:
+                raise ReleaseError(f"{name} is not a repo grove manages (grove policy lists them), nor a version (patch, minor, major, X.Y.Z).")
+        if name:
+            return name, version
         here = Path.cwd().resolve()
         dev = Path(self.g.DEV_ROOT).resolve()
         try:
-            return here.relative_to(dev).parts[0]
+            return here.relative_to(dev).parts[0], version
         except (ValueError, IndexError):
             raise ReleaseError("Name the repo: grove release <repo> (or run it inside one's folder).") from None
 
@@ -369,7 +415,7 @@ class Release:
             raise ReleaseError(f"'{command}' failed (exit {r.returncode}) in {cwd}. Fix it there and run grove release {self.repo} again.")
 
     def _default_branch(self) -> str:
-        ref = self.git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+        ref = self.git("symbolic-ref", "--short", f"refs/remotes/{self.remote}/HEAD", check=False)
         return ref.split("/", 1)[1] if "/" in ref else "main"
 
     # -- 1. plan
@@ -379,11 +425,19 @@ class Release:
         tags = [t for t in tags if version_from_tag(self.policy, t)]
         return tags[0] if tags else None
 
+    def show(self, ref: str, name: str) -> str | None:
+        """A file's text at a ref, or None when it is not there."""
+        r = subprocess.run(["git", "show", f"{ref}:{name}"], cwd=self.base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
     def plan(self) -> dict:
-        self.git("fetch", "--tags", "--quiet", "origin")
-        src = f"origin/{self.policy['from']}"
-        if self.git("rev-parse", "--verify", "--quiet", src, check=False) == "":
+        self.git("fetch", "--tags", "--quiet", self.remote)
+        src = f"{self.remote}/{self.policy['from']}"
+        source = self.git("rev-parse", "--verify", "--quiet", src, check=False)
+        if not source:
             raise ReleaseError(f"{src} does not exist: set the release policy's 'from' (grove policy {self.repo} --set release=...).")
+        # What is released is the source branch as fetched: its manifests, not the base clone's checkout.
+        self.policy = normalize(self.entry.get("release"), self._default_branch(), source=lambda n: self.show(src, n))
         last = self.last_tag()
         rng = f"{last}..{src}" if last else src
         subjects = self.git("log", "--first-parent", "--format=%s", rng, check=False).splitlines()
@@ -394,16 +448,18 @@ class Release:
         current = version_from_tag(self.policy, last) if last else None
         if current is None:
             files = self.policy["versionFiles"]
-            current = (read_version(self.base / files[0]) if files else None) or "0.0.0"
+            text = self.show(src, files[0]) if files else None
+            current = (version_in(files[0], text) if text is not None else None) or "0.0.0"
             current = re.sub(r"-.*$", "", current)
-        want = getattr(self.a, "version", None) or "patch"  # every release is +0.0.1 unless minor, major or a version is asked for
+        want = self.version_arg or "patch"  # every release is +0.0.1 unless minor, major or a version is asked for
         version = bump_version(current, want)
         if last and parse_version(version) <= parse_version(current):
             raise ReleaseError(f"{version} is not above the last release ({current}).")
         tag = tag_for(self.policy, version)
         if self.git("tag", "--list", tag, check=False):
             raise ReleaseError(f"The tag {tag} already exists.")
-        return {"last": last, "current": current, "version": version, "tag": tag, "prs": prs, "range": rng}
+        return {"last": last, "current": current, "version": version, "tag": tag, "prs": prs, "range": rng,
+                "source": source, "versionFiles": self.policy["versionFiles"]}
 
     def print_plan(self, p: dict) -> None:
         g = self.g
@@ -413,10 +469,10 @@ class Release:
             labels = f" [{', '.join(pr['labels'])}]" if pr["labels"] else ""
             issues = f" closes {', '.join('#' + str(i) for i in pr['issues'])}" if pr["issues"] else ""
             print(f"  #{pr['number']} {pr['title']}{labels}{issues}")
+            print(f"      test: {pr['test'] or 'none in the PR'}")
         if not p["prs"]:
             print("  (no merged pull requests since the last release)")
-        files = ", ".join(self.policy["versionFiles"]) or "none found"
-        print(f"  version files: {files}")
+        print(f"  version files: {', '.join(p['versionFiles']) or 'none found'}")
         if self.policy["prepare"]:
             print(f"  prepare: {'; '.join(self.policy['prepare'])}")
         if self.policy["downstream"]:
@@ -430,12 +486,21 @@ class Release:
         g = self.g
         wt = self.worktree(p)
         branch = f"quick-Release{p['version']}"
-        if not wt.exists():
-            self.git("worktree", "add", "-b", branch, str(wt), f"origin/{self.policy['from']}")
-        files = self.policy["versionFiles"]
+        if wt.exists():
+            at = self.git("rev-parse", "HEAD", cwd=wt, check=False), self.git("rev-parse", "HEAD^", cwd=wt, check=False)
+            if p["source"] not in at:
+                raise ReleaseError(f"{wt} is from another state of {self.policy['from']} than this plan ({p['source'][:9]}): "
+                                   f"remove it (grove remove {self.repo} {wt.name} --force) and run grove release {self.repo} again.")
+        else:
+            self.git("worktree", "add", "-b", branch, str(wt), p["source"])
+        files = p["versionFiles"]
         if not files:
             g.warn("No version files found or listed: only the tag carries the version.")
         for f in files:
+            if not (wt / f).resolve().is_relative_to(wt.resolve()):
+                raise ReleaseError(f"{f} leaves the release worktree (a link to a file elsewhere): grove release does not write through it.")
+            if not (wt / f).is_file():
+                raise ReleaseError(f"{f} is not in {self.policy['from']} (policy release.versionFiles).")
             old = set_version(wt / f, p["version"])
             if old is None:
                 raise ReleaseError(f"{f} has no version to set (policy release.versionFiles).")
@@ -444,17 +509,33 @@ class Release:
             self.shell(c, wt)
         self.git("add", "-A", cwd=wt)
         if self.git("status", "--porcelain", cwd=wt):
-            self.git("commit", "-m", f"Release {p['tag']}", cwd=wt)
-        self.git("push", "-u", "origin", branch, cwd=wt)
+            rules = (g.policy(self.entry).get("commitRules") or {})
+            self.git("commit", *(["-s"] if rules.get("signoff") == "required" else []), "-m", f"Release {p['tag']}", cwd=wt)
+        # The same checks any push of grove's goes through: commit rules, identity, the repo's preFinish.
+        rng = [f"{p['source']}..HEAD"]
+        why = g.commit_rules_refusal(wt, self.repo, rng, base=p["source"][:9]) or g.identity_refusal(wt, self.repo, rng)
+        if why:
+            raise ReleaseError(why)
+        skipped = g.run_pre_finish(self.repo, wt, bool(getattr(self.a, "skip_pre_finish", False)))
+        self.git("push", "-u", self.remote, branch, cwd=wt)
         notes = release_notes(p["prs"], p["version"], p["tag"])
-        body = pr_body(notes, p["prs"], held)
+        body = pr_body(notes, p["prs"], held) + (f"\n{skipped}\n" if skipped else "")
         body_file = self.state_path.with_suffix(".body.md")  # a file, not --body: a multi-line argument does not survive every shell
         body_file.write_text(body, encoding="utf-8")
-        code, out = g.gh_run(["pr", "create", *self.R, "--base", self.policy["stable"], "--head", branch,
-                              "--title", f"Release {p['tag']}", "--body-file", str(body_file)], cwd=wt)
-        if code:
-            raise ReleaseError(f"gh pr create failed: {out.strip()}")
-        url = next((l.strip() for l in out.splitlines() if l.strip().startswith("http")), "")
+        # An earlier run may have opened it and failed before saving: use that PR rather than failing on a second.
+        open_prs = self.gh_json("pr", "list", *self.R, "--head", branch, "--base", self.policy["stable"], "--state", "open",
+                                "--json", "number,url")
+        if open_prs:
+            url = open_prs[0]["url"]
+            code, out = g.gh_run(["pr", "edit", str(open_prs[0]["number"]), *self.R, "--body-file", str(body_file)], cwd=wt)
+            if code:
+                g.warn(f"The release PR's body was not updated: {out.strip()}")
+        else:
+            code, out = g.gh_run(["pr", "create", *self.R, "--base", self.policy["stable"], "--head", branch,
+                                  "--title", f"Release {p['tag']}", "--body-file", str(body_file)], cwd=wt)
+            if code:
+                raise ReleaseError(f"gh pr create failed: {out.strip()}")
+            url = next((l.strip() for l in out.splitlines() if l.strip().startswith("http")), "")
         number = int(url.rstrip("/").rsplit("/", 1)[-1]) if url else 0
         self.save(pr=number, pr_url=url, branch=branch, notes=notes)
         g.ok(f"Release PR: {url}")
@@ -463,13 +544,19 @@ class Release:
     def run(self) -> None:
         g, a = self.g, self.a
         held = {int(x) for x in re.findall(r"\d+", getattr(a, "hold", None) or "")}
+        dry = getattr(a, "dry_run", False)
         if self.state.get("plan"):
             p = self.state["plan"]
-            g.step(f"Resuming the {p['tag']} release of {self.repo} (grove release {self.repo} --restart starts over).")
+            g.step(f"{'A' if dry else 'Resuming the'} {p['tag']} release of {self.repo}"
+                   f"{' is in progress' if dry else ''} (grove release {self.repo} --restart starts over).")
+            if dry:
+                self.print_plan(p)
+                g.note(f"--dry-run: nothing changed. {self.state.get('pr_url') or 'No release PR yet.'}")
+                return
         else:
             p = self.plan()
             self.print_plan(p)
-            if getattr(a, "dry_run", False):
+            if dry:
                 g.note("--dry-run: nothing changed.")
                 return
             self.save(plan=p, held=sorted(held), done=[])
@@ -484,7 +571,7 @@ class Release:
 def main(g, a) -> int:
     try:
         Release(g, a).run()
-    except ReleaseError as e:
+    except (ReleaseError, g.Fail) as e:
         print(f"\033[31m{e}\033[0m" if sys.stderr.isatty() else str(e), file=sys.stderr)
         return 1
     return 0

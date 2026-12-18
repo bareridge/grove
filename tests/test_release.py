@@ -25,6 +25,11 @@ if args[:2] == ["pr", "view"]:
     if args[2] in prs:
         print(json.dumps(prs[args[2]])); sys.exit(0)
     sys.exit(1)
+if args[:2] == ["pr", "list"]:
+    f = here / "open-prs.json"
+    print(f.read_text() if f.exists() else "[]"); sys.exit(0)
+if args[:2] == ["pr", "edit"]:
+    sys.exit(0)
 if args[:2] == ["pr", "create"]:
     print("https://github.com/acme/demo/pull/99"); sys.exit(0)
 sys.exit(1)
@@ -193,3 +198,170 @@ def test_the_release_policy_is_set_and_dropped_with_policy(sb):
     assert sb.grove("policy", "mine", "--set", 'release={"tag": "x"}', ok=False).code == 1
     sb.grove("policy", "mine", "--set", "release=none")
     assert "release" not in read(sb.tool / "repos.local.json")["repos"][0] or read(sb.tool / "repos.local.json")["repos"][0]["release"] is None
+
+
+# --- review fixes -------------------------------------------------------------------
+
+def test_a_dry_run_never_resumes_a_failed_release(sb):
+    world(sb, prepare=[f'"{sys.executable}" -c "import sys; sys.exit(3)"'])
+    sb.grove("release", "demo", ok=False)
+    wt = sb.dev / "demo" / "quick-Release0.1.1"
+    sb.repos[0]["release"]["prepare"] = [f'"{sys.executable}" -c "open(\'ran.txt\', \'w\').write(\'x\')"']
+    sb.save_repos()
+    (wt / "pyproject.toml").write_text(PYPROJECT)  # as the failed run left it, version not yet written
+    r = sb.grove("release", "demo", "--dry-run")
+    assert "in progress" in r.out and "nothing changed" in r.out and "v0.1.0 -> v0.1.1" in r.out
+    assert not creates(sb) and not (wt / "ran.txt").exists() and 'version = "0.1.0"' in (wt / "pyproject.toml").read_text()
+
+
+def test_a_nested_json_version_is_not_the_packages(tmp_path):
+    p = tmp_path / "package.json"
+    p.write_text('{\n  "config": {"version": "9.0.0", "x": ["a", {"version": "8"}]},\n  "name": "n \\"version\\": \\"7\\"",\n  "version": "1.2.3"\n}\n')
+    assert gr.read_version(p) == "1.2.3"
+    assert gr.set_version(p, "1.2.4") == "1.2.3"
+    assert '"config": {"version": "9.0.0"' in p.read_text() and '"version": "1.2.4"\n}' in p.read_text()
+    p.write_text('{"name": "n", "config": {"version": "9.0.0"}}')
+    assert gr.read_version(p) is None and gr.detect_version_files(tmp_path) == []
+
+
+def test_files_are_written_exactly_and_without_the_python_310_newline_argument(tmp_path, monkeypatch):
+    from pathlib import Path as P
+    real = P.write_text
+
+    def old_python(self, data, encoding=None, errors=None, **kw):  # Python 3.9's signature
+        assert "newline" not in kw, "Path.write_text(newline=) needs Python 3.10"
+        return real(self, data, encoding=encoding, errors=errors)
+    monkeypatch.setattr(P, "write_text", old_python)
+    p = tmp_path / "pyproject.toml"
+    p.write_bytes(b'[project]\r\nversion = "0.1.0"\r\n')
+    assert gr.set_version(p, "0.1.1") == "0.1.0"
+    assert p.read_bytes() == b'[project]\r\nversion = "0.1.1"\r\n'
+    (tmp_path / "pin.txt").write_bytes(b"app: demo#v0.1.0\r\n")
+    assert gr.replace_pin(tmp_path / "pin.txt", ["demo"], "v0.1.0", "v0.1.1") == 1
+    assert (tmp_path / "pin.txt").read_bytes() == b"app: demo#v0.1.1\r\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need a privilege on Windows")
+def test_a_manifest_link_out_of_the_worktree_is_refused(sb, tmp_path):
+    base = world(sb, versionFiles=["pyproject.toml", "package.json"])
+    outside = tmp_path / "elsewhere.json"
+    outside.write_text('{"version": "5.0.0"}')
+    (base / "package.json").symlink_to(outside)
+    sb.git("add", "-A", cwd=base)
+    sb.git("commit", "-q", "-m", "Add link (#5)", cwd=base)
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sb.set_pr(5, title="Add link")
+    r = sb.grove("release", "demo", ok=False)
+    assert "leaves the release worktree" in r.err and outside.read_text() == '{"version": "5.0.0"}' and not creates(sb)
+
+
+def test_a_version_word_is_a_version_and_an_unknown_name_is_refused(sb):
+    world(sb)
+    inside = sb.dev / "demo" / "main"
+    r = sb.grove("release", "minor", "--dry-run", cwd=inside)
+    assert "-> v0.2.0" in r.out
+    assert "-> v1.0.0" in sb.grove("release", "major", "--dry-run", cwd=inside).out
+    assert "-> v0.1.9" in sb.grove("release", "0.1.9", "--dry-run", cwd=inside).out
+    r = sb.grove("release", "dmeo", "--dry-run", cwd=inside, ok=False)
+    assert "dmeo is not a repo" in r.err and "v0.1" not in r.out
+    assert "Two versions" in sb.grove("release", "minor", "patch", "--dry-run", cwd=inside, ok=False).err
+
+
+def test_an_edge_prerelease_tag_is_not_the_last_release(sb):
+    base = world(sb)
+    sb.commit(base, {"c.txt": "3\n"}, "Edge work (#6)")
+    sb.git("tag", "v0.2.0-edge.7", cwd=base)
+    sb.git("push", "-q", "origin", "main", "v0.2.0-edge.7", cwd=base)
+    sb.set_pr(6, title="Edge work")
+    r = sb.grove("release", "demo", "--dry-run")
+    assert "v0.1.0 -> v0.1.1" in r.out and "#6 Edge work" in r.out and "#3 Add a" in r.out
+    assert gr.version_from_tag({"tag": "v{version}"}, "v0.2.0-edge.7") is None
+    assert gr.version_from_tag({"tag": "v{version}"}, "v0.2.0") == "0.2.0"
+
+
+def test_the_source_branchs_manifests_are_read_not_the_base_clones(sb):
+    base = world(sb, **{"from": "edge", "stable": "main"})
+    sb.git("checkout", "-q", "-b", "edge", cwd=base)
+    sb.commit(base, {"package.json": '{"name": "d", "version": "0.1.0"}\n'}, "Add manifest (#8)")
+    sb.git("rm", "-q", "pyproject.toml", cwd=base)
+    sb.git("commit", "-q", "-m", "Drop pyproject (#9)", cwd=base)
+    sb.git("push", "-q", "origin", "edge", cwd=base)
+    sb.git("checkout", "-q", "main", cwd=base)  # the base clone's own checkout still has pyproject.toml and no package.json
+    sb.set_pr(8, title="Add manifest")
+    sb.set_pr(9, title="Drop pyproject")
+    r = sb.grove("release", "demo", "--dry-run")
+    assert "version files: package.json" in r.out
+    sb.grove("release", "demo")
+    wt = sb.dev / "demo" / "quick-Release0.1.1"
+    assert '"version": "0.1.1"' in (wt / "package.json").read_text() and not (wt / "pyproject.toml").exists()
+
+
+def test_the_repos_own_checks_run_before_the_push(sb):
+    world(sb, prepare=[])
+    sb.repos[0]["preFinish"] = f'"{sys.executable}" -c "import sys; sys.exit(4)"'
+    sb.save_repos()
+    r = sb.grove("release", "demo", ok=False)
+    assert "preFinish failed (exit 4)" in r.err and not creates(sb)
+    assert "quick-Release0.1.1" not in sb.git("branch", "-a", cwd=sb.origin / "demo.git")
+    r = sb.grove("release", "demo", "--skip-pre-finish")
+    assert "preFinish check skipped" in creates(sb)[0][-1]
+
+
+def test_required_signoffs_are_added_and_checked(sb):
+    world(sb)
+    sb.repos[0]["commitRules"] = {"signoff": "required"}
+    sb.save_repos()
+    sb.grove("release", "demo")
+    wt = sb.dev / "demo" / "quick-Release0.1.1"
+    assert "Signed-off-by: grove tests <tests@example.invalid>" in sb.git("log", "-1", "--format=%B", cwd=wt)
+
+
+def test_an_existing_release_pr_is_used_not_created_again(sb):
+    world(sb)
+    (sb.bin / "open-prs.json").write_text(json.dumps([{"number": 41, "url": "https://github.com/acme/demo/pull/41"}]))
+    r = sb.grove("release", "demo")
+    assert not creates(sb) and "pull/41" in r.out
+    assert json.loads((sb.home / ".grove" / "release" / "demo.json").read_text())["pr"] == 41
+    assert any(json.loads(l)[:3] == ["pr", "edit", "41"] for l in sb.calls("gh"))
+
+
+def test_restarting_onto_a_newer_source_refuses_the_old_worktree(sb):
+    base = world(sb, prepare=[f'"{sys.executable}" -c "import sys; sys.exit(3)"'])
+    sb.grove("release", "demo", ok=False)  # leaves quick-Release0.1.1 at the old source
+    sb.commit(base, {"d.txt": "4\n"}, "Newer (#7)")
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sb.set_pr(7, title="Newer")
+    r = sb.grove("release", "demo", "--restart", ok=False)
+    assert "another state of main" in r.err and "#7" not in "".join(l for l in r.out.splitlines() if "version" in l)
+    assert not creates(sb)
+
+
+def test_a_fork_is_released_through_its_own_remote_and_slug(sb):
+    base = world(sb)
+    fork = sb.origin / "fork.git"
+    sb.git("clone", "-q", "--bare", str(sb.origin / "demo.git"), str(fork), cwd=sb.root)
+    sb.git("remote", "add", "fork", "https://github.com/acme/demo-fork.git", cwd=base)
+    sb.git("config", f"url.{fork}.insteadOf", "https://github.com/acme/demo-fork.git", cwd=base)
+    sb.git("config", "remote.fork.gh-resolved", "base", cwd=base)
+    sb.commit(base, {"e.txt": "5\n"}, "Only on the fork (#8)")
+    sb.git("push", "-q", "fork", "main", cwd=base)
+    sb.git("reset", "-q", "--hard", "origin/main", cwd=base)
+    sb.set_pr(8, title="Only on the fork")
+    sb.grove("release", "demo")
+    assert "quick-Release0.1.1" in sb.git("branch", cwd=fork) and "quick-Release0.1.1" not in sb.git("branch", cwd=sb.origin / "demo.git")
+    calls = [json.loads(l) for l in sb.calls("gh")]
+    assert all(c[c.index("-R") + 1] == "acme/demo-fork" for c in calls if c[:2] in (["pr", "view"], ["pr", "create"], ["pr", "list"]))
+    assert any(c[:3] == ["pr", "view", "8"] for c in calls)
+
+
+def test_downstream_prepare_must_be_a_list_of_strings():
+    for bad in ("bun install", None, 5, [1]):
+        with pytest.raises(ValueError):
+            gr.parse_policy_value(json.dumps({"downstream": [{"repo": "a", "pin": "p", "prepare": bad}]}))
+    assert gr.parse_policy_value(json.dumps({"downstream": [{"repo": "a", "pin": "p"}]}))
+
+
+def test_the_plan_shows_each_prs_test_line(sb):
+    world(sb)
+    r = sb.grove("release", "demo", "--dry-run")
+    assert "test: ran a" in r.out and "test: none in the PR" in r.out
