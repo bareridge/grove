@@ -38,7 +38,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15  # the windows runner, one core, takes about 10
+    timeout-minutes: 22  # the windows runner, one core, takes about 11 and growing
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
@@ -56,7 +56,7 @@ jobs:
         run: uv run pytest tests/contract -o faulthandler_timeout=240
       # The engine's tests run against the fixture pack in tests/pack (conftest lays it beside each sandbox's grove.py).
       - name: the rest of the tests
-        timeout-minutes: 11
+        timeout-minutes: 16
         run: uv run pytest --ignore=tests/contract -o faulthandler_timeout=240
       # The example pack a new pack starts from is one grove reads: info and policy work with GROVE_PACK naming
       # it, in a dev folder of its own (nothing cloned there), and its pack.json sets no error.
