@@ -921,3 +921,23 @@ def test_real_defaults_come_from_the_account(monkeypatch):
     assert f"/run/user/{os.getuid()}/grove-bridge/secrets.sock" in real
     assert str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".config/grove-bridge/secrets/secrets.sock") in real
     assert not any("/nowhere" in x for x in real)
+
+
+@needs_tty
+def test_a_non_standard_runtime_dir_with_no_bridge_refuses_and_says_what_to_do_then_works_unset(sb, tmp_path):
+    import shutil
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    sb.env["XDG_RUNTIME_DIR"] = str(tmp_path)  # WSLg's /mnt/wslg/runtime-dir, say: not where the account says
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and not merges(sb)
+    assert "run this command with XDG_RUNTIME_DIR unset" in err and "pair a phone" in err
+    # and the advice works: unset, with the home where the account says it is, it falls back to the prompt
+    home = sb.real_bridge_dir / "home"
+    shutil.copytree(sb.home / ".grove", home / ".grove")
+    sb.env["HOME"] = str(home)
+    sb.env.pop("XDG_RUNTIME_DIR")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "no grove bridge on this machine" in err

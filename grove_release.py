@@ -104,7 +104,9 @@ def phone_approval(secret, what: str, detail: str, say) -> str:
                     return "no-bridge"
             else:
                 extra = (f" (the environment points the socket at {here}, not at the bridge's default place: "
-                         "XDG_RUNTIME_DIR, GM_SECRETS_DIR or HOME has been changed)")
+                         "XDG_RUNTIME_DIR, GM_SECRETS_DIR or HOME has been changed. If this machine just keeps its runtime directory "
+                         "elsewhere (WSL2 with WSLg, some containers) and has no bridge, run this command with XDG_RUNTIME_DIR unset; "
+                         "or pair a phone with the grove bridge)")
         raise ReleaseError(f"The step was not approved on the phone: {e}{extra}") from None
 
 
