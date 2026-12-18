@@ -523,6 +523,7 @@ def test_review_bot_step_is_shadow_until_the_policy_posts():
     assert gs.step_argv(run, {"do": "review-bot"}, G(False)) == ["review", "demo", "7"]
     assert gs.step_argv(run, {"do": "review-bot"}, G(True)) == ["review", "demo", "7", "--post"]
     assert gs.verdict_line("x\n\x1b[1mVerdict: MERGE at abc\x1b[0m\ny") == "Verdict: MERGE at abc"
+    assert gs.verdict_line("x\n**grove review: approved** \u00b7 `abc`\ny") == "grove review: approved \u00b7 `abc`"
     assert gs.verdict_line("nothing") == ""
 
 
