@@ -6910,6 +6910,46 @@ def cmd_review(a) -> None:
         return review_pr(a, gr, poster)
 
 
+def skip_noted(slug: str, n: str, sha: str | None = None) -> str:
+    """The head a skip note was posted for (none: ""); with sha, remember it."""
+    path = REVIEW_DIR / "skipped" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.txt")
+    if sha is None:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sha, encoding="utf-8")
+    return sha
+
+
+def review_files(path: Path, rng: str) -> tuple[list[str], int]:
+    """(paths, lines changed) of the whole PR, from the checkout; both sides of a rename are listed, a binary file counts as huge."""
+    names = [x for x in git_out("diff", "--name-only", "--no-renames", rng, cwd=path).splitlines() if x]
+    lines = 0
+    for row in git_out("diff", "--numstat", "--no-renames", rng, cwd=path).splitlines():
+        a, _, rest = row.partition("\t")
+        b = rest.partition("\t")[0]
+        lines += 10**6 if a == "-" or b == "-" else int(a) + int(b)
+    return names, lines
+
+
+def review_people() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(owners, agents) whose PRs may be light-reviewed: the gh user's login and config.json's "reviewOwners", and
+    "reviewAgents" (the owner's agents, which push to the repo's own branches). The repo's GitHub owner is not one:
+    in an organisation's repo it is the org's name, not a person. None known: nobody, so nothing is light."""
+    cfg = config_data() or {}
+    me, _ = gh_json(["api", "user"])
+    names = lambda key: tuple(x for x in cfg.get(key) or [] if isinstance(x, str) and x)  # noqa: E731
+    return tuple(dict.fromkeys([*(([me.get("login")] if isinstance(me, dict) and me.get("login") else [])), *names("reviewOwners")])), names("reviewAgents")
+
+
+def review_protected(entry: dict) -> tuple[str, ...]:
+    """The branches a PR into which always gets the full review: the repo's stable branch (its release section), else main."""
+    rel = policy(entry)["release"] or {}
+    return (rel.get("stable") or "main",)
+
+
 def cmd_review_record(a) -> None:
     """grove review-record [<repo>]: per repo, how many PRs triage would have skipped or light-reviewed, and the misses."""
     gr = sibling_module("grove_review")
@@ -6974,20 +7014,24 @@ def review_pr(a, gr, poster) -> None:
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+    # The gates read the checkout, not gh's file list: that names only a rename's new path, and a pure rename is 0 lines.
+    # --no-renames lists both sides of a rename (a delete and an add), so each is judged on its own path.
+    files, lines = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
     facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
-             "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": [f["path"] for f in pr.get("files") or []],
-             "lines": pr.get("additions", 0) + pr.get("deletions", 0), "labels": [l["name"] for l in pr.get("labels") or []]}
+             "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files,
+             "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)
     tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules)
-    owner = where.split("/")[0]
     pol = policy(find_repo(a.repo))
-    decision = gr.effort(facts, tri["scores"], owners=(owner,), max_lines=pol["autoReviewLightLines"])
+    owners, agents = review_people()
+    protected = review_protected(find_repo(a.repo))
+    decision = gr.effort(facts, tri["scores"], owners=owners, agents=agents, max_lines=pol["autoReviewLightLines"], protected=protected)
     triage_text = gr.triage_line(tri)
     step(f"PR #{n} {pr['title']}  ({gr.review_range(rng_from, head)})")
     print(f"  {triage_text}")
     mode = "full"  # what is actually done; the decision is only what triage would do
-    if pol["autoReviewTiers"] and decision[0] != "full" and facts["base"] != "main":  # the hard gate again: a PR into main is always full
+    if pol["autoReviewTiers"] and decision[0] != "full" and facts["base"] not in protected:  # the hard gate again: a PR into the stable branch is always full
         if expected or unknown_earlier:  # earlier blockers must be answered one by one: only the full review does that
             print(f"  tiers: would be a {decision[0]} review ({decision[1]}), but an earlier review has blockers to answer: the full review")
         elif gr.sampled(head):
@@ -7004,6 +7048,9 @@ def review_pr(a, gr, poster) -> None:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, None, tri["scores"], mode="skip")
         if not a.post:
             dim("  dry run: nothing was posted (--post posts the note as a comment).")
+            return
+        if skip_noted(where, n) == head:
+            ok(f"PR #{n} already has its skip note for {head[:8]}: not posted again.")
             return
         if poster:
             try:
@@ -7023,6 +7070,7 @@ def review_pr(a, gr, poster) -> None:
                 tmp.unlink(missing_ok=True)
             if p.returncode:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
+        skip_noted(where, n, head)
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
         return
     else:
@@ -7083,7 +7131,7 @@ def review_pr(a, gr, poster) -> None:
         return
     if poster:
         try:
-            posted = poster.post(where, n, head, parsed, body, facts["files"])
+            posted = poster.post(where, n, head, parsed, body, [f["path"] for f in pr.get("files") or []])
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
         bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])

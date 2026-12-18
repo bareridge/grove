@@ -174,24 +174,26 @@ def triage_line(t: dict) -> str:
 # --- how much effort ------------------------------------------------------------------
 
 # Doc and data file types only: a script, a program or anything runnable never passes as docs, wherever it sits.
-DOC_TYPES = r"(md|rst|txt|json|ya?ml|toml|csv|png|jpe?g|gif|svg)"
+DOC_TYPES = r"(md|rst|txt|csv|png|jpe?g|gif)"  # not json, yaml, toml or svg: those are config or markup that runs
 LOW_RISK = (re.compile(r"\.(md|rst)$"), re.compile(r"(^|/)(docs?|examples)/(?:[^/]+/)*[^/]+\." + DOC_TYPES + "$"),
             re.compile(r"(^|/)(LICENSE|CHANGELOG[^/]*)$"),
             re.compile(r"(^|/)(uv\.lock|bun\.lock|package-lock\.json|constraints\.txt)$"), re.compile(r"(^|/)VERSION$"))
 # Never light: the contract, the release workflows, the secrets code.
 GUARDED = (re.compile(r"^tests/contract/"), re.compile(r"^\.github/workflows/(release|edge-release)"),
-           re.compile(r"(^|/)grove_secret\.py$"), re.compile(r"(^|/)(secrets?|vault)[^/]*$"), re.compile(r"^\.grove/"))
+           re.compile(r"(^|/)grove_secret\.py$"), re.compile(r"(^|/)(secrets?|vault)[^/]*$"), re.compile(r"^\.grove/"),
+           # what an agent reads as instructions or runs as skills is behaviour, not documentation
+           re.compile(r"(^|/)(CLAUDE|AGENTS)\.md$", re.I), re.compile(r"(^|/)\.claude/"), re.compile(r"^claude/"))
 LIGHT_MAX_LINES = 80
 
 
-def effort(facts: dict, scores: dict, *, owners=(), agents=(), max_lines: int = LIGHT_MAX_LINES) -> tuple[str, str]:
+def effort(facts: dict, scores: dict, *, owners=(), agents=(), max_lines: int = LIGHT_MAX_LINES, protected=("main",)) -> tuple[str, str]:
     """("skip" | "light" | "full", why). `facts`: base (branch), author, fork (bool), draft,
     body, files (paths), lines (added + removed), ci ("green", "red", "pending"), labels.
     The scores steer; the facts decide. Skipping only withholds a review, so it can
     never let anything merge; a light review needs every fact and the score to agree.
     max_lines is the policy's limit for a light review's diff."""
-    if facts.get("base") == "main":
-        return "full", "a PR into main is always reviewed in full"
+    if facts.get("base") in protected:
+        return "full", f"a PR into {facts.get('base')} (the stable branch) is always reviewed in full"
     if "full-review" in facts.get("labels", ()):
         return "full", "the full-review label"
     outside = facts.get("fork") or facts.get("author") not in (*owners, *agents)
@@ -225,10 +227,20 @@ def shadow_record(path: Path, repo: str, pr: int, sha: str, decision: tuple[str,
 
 
 def shadow_rows(path: Path) -> list[dict]:
+    """The record's rows; a line that is not a row (a torn write, hand edits) is skipped, not the whole record."""
     try:
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except (OSError, ValueError):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
         return []
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("would") in ("skip", "light", "full") and "repo" in row:
+            out.append(row)
+    return out
 
 
 def distinct_heads(rows: list[dict]) -> list[dict]:
