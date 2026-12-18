@@ -253,7 +253,7 @@ describe("registering a passkey from a paired phone", () => {
       expect(await s.keys.register({ code, device: "pixel", name: "Pixel", publicKey: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64") })).toBeNull();
     }
     const answer = async (decision: "approve" | "deny", over: { scope?: string } = {}) => {
-      const r = s.broker.pending().find((p) => p.kind === "pair")!;
+      const r = s.broker.pending().filter((p) => p.kind === "pair").at(-1)!;
       const scope = over.scope ?? "once";
       const signature = sign(null, Buffer.from(approvalText({ request: r.id, ref: r.ref, nonce: r.nonce, expires: r.expires, decision, scope })), privateKey).toString("base64");
       return s.broker.decide({ request: r.id, device: "pixel", decision, scope, signature });
@@ -346,7 +346,7 @@ describe("registering a passkey from a paired phone", () => {
     for (const [ua, name] of [["Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36 Edg/120.0", "Edge on Windows"], ["Mozilla/5.0 (X11; Linux) Chrome/120.0 Safari/537.36 OPR/105.0", "Opera on Linux"]]) {
       s.advance(6 * 60000);
       await s.call("POST", "/secret/pair/phone", { name: "n" }, { origin: ORIGIN, "user-agent": ua });
-      expect(s.broker.pending().find((p) => p.kind === "pair")!.detail).toContain(`Browser: ${name}`);
+      expect(s.broker.pending().filter((p) => p.kind === "pair").at(-1)!.detail).toContain(`Browser: ${name}`);
       await answer("deny");
     }
   });
