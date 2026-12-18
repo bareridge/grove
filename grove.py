@@ -7204,7 +7204,7 @@ def review_pr(a, gr, poster) -> None:
             posted = poster.post(where, n, head, parsed, body, [f["path"] for f in pr.get("files") or []])
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
-        bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+        bot_review_remember(where, n, head, parsed["blockers"])
         ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
         review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
@@ -7220,7 +7220,7 @@ def review_pr(a, gr, poster) -> None:
         tmp.unlink(missing_ok=True)
     if p.returncode:
         raise Fail(f"gh could not post the review: {(p.stderr or '').strip()[-300:]}")
-    bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+    bot_review_remember(where, n, head, parsed["blockers"])
     ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
     review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
 
