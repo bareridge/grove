@@ -604,11 +604,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
 BOOL_KEYS = ("directPush", "protected", "autoReview")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish")
+OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1277,6 +1277,8 @@ def policy(entry: dict) -> dict:
         "commitRules": commit_rules(entry.get("commitRules")),
         # A command run in the worktree before finish pushes anything; None: no check.
         "preFinish": entry["preFinish"].strip() if isinstance(entry.get("preFinish"), str) and entry["preFinish"].strip() else None,
+        # grove release's section (grove_release.py): None until set; the defaults are detected when it runs.
+        "release": entry["release"] if isinstance(entry.get("release"), dict) and entry["release"] else None,
     }
 
 
@@ -10683,6 +10685,11 @@ def policy_fields(sets: list[str]) -> dict:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
         if k == "preFinish":
             out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
+        elif k == "release":
+            try:
+                out[k] = sibling_module("grove_release").parse_policy_value(v)
+            except ValueError as e:
+                raise Fail(f"--set {s}: {e}.") from None
         elif k in ("tracker", "ticketsFolder", "commitRules"):
             try:
                 out[k] = (parse_tracker(v) if k == "tracker" else parse_tickets_folder(v) if k == "ticketsFolder"
@@ -12411,6 +12418,13 @@ def cmd_secret(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_release(a) -> None:
+    """grove release [<repo>] [<version>|patch|minor|major] [--dry-run]: plan a release and open its release PR (grove_release.py)."""
+    code = sibling_module("grove_release").main(grove_module(), a)
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_schedule(a) -> None:
     """grove schedule add|list|run|pause|resume|remove|runs|approve|deny|tick: work on a timer or an event (grove_schedule.py)."""
     sibling_module("grove_schedule").main(grove_module(), a)
@@ -12901,7 +12915,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules or preFinish (a command, or none) in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules, preFinish (a command, or none) or release (a JSON section, or none) in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
@@ -12951,6 +12965,13 @@ def parser() -> argparse.ArgumentParser:
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
     ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
     ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
+    sp = add("release", cmd_release, "cut a release of a repo from its release policy (detected defaults): plan, prepare, the release PR with notes and a test list; +0.0.1 unless asked")
+    sp.add_argument("repo", nargs="?", help=repo_help + "; without it, the repo whose folder this is run in")
+    sp.add_argument("version", nargs="?", help="patch (the default), minor, major, or an exact X.Y.Z")
+    sp.add_argument("--dry-run", action="store_true", help="print the plan (last tag, PRs since, next version) and stop; changes nothing")
+    sp.add_argument("--hold", help="PR numbers held out of the test list's blocking boxes (comma separated), behind a flag that ships off")
+    sp.add_argument("--restart", action="store_true", help="forget a release in progress and plan again")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("notify", cmd_notify, "tell the user on their phone (a push through the grove bridge): a task finished, you need their input, a result; never blocks")
     sp.add_argument("title", nargs="?", help="the notification's title (one line, up to 120 characters)")
     sp.add_argument("body", nargs="?", help="more text (up to 1000 characters)")
