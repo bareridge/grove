@@ -185,8 +185,9 @@ def test_remove_refuses_a_held_device(sb, holder):
 
 def test_concurrent_adds_all_land(sb):
     ps = [subprocess.Popen([sys.executable, str(sb.tool / "grove.py"), "device", "add", f"d{i}"], env=sb.env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(6)]
-    assert [p.wait(60) for p in ps] == [0] * 6
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for i in range(6)]
+    outs = [p.communicate(timeout=120)[1] for p in ps]  # a failure then says why it failed
+    assert [p.returncode for p in ps] == [0] * 6, outs
     assert len(sb.grove("device", "list").out.strip().splitlines()) == 6
 
 
@@ -269,3 +270,44 @@ def test_read_lease_survives_a_denied_read(g_mod, holder, monkeypatch):
     monkeypatch.setattr(Path, "read_text", flaky)
     assert gd.read_lease(g_mod, "bench")["pid"] == holder.pid
     assert len(calls) == 3
+
+
+def _lock_mkdir_fails(monkeypatch, tmp_path, failures):
+    """The lock's mkdir raises PermissionError `failures` times (None: always), then works; the clock and sleep are fake."""
+    real, calls, now = Path.mkdir, [], [1000.0]
+
+    def mkdir(self, *a, **k):
+        if self.name.endswith(".lock"):
+            calls.append(1)
+            if failures is None or len(calls) <= failures:
+                raise PermissionError(13, "Access is denied")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(gd.time, "time", lambda: now[0])
+    monkeypatch.setattr(gd.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return calls
+
+
+def test_windows_refusing_the_lock_for_a_moment_is_waited_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", True)
+    calls = _lock_mkdir_fails(monkeypatch, tmp_path, 3)
+    with gd.locked(tmp_path / "devices.json"):
+        pass
+    assert len(calls) == 4
+
+
+def test_windows_refusing_the_lock_for_good_reports_the_permission_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", True)
+    _lock_mkdir_fails(monkeypatch, tmp_path, None)
+    with pytest.raises(PermissionError):
+        with gd.locked(tmp_path / "devices.json", wait=1.0):
+            pass
+
+
+def test_a_permission_error_off_windows_surfaces_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", False)
+    calls = _lock_mkdir_fails(monkeypatch, tmp_path, None)
+    with pytest.raises(PermissionError):
+        with gd.locked(tmp_path / "devices.json"):
+            pass
+    assert len(calls) == 1

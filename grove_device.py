@@ -56,6 +56,8 @@ class DeviceError(Exception):
 
 
 # --- where things live ----------------------------------------------------------
+WINDOWS = sys.platform == "win32"
+
 
 def devices_path(g) -> Path:
     named = os.environ.get("GROVE_DEVICES", "").strip()
@@ -88,26 +90,34 @@ def write_devices(path: Path, devices: list[dict]) -> None:
 
 
 @contextmanager
-def locked(path: Path, wait: float = 10.0, stale: float = 30.0):
+def locked(path: Path, wait: float = 60.0, stale: float = 30.0):
     """One at a time across processes: a directory made beside path (mkdir is atomic).
     A lock older than `stale` seconds is its owner's crash and is broken."""
     lock = path.with_name(path.name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     end = time.time() + wait
     while True:
+        refused = None
         try:
             lock.mkdir()
             break
         except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > stale:
-                    lock.rmdir()
-                    continue
-            except OSError:
-                pass
-            if time.time() > end:
-                raise DeviceError(f"{lock} is held by another grove device; remove it if none is running.")
-            time.sleep(0.02)
+            pass
+        except PermissionError as e:
+            if not WINDOWS:  # a real permission problem (a read-only folder): nothing to wait for
+                raise
+            refused = e  # Windows refuses mkdir for a moment while another process removes the lock
+        try:
+            if time.time() - lock.stat().st_mtime > stale:
+                lock.rmdir()
+                continue
+        except OSError:
+            pass
+        if time.time() > end:
+            if refused is not None:  # still refused at the deadline: say why, not "held by another"
+                raise refused
+            raise DeviceError(f"{lock} is held by another grove device; remove it if none is running.")
+        time.sleep(0.02)
     try:
         yield
     finally:

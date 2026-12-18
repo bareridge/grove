@@ -201,7 +201,7 @@ def test_a_malformed_limit_does_not_hold_a_schedule(sb, gh_repo):
 
 # --- console watchers (GH-52): a log stream notifies on a pattern or on silence ------------
 
-def wait_for(cond, seconds=5.0):
+def wait_for(cond, seconds=60.0):
     end = time.time() + seconds
     while time.time() < end:
         if cond():

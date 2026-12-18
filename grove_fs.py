@@ -10,12 +10,12 @@ import os
 import time
 from pathlib import Path
 
-TRIES = 50
+TRIES = 300
 WAIT = 0.01
 
 
 def retry_sharing(fn, *args, **kwargs):
-    """fn(*args, **kwargs), retried while it raises PermissionError (about half a second)."""
+    """fn(*args, **kwargs), retried while it raises PermissionError (about three seconds: a slow one-core runner and a virus scanner can hold a file that long)."""
     for i in range(TRIES):
         try:
             return fn(*args, **kwargs)
