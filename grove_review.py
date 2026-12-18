@@ -173,7 +173,10 @@ def triage_line(t: dict) -> str:
 
 # --- how much effort ------------------------------------------------------------------
 
-LOW_RISK = (re.compile(r"\.(md|rst|txt)$"), re.compile(r"(^|/)(docs?|examples)/"), re.compile(r"(^|/)(LICENSE|CHANGELOG[^/]*)$"),
+# Doc and data file types only: a script, a program or anything runnable never passes as docs, wherever it sits.
+DOC_TYPES = r"(md|rst|txt|json|ya?ml|toml|csv|png|jpe?g|gif|svg)"
+LOW_RISK = (re.compile(r"\.(md|rst)$"), re.compile(r"(^|/)(docs?|examples)/(?:[^/]+/)*[^/]+\." + DOC_TYPES + "$"),
+            re.compile(r"(^|/)(LICENSE|CHANGELOG[^/]*)$"),
             re.compile(r"(^|/)(uv\.lock|bun\.lock|package-lock\.json|constraints\.txt)$"), re.compile(r"(^|/)VERSION$"))
 # Never light: the contract, the release workflows, the secrets code.
 GUARDED = (re.compile(r"^tests/contract/"), re.compile(r"^\.github/workflows/(release|edge-release)"),
@@ -228,14 +231,26 @@ def shadow_rows(path: Path) -> list[dict]:
         return []
 
 
+def distinct_heads(rows: list[dict]) -> list[dict]:
+    """One row per PR head: the latest that has a verdict, else the latest. Repeat runs and failed
+    attempts of a head are not more reviews."""
+    out: dict = {}
+    for r in rows:
+        key = (r.get("repo"), r.get("pr"), r.get("sha"), r.get("mode", "full"))
+        if key not in out or r.get("verdict") or not out[key].get("verdict"):
+            out[key] = r
+    return list(out.values())
+
+
 def shadow_report(path: Path, repo: str | None = None) -> dict:
-    """{"n", "would_skip_or_light", "misses"}: the PRs the model would have skipped or
-    light-reviewed that a FULL review asked changes of (a row with no mode is a full review, as
-    before). Trusted when misses is 0 over enough PRs. With repo, only that repo's rows."""
-    rows = [r for r in shadow_rows(path) if repo is None or r.get("repo") == repo]
+    """{"n", "would_skip_or_light", "misses", ...}, one row per PR head: the PRs the model would have skipped
+    or light-reviewed that a FULL review asked changes of (a row with no mode is a full review, as before).
+    "seen" counts those the full review finished with a verdict. With repo, only that repo's rows."""
+    rows = distinct_heads([r for r in shadow_rows(path) if repo is None or r.get("repo") == repo])
     eased = [r for r in rows if r["would"] in ("skip", "light")]
     return {"n": len(rows), "would_skip_or_light": len(eased),
             "would_skip": sum(r["would"] == "skip" for r in rows), "would_light": sum(r["would"] == "light" for r in rows),
+            "seen": sum(1 for r in eased if r.get("mode", "full") == "full" and r.get("verdict")),
             "misses": [r for r in eased if r.get("mode", "full") == "full" and r.get("verdict") == "REQUEST_CHANGES"]}
 
 
@@ -248,9 +263,8 @@ def record_warning(path: Path, repo: str) -> str:
     rep = shadow_report(path, repo)
     if rep["misses"]:
         return f"{len(rep['misses'])} of the {rep['would_skip_or_light']} PRs triage would have skipped or light-reviewed got changes requested by the full review (PR " + ", ".join(f"#{m['pr']}" for m in rep["misses"]) + ")"
-    seen = sum(1 for r in shadow_rows(path) if r.get("repo") == repo and r["would"] in ("skip", "light") and r.get("mode", "full") == "full")
-    if seen < MIN_RECORD:
-        return f"the record is too short to tell: {seen} of the {MIN_RECORD} skip-or-light PRs wanted have been fully reviewed"
+    if rep["seen"] < MIN_RECORD:
+        return f"the record is too short to tell: {rep['seen']} of the {MIN_RECORD} skip-or-light PR heads wanted have been fully reviewed to a verdict"
     return ""
 
 
@@ -515,7 +529,9 @@ def restate_brief(reply: str, error: str) -> str:
 def format_review(parsed: dict, sha: str, triage_text: str = "", mode: str = "full", fixed: list[str] | None = None) -> str:
     """The posted review body."""
     blockers = [b for b in parsed["blockers"] if b.lower().strip(".") != "none"]
-    lines = [f"Verdict: {parsed['verdict']} at {sha[:12]}" + ("" if mode == "full" else f"  ({mode} review)"), ""]
+    lines = [f"Verdict: {parsed['verdict']} at {sha[:12]}", ""]  # the label never rides on this line: parse_review must read it back
+    if mode != "full":
+        lines += [f"Review type: {mode} review (the triage and a quick read of the diff; nothing was run)", ""]
     if triage_text:
         lines += [triage_text, ""]
     if fixed:

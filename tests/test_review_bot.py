@@ -955,7 +955,7 @@ def test_a_light_review_uses_the_light_agent_and_is_labelled(tiers, pr):
     tiers.model["scores"] = {"docs": 0.95}
     tier_on(tiers)
     r = tiers.grove("review", "demo", "12")
-    assert "(light review)" in r.out and "LIGHT review" in (tiers.root / "light-brief.txt").read_text(encoding="utf-8")
+    assert "Review type: light review" in r.out and "LIGHT review" in (tiers.root / "light-brief.txt").read_text(encoding="utf-8")
     assert not (tiers.root / "brief.txt").exists()
     assert rows(tiers)[-1]["mode"] == "light"
 
@@ -967,7 +967,7 @@ def test_a_pr_into_main_that_triage_scores_trivially_safe_still_gets_the_full_re
     tiers.model["scores"] = {"docs": 1.0}
     tier_on(tiers)
     r = tiers.grove("review", "demo", "12")
-    assert "(light review)" not in r.out and (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
+    assert "Review type: light review" not in r.out and (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
 
 
 def test_a_fork_pr_never_gets_a_light_review(tiers, pr):
@@ -1008,3 +1008,82 @@ def test_review_record_shows_per_repo_counts_and_the_misses(tiers):
     r = tiers.grove("review-record")
     assert "WOULD SKIP" in r.out and "demo" in r.out and "miss: demo #5" in r.out
     assert "No review record" in tiers.grove("review-record", "nothing").out
+
+
+# --- GH-103 review findings ---------------------------------------------------------------
+
+@pytest.mark.parametrize("path", ["examples/deploy.sh", "docs/build.py", "docs/tools/run.js", "examples/a/b/hook", "docs/setup.exe", "requirements.txt", "examples/Makefile"])
+def test_code_under_docs_or_examples_is_not_low_risk(path):
+    assert light({"files": [path]}) == "full", path
+
+
+@pytest.mark.parametrize("path", ["README.md", "docs/guide.md", "docs/a/b/config.yaml", "examples/pack/repos.example.json", "docs/img/shot.png", "CHANGELOG.md", "uv.lock"])
+def test_doc_and_data_files_are_still_low_risk(path):
+    assert light({"files": [path]}) == "light", path
+
+
+def test_a_light_review_reads_back_with_parse_review_and_last_bot_review():
+    parsed = {"verdict": "MERGE", "blockers": ["none"], "checked": ["read the diff"], "followups": ["none"]}
+    body = gr.format_review(parsed, "a" * 40, "Triage: docs 0.95", mode="light")
+    assert "Review type: light review" in body and body.splitlines()[0] == "Verdict: MERGE at " + "a" * 12
+    back = gr.parse_review(body, "a" * 40)
+    assert back["verdict"] == "MERGE" and back["blockers"] == ["none"]
+    assert gr.last_bot_review([{"commit_id": "a" * 40, "body": body}]) == {"sha": "a" * 40, "blockers": []}
+    rc = gr.format_review({**parsed, "verdict": "REQUEST_CHANGES", "blockers": ["fix x.md:3"]}, "b" * 40, mode="light")
+    assert gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}]) == {"sha": "b" * 40, "blockers": ["fix x.md:3"]}
+    assert "unreadable" not in gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}])
+
+
+def test_the_record_counts_completed_verdicts_once_per_head(tmp_path):
+    p = tmp_path / "shadow.jsonl"
+    for _ in range(gr.MIN_RECORD):  # twenty failed attempts and twenty repeats of one clean head
+        gr.shadow_record(p, "a", 1, "a" * 8, ("light", "x"), None)
+        gr.shadow_record(p, "a", 2, "b" * 8, ("light", "x"), "MERGE")
+    rep = gr.shadow_report(p, "a")
+    assert rep["n"] == 2 and rep["seen"] == 1
+    assert "too short" in gr.record_warning(p, "a") and "1 of the" in gr.record_warning(p, "a")
+    gr.shadow_record(p, "a", 1, "a" * 8, ("light", "x"), "REQUEST_CHANGES")  # the failed head's later completed run replaces it
+    assert gr.shadow_report(p, "a")["seen"] == 2 and len(gr.shadow_report(p, "a")["misses"]) == 1
+
+
+def test_a_light_review_installs_nothing_and_a_full_one_does(tiers, pr):
+    author = tiers.root / "author"
+    head = tiers.commit(author, {"package.json": '{"name": "x", "version": "1.0.0"}\n', "package-lock.json": '{"lockfileVersion": 3}\n'})
+    tiers.git("push", "-q", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    owner_pr(tiers, head)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "Review type: light review" in r.out and "installs only once it has chosen the full review" in r.out
+    assert not (tiers.bin / "npm-calls.log").exists()  # nothing of the PR ran
+    tiers.set_pr(12, title="Docs", headRefOid=head, body="docs", baseRefName="edge", author={"login": OWNER}, isCrossRepository=False,
+                 labels=[{"name": "full-review"}], files=[{"path": "README.md"}], additions=3, deletions=1,
+                 statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.grove("review", "demo", "12")  # the same head, now the full review: its dependencies are installed
+    assert (tiers.bin / "npm-calls.log").read_text(encoding="utf-8").startswith("ci")
+
+
+def test_a_head_with_earlier_blockers_goes_to_the_full_review(tiers, pr):
+    """The corrected head of a small docs PR is not light-reviewed while the earlier review's blockers stand."""
+    owner_pr(tiers, pr)
+    author = tiers.root / "author"
+    tiers.model["scores"] = {"docs": 0.95}
+    blocking = tiers.root / "blocking.py"
+    blocking.write_text(AGENT.replace('Verdict: MERGE at', 'Verdict: REQUEST_CHANGES at').replace('Blockers:\\n- none', 'Blockers:\\n- README.md:1 is wrong'), encoding="utf-8")
+    tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {blocking} {tiers.root / 'first.txt'}"
+    tiers.env["GROVE_REVIEW_SAMPLE_PERCENT"] = "100"  # the first look is the full review
+    tier_on(tiers)
+    tiers.grove("review", "demo", "12", "--post")
+    new = tiers.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    tiers.git("push", "-q", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    owner_pr(tiers, new)
+    tiers.env["GROVE_REVIEW_SAMPLE_PERCENT"] = "0"
+    r = tiers.grove("review", "demo", "12")
+    assert "earlier review has blockers to answer" in r.out
+    assert not (tiers.root / "light-brief.txt").exists() and "README.md:1 is wrong" in (tiers.root / "first.txt").read_text(encoding="utf-8")
+
+
+def test_the_enablement_warning_also_runs_for_an_own_repo(tiers):
+    tiers.grove("policy", "--init-local")
+    r = tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    assert "too short" in r.text

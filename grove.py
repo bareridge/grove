@@ -6757,7 +6757,8 @@ def cmd_new_review(a) -> None:
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
     if no_install:
-        dim("  skipped: this PR is from an outside fork, so nothing of it is built or run here (a read-only review).")
+        dim("  skipped: this PR is from an outside fork, so nothing of it is built or run here (a read-only review)." if not getattr(a, "defer_install", False)
+            else "  skipped for now: a tiered review installs only once it has chosen the full review.")
     else:
         install_dependencies(a.repo, base, path, setup, review=True)
     hint_ignored(a.repo, base, path)
@@ -6945,8 +6946,10 @@ def review_pr(a, gr, poster) -> None:
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
     fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
+    tiers = policy(find_repo(a.repo))["autoReviewTiers"]
+    # With the tiers on, nothing is installed until the mode is full: a light review reads a diff, and an install runs the PR's scripts.
     cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True,
-                                         no_install=fork))
+                                         no_install=fork or tiers, defer_install=tiers and not fork))
     head = git_out("rev-parse", "HEAD", cwd=path)
     if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
         raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
@@ -6985,7 +6988,9 @@ def review_pr(a, gr, poster) -> None:
     print(f"  {triage_text}")
     mode = "full"  # what is actually done; the decision is only what triage would do
     if pol["autoReviewTiers"] and decision[0] != "full" and facts["base"] != "main":  # the hard gate again: a PR into main is always full
-        if gr.sampled(head):
+        if expected or unknown_earlier:  # earlier blockers must be answered one by one: only the full review does that
+            print(f"  tiers: would be a {decision[0]} review ({decision[1]}), but an earlier review has blockers to answer: the full review")
+        elif gr.sampled(head):
             print(f"  tiers: would be a {decision[0]} review ({decision[1]}); this head is in the share that gets the full review anyway, to keep counting")
         else:
             mode = decision[0]
@@ -7026,6 +7031,10 @@ def review_pr(a, gr, poster) -> None:
     def related_base(name: str):
         base_of = repo_root(name) / "main"
         return base_of if find_repo(name) and (base_of / ".git").exists() else None
+    if tiers and not fork and mode == "full":  # the full review is what installs the checkout's dependencies, as a review always did
+        setup = worktree_setup(a.repo)
+        check_copies(base, setup)
+        install_dependencies(a.repo, base, path, setup, review=True)
     if mode == "light":
         brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
     else:
@@ -10959,6 +10968,10 @@ def change_policy(a) -> None:
             raise Fail(f"{name} would have no tracker, so defaultChange ticket cannot apply.")
         if after["tracker"] == "none" and "tracker" in fields:
             fields["defaultChange"] = "quick"
+    if fields.get("autoReviewTiers"):
+        why = sibling_module("grove_review").record_warning(REVIEW_DIR / "shadow.jsonl", name)
+        if why:
+            warn(f"autoReviewTiers on for {name}, but {why}. Skipping and light review act on triage's decision: see grove review-record {name}.")
     if (a.share or a.reset) and home:
         raise Fail(f"{name} is your own repo: its policy is its entry in {home}, edited in place with --set. "
                    f"To share it with everyone: grove add-repo {name} --share.")
@@ -10996,10 +11009,6 @@ def change_policy(a) -> None:
                                f"Changes {name}'s policy in repos.json: {what}. Opened by grove policy --share."):
             print(f"  main keeps the old policy until the PR merges. Then: grove remove {pack_repo()} quick-Policy-{name}")
         return
-    if fields.get("autoReviewTiers"):
-        why = sibling_module("grove_review").record_warning(REVIEW_DIR / "shadow.jsonl", name)
-        if why:
-            warn(f"autoReviewTiers on for {name}, but {why}. Skipping and light review act on triage's decision: see grove review-record {name}.")
     if fields or a.reset:
         edit_local_override(name, fields, a.reset)
 
