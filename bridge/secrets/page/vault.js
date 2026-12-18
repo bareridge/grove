@@ -110,7 +110,16 @@ async function forget(p) {
 
 // ---- answering a vault request ---------------------------------------------------------------------------------------
 /** Unseals request `id` with the passkey: `value` for a store. Returns the bridge's answer (a reveal's value opened, a list's names). */
+let busy = false;
 async function answer(id, value) {
+  busy = true;
+  try {
+    return await answerOnce(id, value);
+  } finally {
+    busy = false;
+  }
+}
+async function answerOnce(id, value) {
   const req = await api(`/secret/${encodeURIComponent(id)}/info`);
   const mine = (await copyIds()).filter((c) => req.credentials.includes(c));
   if (!mine.length) throw new Error("no copy");
@@ -189,13 +198,16 @@ async function load() {
   $("use").hidden = !have.size || !st.setup;
   const pending = $("pending");
   pending.replaceChildren();
-  for (const r of st.pending) {
+  // A store waiting for a value can't be answered from this list (the value is typed into the form above).
+  for (const r of st.pending.filter((x) => x.op !== "store")) {
     const li = document.createElement("li");
     li.append(`${r.agent || "An agent"} wants to ${r.op}${r.name ? ` ${r.name}` : ""}${r.worktree ? ` (${r.worktree})` : ""} `);
     li.append(button("Unseal with passkey", async () => {
       try {
         say("Touch your passkey...");
-        await answer(r.id);
+        const res = await answer(r.id);
+        if (r.op === "reveal") show(res.value);
+        else if (r.op === "list") show(res.names.length ? res.names.join(", ") : "Nothing is remembered yet.");
         say("Done.");
       } catch {
         say("That didn't go through. Nothing was changed.", true);
@@ -207,4 +219,8 @@ async function load() {
 }
 
 if (!window.PublicKeyCredential || !navigator.credentials) say("This browser has no passkeys.", true);
-else load();
+else {
+  load();
+  // A request an agent opens while the page sits open shows up without a reload.
+  setInterval(() => document.visibilityState === "visible" && !busy && load(), 5000);
+}

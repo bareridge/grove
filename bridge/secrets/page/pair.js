@@ -20,6 +20,9 @@ async function register(b, proof) {
       pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }],
       authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
       attestation: "none",
+      // Asks for PRF where the authenticator supports it: a security key only offers it for a credential made with it
+      // (the vault from a browser, see vault.js). One without PRF registers as before.
+      extensions: { prf: {} },
       timeout: 60000,
     },
   });
