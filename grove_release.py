@@ -1080,21 +1080,25 @@ def unreleased(log: str) -> list[dict]:
 
 
 def repo_status(g, repo: str) -> dict:
-    """{"repo", "last_tag", "unreleased": [{"number", "title"}], "in_progress": None | {"tag", "pr_url", "next"}} for one repo,
+    """{"repo", "last_tag", "unreleased": [{"number", "title"}], "why": None | what could not be read, "in_progress": None | {"tag", "pr_url", "next"}} for one repo,
     from its local clone and ~/.grove/release/<repo>.json: no network, nothing written."""
     a = type("A", (), {"repo": repo, "version": None, "restart": False})()
     r = Release(g, a)
     src = f"{r.remote}/{r.policy['from']}"
     last = r.last_tag()
-    rows = []
-    if r.git("rev-parse", "--verify", "--quiet", src, check=False):
-        rng = f"{last}..{src}" if last else src
-        rows = unreleased(r.git("log", "--first-parent", "--format=%s%x1f%b%x1e", rng, check=False))
+    rows, why = [], None
+    if not r.git("rev-parse", "--verify", "--quiet", src, check=False):
+        why = f"{src} is not there (fetch it, or set the release policy's 'from')"
+    else:
+        try:
+            rows = unreleased(r.git("log", "--first-parent", "--format=%s%x1f%b%x1e", f"{last}..{src}" if last else src))
+        except ReleaseError as e:
+            why = str(e)
     prog = None
     plan = r.state.get("plan")
     if plan and next_step(r.state, r.policy):
         prog = {"tag": plan.get("tag"), "pr_url": r.state.get("pr_url"), "next": next_step(r.state, r.policy)}
-    return {"repo": repo, "last_tag": last, "unreleased": rows, "in_progress": prog}
+    return {"repo": repo, "last_tag": last, "unreleased": rows, "why": why, "in_progress": prog}
 
 
 def all_status(g) -> list[dict]:
@@ -1111,7 +1115,10 @@ def all_status(g) -> list[dict]:
 
 
 def format_status(st: dict) -> str:
-    lines = [f"{st['repo']}: last release {st['last_tag'] or 'none'}, {len(st['unreleased'])} unreleased PR(s)"]
+    if st.get("why"):
+        lines = [f"{st['repo']}: last release {st['last_tag'] or 'none'}, unreleased PRs could not be read: {st['why']}"]
+    else:
+        lines = [f"{st['repo']}: last release {st['last_tag'] or 'none'}, {len(st['unreleased'])} unreleased PR(s)"]
     lines += [f"  #{x['number']} {x['title']}" for x in st["unreleased"]]
     if st["in_progress"]:
         ip = st["in_progress"]

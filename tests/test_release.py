@@ -1246,3 +1246,11 @@ def test_a_policy_naming_an_undeclared_plugin_stops(sb):
     merge_world(sb, plugins=["ghost"])
     code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
     assert code == 1 and "'ghost'" in err and sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
+
+
+def test_status_says_so_when_the_from_branch_cannot_be_read(sb):
+    world(sb, **{"from": "edge"})  # no edge branch on the remote
+    r = sb.grove("release", "demo", "--status")
+    assert "could not be read" in r.out and "origin/edge is not there" in r.out and "0 unreleased" not in r.out
+    import grove_release as rel
+    assert "could not be read: boom" in rel.format_status({"repo": "x", "last_tag": None, "unreleased": [], "why": "boom", "in_progress": None})

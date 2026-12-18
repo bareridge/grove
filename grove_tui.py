@@ -2396,6 +2396,11 @@ b or Esc    back to the board
 q           quit"""
 
 
+def repos_help(classic: bool) -> str:
+    """REPOS_HELP; the classic screen binds no R, so its line for it is left out."""
+    return "\n".join(l for l in REPOS_HELP.splitlines() if not (classic and l.startswith("R "))) if classic else REPOS_HELP
+
+
 class Releases(ModalScreen):
     """R on the repos screen: each repo's PRs merged since its last release tag and a release in progress with its next step,
     from grove release's saved state (read-only: it runs nothing; Esc goes back)."""
@@ -2418,7 +2423,7 @@ class Releases(ModalScreen):
             table.add_column(label)
         for r in self.rows:
             ip = r["in_progress"]
-            table.add_row(r["repo"], r["last_tag"] or "none", str(len(r["unreleased"])), ip["tag"] if ip else "", ip["next"] if ip else "",
+            table.add_row(r["repo"], r["last_tag"] or "none", "could not read" if r.get("why") else str(len(r["unreleased"])), ip["tag"] if ip else "", ip["next"] if ip else "",
                           key=r["repo"])
         if not self.rows:
             self.query_one("#release-prs", Static).update("No repo with a base clone here.")
@@ -2430,6 +2435,9 @@ class Releases(ModalScreen):
         if not self.rows or table.cursor_row is None:
             return
         r = self.rows[min(table.cursor_row, len(self.rows) - 1)]
+        if r.get("why"):
+            self.query_one("#release-prs", Static).update(Text(f"{r['repo']}: could not read its unreleased PRs: {r['why']}"))
+            return
         text = Text(f"{r['repo']}: " + ("nothing unreleased" if not r["unreleased"] else f"{len(r['unreleased'])} PR(s) since {r['last_tag'] or 'the start'}"))
         for x in r["unreleased"][:12]:
             text.append(f"\n  #{x['number']} {x['title']}")
@@ -2627,7 +2635,7 @@ class ReposScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(("" if self.classic else keys_help(type(self))) + REPOS_HELP, title="grove tui · repos", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + repos_help(self.classic), title="grove tui · repos", timeout=20)
 
     def action_open(self) -> None:
         r = self.current()
