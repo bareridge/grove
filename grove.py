@@ -604,11 +604,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
-BOOL_KEYS = ("directPush", "protected", "autoReview")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1270,6 +1270,8 @@ def policy(entry: dict) -> dict:
         "directPush": bool(entry.get("directPush")),
         "protected": bool(entry.get("protected")),
         "autoReview": bool(entry.get("autoReview")),
+        # The review bot's watcher (grove schedule --on pr-head) posts its reviews only with this; without it, it records (shadow).
+        "autoReviewPost": bool(entry.get("autoReviewPost")),
         "ticketsFolder": entry.get("ticketsFolder") or None,
         # The permission mode its agents start in (MODES); None: each agent's own default.
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
@@ -6732,8 +6734,9 @@ def cmd_new_review(a) -> None:
     pr, why = gh_pr(base, n, slug=where)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    no_install = bool(getattr(a, "no_install", False))  # an outside fork's PR in bot mode: its code is read, never built or run
     if path.exists():
-        refresh_review(a.repo, base, path, n, pr, remote)
+        refresh_review(a.repo, base, path, n, pr, remote, no_install)
         return
     if pr["state"] != "OPEN":
         warn(f"PR #{n} is {pr['state'].lower()}; checking it out anyway.")
@@ -6748,7 +6751,10 @@ def cmd_new_review(a) -> None:
     step(f"3/{steps} git worktree add --detach {path} {sha[:8]}   (no local branch)")
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
-    install_dependencies(a.repo, base, path, setup, review=True)
+    if no_install:
+        dim("  skipped: this PR is from an outside fork, so nothing of it is built or run here (a read-only review).")
+    else:
+        install_dependencies(a.repo, base, path, setup, review=True)
     hint_ignored(a.repo, base, path)
     dim("  Data and caches stay in main; see the Data lives once rule.")
     opened = steps == 6 and herdr_open(a.repo, path, f"5/{steps}", model=getattr(a, "model", None), agent=asked_agent(a),
@@ -6757,7 +6763,7 @@ def cmd_new_review(a) -> None:
     review_ready_notes(a.repo, n, pr)
 
 
-def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin") -> None:
+def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin", no_install: bool = False) -> None:
     """new-review for a checkout that exists: move it to the PR's current head,
     for a second look after the author pushed."""
     if not any(os.path.realpath(p) == os.path.realpath(path) for p, _ in open_worktrees(repo)):
@@ -6783,12 +6789,14 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: 
     init_submodules(path)  # a PR that moves a submodule's pin: the checkout shows the PR's
     deps = ["package-lock.json", *PYTHON_FILES]
     changed = git_out("diff", "--name-only", head, sha, "--", *deps, cwd=path).split()
-    if changed:
+    if changed and no_install:
+        dim(f"  {', '.join(changed)} changed: not installed (an outside fork's PR is never built or run here).")
+    elif changed:
         print(f"  {', '.join(changed)} changed:")
         setup = worktree_setup(repo)
         check_copies(base, setup)
         install_dependencies(repo, base, path, setup, review=True)
-    elif is_dir_link(path / ".venv"):
+    elif is_dir_link(path / ".venv") and not no_install:
         build_venv(base, path, True, worktree_setup(repo)["python"][0])  # a checkout from before worktrees had their own venv
     ok(f"{path} is at PR #{n}'s head.")
     review_ready_notes(repo, n, pr)
@@ -6902,13 +6910,17 @@ def review_pr(a, gr, poster) -> None:
     n = pr_number(a.pr)
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
-    cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True))
     where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
     pr, why = gh_json(["pr", "view", n, "-R", where, "--json",
                        "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"], cwd=base)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
+    cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True,
+                                         no_install=fork))
     head = git_out("rev-parse", "HEAD", cwd=path)
+    if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
+        raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
@@ -6947,11 +6959,15 @@ def review_pr(a, gr, poster) -> None:
         base_of = repo_root(name) / "main"
         return base_of if find_repo(name) and (base_of / ".git").exists() else None
     brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff,
+                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
                            related=gr.related_repos(rules, related_base))
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
-    agent = [t.strip("\"'") if os.name == "nt" else t
-             for t in shlex.split(os.environ.get("GROVE_REVIEW_AGENT") or "claude -p", posix=os.name != "nt")]
+    # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
+    # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
+    agent_text = (os.environ.get("GROVE_REVIEW_FORK_AGENT") or "claude -p --tools Read,Grep,Glob") if fork else (os.environ.get("GROVE_REVIEW_AGENT") or "claude -p")
+    agent = [t.strip("\"'") if os.name == "nt" else t for t in shlex.split(agent_text, posix=os.name != "nt")]
+    if fork:
+        step("outside fork: a read-only review (nothing of the PR is installed, built or run here)")
     verdict = None
 
     def ask(prompt: str, kind: str):
@@ -10741,7 +10757,7 @@ def table(headers: list[str], rows: list[list[str]], indent: str = "") -> None:
 
 
 POLICY_VALUES = {"scope": ("work", "personal"), "defaultChange": ("ticket", "quick"), "directPush": ("true", "false"),
-                 "protected": ("true", "false"), "autoReview": ("true", "false"), "agentMode": (*MODES, "none")}
+                 "protected": ("true", "false"), "autoReview": ("true", "false"), "autoReviewPost": ("true", "false"), "agentMode": (*MODES, "none")}
 
 
 TICKETS_FOLDER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
@@ -10930,10 +10946,11 @@ def cmd_policy(a) -> None:
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
-    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
+    posts = any(p["autoReviewPost"] for p in rows)  # likewise
+    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), "TICKETSFOLDER",
             *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
-             str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
+             str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []), p["ticketsFolder"] or "-",
              *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
@@ -12868,6 +12885,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
     sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs'")
+    sp.add_argument("--expect-head", metavar="<sha>", help="review only if the PR is at this commit (the schedule watcher passes the head its run was queued for)")
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")
     sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
@@ -13069,10 +13087,10 @@ def parser() -> argparse.ArgumentParser:
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
     sp.add_argument("name", nargs="?", help="the schedule (add, run, pause, resume, remove, runs), or the run's number (approve, deny)")
     sp.add_argument("--cron", metavar="'m h dom mon dow'", help="add: fire on this cron line (local time)")
-    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label>, pr-checks-failed or console")
+    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label>, pr-checks-failed, pr-head (the review bot: new PR heads into main or edge, once CI is done) or console")
     sp.add_argument("--repo", metavar="<repo>", help="add: the repo it works in (review-requested: any here); run: the repo of the event")
-    sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|nudge", help="add: one step to do")
-    sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, nudge, wait-pr, ask=<question>); repeatable")
+    sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|review-bot|nudge", help="add: one step to do")
+    sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, review-bot, nudge, wait-pr, ask=<question>); repeatable")
     sp.add_argument("--prompt", metavar="<text>", help="add: the text of the first step (the task its agent is told)")
     sp.add_argument("--ticket", metavar="<key>", help="add: the ticket a ticket step starts; run: the key of the event")
     sp.add_argument("--number", metavar="<n>", help="run: the PR or issue number of the event")

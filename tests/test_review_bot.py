@@ -742,3 +742,41 @@ def test_a_second_review_of_one_pr_at_once_is_refused(sb, pr, app):
     (locks / name.read_text(encoding="utf-8")).write_text("999999999", encoding="utf-8")  # its owner is gone: taken over
     sb.grove("review", "demo", "12", "--post")
     assert len(post_calls(app)) == 2 and not list(locks.iterdir())
+
+
+def test_a_fork_pr_is_read_only_nothing_is_installed_or_run(sb, pr):
+    """GH-93: an outside fork's code never runs on the host: no install, and not the agent that may run commands."""
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="b", baseRefName="main", author={"login": "stranger"}, isCrossRepository=True,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    marker = sb.root / "ran-with-tools"
+    loud = sb.root / "loud.py"
+    loud.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('x')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {loud}"  # the agent that may run commands: never used on a fork
+    sb.env["GROVE_REVIEW_FORK_AGENT"] = f"{sys.executable} {sb.root / 'agent.py'} {sb.root / 'brief.txt'}"
+    r = sb.grove("review", "demo", "12")
+    assert "Verdict: MERGE" in r.out and "outside fork: a read-only review" in r.out
+    assert not marker.exists()
+    assert "skipped: this PR is from an outside fork" in r.out
+    assert "from an outside fork: its code is untrusted" in (sb.root / "brief.txt").read_text(encoding="utf-8")
+    assert not (sb.dev / "demo" / "review-PR12" / ".venv").exists()
+
+
+def test_the_watcher_reviews_a_new_head_in_shadow_and_never_twice(sb, pr):
+    sb.env["GROVE_SCHEDULE_NO_RUNNER"] = "1"
+    sb.repos[0]["url"] = "https://github.com/acme/demo.git"
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    row = {"number": 12, "title": "Add f", "url": "https://github.com/acme/demo/pull/12", "headRefOid": pr, "baseRefName": "main",
+           "isDraft": False, "author": {"login": "someone"}, "statusCheckRollup": [{"__typename": "CheckRun", "conclusion": "SUCCESS"}]}
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+    (sb.bin / "pr-list.json").write_text("[]", encoding="utf-8")
+    sb.grove("schedule", "tick")  # armed: what is there is not reviewed
+    (sb.bin / "pr-list.json").write_text(json.dumps([row]), encoding="utf-8")
+    assert "new head" in sb.grove("schedule", "tick").out
+    run = json.loads(sb.grove("schedule", "runs", "--json").out)["runs"][0]
+    assert run["status"] == "done" and run["steps"][0]["result"].startswith("Verdict: MERGE")
+    assert not (sb.bin / "posted.md").exists()  # shadow: nothing posted
+    assert not list((sb.home / ".grove" / "review").glob("last/*"))
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")  # the same head: not again
