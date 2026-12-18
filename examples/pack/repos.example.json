@@ -1,6 +1,6 @@
 {
   "repos": [
-    { "name": "my-app", "url": "https://github.com/my-org/my-app.git", "scope": "work", "tracker": {"type":"jira","project":"PROJ"}, "defaultChange": "ticket", "directPush": false, "protected": true, "autoReview": false, "autoReviewPost": false, "ticketsFolder": null },
-    { "name": "my-pack", "url": "https://github.com/my-org/my-pack.git", "scope": "work", "tracker": null, "defaultChange": "quick", "directPush": true, "protected": false, "autoReview": false, "autoReviewPost": false, "ticketsFolder": null }
+    { "name": "my-app", "url": "https://github.com/my-org/my-app.git", "scope": "work", "tracker": {"type":"jira","project":"PROJ"}, "defaultChange": "ticket", "directPush": false, "protected": true, "autoReview": false, "autoReviewPost": false, "autoReviewTiers": false, "autoReviewLightLines": 80, "ticketsFolder": null },
+    { "name": "my-pack", "url": "https://github.com/my-org/my-pack.git", "scope": "work", "tracker": null, "defaultChange": "quick", "directPush": true, "protected": false, "autoReview": false, "autoReviewPost": false, "autoReviewTiers": false, "autoReviewLightLines": 80, "ticketsFolder": null }
   ]
 }
