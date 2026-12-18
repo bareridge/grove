@@ -6841,24 +6841,26 @@ def review_lock(slug: str, n: str):
     def held():
         path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
         path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+        mine = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
+        try:
+            for _ in range(2):
                 try:
-                    pid = int(path.read_text(encoding="utf-8").strip() or 0)
-                except (OSError, ValueError):
-                    pid = 0
-                import psutil
-                if pid and psutil.pid_exists(pid):
-                    raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
-                path.unlink(missing_ok=True)  # its owner is gone
-                continue
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(str(os.getpid()))
-            break
-        else:
-            raise Fail(f"Cannot take the review lock {path}.")
+                    os.link(mine, path)  # atomic: it exists with its content, or another process holds it
+                    break
+                except FileExistsError:
+                    try:
+                        pid = int(path.read_text(encoding="utf-8").strip() or 0)
+                    except (OSError, ValueError):
+                        pid = 0
+                    import psutil
+                    if pid and psutil.pid_exists(pid):
+                        raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
+                    path.unlink(missing_ok=True)  # its owner is gone
+            else:
+                raise Fail(f"Cannot take the review lock {path}.")
+        finally:
+            mine.unlink(missing_ok=True)
         try:
             yield
         finally:
@@ -6871,8 +6873,9 @@ def review_app_poster(gr, post: bool):
     Its key must already be in the environment (grove secret run), so a missing one is found before any work is done."""
     app = gr.app_config(config_data())
     if not (post and app):
+        os.environ.pop(gr.APP_KEY_ENV, None)  # a key given for nothing is not kept either
         return None
-    pem = os.environ.get(gr.APP_KEY_ENV, "")
+    pem = os.environ.pop(gr.APP_KEY_ENV, "")  # out of the environment now: the checkout's installs and the agent never inherit it
     if not pem.strip():
         raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
                    f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post")
@@ -6908,6 +6911,7 @@ def review_pr(a, gr, poster) -> None:
     head = git_out("rev-parse", "HEAD", cwd=path)
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
+    unknown_earlier = False
     if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
         try:
             mine = poster.reviews(where, n)
@@ -6918,8 +6922,11 @@ def review_pr(a, gr, poster) -> None:
             return
         theirs = gr.last_bot_review(mine)
         if theirs:
-            last = {"sha": theirs["sha"], "blockers": last["blockers"] if last.get("sha") == theirs["sha"] else theirs["blockers"]}
+            same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
+            last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
+            unknown_earlier = bool(theirs.get("unreadable")) and not same
     rng_from = last.get("sha", "")
+    expected = list(last.get("blockers", [])) if rng_from and rng_from != head else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
@@ -6957,14 +6964,14 @@ def review_pr(a, gr, poster) -> None:
     try:
         reply, raw = ask(brief, "reply")
         try:
-            parsed = gr.parse_review(reply, head)
+            parsed = gr.parse_review(reply, head, expected, unknown_earlier)
         except gr.StaleReview as e:  # a review of another commit is not restated: that would relabel it
             raise Fail(f"The agent's reply is not a review of this commit ({e}); nothing is posted. Saved in {raw}.")
         except ValueError as e:
             warn(f"The agent's reply is not in the review format ({e}); asking it once to restate it. The reply is saved in {raw}.")
             reply2, raw2 = ask(gr.restate_brief(reply, str(e)), "restated")
             try:
-                parsed = gr.parse_review(reply2, head)
+                parsed = gr.parse_review(reply2, head, expected, unknown_earlier)
             except ValueError as e2:
                 print(reply2 or reply)
                 raise Fail(f"The agent's reply is still not a review ({e2}); nothing is posted. What came back is printed above and saved in {raw} and {raw2}.")

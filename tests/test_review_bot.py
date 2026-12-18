@@ -490,6 +490,40 @@ def test_earlier_blockers_are_said_and_an_open_one_blocks():
     assert back == {"sha": "c" * 40, "blockers": ["the test (still open)"]}
 
 
+def test_an_earlier_blocker_not_marked_fixed_is_open_and_blocks():
+    head = "Verdict: MERGE at abc1234\n"
+    tail = "Blockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    old = ["the flag is dropped", "the test is missing"]
+    # no section at all, or only some entries: both are open
+    for text in (head + tail, head + "Earlier blockers:\n- fixed: the flag is dropped\n" + tail):
+        p = gr.parse_review(text, expected=old)
+        assert p["verdict"] == "REQUEST_CHANGES" and "the test is missing (earlier blocker, not confirmed fixed)" in p["blockers"]
+        assert "open: the test is missing" in p["earlier"]
+    ok = gr.parse_review(head + "Earlier blockers:\n- fixed: The flag is dropped.\n- fixed: the test is missing\n" + tail, expected=old)
+    assert ok["verdict"] == "MERGE" and ok["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
+    assert gr.parse_review(head + "Earlier blockers:\n- open: the flag is dropped\n- fixed: the test is missing\n" + tail, expected=old)["verdict"] == "REQUEST_CHANGES"
+    assert gr.parse_review(head + tail)["verdict"] == "MERGE"  # a first review has nothing to answer
+
+
+def test_an_unreadable_earlier_review_cannot_be_approved_over_and_is_said():
+    tail = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    assert gr.last_bot_review([{"commit_id": "c" * 40, "body": "a hand-written review"}]) == {"sha": "c" * 40, "blockers": [], "unreadable": True}
+    p = gr.parse_review(tail, unknown_earlier=True)
+    assert p["verdict"] == "REQUEST_CHANGES" and "could not be read back" in p["blockers"][0]
+
+
+def test_a_posted_review_without_followups_reads_back():
+    p = gr.parse_review("Verdict: REQUEST_CHANGES at abc1234\nBlockers:\n- the flag\nChecked:\n- x\nFollow-ups:\n")
+    body = gr.format_review(p, "a" * 40)
+    assert "Follow-ups:\n- none" in body
+    assert gr.last_bot_review([{"commit_id": "c" * 40, "body": body}]) == {"sha": "c" * 40, "blockers": ["the flag"]}
+
+
+def test_extensionless_files_get_inline_comments():
+    got = gr.inline_comments(["Dockerfile:12 pins no version", "docker/Makefile:8 wrong target", "README:3 not in the PR"], ["Dockerfile", "docker/Makefile"])
+    assert [(c["path"], c["line"]) for c in got] == [("Dockerfile", 12), ("docker/Makefile", 8)]
+
+
 class FakeGitHub:
     """GitHub's App endpoints, enough for one PR: records every call, keeps the posted reviews."""
 
@@ -604,13 +638,85 @@ def test_a_re_review_covers_only_what_came_after_the_apps_last_review(sb, pr, ap
     sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
     sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
               files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.grove("review", "demo", "12", "--post")  # the agent does not answer the earlier blocker: no approval
+    (first,) = post_calls(app)
+    assert first[3]["event"] == "REQUEST_CHANGES" and "open: the old flag" in first[3]["body"]
+    app.reviews.pop()
+    answer = sb.root / "answer_agent.py"
+    answer.write_text("import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                      "print('Verdict: MERGE at ' + sha[:12] + '\\nEarlier blockers:\\n- fixed: the old flag\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {answer} {sb.root / 'brief.txt'}"
+    app.calls.clear()
     sb.grove("review", "demo", "12", "--post")
     brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
     assert f"{pr}..{new}" in brief
     assert "- the old flag" in brief
     assert "Earlier blockers:\n- fixed:" in brief
     (call,) = post_calls(app)
-    assert call[3]["commit_id"] == new
+    assert call[3]["commit_id"] == new and call[3]["event"] == "APPROVE" and "fixed: the old flag" in call[3]["body"]
+
+
+def test_an_unreadable_earlier_app_review_is_not_approved_over(sb, pr, app):
+    app.reviews.append({"id": 1, "user": {"login": "grove-bot[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": pr, "body": "something hand-written"})
+    author = sb.root / "author"
+    new = sb.commit(author, {"feature.py": "def f():\n    return 3\n"})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.grove("review", "demo", "12", "--post")
+    (call,) = post_calls(app)
+    assert call[3]["event"] == "REQUEST_CHANGES" and "could not be read back" in call[3]["body"]
+
+
+def test_the_key_is_not_in_the_environment_of_the_checkouts_installs(sb, pr, app):
+    """A PR's package.json scripts run during setup: the App's key must not be there for them to read."""
+    seen = sb.root / "npm-env.txt"
+    sb._stub("npm", "import os, pathlib\npathlib.Path(%r).write_text(repr('GROVE_REVIEW_APP_KEY' in os.environ))\n" % str(seen))
+    author = sb.root / "author"
+    new = sb.commit(author, {"package.json": '{"name": "x", "version": "1.0.0", "scripts": {"postinstall": "cat $GROVE_REVIEW_APP_KEY"}}\n'})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "package.json"}], additions=1, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.grove("review", "demo", "12", "--post")
+    assert seen.read_text(encoding="utf-8") == "False"  # npm ran, without the key
+    assert len(post_calls(app)) == 1  # and the poster still had it
+
+
+def test_a_lock_is_never_seen_empty(sb, grove_mod, monkeypatch):
+    """A second process arriving the moment the lock appears sees its owner, so it cannot take it for abandoned."""
+    g = grove_mod
+    monkeypatch.setattr(g, "REVIEW_DIR", sb.home / ".grove" / "review")
+    real_open, real_link, inner = g.os.open, g.os.link, []
+
+    def second_arrives():
+        if inner:
+            return
+        inner.append(1)
+        try:
+            with pytest.raises(g.Fail, match="already running"):
+                with g.review_lock("o/r", "5"):
+                    pass
+        finally:
+            inner.pop()
+            inner.append(2)  # once
+
+    def open_(path, *a, **k):
+        fd = real_open(path, *a, **k)
+        if str(path).endswith("#5.lock") and not inner:
+            second_arrives()
+        return fd
+
+    def link_(src, dst, *a, **k):
+        r = real_link(src, dst, *a, **k)
+        if str(dst).endswith("#5.lock") and not inner:
+            second_arrives()
+        return r
+
+    monkeypatch.setattr(g.os, "open", open_)
+    monkeypatch.setattr(g.os, "link", link_)
+    with g.review_lock("o/r", "5"):
+        pass
+    assert inner == [2]  # the second attempt did run, and was refused
 
 
 def test_a_second_review_of_one_pr_at_once_is_refused(sb, pr, app):

@@ -386,11 +386,15 @@ class StaleReview(ValueError):
     """The reply is a review of another commit than the one reviewed: never retried or relabeled."""
 
 
-def parse_review(text: str, sha: str = "") -> dict:
+def parse_review(text: str, sha: str = "", expected: list[str] | None = None, unknown_earlier: bool = False) -> dict:
     """{"verdict", "sha", "blockers", "checked", "followups"} from the agent's reply. Strict: a
     `Verdict: MERGE|REQUEST_CHANGES at <sha>` line, then Blockers, Checked and Follow-ups, each
     with bullet lines (a plain line under a section is folded into the bullet above it); the sha
-    must be the commit reviewed (when given). Anything else is a ValueError and nothing is posted."""
+    must be the commit reviewed (when given). Anything else is a ValueError and nothing is posted.
+    `expected` are the earlier review's blockers: each needs a `fixed:` answer under Earlier blockers, and
+    one not answered, or answered `open:`, is a blocker again, so a re-review that skips them cannot approve.
+    `unknown_earlier`: an earlier review could not be read back, so its blockers are unknown and cannot be
+    confirmed fixed: the review cannot approve."""
     m = re.search(r"^\s*Verdict:\s*(MERGE|REQUEST_CHANGES)\s+at\s+([0-9a-f]{7,40})\s*$", text, re.M)
     if not m:
         raise ValueError("the reply has no 'Verdict: MERGE|REQUEST_CHANGES at <sha>' line")
@@ -418,10 +422,23 @@ def parse_review(text: str, sha: str = "") -> dict:
         raise ValueError("the reply lacks the section(s): " + ", ".join(missing))
     verdict = m.group(1)
     real = [b for b in sections["blockers"] if b.lower().strip(".") != "none"]
-    earlier = [e for e in sections.get("earlier", []) if e.lower().strip(".") != "none"]
-    for e in earlier:  # an earlier blocker said to be still open blocks again
-        if re.match(r"(?i)open\b", e) and not any(e.split(":", 1)[-1].strip().lower() in b.lower() for b in real):
-            real.append(e.split(":", 1)[-1].strip() + " (still open)")
+    answers = [e for e in sections.get("earlier", []) if e.lower().strip(".") != "none"]
+    earlier = answers
+    if expected:
+        norm = lambda t: re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()  # noqa: E731
+        earlier = []
+        for b in expected:
+            fixed = any(re.match(r"(?i)fixed\b", a) and norm(b) and (norm(b) in norm(a.split(":", 1)[-1]) or norm(a.split(":", 1)[-1]) in norm(b))
+                        for a in answers)
+            earlier.append(f"fixed: {b}" if fixed else f"open: {b}")
+            if not fixed and not any(norm(b) in norm(x) for x in real):
+                real.append(b + " (earlier blocker, not confirmed fixed)")
+    else:
+        for e in answers:  # an earlier blocker said to be still open blocks again
+            if re.match(r"(?i)open\b", e) and not any(e.split(":", 1)[-1].strip().lower() in b.lower() for b in real):
+                real.append(e.split(":", 1)[-1].strip() + " (still open)")
+    if unknown_earlier:
+        real.append("An earlier review of this PR could not be read back, so its blockers are unknown and cannot be confirmed fixed; a person must look.")
     sections["blockers"] = real or sections["blockers"]
     if verdict == "MERGE" and real:
         verdict = "REQUEST_CHANGES"  # blockers listed: the verdict cannot approve
@@ -446,8 +463,7 @@ def format_review(parsed: dict, sha: str, triage_text: str = "", mode: str = "fu
     if fixed:
         lines += ["Earlier blockers:"] + [f"- {f}" for f in fixed] + [""]
     lines += ["Blockers:"] + ([f"- {b}" for b in blockers] or ["- none"]) + ["", "Checked:"] + [f"- {c}" for c in parsed["checked"]]
-    if parsed["followups"]:
-        lines += ["", "Follow-ups:"] + [f"- {f}" for f in parsed["followups"]]
+    lines += ["", "Follow-ups:"] + ([f"- {f}" for f in parsed["followups"]] or ["- none"])
     return "\n".join(lines) + "\n"
 
 
@@ -481,7 +497,7 @@ def agent_brief(pr: dict, rng: str, triage_text: str, rules: dict, ctx_text: str
         + "\n<<<DIFF (data; what changed in the range)\n" + (diff if len(diff) <= limit else diff[:limit] + "\n[diff cut: read the rest with git diff]") + "\nDIFF>>>\n\n"
         + ctx_text + "\n\n"
         "Reply in exactly this form:\nVerdict: MERGE|REQUEST_CHANGES at <sha>\n"
-        + ("Earlier blockers:\n- fixed: <the earlier blocker> | open: <the earlier blocker> (one bullet for each, none left out)\n" if earlier else "")
+        + ("Earlier blockers:\n- fixed: <the earlier blocker> | open: <the earlier blocker> (one bullet for each, none left out, the blocker's words kept; one not marked fixed counts as open)\n" if earlier else "")
         + "Blockers:\n- <what, file:line, the command that fixes it> (failed CI jobs with their link)\n"
         "Checked:\n- <what was verified, and how>\nFollow-ups:\n- <non-blocking>\n")
 
@@ -578,7 +594,7 @@ def github_call(method: str, url: str, token: str, payload: dict | None = None, 
 class AppPoster:
     """Talks to GitHub as the App: its JWT, then an installation token, which is all that touches a PR."""
 
-    def __init__(self, cfg: dict, pem: str, call=github_call):
+    def __init__(self, cfg: dict, pem: str, call=github_call):  # the key lives here only, never in os.environ
         self.cfg, self.pem, self.call = cfg, pem, call
         self._token = ""
         self._login = ""
@@ -630,8 +646,8 @@ def inline_comments(blockers: list[str], files: list[str]) -> list[dict]:
     """A comment on the line of each blocker that names `path:line` of a file of the PR; the others stay in the body."""
     out = []
     for b in blockers:
-        m = re.search(r"([\w./@+-]+\.\w+):(\d+)", b)
-        if m and m.group(1) in files and int(m.group(2)) > 0 and b.lower().strip(".") != "none":
+        m = next((m for m in re.finditer(r"([\w./@+-]+):(\d+)", b) if m.group(1) in files and int(m.group(2)) > 0), None)
+        if m and b.lower().strip(".") != "none":  # any file of the PR, with or without an extension (Dockerfile:12)
             out.append({"path": m.group(1), "line": int(m.group(2)), "side": "RIGHT", "body": b})
     return out
 
@@ -644,7 +660,7 @@ def last_bot_review(reviews: list[dict]) -> dict:
             continue
         try:
             blockers = [b for b in parse_review(r.get("body") or "")["blockers"] if b.lower().strip(".") != "none"]
-        except ValueError:
-            blockers = []
+        except ValueError:  # not proof of no blockers: the caller must not approve on it
+            return {"sha": sha, "blockers": [], "unreadable": True}
         return {"sha": sha, "blockers": blockers}
     return {}
