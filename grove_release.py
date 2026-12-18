@@ -597,7 +597,10 @@ class Release:
             raise ReleaseError(f"Merging #{n} needs a person's yes, asked at a terminal"
                                + (f" ({self.policy['stable']} is protected)" if protected else "")
                                + f". Nothing was merged; run grove release {self.repo} --merge in one.")
-        code, out = g.gh_run(["pr", "merge", str(n), *self.R, "--merge", *(["--admin"] if admin else [])], cwd=self.base)
+        # The merge commit carries the active git identity's address, not the GitHub account's default.
+        email = self.git("config", "user.email", check=False)
+        code, out = g.gh_run(["pr", "merge", str(n), *self.R, "--merge", *(["--author-email", email] if email else []),
+                              *(["--admin"] if admin else [])], cwd=self.base)
         if code:
             raise ReleaseError(f"gh pr merge failed: {out.strip()}")
         pr = self.gh_json("pr", "view", str(n), *self.R, "--json", "state,mergeCommit")

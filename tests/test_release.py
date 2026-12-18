@@ -464,6 +464,8 @@ def test_a_yes_merges_tags_the_merge_commit_and_makes_the_release(sb):
     assert code == 0, err
     [m] = merges(sb)
     assert "--admin" not in m and "--merge" in m
+    email = sb.git("config", "user.email", cwd=base)
+    assert email and m[m.index("--author-email") + 1] == email
     assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
     assert (sb.bin / "releases.txt").read_text() == "v0.1.1"
     # run again: everything happened, nothing is repeated
@@ -536,3 +538,12 @@ def test_a_merged_pr_is_not_merged_again(sb):
 def test_the_workflow_key_is_checked():
     assert gr.validate({"workflow": 3}) == ["'workflow' is a string"]
     assert gr.validate({"workflow": "release.yml"}) == []
+
+
+@needs_tty
+def test_without_a_git_email_the_flag_is_left_out(sb):
+    base, _ = merge_world(sb)
+    sb.git("config", "user.email", "", cwd=base)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "--author-email" not in merges(sb)[0]
