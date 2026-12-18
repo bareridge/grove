@@ -4,7 +4,7 @@ A schedule is a trigger and what to do when it fires:
 
     trigger   (none: by hand, grove schedule run)
               --on pr-head                     a PR into main or edge of --repo (an autoReview repo) has a head not reviewed
-                                               yet and its CI has finished (failed jobs then land in the review's Blockers)
+                                               yet and its CI has finished (failed jobs then land in the review's Fix before merging)
               --cron '0 2 * * *'               a 5-field cron line (local time)
               --on review-requested            a PR asks the gh user's review (any repo cloned here, or --repo)
               --on issue-labeled:<label>       an open issue of --repo gets the label
@@ -399,11 +399,11 @@ def bot_head(g, ctx: dict) -> tuple[str, str]:
 
 
 def verdict_line(out: str) -> str:
-    """The review's "Verdict: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
+    """The review's "grove review: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
     for l in out.splitlines():
         l = re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
-        if l.startswith("Verdict:"):
-            return l[:120]
+        if l.startswith("**grove review:"):
+            return l.replace("**", "")[:120]
     return ""
 
 
