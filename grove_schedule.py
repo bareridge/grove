@@ -399,10 +399,10 @@ def bot_head(g, ctx: dict) -> tuple[str, str]:
 
 
 def verdict_line(out: str) -> str:
-    """The review's "grove review: ..." line (or an old "Verdict: ..." one), for the run's record (a shadow review posts nothing, so this is where it is kept)."""
+    """The review's "grove review: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
     for l in out.splitlines():
         l = re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
-        if l.startswith("**grove review:") or l.startswith("Verdict:"):
+        if l.startswith("**grove review:"):
             return l.replace("**", "")[:120]
     return ""
 

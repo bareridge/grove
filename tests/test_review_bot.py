@@ -653,7 +653,7 @@ def test_a_blocker_is_an_inline_comment_and_a_refused_line_drops_only_the_commen
 
 def test_a_re_review_covers_only_what_came_after_the_apps_last_review(sb, pr, app):
     app.reviews.append({"id": 1, "user": {"login": "grove-bot[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": pr,
-                        "body": "Result: changes at " + pr[:12] + "\n\nFix before merging:\n1. the old flag\n\nVerified:\n- x\n\nLater:\n- none\n"})
+                        "body": "**grove review: changes requested** \u00b7 `" + pr[:12] + "`\n\n**Fix before merging**\n1. the old flag\n\n**Verified**\n- x\n"})
     app.reviews.append({"id": 2, "user": {"login": "someone"}, "state": "APPROVED", "commit_id": "f" * 40, "body": "lgtm"})  # not the bot's
     author = sb.root / "author"
     new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
@@ -1291,54 +1291,34 @@ def test_a_row_with_no_pr_or_sha_is_skipped_by_the_record_and_the_command(tiers,
     assert "miss: demo #5" in r.out and "Traceback" not in r.text
 
 
-def test_the_old_reply_format_is_still_accepted():
-    old = "Verdict: REQUEST_CHANGES at abc1234\nBlockers:\n- a.py:3 wrong\nChecked:\n- x\nFollow-ups:\n- later\n"
-    p = gr.parse_review(old, "abc1234ffff")
-    assert p["verdict"] == "REQUEST_CHANGES" and p["blockers"] == ["a.py:3 wrong"] and p["followups"] == ["later"]
-    ok = gr.parse_review("Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n")
-    assert ok["verdict"] == "MERGE" and ok["blockers"] == []
-    with pytest.raises(gr.StaleReview):
-        gr.parse_review(old, "9999999")
-
-
-def test_a_posted_body_in_the_old_format_reads_back_its_items():
+def test_only_the_new_reply_and_posted_formats_are_read():
+    old = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    with pytest.raises(ValueError):
+        gr.parse_review(old)
     sha = "f1463cbff48a" + "0" * 28
-    old = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- the flag\n- x.py:2 wrong\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
-    assert gr.last_bot_review([{"commit_id": sha, "body": old}]) == {"sha": sha, "blockers": ["the flag", "x.py:2 wrong"]}
+    assert gr.last_bot_review([{"commit_id": sha, "body": f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- the flag\n"}]) == {"sha": sha, "blockers": [], "unreadable": True}
     new = gr.format_review(gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. the flag\n2. x.py:2 wrong\nVerified:\n- x\nLater:\n- soon\n"), sha)
     assert gr.last_bot_review([{"commit_id": sha, "body": new}]) == {"sha": sha, "blockers": ["the flag", "x.py:2 wrong"]}
     approved = gr.format_review(gr.parse_review("Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"), sha)
     assert gr.last_bot_review([{"commit_id": sha, "body": approved}]) == {"sha": sha, "blockers": []}
 
 
-def test_a_re_review_body_says_which_earlier_items_are_fixed_or_open():
-    t = "Result: changes at abc1234\nSince the last review:\n- fixed: the flag\n- still open: the test\nFix before merging:\n1. the test\nVerified:\n- x\nLater:\n- none\n"
-    p = gr.parse_review(t, expected=["the flag", "the test"])
-    assert p["earlier"] == ["fixed: the flag", "open: the test"]
-    out = gr.format_review(p, "a" * 40, fixed=p["earlier"])
-    assert "**Since the last review**\n- fixed: the flag\n- still open: the test\n\n**Fix before merging**\n1. the test" in out
-
-
-def test_nothing_with_a_remark_is_no_item_when_approving_only():
-    body = lambda result, item: f"Result: {result} at f1463cbff48a\nFix before merging:\n1. {item}\nVerified:\n- read it\nLater:\n- none\n"  # noqa: E731
-    got = gr.parse_review(body("approve", "Nothing. All nine CI jobs passed."))
-    assert got["verdict"] == "MERGE" and got["blockers"] == [] and got["checked"] == ["All nine CI jobs passed.", "read it"]
-    for item in ("nothing: all good", "None \u2014 CI green"):
-        assert gr.parse_review(body("approve", item))["verdict"] == "MERGE", item
-    for item in ("None found by reading the diff, but the ubuntu job failed", "Nonexistent path read in foo.py:3"):
-        got = gr.parse_review(body("approve", item))
-        assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == [item], item
-    got = gr.parse_review(body("changes", "None. But CI has not finished."))
-    assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None. But CI has not finished."]
+def test_a_dismissed_review_is_skipped_by_last_bot_review():
+    old_sha, new_sha = "a" * 40, "b" * 40
+    good = gr.format_review(gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. the flag\nVerified:\n- x\nLater:\n- none\n"), old_sha)
+    dismissed = {"commit_id": new_sha, "body": "Verdict: REQUEST_CHANGES at bbbbbbbbbbbb\n\nBlockers:\n- x\n", "state": "DISMISSED"}
+    assert gr.last_bot_review([{"commit_id": old_sha, "body": good, "state": "CHANGES_REQUESTED"}, dismissed]) == {"sha": old_sha, "blockers": ["the flag"]}
+    assert gr.last_bot_review([dismissed]) == {}
+    # not dismissed and not readable: still unreadable, the bot cannot approve over it
+    live = {**dismissed, "state": "CHANGES_REQUESTED"}
+    assert gr.last_bot_review([live]) == {"sha": new_sha, "blockers": [], "unreadable": True}
 
 
 def test_a_posted_change_request_keeps_a_none_led_line_as_an_earlier_item():
     """A posted body does not say what the agent concluded, so "None. But CI has not finished." under a change
-    request may be a real concern: read back, in either format, it stays an earlier item that needs a fixed: answer."""
+    request may be a real concern: read back, it stays an earlier item that needs a fixed: answer."""
     sha = "f1463cbff48a" + "0" * 28
     for line in ("None. All nine CI jobs passed.", "None. But CI has not finished."):
-        old = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- {line}\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
-        assert gr.last_bot_review([{"commit_id": sha, "body": old, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
         new = f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Fix before merging**\n1. {line}\n\n**Verified**\n- x\n"
         assert gr.last_bot_review([{"commit_id": sha, "body": new, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
 

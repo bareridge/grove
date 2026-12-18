@@ -494,18 +494,17 @@ def nothing_with_remark(t: str) -> bool:
 ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
 ITEM_MARK = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+")
 NEW_HEADS = {"fix before merging": "blockers", "verified": "checked", "later": "followups", "since the last review": "earlier"}
-OLD_HEADS = {"blockers": "blockers", "checked": "checked", "follow-ups": "followups", "earlier blockers": "earlier"}
 
 
-def sections_of(lines, heads: dict) -> dict:
+def sections_of(lines) -> dict:
     """The sections of a reply: a head line starts one, an item line (`1. x`, `- x`) is an item, and a plain line under a section
     is a slip of format, folded into the item above it (or an item itself)."""
     out: dict[str, list[str]] = {}
     cur = None
     for line in lines:
         h = re.match(r"^\s*([A-Za-z][A-Za-z -]*?)\s*:?\s*$", line)
-        if h and h.group(1).lower() in heads:
-            cur = heads[h.group(1).lower()]
+        if h and h.group(1).lower() in NEW_HEADS:
+            cur = NEW_HEADS[h.group(1).lower()]
             out.setdefault(cur, [])
         elif not line.strip():
             continue
@@ -521,8 +520,7 @@ def sections_of(lines, heads: dict) -> dict:
 
 def parse_review(text: str, sha: str = "", expected: list[str] | None = None, unknown_earlier: bool = False) -> dict:
     """{"verdict", "sha", "blockers", "checked", "followups", "earlier"} from the agent's reply. Strict: a
-    `Result: approve|changes at <sha>` line, then `Fix before merging:` (numbered), `Verified:` and `Later:`; the old
-    reply (`Verdict: MERGE|REQUEST_CHANGES at <sha>`, Blockers, Checked, Follow-ups) is still read. A plain line under a
+    `Result: approve|changes at <sha>` line, then `Fix before merging:` (numbered), `Verified:` and `Later:`. A plain line under a
     section is folded into the item above it; the sha must be the commit reviewed (when given). Anything else is a
     ValueError and nothing is posted. The verdict is "MERGE" (approve) or "REQUEST_CHANGES" (changes).
     `expected` are the earlier review's items: each needs a `fixed:` answer under `Since the last review`, and one not
@@ -530,20 +528,15 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
     `unknown_earlier`: an earlier review could not be read back, so its items are unknown and cannot be confirmed fixed:
     the review cannot approve."""
     m = re.search(r"^\s*Result:\s*(approve|changes)\s+at\s+([0-9a-f]{7,40})\s*$", text, re.M | re.I)
-    heads = NEW_HEADS
-    if m:
-        verdict = "MERGE" if m.group(1).lower() == "approve" else "REQUEST_CHANGES"
-    else:
-        m = re.search(r"^\s*Verdict:\s*(MERGE|REQUEST_CHANGES)\s+at\s+([0-9a-f]{7,40})\s*$", text, re.M)
-        if not m:
-            raise ValueError("the reply has no 'Result: approve|changes at <sha>' line")
-        verdict, heads = m.group(1), OLD_HEADS
+    if not m:
+        raise ValueError("the reply has no 'Result: approve|changes at <sha>' line")
+    verdict = "MERGE" if m.group(1).lower() == "approve" else "REQUEST_CHANGES"
     if sha and not sha.startswith(m.group(2)):
         raise StaleReview(f"the result is for {m.group(2)}, not the commit reviewed ({sha[:12]})")
-    sections = sections_of(text[m.end():].splitlines(), heads)
+    sections = sections_of(text[m.end():].splitlines())
     missing = [n for n in ("blockers", "checked", "followups") if n not in sections]
     if missing:
-        names = {v: k for k, v in heads.items()}
+        names = {v: k for k, v in NEW_HEADS.items()}
         raise ValueError("the reply lacks the section(s): " + ", ".join(names[n].capitalize() for n in missing))
     real = [b for b in sections["blockers"] if not is_nothing(b)]
     if verdict == "MERGE":  # approving, with an item line that only says "nothing. <remark>": no item; the remark is kept
@@ -820,16 +813,15 @@ def inline_comments(blockers: list[str], files: list[str]) -> list[dict]:
 
 
 def last_bot_review(reviews: list[dict]) -> dict:
-    """{"sha", "blockers"} of the bot's latest review (blockers read back from its body), {} without one."""
+    """{"sha", "blockers"} of the bot's latest review that is not dismissed (its Fix before merging items, read back from
+    its body), {} without one. A body that cannot be read is not proof of no items: it is marked unreadable."""
     for r in reversed(reviews):
         sha = r.get("commit_id") or ""
-        if not sha:
+        if not sha or r.get("state") == "DISMISSED":  # a dismissed review was withdrawn on GitHub: it no longer counts
             continue
         try:
-            body = r.get("body") or ""
-            blockers = read_posted(body)["blockers"] if re.match(r"\s*\*\*grove review:", body) else parse_review(body)["blockers"]
-            blockers = [b for b in blockers if not is_nothing(b)]  # a posted "None. <remark>" stays an item: the body does not say what the agent concluded
-        except ValueError:  # not proof of no blockers: the caller must not approve on it
+            blockers = [b for b in read_posted(r.get("body") or "")["blockers"] if not is_nothing(b)]  # a posted "None. <remark>" stays an item: the body does not say what the agent concluded
+        except ValueError:  # not proof of no items: the caller must not approve on it
             return {"sha": sha, "blockers": [], "unreadable": True}
         return {"sha": sha, "blockers": blockers}
     return {}
