@@ -239,7 +239,10 @@ describe("one passkey for linked machines", () => {
     expect(readFileSync(join(s.dirP, "audit.log"), "utf8")).toMatch(/the origin isn't this bridge's|the RP ID isn't this bridge's/);
     // No user verification: refused.
     const noUv = s.auth.assert(text, { flags: 0x01 });
+    const auditBefore = readFileSync(join(s.dirP, "audit.log"), "utf8");
     expect((await s.callL("POST", `/secret/link/${key}/${s.req.id}/provide`, { credentialId: noUv.credentialId, ciphertext: ct, authenticatorData: noUv.authenticatorData, clientDataJSON: noUv.clientDataJSON, signature: noUv.signature })).status).toBe(400);
+    // The reason is P's: it is in P's audit trail (the caller only ever sees the one fixed message).
+    expect(readFileSync(join(s.dirP, "audit.log"), "utf8").slice(auditBefore.length)).toContain("no user verification");
     expect(s.px.broker.pending().some((r) => r.id === s.req.id)).toBe(true);
   });
 
