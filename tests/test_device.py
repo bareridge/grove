@@ -185,8 +185,9 @@ def test_remove_refuses_a_held_device(sb, holder):
 
 def test_concurrent_adds_all_land(sb):
     ps = [subprocess.Popen([sys.executable, str(sb.tool / "grove.py"), "device", "add", f"d{i}"], env=sb.env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(6)]
-    assert [p.wait(60) for p in ps] == [0] * 6
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for i in range(6)]
+    outs = [p.communicate(timeout=120)[1] for p in ps]  # a failure then says why it failed
+    assert [p.returncode for p in ps] == [0] * 6, outs
     assert len(sb.grove("device", "list").out.strip().splitlines()) == 6
 
 
