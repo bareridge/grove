@@ -10,6 +10,7 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 export const VAULT_VERSION = "grove-vault-v1";
 export const WRAP_VERSION = "grove-vault-wrap-v1";
+export const MATCH_VERSION = "grove-vault-match-v1";
 /** The PRF salt: fixed, public, and the same for every passkey (the authenticator mixes in its own secret). */
 export const PRF_SALT = enc.encode("grove-vault-prf-v1");
 
@@ -108,10 +109,15 @@ export async function challengeOf(text) {
   return b64url(await sha256(enc.encode(text)));
 }
 
-/** The short code the card on the phone shows for this browser's one-time key, so a person approves their own ask (`XXXX-XXXX`). */
+/**
+ * The code a person compares to approve their own ask: this page shows it for its one-time key, and the phone derives it itself
+ * from the request's `recipient` (never from text the bridge sends), so a bridge that swaps in its own key can't also make the
+ * two codes agree. 48 bits: the first 12 hex digits (uppercase, as `XXXX-XXXX-XXXX`) of SHA-256 over
+ * `grove-vault-match-v1\n` and the key's 32 raw bytes.
+ */
 export async function matchCode(recipient) {
-  const h = hex(await sha256(enc.encode(recipient))).slice(0, 8).toUpperCase();
-  return `${h.slice(0, 4)}-${h.slice(4)}`;
+  const h = hex(await sha256(concat(enc.encode(`${MATCH_VERSION}\n`), unb64(recipient)))).slice(0, 12).toUpperCase();
+  return `${h.slice(0, 4)}-${h.slice(4, 8)}-${h.slice(8)}`;
 }
 
 /** Step one of answering a vault request: the ephemeral key (and, for a reveal, the one-time key the value comes back to) and the passkey's challenge. */

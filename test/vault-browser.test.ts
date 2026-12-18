@@ -88,7 +88,7 @@ describe("the page's seals and texts agree with the bridge's", () => {
 
   test("the match code is the same for the same key and differs otherwise", async () => {
     const a = await page.newBoxKey();
-    expect(await page.matchCode(a.publicKey)).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}$/);
+    expect(await page.matchCode(a.publicKey)).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
     expect(await page.matchCode(a.publicKey)).toBe(await page.matchCode(a.publicKey));
     expect(await page.matchCode((await page.newBoxKey()).publicKey)).not.toBe(await page.matchCode(a.publicKey));
   });
@@ -206,6 +206,14 @@ async function rig() {
 }
 type Rig = Awaited<ReturnType<typeof rig>>;
 
+/** What a phone computes from a request's `recipient` alone (docs/bridge-protocol.md): 12 hex digits of SHA-256("grove-vault-match-v1\n" + the key's raw bytes). */
+const phoneMatch = (recipient: string) => {
+  const h = require("node:crypto").createHash("sha256").update("grove-vault-match-v1\n").update(Buffer.from(recipient, "base64")).digest("hex").slice(0, 12).toUpperCase();
+  return `${h.slice(0, 4)}-${h.slice(4, 8)}-${h.slice(8)}`;
+};
+/** The page's last step: it holds its wrapped copy, so the bridge may enable the passkey. */
+const confirm = async (h: Rig, ask: { id: string; claim: string }) => (await h.post(`/secret/vault/enroll/${ask.id}/confirm`, { claim: ask.claim })).status;
+
 /** What the page does to turn the vault on for the passkey: returns the wrapped copy it would keep. */
 async function enable(h: Rig, opts: { approve?: boolean } = {}) {
   const cred = h.auth.credentialId;
@@ -245,11 +253,13 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const { mine, res, cred } = await enable(h);
       expect(res.status).toBe(200);
       const ask = await res.json();
-      expect(ask.match).toBe(await page.matchCode(mine.publicKey));
       const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
       expect(card).toMatchObject({ recipient: mine.publicKey });
-      expect(card.detail).toContain(`Match code: ${ask.match}`);
       expect(card.detail).toContain("Passkey name: Desk");
+      // The card and the answer carry no match code: a phone derives it from `recipient`, so the page's code is the one to compare.
+      expect(card.detail).not.toMatch(/match/i);
+      expect(ask).not.toHaveProperty("match");
+      expect(await page.matchCode(mine.publicKey)).toBe(phoneMatch(card.recipient));
       expect(JSON.parse(await Bun.file(join(h.sdir, "devices.json")).text()).find((d: any) => d.kind === "passkey").vault).toBeUndefined();
 
       expect((await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).state).toBe("waiting");
@@ -259,7 +269,9 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const got = await (await h.get(`/secret/vault/enroll/${ask.id}`)).json();
       expect(got.state).toBe("ready");
       expect(new TextDecoder().decode(await page.openBox(got.key, mine, ask.id, ask.nonce))).toBe(UNSEAL_KEY);
-      // Once: the bridge keeps no copy of the box.
+      // The page has its copy: only now is the passkey enabled, and the bridge keeps nothing of the box.
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+      expect(await confirm(h, ask)).toBe(200);
       expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "done" });
 
       const listed = await h.call({ t: "secrets.passkeys" });
@@ -268,6 +280,89 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       expect(((await (await h.get("/secret/vault/state")).json()) as any).passkeys).toEqual([{ credentialId: cred, name: "Desk", vault: true }]);
       // The unseal key is in no file the bridge wrote.
       for (const f of ["audit.log", "devices.json"]) expect(readFileSync(join(h.sdir, f), "utf8")).not.toContain(UNSEAL_KEY);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("a bridge that swaps in its own recipient key can't make the phone's code match the page's", async () => {
+    const h = await rig();
+    try {
+      const { mine, res } = await enable(h);
+      expect(res.status).toBe(200);
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
+      const theirs = (await page.newBoxKey()).publicKey; // what a hostile bridge would put in the card instead
+      const code = await page.matchCode(mine.publicKey);
+      expect(code).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/); // 48 bits
+      expect(phoneMatch(card.recipient)).toBe(code);
+      expect(phoneMatch(theirs)).not.toBe(code);
+      // Padding variants of one key are one key; a different key is a different code.
+      expect(await page.matchCode(mine.publicKey.replace(/=+$/, ""))).toBe(code);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("the passkey is enabled only when the page confirms its copy: a lost poll or another client changes nothing", async () => {
+    const h = await rig();
+    try {
+      const { mine, res, cred } = await enable(h);
+      const ask = await res.json();
+      expect(ask.claim).toMatch(/^[A-Za-z0-9_-]{40,}$/);
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: mine.publicKey, recipient: mine.publicKey }) });
+      // The phone approved, but the page hasn't confirmed: nothing is enabled yet.
+      const flagged = async () => (await h.call({ t: "secrets.passkeys" })).passkeys[0].vault;
+      expect(await flagged()).toBeUndefined();
+      // A poll whose answer was lost, or another client polling first, doesn't use the box up.
+      const first = await (await h.get(`/secret/vault/enroll/${ask.id}`)).json();
+      const second = await (await h.get(`/secret/vault/enroll/${ask.id}`)).json();
+      expect(second).toEqual(first);
+      expect(new TextDecoder().decode(await page.openBox(second.key, mine, ask.id, ask.nonce))).toBe(UNSEAL_KEY);
+      expect(await flagged()).toBeUndefined();
+      expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
+      // Only the asker (who holds the claim) can confirm.
+      expect((await h.post(`/secret/vault/enroll/${ask.id}/confirm`, {})).status).toBe(400);
+      expect((await h.post(`/secret/vault/enroll/${ask.id}/confirm`, { claim: "x".repeat(ask.claim.length) })).status).toBe(400);
+      expect((await h.post(`/secret/vault/enroll/${"0".repeat(8)}-0000-4000-8000-000000000000/confirm`, { claim: ask.claim })).status).toBe(400);
+      expect(await flagged()).toBeUndefined();
+      expect(await confirm(h, ask)).toBe(200);
+      expect(await flagged()).toBe(true);
+      expect(((await (await h.get("/secret/vault/state")).json()) as any).passkeys).toEqual([{ credentialId: cred, name: "Desk", vault: true }]);
+      // Done: the box is gone, and a second confirm is refused.
+      expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "done" });
+      expect(await confirm(h, ask)).toBe(400);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("an approval the page never confirms lapses: the box is dropped and the passkey stays off", async () => {
+    const h = await rig();
+    const real = Date.now;
+    try {
+      const { mine, res } = await enable(h);
+      const ask = await res.json();
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: mine.publicKey, recipient: mine.publicKey }) });
+      expect((await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).state).toBe("ready");
+      Date.now = () => real() + 10 * 60_000;
+      expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "expired" });
+      expect(await confirm(h, ask)).toBe(400);
+      Date.now = real;
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+    } finally {
+      Date.now = real;
+      h.close();
+    }
+  });
+
+  test("with the vault on, registration is told to ask for PRF", async () => {
+    const h = await rig();
+    try {
+      const code = (await socketAsk(h.socketPath, { op: "pair-browser" })).code;
+      expect((await (await h.post("/secret/pair/begin", { code })).json()).prf).toBe(true);
+      expect((await (await h.post("/secret/pair/phone", { name: "Laptop" })).json()).prf).toBe(true);
     } finally {
       h.close();
     }
@@ -348,6 +443,7 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
       await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: e.mine.publicKey, recipient: e.mine.publicKey }) });
       const st = await (await h.get(`/secret/vault/enroll/${ask.id}`)).json();
+      expect(await confirm(h, ask)).toBe(200);
       // What the page keeps: the unseal key wrapped under the passkey's PRF output.
       const prf = h.prfOf(page.PRF_SALT);
       const copy = await page.wrap(new TextDecoder().decode(await page.openBox(st.key, e.mine, ask.id, ask.nonce)), prf, e.cred, h.origin);
@@ -416,6 +512,7 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
       await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: e.mine.publicKey, recipient: e.mine.publicKey }) });
       await h.get(`/secret/vault/enroll/${ask.id}`);
+      expect(await confirm(h, ask)).toBe(200);
       const open = async (name = "API_TOKEN") => (await (await h.post("/secret/vault/request", { op: "store", name })).json()) as { id: string };
       const build = async (id: string, o: { value?: string; counter?: number; text?: string; challenge?: string; unsealKey?: string } = {}) => {
         const info = await (await h.get(`/secret/${id}/info`)).json();
@@ -488,6 +585,7 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll");
       await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: e.mine.publicKey, recipient: e.mine.publicKey }) });
       await h.get(`/secret/vault/enroll/${ask.id}`);
+      expect(await confirm(h, ask)).toBe(200);
       expect((await open()).id).toBeTruthy();
       // Switching off: the request page refuses, and the flag is gone.
       expect((await h.post("/secret/vault/off", { credentialId: "AAAA" })).status).toBe(400);

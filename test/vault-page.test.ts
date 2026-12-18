@@ -1,6 +1,7 @@
 // The two pages' own scripts (pair.js registers a passkey, vault.js is the vault page), run against a small stand-in for the
 // browser: what they ask the authenticator for, when they ask the bridge again, and what they offer to click. Everything is made up.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as seal from "../bridge/secrets/page/vaultseal.js";
 
 class El {
   textContent = "";
@@ -29,7 +30,14 @@ let els: Record<string, El>;
 let fetched: string[];
 let intervals: (() => void)[];
 
-const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => any } = {}) => {
+type Route = (path: string, init?: any) => { status?: number; body: any } | undefined;
+let puts: Record<string, any>;
+let deleted: string[];
+const realSetTimeout = globalThis.setTimeout;
+
+const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => any; begin?: any; route?: Route; get?: (opts: any) => any } = {}) => {
+  puts = {};
+  deleted = [];
   els = new Proxy({} as Record<string, El>, { get: (t, k: string) => (t[k] ??= new El()) });
   fetched = [];
   intervals = [];
@@ -37,40 +45,50 @@ const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => an
   g.document = { getElementById: (id: string) => els[id], createElement: () => new El(), visibilityState: "visible", querySelectorAll: () => [] };
   g.window = { PublicKeyCredential: class {} };
   g.location = { hostname: "bridge.example", origin: "https://bridge.example" };
-  g.navigator = { credentials: { create: async (opts: any) => o.create?.(opts) } };
+  g.navigator = { credentials: { create: async (opts: any) => o.create?.(opts), get: async (opts: any) => o.get?.(opts) } };
   g.setInterval = (f: () => void) => void intervals.push(f);
   g.fetch = async (path: string, init?: any) => {
     fetched.push(`${init?.method ?? "GET"} ${path}`);
-    const json = path === "/secret/vault/state" ? o.state : path === "/secret/pair/begin" ? { challenge: "AAAA", user: "AAAA" } : { ok: true };
+    const routed = o.route?.(path, init);
+    if (routed) return { ok: (routed.status ?? 200) < 400, status: routed.status ?? 200, json: async () => routed.body };
+    const json = path === "/secret/vault/state" ? o.state : path === "/secret/pair/begin" ? (o.begin ?? { challenge: "AAAA", user: "AAAA" }) : { ok: true };
     return { ok: true, status: 200, json: async () => json };
   };
   // IndexedDB with one store, "wrapped", whose keys are `copies`.
   g.indexedDB = {
     open: () => {
-      const req: any = { result: { createObjectStore() {}, close() {}, transaction: () => ({ objectStore: () => ({ getAllKeys: () => ({ get result() { return o.copies ?? []; } }), delete: () => ({}) }), set oncomplete(f: () => void) { queueMicrotask(f); }, set onerror(_: any) {}, set onabort(_: any) {} }) } };
+      const req: any = { result: { createObjectStore() {}, close() {}, transaction: () => ({ objectStore: () => ({ getAllKeys: () => ({ get result() { return o.copies ?? []; } }), delete: (k: string) => (deleted.push(k), {}), put: (v: any, k: string) => ((puts[k] = v), {}) }), set oncomplete(f: () => void) { queueMicrotask(f); }, set onerror(_: any) {}, set onabort(_: any) {} }) } };
       queueMicrotask(() => req.onsuccess());
       return req;
     },
   };
 };
-const settle = () => new Promise((r) => setTimeout(r, 30));
+const settle = (ms = 30) => new Promise((r) => realSetTimeout(r, ms));
 let n = 0;
 const load = (file: string) => import(`../bridge/secrets/page/${file}?t=${n++}`);
 
 beforeEach(() => void 0);
 afterEach(() => {
-  for (const k of ["document", "window", "location", "navigator", "setInterval", "fetch", "indexedDB"]) (globalThis as any)[k] = saved[k];
+  for (const k of ["document", "window", "location", "navigator", "setInterval", "setTimeout", "fetch", "indexedDB"]) (globalThis as any)[k] = saved[k];
 });
 
 describe("pair.js", () => {
-  test("registers a passkey with PRF asked for, so a security key that only offers it at creation can use the vault later", async () => {
+  const register = async (begin?: any) => {
     let asked: any;
-    install({ create: (opts) => ((asked = opts), { rawId: new Uint8Array(16).buffer, response: { getPublicKey: () => new Uint8Array(4).buffer, getPublicKeyAlgorithm: () => -7, getAuthenticatorData: () => new Uint8Array(4).buffer, clientDataJSON: new Uint8Array(4).buffer } }) });
+    install({ begin, create: (opts) => ((asked = opts), { rawId: new Uint8Array(16).buffer, response: { getPublicKey: () => new Uint8Array(4).buffer, getPublicKeyAlgorithm: () => -7, getAuthenticatorData: () => new Uint8Array(4).buffer, clientDataJSON: new Uint8Array(4).buffer } }) });
     await load("pair.js");
     els.code.value = "123456";
     await els.form.handlers.submit({ preventDefault() {} });
-    expect(asked.publicKey.extensions).toEqual({ prf: {} });
     expect(fetched).toContain("POST /secret/pair/finish");
+    return asked.publicKey;
+  };
+
+  test("registers with PRF asked for when the bridge says the vault from a browser is on, so a security key that only offers it at creation can use it later", async () => {
+    expect((await register({ challenge: "AAAA", user: "AAAA", prf: true })).extensions).toEqual({ prf: {} });
+  });
+
+  test("registers exactly as before when the bridge doesn't say so: no extension at all", async () => {
+    expect(await register()).not.toHaveProperty("extensions");
   });
 });
 
@@ -108,5 +126,85 @@ describe("vault.js", () => {
     await load("vault.js");
     await settle();
     expect(els.pending.children).toEqual([]);
+  });
+
+  describe("turning it on and off", () => {
+    const BOX_KEY = "ZmFrZS11bnNlYWwta2V5LWZvci10ZXN0cy0xMjM0NTY=";
+    const click = async (li: El, label: RegExp) => {
+      await li.children.find((c) => c.handlers.click && label.test(c.textContent))!.handlers.click();
+      await settle(80);
+    };
+
+    /** A bridge for the enrol steps: it answers the poll with a box sealed to whatever key the page asked for. */
+    const enrolling = (confirmStatus: number) => {
+      const seen: { recipient?: string; confirm?: any } = {};
+      const route: Route = (path, init) => {
+        if (path === "/secret/vault/enroll/begin") return { body: { challenge: "AAAA" } };
+        if (path === "/secret/vault/enroll") {
+          seen.recipient = JSON.parse(init.body).recipient;
+          // `match` is what the old bridge sent: this page must not show it.
+          return { body: { id: "e1", expires: Date.now() + 60000, nonce: "n1", claim: "the-claim", match: "DEAD-BEEF-0000" } };
+        }
+        if (path === "/secret/vault/enroll/e1") return { body: seen.recipient ? { state: "ready", key: (globalThis as any).__box } : { state: "waiting" } };
+        if (path === "/secret/vault/enroll/e1/confirm") return ((seen.confirm = JSON.parse(init.body)), { status: confirmStatus, body: confirmStatus < 400 ? { ok: true } : { error: "no" } });
+      };
+      return { route, seen };
+    };
+    const assertion = () => ({ rawId: new Uint8Array(16).buffer, response: { authenticatorData: new Uint8Array(4).buffer, clientDataJSON: new Uint8Array(4).buffer, signature: new Uint8Array(4).buffer }, getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(7).buffer } } }) });
+    const off = { installed: true, setup: true, passkeys: [{ credentialId: CRED, name: "Desk", vault: false }], pending: [] };
+
+    const enable = async (confirmStatus: number) => {
+      const e = enrolling(confirmStatus);
+      install({ copies: [], state: off, route: e.route, get: assertion });
+      (globalThis as any).setTimeout = (f: () => void) => realSetTimeout(f, 0);
+      await load("vault.js");
+      await settle();
+      // The bridge's side of the box, sealed to the key the page sends (found when it asks).
+      const watch = setInterval0(async () => {
+        if (e.seen.recipient && !(globalThis as any).__box) (globalThis as any).__box = await seal.sealTo(new TextEncoder().encode(BOX_KEY), e.seen.recipient, "e1", "n1");
+      });
+      await click(els.passkeys.children[0], /Use the vault/);
+      await settle(200);
+      clearInterval(watch);
+      delete (globalThis as any).__box;
+      return e;
+    };
+    const setInterval0 = (f: () => void) => (globalThis as any).__realSetInterval(f, 1);
+    (globalThis as any).__realSetInterval = globalThis.setInterval;
+
+    test("shows the code of its own key, never one from the bridge, and confirms only once its copy is saved", async () => {
+      const e = await enable(200);
+      expect(e.seen.recipient).toBeTruthy();
+      expect(els.match.textContent).toBe(await seal.matchCode(e.seen.recipient!));
+      expect(els.match.textContent).not.toBe("DEAD-BEEF-0000");
+      expect(els.match.textContent).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
+      expect(e.seen.confirm).toEqual({ claim: "the-claim" });
+      expect(Object.keys(puts)).toEqual([CRED]);
+      expect(deleted).toEqual([]);
+    });
+
+    test("drops the copy again when the bridge doesn't confirm it", async () => {
+      await enable(400);
+      expect(deleted).toContain(CRED);
+      expect(els.status.className).toBe("bad");
+    });
+
+    test("'Forget the copy in this browser' deletes only this browser's copy and leaves the passkey enabled for the others", async () => {
+      install({ copies: [CRED], state: state([]) });
+      await load("vault.js");
+      await settle();
+      await click(els.passkeys.children[0], /Forget the copy in this browser/);
+      expect(deleted).toEqual([CRED]);
+      expect(fetched).not.toContain("POST /secret/vault/off");
+    });
+
+    test("switching the vault off for the passkey is its own button, and says everywhere", async () => {
+      install({ copies: [CRED], state: state([]) });
+      await load("vault.js");
+      await settle();
+      await click(els.passkeys.children[0], /off for this passkey everywhere/);
+      expect(fetched).toContain("POST /secret/vault/off");
+      expect(deleted).toEqual([CRED]);
+    });
   });
 });

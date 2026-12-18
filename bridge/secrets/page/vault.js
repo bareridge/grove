@@ -76,8 +76,8 @@ async function enable(p) {
     // Nothing has been asked of the bridge or the phone yet: a passkey without PRF stops here, as before.
     if (!got.prf || got.prf.byteLength !== 32) return say("This passkey or browser can't do PRF, so the vault stays on the phone. (A security key registered before Grove asked for PRF has to be registered again.)", true);
     const ask = await api("/secret/vault/enroll", { credentialId: p.credentialId, recipient: mine.publicKey, ...got.proof });
-    $("match").textContent = ask.match;
-    if ((await matchCode(mine.publicKey)) !== ask.match) return say("That didn't go through. Nothing was enabled.", true);
+    // The code comes from this page's own key, never from the bridge: the phone derives it from the key it was asked to seal to.
+    $("match").textContent = await matchCode(mine.publicKey);
     $("matchbox").hidden = false;
     say("Approve on your phone...");
     for (;;) {
@@ -88,6 +88,13 @@ async function enable(p) {
         const key = dec.decode(await openBox(s.key, mine, ask.id, ask.nonce));
         if (!UNSEAL_KEY.test(key)) throw new Error("key");
         await saveCopy(p.credentialId, await wrap(key, got.prf, p.credentialId, location.origin));
+        // The bridge enables the passkey only on this: a copy it never heard about is dropped again.
+        try {
+          await api(`/secret/vault/enroll/${encodeURIComponent(ask.id)}/confirm`, { claim: ask.claim });
+        } catch (err) {
+          await dropCopy(p.credentialId).catch(() => {});
+          throw err;
+        }
         break;
       }
       if (s.state !== "waiting") throw new Error(s.state);
@@ -101,10 +108,18 @@ async function enable(p) {
   await load();
 }
 
+/** Deletes this browser's copy only. The passkey stays enabled on the bridge, so another browser with a copy keeps working. */
 async function forget(p) {
   await dropCopy(p.credentialId).catch(() => {});
+  say("This browser no longer holds a copy of the vault key.");
+  await load();
+}
+
+/** Switches the passkey's vault off on the bridge for every browser (each one's copy is deleted the next time its page loads). */
+async function switchOff(p) {
+  await dropCopy(p.credentialId).catch(() => {});
   await api("/secret/vault/off", { credentialId: p.credentialId }).catch(() => {});
-  say("The vault is off for this passkey.");
+  say("The vault is off for this passkey, in every browser.");
   await load();
 }
 
@@ -190,7 +205,7 @@ async function load() {
   for (const p of st.passkeys) {
     const li = document.createElement("li");
     li.append(`${p.name} `);
-    if (have.has(p.credentialId)) li.append("(on here) ", button("Forget the vault in this browser", () => forget(p)));
+    if (have.has(p.credentialId)) li.append("(on here) ", button("Forget the copy in this browser", () => forget(p)), button("Switch the vault off for this passkey everywhere", () => switchOff(p)));
     else li.append(button(p.vault ? "Use the vault from this browser too" : "Use the vault from this browser", () => enable(p)));
     list.append(li);
   }

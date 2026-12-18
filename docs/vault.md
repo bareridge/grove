@@ -285,9 +285,11 @@ tested by forcing them on Linux).
 
 With a passkey and a browser that support the WebAuthn PRF extension, a paired phone can
 enable the vault for that passkey, once. The unseal key is sealed by the phone to a
-one-time key the browser made, so the bridge relays a box it cannot open; the browser
-wraps it under the passkey's PRF output (AES-256-GCM from HKDF-SHA256, WebCrypto only)
-and keeps it in IndexedDB. After that, remembering, revealing, listing or forgetting a
+one-time key the browser made, so the bridge relays a box it cannot open. The phone shows
+a match code that it derives itself from that key (never one the bridge supplies), the page
+shows the same code from its own key, and the person approves only when they agree, so a
+bridge can't swap in its own key unnoticed. The browser wraps it under the passkey's PRF output (AES-256-GCM from HKDF-SHA256, WebCrypto only)
+and keeps it in IndexedDB, and only when it tells the bridge it holds that copy does the bridge enable the passkey (an approval nobody finishes enables nothing). After that, remembering, revealing, listing or forgetting a
 secret at `/secret/vault`, or answering an agent's `vault-read` there, is one passkey
 prompt. The bridge still starts `bao` for one operation and seals it again; it still never
 stores the key. `setup` stays on the phone. Without PRF, or for a passkey nobody enabled,
@@ -308,8 +310,10 @@ What each party gets:
   run under a strict CSP with no third-party code; do not serve untrusted content from the
   bridge's origin.
 - **A compromised bridge:** it never holds the key at rest, cannot enable a passkey (that
-  takes a phone's signature), cannot open the enabling box, and cannot change what a
-  passkey approved. It serves the page, though, so it can serve a hostile one and take the
+  takes a phone's signature and the page's confirmation), cannot open the enabling box, and
+  cannot change what a passkey approved. It could put its own key in an enabling request,
+  but the phone derives the match code from the key it is asked to seal to, so the code on
+  the card then differs from the one on the person's page: approve only when they agree. It serves the page, though, so it can serve a hostile one and take the
   key when the person next uses it; a phone's approval already hands it the key for each
   operation.
 

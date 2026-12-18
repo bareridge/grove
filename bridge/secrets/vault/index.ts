@@ -15,7 +15,7 @@
 // anything but an approved request. Off unless GM_VAULT=on, and then still inert until set up.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { verify as verifyEd } from "node:crypto";
+import { randomBytes, timingSafeEqual, verify as verifyEd } from "node:crypto";
 import type { Handler } from "../../extension";
 import type { Broker, Outcome, PendingRequest } from "../broker";
 import type { BrowserVault } from "../browser-vault";
@@ -181,7 +181,9 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     };
 
     /** A browser's ask to use the vault: the box the phone sealed to the browser's key, once it has, until the page fetches it. */
-    const enrolls = new Map<string, { device: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number }>();
+    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number; keepUntil: number }>();
+    /** How long an approved box waits for the page to fetch it and confirm (a lost response or a reload shouldn't cost a phone approval). */
+    const KEEP_BOX_MS = 5 * 60_000;
 
     /**
      * Takes the request and does the one thing it asks. `out` is what the caller sends back (a reveal's sealed value, a list's
@@ -198,12 +200,13 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         const out: Record<string, unknown> = {};
         let outcome: Outcome = { ok: true, value: "" };
         if (op === "enroll") {
-          // The box is sealed to the browser's key: the bridge can't open it. It marks the passkey and holds the box until the page has it.
+          // The box is sealed to the browser's key: the bridge can't open it. It holds the box, and enables the passkey only when
+          // the page confirms it has its wrapped copy (`enrollConfirm`), so an approval whose answer never arrived enables nothing.
           const e = enrolls.get(req.id);
           if (e) {
-            await broker.keys.setVault(e.device, true);
             e.cipher = m.key as string;
             e.state = "ready";
+            e.keepUntil = Date.now() + KEEP_BOX_MS;
           }
         } else if (op === "setup") {
           const k = await bao.setup();
@@ -279,30 +282,43 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
 
       // A browser asks a phone to put a copy of the unseal key behind one of its passkeys (the phone seals it to `recipient`).
       enroll: async (a) => {
-        for (const [id, e] of enrolls) if (e.expires + 60000 < Date.now()) enrolls.delete(id);
+        for (const [id, e] of enrolls) if (Math.max(e.expires + 60000, e.keepUntil) < Date.now()) enrolls.delete(id);
         if ([...enrolls.values()].some((e) => e.state === "waiting" && e.expires > Date.now())) return { error: "Another browser is waiting for a phone to approve. Finish or wait for it, then try again." };
         const r = begin("enroll", undefined, noWho, true, { detail: a.detail, recipient: a.recipient });
         if ("error" in r) return { error: await errorOf(r) };
         const expires = broker.waitingVault(r.id)?.expires ?? 0;
-        const e = { device: a.device, state: "waiting" as "waiting" | "ready" | "denied" | "expired" | "done", cipher: undefined as string | undefined, expires };
+        const claim = randomBytes(32).toString("base64url");
+        const e = { device: a.device, claim, state: "waiting" as "waiting" | "ready" | "denied" | "expired" | "done", cipher: undefined as string | undefined, expires, keepUntil: 0 };
         enrolls.set(r.id, e);
         void r.done.then((out) => {
           if (e.state === "waiting") e.state = out.ok ? "ready" : /in time/.test(out.error) ? "expired" : "denied";
         });
-        return { id: r.id, expires, nonce: broker.waitingVault(r.id)?.nonce ?? "" };
+        return { id: r.id, expires, nonce: broker.waitingVault(r.id)?.nonce ?? "", claim };
       },
       enrollState: (id) => {
         const e = enrolls.get(id);
         if (!e) return { state: "expired" };
         if (e.state === "waiting" && e.expires <= Date.now()) return { state: "expired" };
-        if (e.state === "ready" && e.cipher) {
-          // Handed over once: the bridge keeps no copy of the box after this.
-          const key = e.cipher;
-          e.cipher = undefined;
-          e.state = "done";
-          return { state: "ready", key };
+        if (e.state === "ready") {
+          // Kept (not handed over once) until the page confirms: a poll whose answer was lost, or a second tab, can ask again.
+          if (!e.cipher || Date.now() > e.keepUntil) {
+            e.cipher = undefined;
+            e.state = "expired";
+            return { state: "expired" };
+          }
+          return { state: "ready", key: e.cipher };
         }
         return { state: e.state };
+      },
+      enrollConfirm: async (id, claim) => {
+        const e = enrolls.get(id);
+        if (!e || e.state !== "ready" || !e.cipher || Date.now() > e.keepUntil) return false;
+        if (typeof claim !== "string" || claim.length !== e.claim.length || !timingSafeEqual(Buffer.from(claim), Buffer.from(e.claim))) return false;
+        if (!(await broker.keys.setVault(e.device, true))) return false;
+        e.cipher = undefined; // the bridge keeps nothing of the box once the page has its copy
+        e.state = "done";
+        broker.record({ event: "paired", device: e.device, request: id, note: "passkey's vault copy enabled in a browser" });
+        return true;
       },
       off: async (credentialId) => {
         const d = broker.keys.passkeyByCredential(credentialId);

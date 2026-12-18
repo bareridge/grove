@@ -269,6 +269,8 @@ describe("registering a passkey from a paired phone", () => {
     const { s, answer, ask, state, other, finish } = await withPhone();
     const b = await (await ask()).json();
     expect(b.id).toBeTruthy();
+    // Without the vault from a browser the registration is exactly as before: the page isn't told to ask for PRF.
+    expect(b).not.toHaveProperty("prf");
     const card = s.broker.pending().find((p) => p.kind === "pair")!;
     expect(card.what).toBe("register a browser passkey");
     expect(card.detail).toBe(`Browser: Chrome on Linux\nPasskey name: Desk browser\nMatch code: ${b.match}`);
@@ -308,6 +310,7 @@ describe("registering a passkey from a paired phone", () => {
     expect(s.broker.pending().filter((p) => p.kind === "pair")).toHaveLength(0);
     const { code } = s.keys.newCode();
     const b = await (await s.call("POST", "/secret/pair/begin", { code }, { origin: ORIGIN })).json();
+    expect(b).not.toHaveProperty("prf");
     expect((await s.call("POST", "/secret/pair/finish", { code, ...other.register(b.challenge) }, { origin: ORIGIN })).status).toBe(200);
   });
   test("a second ask is refused while one waits, its own page and card carry different match codes, and asks are rate-limited", async () => {

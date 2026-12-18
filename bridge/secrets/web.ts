@@ -18,10 +18,11 @@
 //   GET  /secret/vault                 the page
 //   GET  /secret/vault/state           {installed, setup, passkeys: [{credentialId, name, vault}], pending: [{id, op, name, worktree, agent, expires}]}
 //   POST /secret/vault/enroll/begin    {credentialId} -> {challenge}
-//   POST /secret/vault/enroll          {credentialId, recipient, assertion...} -> {id, expires, nonce, match}: asks a paired phone to seal the vault key to `recipient`
-//   GET  /secret/vault/enroll/<id>     -> {state, key?}: the phone's sealed box, once
+//   POST /secret/vault/enroll          {credentialId, recipient, assertion...} -> {id, expires, nonce, claim}: asks a paired phone to seal the vault key to `recipient`
+//   GET  /secret/vault/enroll/<id>     -> {state, key?}: the phone's sealed box (kept until the page confirms, or a few minutes)
+//   POST /secret/vault/enroll/<id>/confirm {claim}: the page holds its wrapped copy; only now is the passkey enabled
 //   POST /secret/vault/request         {op, name?} -> {id, expires}: a store, reveal, list or forget of the page's own
-//   POST /secret/vault/off             {credentialId}: switches the passkey's vault copy off
+//   POST /secret/vault/off             {credentialId}: switches the passkey's vault off for every browser that has it
 //   POST /secret/<id>/unseal           a vault-enabled passkey answers a vault request
 //   (GET /secret/<id>/info of a vault request answers {kind: "vault", ...})
 //
@@ -152,16 +153,22 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
       enrollAsks = enrollAsks.filter((t) => t > now() - PAIR_WINDOW);
       if (enrollAsks.length >= PAIR_ASKS) return fixed(429, "Too many asks. Wait a few minutes.");
       await o.keys.setCounter(d.id, v.counter);
-      const h = createHash("sha256").update(m.recipient).digest("hex").slice(0, 8).toUpperCase();
-      const match = `${h.slice(0, 4)}-${h.slice(4)}`;
-      const detail = `Browser: ${browserOf(req.headers.get("user-agent")).slice(0, 60)}\nPasskey name: ${d.name.slice(0, 60) || "Passkey"}\nMatch code: ${match}`;
+      // No match code here: the phone derives it from `recipient` itself, so nothing this bridge says can stand in for it.
+      const detail = `Browser: ${browserOf(req.headers.get("user-agent")).slice(0, 60)}\nPasskey name: ${d.name.slice(0, 60) || "Passkey"}`;
       const r = await vault.enroll({ device: d.id, recipient: m.recipient, detail });
       if ("error" in r) return fixed(409, r.error);
       enrollAsks.push(now());
-      return json({ id: r.id, expires: r.expires, nonce: r.nonce, match });
+      return json({ id: r.id, expires: r.expires, nonce: r.nonce, claim: r.claim });
     }
 
     if (get && a === "vault" && b === "enroll" && ID.test(c ?? "") && parts.length === 4) return json(vault.enrollState(c));
+
+    // The page has opened the box and keeps the wrapped copy: only now is the passkey enabled (and only for the asker, who holds the claim).
+    if (post && a === "vault" && b === "enroll" && ID.test(c ?? "") && parts.length === 5 && parts[4] === "confirm") {
+      const m = await body(req, ctx);
+      if (!m || !(await vault.enrollConfirm(c, m.claim))) return fixed(400, "That didn't go through. Nothing was enabled.");
+      return json({ ok: true });
+    }
 
     if (post && a === "vault" && b === "request" && parts.length === 3) {
       const m = await body(req, ctx);
@@ -292,7 +299,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
       void r.done.then((out) => {
         if (mine.state === "waiting") mine.state = out.ok ? "approved" : /in time/.test(out.error) ? "expired" : "denied";
       });
-      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match });
+      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match, ...(o.vault ? { prf: true } : {}) });
     }
 
     if (req.method === "GET" && a === "pair" && b === "phone" && parts.length === 4) {
@@ -308,7 +315,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
       const code = m.code as string;
       const c = { challenge: randomBytes(32).toString("base64url"), user: randomBytes(16).toString("base64url") };
       challenges.set(code, c);
-      return json(c);
+      return json(o.vault ? { ...c, prf: true } : c);
     }
 
     if (req.method === "POST" && a === "pair" && b === "finish" && parts.length === 3) {
