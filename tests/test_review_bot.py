@@ -215,8 +215,8 @@ def test_a_line_that_is_not_a_bullet_is_folded_not_refused():
 
 
 def test_restate_brief_carries_the_reply_as_data():
-    b = gr.restate_brief("my review", "no sections", "a" * 40)
-    assert "my review" in b and "<<<REVIEW" in b and "Verdict: MERGE|REQUEST_CHANGES at aaaaaaaaaaaa" in b
+    b = gr.restate_brief("my review", "no sections")
+    assert "my review" in b and "<<<REVIEW" in b and "do not change it" in b  # the commit it names is kept, never replaced
 
 
 def test_related_repos_are_only_the_named_ones(tmp_path):
@@ -330,8 +330,39 @@ def test_an_unparseable_reply_is_asked_again_once_and_the_raw_reply_is_saved(sb,
     r = sb.grove("review", "demo", "12")
     assert "Verdict: MERGE at " + pr[:12] in r.out and counter.read_text() == "2"
     raw = sorted((sb.home / ".grove" / "review" / "raw").glob("*"))
-    assert [x.name.rsplit("-", 1)[1] for x in raw] == ["reply.txt", "restated.txt"]
+    assert [x.name.rsplit("-", 1)[1] for x in sorted(raw, key=lambda x: x.name.endswith("restated.txt"))] == ["reply.txt", "restated.txt"]
     assert "no format here" in raw[0].read_text(encoding="utf-8")
+
+
+def test_a_reply_for_another_commit_is_not_restated(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    stale = sb.root / "stale_agent.py"
+    stale.write_text("import sys\nsys.stdin.read()\nprint('Verdict: MERGE at 1234567\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {stale}"
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not again
+
+
+def test_a_repeated_review_keeps_the_earlier_raw_reply(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.grove("review", "demo", "12")
+    sb.grove("review", "demo", "12")
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 2
+
+
+def test_a_failed_agents_output_is_saved(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    bad = sb.root / "dies_agent.py"
+    bad.write_text("import sys\nsys.stdin.read()\nprint('half a review')\nsys.exit(3)\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {bad}"
+    r = sb.grove("review", "demo", "12", ok=False)
+    assert "exit 3" in r.err
+    (raw,) = (sb.home / ".grove" / "review" / "raw").glob("*")
+    assert "half a review" in raw.read_text(encoding="utf-8")
 
 
 def test_a_reply_that_stays_unreadable_is_printed_and_saved(sb, pr):
