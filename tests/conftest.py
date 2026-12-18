@@ -74,6 +74,9 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
 if args[:2] == ["pr", "review"] and "--body-file" in args:
     (here / "posted.md").write_text(pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"), encoding="utf-8")
     sys.exit(0)
+if args[:2] == ["pr", "comment"] and "--body" in args and args[args.index("--body") + 1].startswith("No review at"):
+    (here / "commented.md").write_text(args[args.index("--body") + 1], encoding="utf-8")
+    sys.exit(0)
 lists = {"search prs": "search.json", "issue list": "issues.json", "pr list": "pr-list.json"}
 key = " ".join(args[:2])
 if key in lists and (here / lists[key]).exists():

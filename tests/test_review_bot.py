@@ -780,3 +780,231 @@ def test_the_watcher_reviews_a_new_head_in_shadow_and_never_twice(sb, pr):
     assert not (sb.bin / "posted.md").exists()  # shadow: nothing posted
     assert not list((sb.home / ".grove" / "review").glob("last/*"))
     assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")  # the same head: not again
+
+
+# --- step 4: skip and light review, with hard gates (GH-103) ------------------------------
+
+SAFE = {"docs": 0.99}  # a decision model that scores the change as trivially safe
+
+
+def light(facts=None, scores=SAFE, **kw):
+    return gr.effort({**FACTS, **(facts or {})}, scores, owners=("owner",), **kw)[0]
+
+
+def test_light_is_reachable_only_when_every_gate_holds():
+    assert light() == "light"
+
+
+@pytest.mark.parametrize("name,facts", [
+    ("a PR into main", {"base": "main"}),
+    ("a fork", {"fork": True}),
+    ("an outside author", {"author": "stranger"}),
+    ("a code file", {"files": ["grove.py"]}),
+    ("a doc and a code file", {"files": ["README.md", "grove.py"]}),
+    ("a big diff", {"lines": 81}),
+    ("red CI", {"ci": "red"}),
+    ("pending CI", {"ci": "pending"}),
+    ("no CI", {"ci": "none"}),
+    ("the contract tests", {"files": ["README.md", "tests/contract/test_x.py"]}),
+    ("a release workflow", {"files": ["README.md", ".github/workflows/release.yml"]}),
+    ("the edge release workflow", {"files": [".github/workflows/edge-release.yml"]}),
+    ("the secrets code", {"files": ["README.md", "grove_secret.py"]}),
+    ("the full-review label", {"labels": ["full-review"]}),
+])
+def test_each_hard_gate_alone_forces_the_full_review(name, facts):
+    assert light(facts) == "full", name
+
+
+def test_a_fork_into_main_that_the_model_scores_as_trivially_safe_is_full():
+    assert light({"fork": True, "base": "main", "author": "owner"}, {"docs": 1.0, "trivial": 1.0}) == "full"
+
+
+def test_the_light_size_limit_is_the_policys():
+    assert light({"lines": 200}) == "full" and light({"lines": 200}, max_lines=200) == "light"
+    assert light({"lines": 5}, max_lines=4) == "full"
+
+
+def test_a_model_that_flags_risk_or_gives_no_scores_cannot_make_it_light():
+    assert light(scores={"docs": 0.9, "risky": 0.9}) == "full"
+    assert light(scores={}) == "full"
+
+
+def test_full_review_label_and_main_beat_spam_and_skip():
+    assert light({"labels": ["full-review"], "author": "stranger", "body": ""}) == "full"
+    assert light({"base": "main", "author": "stranger", "body": ""}, {"spam": 1.0}) == "full"
+
+
+def test_an_outside_pr_that_does_not_build_is_skipped():
+    assert light({"author": "stranger", "ci": "red"}) == "skip"
+    assert light({"ci": "red"}) == "full"  # the owner's own red PR is reviewed, not skipped
+
+
+def test_the_record_counts_per_repo_and_only_a_full_reviews_changes_are_misses(tmp_path):
+    p = tmp_path / "shadow.jsonl"
+    gr.shadow_record(p, "a", 1, "a" * 8, ("light", "x"), "REQUEST_CHANGES")  # a full review asked changes: a miss
+    gr.shadow_record(p, "a", 2, "b" * 8, ("light", "x"), "REQUEST_CHANGES", mode="light")  # the light review's own: not a miss
+    gr.shadow_record(p, "a", 3, "c" * 8, ("skip", "x"), None, mode="skip")
+    gr.shadow_record(p, "b", 4, "d" * 8, ("light", "x"), "MERGE")
+    ra, rb = gr.shadow_report(p, "a"), gr.shadow_report(p, "b")
+    assert [m["pr"] for m in ra["misses"]] == [1] and ra["would_skip"] == 1 and ra["would_light"] == 2
+    assert rb["misses"] == [] and rb["n"] == 1
+    assert "PR #1" in gr.record_warning(p, "a")
+    assert "too short" in gr.record_warning(p, "b")
+    assert gr.record_warning(tmp_path / "none.jsonl", "b").startswith("the record is too short")
+
+
+def test_a_long_clean_record_has_no_warning(tmp_path):
+    p = tmp_path / "shadow.jsonl"
+    for i in range(gr.MIN_RECORD):
+        gr.shadow_record(p, "a", i, "a" * 8, ("light", "x"), "MERGE")
+    assert gr.record_warning(p, "a") == ""
+
+
+def test_sampling_is_stable_per_commit_and_set_by_the_environment(monkeypatch):
+    assert gr.sampled("0" * 40, 100) and not gr.sampled("0" * 40, 0)
+    assert gr.sampled("0" * 40) == gr.sampled("0" * 40)
+    monkeypatch.setenv("GROVE_REVIEW_SAMPLE_PERCENT", "0")
+    assert not gr.sampled("0" * 40)
+    monkeypatch.setenv("GROVE_REVIEW_SAMPLE_PERCENT", "100")
+    assert gr.sampled("f" * 40)
+
+
+def test_skip_note_is_never_an_approval():
+    note = gr.skip_note("spam", "a" * 40)
+    assert "not an approval" in note and "full-review" in note and "Verdict" not in note
+
+
+# the command, with a fake decision model, a fake agent and a fake gh
+
+@pytest.fixture
+def tiers(sb, pr):
+    """autoReview on, a fake decision model that scores whatever sb.scores says, and a light agent of its own."""
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    light_agent = sb.root / "light.py"
+    light_agent.write_text(AGENT, encoding="utf-8")
+    sb.env["GROVE_REVIEW_LIGHT_AGENT"] = f"{sys.executable} {light_agent} {sb.root / 'light-brief.txt'}"
+    sb.env["GROVE_REVIEW_SAMPLE_PERCENT"] = "0"
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    state = {"scores": {}}
+    srv, url, seen = fake_decisions_server(lambda: (200, {"answers": {k: {"noul": v} for k, v in state["scores"].items()}}))
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = url
+    sb.model = state
+    yield sb
+    srv.shutdown()
+
+
+def tier_on(sb):
+    sb.grove("policy", "demo", "--set", "autoReviewTiers=true")
+
+
+def rows(sb):
+    return [json.loads(l) for l in (sb.home / ".grove" / "review" / "shadow.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_tiers_are_off_by_default_and_nothing_changes(tiers, pr):
+    tiers.model["scores"] = {"spam": 1.0}
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="x", baseRefName="edge", author={"login": "someone"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[])
+    r = tiers.grove("review", "demo", "12")
+    assert "shadow: would be a" in r.out and "Verdict: MERGE" in r.out  # the full review ran regardless
+    assert (tiers.root / "brief.txt").exists()
+    assert rows(tiers)[0]["mode"] == "full" and rows(tiers)[0]["would"] == "skip"
+
+
+def test_the_policy_key_and_limit(tiers):
+    r = tiers.grove("policy", "demo", "--set", "autoReviewTiers=true", "--set", "autoReviewLightLines=120")
+    assert "too short" in r.text  # the warning at turn-on, with no record
+    assert "TIERS" in tiers.grove("policy").out and "true/120" in tiers.grove("policy").out
+    assert "one of true, false" in tiers.grove("policy", "demo", "--set", "autoReviewTiers=yes", ok=False).text
+    assert "whole number" in tiers.grove("policy", "demo", "--set", "autoReviewLightLines=lots", ok=False).text
+
+
+def test_a_skipped_pr_gets_a_note_and_no_agent_runs_and_no_approval(tiers, pr):
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "Posted a skip note" in r.out
+    assert not (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
+    calls = (tiers.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert "pr comment 12" in calls and "pr review" not in calls and "--approve" not in calls
+    assert "not an approval" in (tiers.bin / "commented.md").read_text(encoding="utf-8")
+    assert rows(tiers)[-1]["mode"] == "skip"
+
+
+def test_a_skip_dry_run_posts_nothing(tiers, pr):
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[])
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "dry run" in r.out and not (tiers.bin / "commented.md").exists()
+
+
+def owner_pr(sb, sha, **kw):
+    owner = sb.grove("policy", "demo").out  # noqa: F841 - the owner is the first part of the repo's GitHub slug
+    sb.set_pr(12, title="Docs", headRefOid=sha, body="docs", baseRefName="edge", author={"login": OWNER}, isCrossRepository=False, labels=[],
+              files=[{"path": "README.md"}], additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}], **kw)
+
+
+OWNER = ""  # the sandbox repo has no GitHub slug: its owner is the empty login
+
+
+def test_a_light_review_uses_the_light_agent_and_is_labelled(tiers, pr):
+    owner_pr(tiers, pr)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "(light review)" in r.out and "LIGHT review" in (tiers.root / "light-brief.txt").read_text(encoding="utf-8")
+    assert not (tiers.root / "brief.txt").exists()
+    assert rows(tiers)[-1]["mode"] == "light"
+
+
+def test_a_pr_into_main_that_triage_scores_trivially_safe_still_gets_the_full_review(tiers, pr):
+    owner_pr(tiers, pr, )
+    tiers.set_pr(12, title="Docs", headRefOid=pr, body="docs", baseRefName="main", author={"login": OWNER}, isCrossRepository=False, labels=[],
+                 files=[{"path": "README.md"}], additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 1.0}
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "(light review)" not in r.out and (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
+
+
+def test_a_fork_pr_never_gets_a_light_review(tiers, pr):
+    tiers.set_pr(12, title="Docs", headRefOid=pr, body="docs", baseRefName="edge", author={"login": OWNER}, isCrossRepository=True, labels=[],
+                 files=[{"path": "README.md"}], additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 1.0}
+    tier_on(tiers)
+    tiers.env["GROVE_REVIEW_FORK_AGENT"] = tiers.env["GROVE_REVIEW_AGENT"]
+    tiers.grove("review", "demo", "12")
+    assert not (tiers.root / "light-brief.txt").exists() and rows(tiers)[-1]["mode"] == "full"
+
+
+def test_the_full_review_label_forces_the_full_review(tiers, pr):
+    owner_pr(tiers, pr)
+    tiers.set_pr(12, title="Docs", headRefOid=pr, body="docs", baseRefName="edge", author={"login": OWNER}, isCrossRepository=False,
+                 labels=[{"name": "full-review"}], files=[{"path": "README.md"}], additions=3, deletions=1,
+                 statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 1.0}
+    tier_on(tiers)
+    tiers.grove("review", "demo", "12")
+    assert (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
+
+
+def test_a_sampled_head_still_gets_the_full_review_and_is_counted(tiers, pr):
+    owner_pr(tiers, pr)
+    tiers.model["scores"] = {"docs": 0.95}
+    tiers.env["GROVE_REVIEW_SAMPLE_PERCENT"] = "100"
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "keep counting" in r.out and (tiers.root / "brief.txt").exists()
+    assert rows(tiers)[-1]["mode"] == "full" and rows(tiers)[-1]["would"] == "light"
+
+
+def test_review_record_shows_per_repo_counts_and_the_misses(tiers):
+    p = tiers.home / ".grove" / "review" / "shadow.jsonl"
+    gr.shadow_record(p, "demo", 5, "a" * 40, ("light", "why"), "REQUEST_CHANGES")
+    gr.shadow_record(p, "demo", 6, "b" * 40, ("skip", "why"), "MERGE")
+    r = tiers.grove("review-record")
+    assert "WOULD SKIP" in r.out and "demo" in r.out and "miss: demo #5" in r.out
+    assert "No review record" in tiers.grove("review-record", "nothing").out

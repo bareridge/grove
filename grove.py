@@ -22,6 +22,7 @@ typically; GROVE_DEV_ROOT overrides it):
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
   grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
+  grove review-record [<repo>]            per repo: PRs triage would have skipped or light-reviewed, and the misses
   grove review        <repo> <PR#> [--post]   review a PR in bot mode (autoReview repos): print the verdict; --post posts it as a comment
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
                       remove a worktree: a ticket's or quick change's after merge, or a review checkout.
@@ -604,11 +605,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
-BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1272,6 +1273,10 @@ def policy(entry: dict) -> dict:
         "autoReview": bool(entry.get("autoReview")),
         # The review bot's watcher (grove schedule --on pr-head) posts its reviews only with this; without it, it records (shadow).
         "autoReviewPost": bool(entry.get("autoReviewPost")),
+        # Off: every PR gets the full review (triage stays shadow-only). On: grove review acts on triage's skip / light / full decision.
+        "autoReviewTiers": bool(entry.get("autoReviewTiers")),
+        # The largest diff (lines added + removed) a light review may take.
+        "autoReviewLightLines": entry["autoReviewLightLines"] if isinstance(entry.get("autoReviewLightLines"), int) and not isinstance(entry.get("autoReviewLightLines"), bool) and entry["autoReviewLightLines"] > 0 else 80,
         "ticketsFolder": entry.get("ticketsFolder") or None,
         # The permission mode its agents start in (MODES); None: each agent's own default.
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
@@ -6904,6 +6909,30 @@ def cmd_review(a) -> None:
         return review_pr(a, gr, poster)
 
 
+def cmd_review_record(a) -> None:
+    """grove review-record [<repo>]: per repo, how many PRs triage would have skipped or light-reviewed, and the misses."""
+    gr = sibling_module("grove_review")
+    path = REVIEW_DIR / "shadow.jsonl"
+    repos = sorted({r.get("repo") for r in gr.shadow_rows(path)})
+    repos = [r for r in repos if r and (not a.repo or r == a.repo)]
+    if not repos:
+        print(f"No review record yet{' for ' + a.repo if a.repo else ''} ({path}).")
+        return
+    rows = []
+    for r in repos:
+        rep = gr.shadow_report(path, r)
+        rows.append([r, str(rep["n"]), str(rep["would_skip"]), str(rep["would_light"]), str(len(rep["misses"]))])
+    table(["REPO", "REVIEWED", "WOULD SKIP", "WOULD LIGHT", "MISSES"], rows)
+    for r in repos:
+        for m in gr.shadow_report(path, r)["misses"]:
+            print(f"  miss: {r} #{m['pr']} at {m['sha'][:8]}: triage would have been a {m['would']} ({m['why']}); the full review requested changes")
+        why = gr.record_warning(path, r)
+        if why:
+            warn(f"{r}: {why}.")
+        else:
+            ok(f"{r}: no misses over enough PRs.")
+
+
 def review_pr(a, gr, poster) -> None:
     import shlex
     import types
@@ -6949,22 +6978,58 @@ def review_pr(a, gr, poster) -> None:
     rules = gr.load_rules(path)
     tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules)
     owner = where.split("/")[0]
-    decision = gr.effort(facts, tri["scores"], owners=(owner,))
+    pol = policy(find_repo(a.repo))
+    decision = gr.effort(facts, tri["scores"], owners=(owner,), max_lines=pol["autoReviewLightLines"])
     triage_text = gr.triage_line(tri)
     step(f"PR #{n} {pr['title']}  ({gr.review_range(rng_from, head)})")
     print(f"  {triage_text}")
-    print(f"  shadow: would be a {decision[0]} review ({decision[1]}); the full review runs regardless")
+    mode = "full"  # what is actually done; the decision is only what triage would do
+    if pol["autoReviewTiers"] and decision[0] != "full" and facts["base"] != "main":  # the hard gate again: a PR into main is always full
+        if gr.sampled(head):
+            print(f"  tiers: would be a {decision[0]} review ({decision[1]}); this head is in the share that gets the full review anyway, to keep counting")
+        else:
+            mode = decision[0]
+    if mode == "full":
+        if not pol["autoReviewTiers"]:
+            print(f"  shadow: would be a {decision[0]} review ({decision[1]}); the full review runs regardless")
+    elif mode == "skip":
+        note_text = gr.skip_note(decision[1], head, triage_text if tri["ok"] else "")
+        print(f"  skip: {decision[1]}")
+        print(note_text)
+        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, None, tri["scores"], mode="skip")
+        if not a.post:
+            dim("  dry run: nothing was posted (--post posts the note as a comment).")
+            return
+        if poster:
+            try:
+                poster.comment(where, n, note_text)
+            except (gr.GitHubError, ValueError) as e:
+                raise Fail(f"The App could not post the note: {e}. It is printed above.")
+        else:
+            p = subprocess.run([gh_exe() or "gh", "pr", "comment", n, "-R", where, "--body", note_text],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            if p.returncode:
+                raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
+        ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        return
+    else:
+        print(f"  light review: {decision[1]}")
     ctx = gr.build_context(path, diff)
     def related_base(name: str):
         base_of = repo_root(name) / "main"
         return base_of if find_repo(name) and (base_of / ".git").exists() else None
-    brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
-                           related=gr.related_repos(rules, related_base))
+    if mode == "light":
+        brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
+    else:
+        brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
+                               last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
+                               related=gr.related_repos(rules, related_base))
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
     # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
     agent_text = (os.environ.get("GROVE_REVIEW_FORK_AGENT") or "claude -p --tools Read,Grep,Glob") if fork else (os.environ.get("GROVE_REVIEW_AGENT") or "claude -p")
+    if mode == "light":  # a cheaper model that can only read, whatever the full review's agent is
+        agent_text = os.environ.get("GROVE_REVIEW_LIGHT_AGENT") or "claude -p --model claude-haiku-5-5 --tools Read,Grep,Glob"
     agent = [t.strip("\"'") if os.name == "nt" else t for t in shlex.split(agent_text, posix=os.name != "nt")]
     if fork:
         step("outside fork: a read-only review (nothing of the PR is installed, built or run here)")
@@ -6993,8 +7058,8 @@ def review_pr(a, gr, poster) -> None:
                 raise Fail(f"The agent's reply is still not a review ({e2}); nothing is posted. What came back is printed above and saved in {raw} and {raw2}.")
         verdict = parsed["verdict"]
     finally:
-        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"])  # one row per review
-    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", fixed=parsed.get("earlier"))
+        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"], mode=mode)  # one row per review
+    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", mode=mode, fixed=parsed.get("earlier"))
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")
@@ -10757,7 +10822,7 @@ def table(headers: list[str], rows: list[list[str]], indent: str = "") -> None:
 
 
 POLICY_VALUES = {"scope": ("work", "personal"), "defaultChange": ("ticket", "quick"), "directPush": ("true", "false"),
-                 "protected": ("true", "false"), "autoReview": ("true", "false"), "autoReviewPost": ("true", "false"), "agentMode": (*MODES, "none")}
+                 "protected": ("true", "false"), "autoReview": ("true", "false"), "autoReviewPost": ("true", "false"), "autoReviewTiers": ("true", "false"), "agentMode": (*MODES, "none")}
 
 
 TICKETS_FOLDER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
@@ -10783,7 +10848,11 @@ def policy_fields(sets: list[str]) -> dict:
         k, sep, v = s.partition("=")
         if not sep or k not in POLICY_KEYS:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
-        if k == "preFinish":
+        if k == "autoReviewLightLines":
+            if not v.strip().isdigit() or int(v) < 1:
+                raise Fail(f"--set {s}: autoReviewLightLines is a whole number of lines, 1 or more.")
+            out[k] = int(v)
+        elif k == "preFinish":
             out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
         elif k == "release":
             try:
@@ -10919,6 +10988,10 @@ def change_policy(a) -> None:
                                f"Changes {name}'s policy in repos.json: {what}. Opened by grove policy --share."):
             print(f"  main keeps the old policy until the PR merges. Then: grove remove {pack_repo()} quick-Policy-{name}")
         return
+    if fields.get("autoReviewTiers"):
+        why = sibling_module("grove_review").record_warning(REVIEW_DIR / "shadow.jsonl", name)
+        if why:
+            warn(f"autoReviewTiers on for {name}, but {why}. Skipping and light review act on triage's decision: see grove review-record {name}.")
     if fields or a.reset:
         edit_local_override(name, fields, a.reset)
 
@@ -10947,10 +11020,12 @@ def cmd_policy(a) -> None:
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
     posts = any(p["autoReviewPost"] for p in rows)  # likewise
-    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), "TICKETSFOLDER",
+    tiers = any(p["autoReviewTiers"] for p in rows)  # likewise
+    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), *(["TIERS"] if tiers else []), "TICKETSFOLDER",
             *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
-             str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []), p["ticketsFolder"] or "-",
+             str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []),
+             *([f"{str(p['autoReviewTiers']).lower()}/{p['autoReviewLightLines']}"] if tiers else []), p["ticketsFolder"] or "-",
              *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
@@ -12881,6 +12956,8 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
+    sp = add("review-record", cmd_review_record, "per repo: PRs triage would have skipped or light-reviewed, and how many the full review requested changes on")
+    sp.add_argument("repo", nargs="?")
     sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
