@@ -8,7 +8,8 @@
 //   GET  /secret/pair            the page that registers a passkey
 //   POST /secret/pair/begin      {code} -> a challenge, if the code is live
 //   POST /secret/pair/finish     {code, ...registration} -> registers the passkey
-//   POST /secret/pair/phone      {name} -> {id, expires, challenge, user}: asks a paired phone to approve a registration (no code)
+//   POST /secret/pair/phone      {name} -> {id, expires, challenge, user, match}: asks a paired phone to approve a registration (no code);
+//                                409 while another ask is waiting or approved, 429 after too many asks; the page and the card show the same `match` code
 //   GET  /secret/pair/phone/<id>  -> {state: "waiting" | "approved" | "denied" | "expired"}
 //   (finish takes {request: <id>, ...registration} in place of {code, ...})
 //   GET  /secret/_/<file>        the page's own script and style
@@ -16,7 +17,7 @@
 // Every route sits behind the bridge's login like the rest. The page loads no third-party code
 // (a strict CSP), nothing is cached, and no route ever receives a plain value: only sealed bytes
 // and signatures. Answers to a failed assertion are one fixed message.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { HttpContext, HttpHandler } from "../extension";
 import type { Broker } from "./broker";
@@ -33,6 +34,7 @@ const ASSETS: Record<string, string> = {
 const ID = /^[0-9a-f-]{36}$/;
 const MAX_BODY = 16 * 1024;
 const PAIR_FAILS = 5;
+const PAIR_ASKS = 5;
 const PAIR_WINDOW = 5 * 60000;
 
 /** Headers on every answer: nothing cached, nothing but this page's own code runs. */
@@ -51,8 +53,9 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
   const now = o.now ?? Date.now;
   /** The challenge handed out for a pairing code, so the registration answers this one. */
   const challenges = new Map<string, { challenge: string; user: string }>();
-  /** The one registration waiting on a phone: a new ask replaces it. `state` follows the phone's answer. */
-  let phone: { id: string; challenge: string; user: string; expires: number; state: "waiting" | "approved" | "denied"; cancel: () => void } | null = null;
+  /** The one registration waiting on a phone: while it waits, or is approved and unspent, no other ask is taken. `state` follows the phone's answer. */
+  let phone: { id: string; challenge: string; match: string; user: string; expires: number; state: "waiting" | "approved" | "denied"; cancel: () => void } | null = null;
+  let asks: number[] = [];
   let fails: number[] = [];
   const tooMany = () => {
     fails = fails.filter((t) => t > now() - PAIR_WINDOW);
@@ -145,17 +148,23 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
     if (req.method === "POST" && a === "pair" && b === "phone" && parts.length === 3) {
       const m = await body(req, ctx);
       if (!m) return fixed(400, "That request wasn't accepted.");
-      phone?.cancel();
-      phone = null;
+      // One ask at a time, never replaced: a second page can't push its own card in front of the first's.
+      if (phone && phone.expires > now() && phone.state !== "denied") return fixed(409, "Another registration is waiting for a phone. Finish or wait for it, then try again.");
+      asks = asks.filter((t) => t > now() - PAIR_WINDOW);
+      if (asks.length >= PAIR_ASKS) return fixed(429, "Too many asks. Wait a few minutes.");
       const name = typeof m.name === "string" ? m.name.trim().slice(0, 60) : "";
-      const r = o.broker.pairRequest({ browser: browserOf(req.headers.get("user-agent")), name });
+      const challenge = randomBytes(32).toString("base64url");
+      const h = createHash("sha256").update(challenge).digest("hex").slice(0, 8).toUpperCase();
+      const match = `${h.slice(0, 4)}-${h.slice(4)}`;
+      const r = o.broker.pairRequest({ browser: browserOf(req.headers.get("user-agent")), name, match });
       if (!r.id) return fixed(409, "No phone is paired to approve this. Use the code from the terminal.");
-      const mine = { id: r.id, challenge: randomBytes(32).toString("base64url"), user: randomBytes(16).toString("base64url"), expires: r.expires, state: "waiting" as "waiting" | "approved" | "denied", cancel: r.cancel };
+      asks.push(now());
+      const mine = { id: r.id, challenge, match, user: randomBytes(16).toString("base64url"), expires: r.expires, state: "waiting" as "waiting" | "approved" | "denied", cancel: r.cancel };
       phone = mine;
       void r.done.then((out) => {
         if (mine.state === "waiting") mine.state = out.ok ? "approved" : "denied";
       });
-      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user });
+      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match });
     }
 
     if (req.method === "GET" && a === "pair" && b === "phone" && parts.length === 4) {

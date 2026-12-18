@@ -44,17 +44,20 @@ $("phone").addEventListener("click", async () => {
   try {
     const ask = await post("/secret/pair/phone", { name: $("name").value.trim() });
     if (!ask.ok) {
-      say("No phone is paired to approve this. Use the code from the terminal.", true);
+      say(ask.status === 409 || ask.status === 429 ? "Another registration is waiting or there were too many asks. Wait a few minutes, or use the code from the terminal." : "No phone is paired to approve this. Use the code from the terminal.", true);
       return;
     }
     const b = await ask.json();
-    say("Waiting for your phone. Approve the card there.");
+    $("match").textContent = b.match;
+    $("matchbox").hidden = false;
+    say("Waiting for your phone. Approve only if the card shows this match code.");
     let state = "waiting";
     while (state === "waiting") {
       await new Promise((r) => setTimeout(r, 1500));
       const res = await fetch(`/secret/pair/phone/${b.id}`, { cache: "no-store" });
       state = res.ok ? (await res.json()).state : "expired";
     }
+    $("matchbox").hidden = true;
     if (state !== "approved") {
       say(state === "denied" ? "Your phone declined it." : "That ran out of time. Try again.", true);
       return;

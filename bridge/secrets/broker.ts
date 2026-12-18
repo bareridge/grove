@@ -467,15 +467,15 @@ export class Broker {
   /**
    * A desktop browser asks for its passkey registration to be approved from a paired phone
    * (the page at /secret/pair). The phone's signed approval is the same as a valid pairing code.
-   * `browser` and `name` are shown on the card; neither is a secret. With no phone paired the
+   * `browser` and `name` are the page's own claims; `match` is a short code the page shows too, so a person approves only the card that carries the code on their own page. None is a secret. With no phone paired the
    * answer is an immediate refusal, and the page keeps the code path.
    */
-  pairRequest(a: { browser: string; name: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
+  pairRequest(a: { browser: string; name: string; match: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
     const none = { worktree: "", agent: "", command: "", reason: "" };
     const what = "register a browser passkey";
     if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
     if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
-    const detail = `Browser: ${a.browser.slice(0, 60) || "unknown"}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}`;
+    const detail = `Browser: ${a.browser.slice(0, 60) || "unknown"}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}\nMatch code: ${a.match.slice(0, 20)}`;
     const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
     return { ...r, expires: this.waiting.get(r.id)!.req.expires };
   }

@@ -271,7 +271,8 @@ describe("registering a passkey from a paired phone", () => {
     expect(b.id).toBeTruthy();
     const card = s.broker.pending().find((p) => p.kind === "pair")!;
     expect(card.what).toBe("register a browser passkey");
-    expect(card.detail).toBe("Browser: Chrome on Linux\nPasskey name: Desk browser");
+    expect(card.detail).toBe(`Browser: Chrome on Linux\nPasskey name: Desk browser\nMatch code: ${b.match}`);
+    expect(b.match).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}$/);
     expect(await state(b.id)).toBe("waiting");
     // Not approved yet: finishing registers nothing.
     expect((await finish(b.id, b.challenge)).status).toBe(400);
@@ -308,12 +309,35 @@ describe("registering a passkey from a paired phone", () => {
     const b = await (await s.call("POST", "/secret/pair/begin", { code }, { origin: ORIGIN })).json();
     expect((await s.call("POST", "/secret/pair/finish", { code, ...other.register(b.challenge) }, { origin: ORIGIN })).status).toBe(200);
   });
-  test("a new ask replaces the waiting one, and a page of another site can't ask", async () => {
-    const { s, ask } = await withPhone();
-    const first = await (await ask()).json();
-    await ask();
-    expect(s.broker.pending().filter((p) => p.kind === "pair")).toHaveLength(1);
-    expect(s.broker.pending().some((p) => p.id === first.id)).toBe(false);
+  test("a second ask is refused while one waits, its own page and card carry different match codes, and asks are rate-limited", async () => {
+    const { s, ask, answer, state } = await withPhone();
+    const first = await (await ask("Mine")).json();
+    const second = await ask("Attacker");
+    expect(second.status).toBe(409);
+    const cards = s.broker.pending().filter((p) => p.kind === "pair");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].id).toBe(first.id);
+    expect(cards[0].detail).toContain(`Match code: ${first.match}`);
+    expect(cards[0].detail).toContain("Mine");
+    // Approved and not yet used still holds the place.
+    expect(await answer("approve")).toBeNull();
+    expect((await ask()).status).toBe(409);
+    expect(await state(first.id)).toBe("approved");
+    s.advance(6 * 60000);
+    // Denials free the place but count against the limit.
+    for (let i = 0; i < 5; i++) {
+      const r = await ask();
+      expect(r.status).toBe(200);
+      expect(await answer("deny")).toBeNull();
+    }
+    expect((await ask()).status).toBe(429);
     expect((await s.call("POST", "/secret/pair/phone", { name: "x" }, { origin: "https://evil.example.com" })).status).toBe(400);
+  });
+  test("two asks over time get different match codes", async () => {
+    const { ask, answer } = await withPhone();
+    const a = await (await ask()).json();
+    await answer("deny");
+    const b = await (await ask()).json();
+    expect(a.match).not.toBe(b.match);
   });
 });
