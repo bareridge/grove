@@ -57,7 +57,7 @@ prints the link (https://<bridge>/secret/<id>): a page where the value is sealed
 passkey, whichever answers first (the phone's card or the page) winning. grove never sees a value but the one it opens.
 
     grove secret pair-browser            a one-time code, and the page, to register a passkey in a browser
-    grove secret passkeys                the registered passkeys (id and name)
+    grove secret passkeys                the registered passkeys (id and name; `vault` if it may use the vault)
     grove secret unpair-browser ID       remove one
 
 Not protected against: a process of the same user on this machine, which can read the
@@ -536,7 +536,8 @@ def main_passkeys(a) -> int:
     keys = r.get("passkeys") if isinstance(r.get("passkeys"), list) else []
     for k in keys:
         if isinstance(k, dict):
-            print(f"{k.get('id')}\t{k.get('name') or ''}")
+            # `vault` only for a passkey a phone enabled to use the vault from its browser; the line is as it was for every other.
+            print(f"{k.get('id')}\t{k.get('name') or ''}" + ("\tvault" if k.get("vault") is True else ""))
     if not keys:
         print("No passkey is registered: grove secret pair-browser.", file=sys.stderr)
     return 0

@@ -637,6 +637,13 @@ def test_passkeys_lists_and_unpair_removes(sb, sockdir, bridge):
     assert r.code == 0 and b.requests[-1] == {"op": "passkey-remove", "id": "passkey-ab12"}
 
 
+def test_passkeys_marks_only_the_ones_that_use_the_vault(sb, sockdir, bridge):
+    bridge(lambda q: [{"ok": True, "passkeys": [{"id": "passkey-ab12", "name": "Desk", "created": 1, "vault": True}, {"id": "passkey-cd34", "name": "Laptop", "created": 2}]}])
+    r = grove_secret(sb, sockdir, "passkeys")
+    assert r.code == 0
+    assert r.out.splitlines() == ["passkey-ab12\tDesk\tvault", "passkey-cd34\tLaptop"]
+
+
 # --- grove approve: a yes before a risky step --------------------------------------------------
 
 def test_approve_asks_with_what_detail_and_timeout_and_exits_0_on_a_yes(sb, sockdir, bridge):

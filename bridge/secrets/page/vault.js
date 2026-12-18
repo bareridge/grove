@@ -1,0 +1,210 @@
+// The vault page: turns the vault on for a passkey in this browser (a copy of the unseal key from the phone, locked under
+// the passkey's WebAuthn PRF output, kept in IndexedDB), and answers vault requests with that passkey. The unseal key and
+// any value are held in this page's memory only while one request is made and are never sent as they are: only boxes sealed
+// to the request's one-time key leave. Errors are fixed messages.
+import { b64url, unb64 } from "./seal.js";
+import { beginAnswer, challengeOf, enrollText, finishAnswer, matchCode, newBoxKey, openBox, PRF_SALT, unwrap, wrap } from "./vaultseal.js";
+
+const $ = (id) => document.getElementById(id);
+const say = (text, bad) => {
+  $("status").textContent = text;
+  $("status").className = bad ? "bad" : "";
+};
+const dec = new TextDecoder();
+const UNSEAL_KEY = /^[A-Za-z0-9+/]{20,200}={0,2}$/;
+
+// ---- the wrapped copies, in this browser only ------------------------------------------------------------------------
+const db = () =>
+  new Promise((ok, no) => {
+    const r = indexedDB.open("grove-vault", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("wrapped");
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+const tx = async (mode, fn) => {
+  const d = await db();
+  try {
+    return await new Promise((ok, no) => {
+      const t = d.transaction("wrapped", mode);
+      const req = fn(t.objectStore("wrapped"));
+      t.oncomplete = () => ok(req?.result);
+      t.onerror = t.onabort = () => no(t.error);
+    });
+  } finally {
+    d.close();
+  }
+};
+const saveCopy = (id, w) => tx("readwrite", (s) => s.put(w, id));
+const loadCopy = (id) => tx("readonly", (s) => s.get(id));
+const dropCopy = (id) => tx("readwrite", (s) => s.delete(id));
+const copyIds = () => tx("readonly", (s) => s.getAllKeys());
+
+const api = async (path, body) => {
+  const r = await fetch(path, body === undefined ? { cache: "no-store" } : { method: "POST", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "refused");
+  return j;
+};
+
+/** One passkey prompt: the assertion for `challenge`, and the PRF result when `prf` says which credential and salt. */
+async function assertion(challenge, credentials, prf) {
+  const publicKey = {
+    challenge: unb64(challenge),
+    rpId: location.hostname,
+    allowCredentials: credentials.map((c) => ({ type: "public-key", id: unb64(c) })),
+    userVerification: "required",
+    timeout: 60000,
+  };
+  if (prf) publicKey.extensions = { prf: { evalByCredential: Object.fromEntries(credentials.map((c) => [c, { first: PRF_SALT }])) } };
+  const got = await navigator.credentials.get({ publicKey });
+  const out = got.getClientExtensionResults?.().prf?.results?.first;
+  const a = got.response;
+  return {
+    credentialId: b64url(new Uint8Array(got.rawId)),
+    prf: out ? new Uint8Array(out) : null,
+    proof: { authenticatorData: b64url(new Uint8Array(a.authenticatorData)), clientDataJSON: b64url(new Uint8Array(a.clientDataJSON)), signature: b64url(new Uint8Array(a.signature)) },
+  };
+}
+
+// ---- turning it on for a passkey --------------------------------------------------------------------------------------
+async function enable(p) {
+  try {
+    say("Touch your passkey...");
+    const mine = await newBoxKey();
+    const { challenge } = await api("/secret/vault/enroll/begin", { credentialId: p.credentialId });
+    const got = await assertion(await challengeOf(enrollText(p.credentialId, challenge, mine.publicKey)), [p.credentialId], true);
+    // Nothing has been asked of the bridge or the phone yet: a passkey without PRF stops here, as before.
+    if (!got.prf || got.prf.byteLength !== 32) return say("This passkey or browser can't do PRF, so the vault stays on the phone.", true);
+    const ask = await api("/secret/vault/enroll", { credentialId: p.credentialId, recipient: mine.publicKey, ...got.proof });
+    $("match").textContent = ask.match;
+    if ((await matchCode(mine.publicKey)) !== ask.match) return say("That didn't go through. Nothing was enabled.", true);
+    $("matchbox").hidden = false;
+    say("Approve on your phone...");
+    for (;;) {
+      if (Date.now() > ask.expires) throw new Error("expired");
+      await new Promise((r) => setTimeout(r, 1500));
+      const s = await api(`/secret/vault/enroll/${encodeURIComponent(ask.id)}`);
+      if (s.state === "ready") {
+        const key = dec.decode(await openBox(s.key, mine, ask.id, ask.nonce));
+        if (!UNSEAL_KEY.test(key)) throw new Error("key");
+        await saveCopy(p.credentialId, await wrap(key, got.prf, p.credentialId, location.origin));
+        break;
+      }
+      if (s.state !== "waiting") throw new Error(s.state);
+    }
+    $("matchbox").hidden = true;
+    say("The vault is on for this passkey in this browser.");
+  } catch {
+    $("matchbox").hidden = true;
+    say("That didn't go through. Nothing was enabled.", true);
+  }
+  await load();
+}
+
+async function forget(p) {
+  await dropCopy(p.credentialId).catch(() => {});
+  await api("/secret/vault/off", { credentialId: p.credentialId }).catch(() => {});
+  say("The vault is off for this passkey.");
+  await load();
+}
+
+// ---- answering a vault request ---------------------------------------------------------------------------------------
+/** Unseals request `id` with the passkey: `value` for a store. Returns the bridge's answer (a reveal's value opened, a list's names). */
+async function answer(id, value) {
+  const req = await api(`/secret/${encodeURIComponent(id)}/info`);
+  const mine = (await copyIds()).filter((c) => req.credentials.includes(c));
+  if (!mine.length) throw new Error("no copy");
+  const step = await beginAnswer(req);
+  const got = await assertion(step.challenge, mine, true);
+  if (!got.prf) throw new Error("prf");
+  let unsealKey = await unwrap(await loadCopy(got.credentialId), got.prf, got.credentialId, location.origin);
+  const parts = await finishAnswer(req, step, unsealKey, value);
+  unsealKey = "";
+  const res = await api(`/secret/${encodeURIComponent(id)}/unseal`, { credentialId: got.credentialId, ...parts, ...got.proof });
+  if (!res.ok) throw new Error(res.error || "refused");
+  if (res.value && step.back) res.value = dec.decode(await openBox(res.value, step.back, req.id, req.nonce));
+  return res;
+}
+
+let shownTimer = null;
+const show = (text) => {
+  $("shown").textContent = text;
+  clearTimeout(shownTimer);
+  shownTimer = setTimeout(() => ($("shown").textContent = ""), 30000);
+};
+
+async function run(op, name, value) {
+  try {
+    say("Touch your passkey...");
+    const r = await api("/secret/vault/request", { op, ...(name ? { name } : {}) });
+    const res = await answer(r.id, value);
+    if (op === "reveal") show(res.value);
+    else if (op === "list") show(res.names.length ? res.names.join(", ") : "Nothing is remembered yet.");
+    say(op === "store" ? `Remembered ${name}.` : op === "forget" ? `Forgot ${name}.` : "Done.");
+  } catch {
+    say("That didn't go through. Nothing was changed.", true);
+  }
+  await load();
+}
+
+$("store").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = $("name").value.trim();
+  const value = $("value").value;
+  $("value").value = ""; // the plain value leaves the box here
+  await run("store", name, value);
+});
+for (const b of document.querySelectorAll("[data-op]")) b.addEventListener("click", () => run(b.dataset.op, $("who").value.trim()));
+
+// ---- the page ---------------------------------------------------------------------------------------------------------
+const button = (label, fn) => {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  b.addEventListener("click", fn);
+  return b;
+};
+
+async function load() {
+  let st;
+  try {
+    st = await api("/secret/vault/state");
+  } catch {
+    return say("The vault isn't turned on on this bridge.", true);
+  }
+  // A copy for a passkey the bridge no longer has enabled (removed, or switched off) is deleted here.
+  const have = new Set(await copyIds().catch(() => []));
+  for (const id of have) if (!st.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
+  const list = $("passkeys");
+  list.replaceChildren();
+  if (!st.passkeys.length) list.append(Object.assign(document.createElement("li"), { textContent: "No passkey is registered yet." }));
+  for (const p of st.passkeys) {
+    const li = document.createElement("li");
+    li.append(`${p.name} `);
+    if (have.has(p.credentialId)) li.append("(on here) ", button("Forget the vault in this browser", () => forget(p)));
+    else li.append(button(p.vault ? "Use the vault from this browser too" : "Use the vault from this browser", () => enable(p)));
+    list.append(li);
+  }
+  if (!st.installed || !st.setup) say(st.installed ? "The vault isn't set up yet: set it up from the phone first." : "The vault isn't installed on this machine.", true);
+  $("use").hidden = !have.size || !st.setup;
+  const pending = $("pending");
+  pending.replaceChildren();
+  for (const r of st.pending) {
+    const li = document.createElement("li");
+    li.append(`${r.agent || "An agent"} wants to ${r.op}${r.name ? ` ${r.name}` : ""}${r.worktree ? ` (${r.worktree})` : ""} `);
+    li.append(button("Unseal with passkey", async () => {
+      try {
+        say("Touch your passkey...");
+        await answer(r.id);
+        say("Done.");
+      } catch {
+        say("That didn't go through. Nothing was changed.", true);
+      }
+      await load();
+    }));
+    pending.append(li);
+  }
+}
+
+if (!window.PublicKeyCredential || !navigator.credentials) say("This browser has no passkeys.", true);
+else load();

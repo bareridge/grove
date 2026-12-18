@@ -281,6 +281,38 @@ Not covered by tests, and for a real machine to confirm: the Windows Job Object
 over `bao`'s AF_UNIX socket on Windows (everything else about Windows paths and packages is
 tested by forcing them on Linux).
 
+## The vault from a desktop browser (opt-in)
+
+With a passkey and a browser that support the WebAuthn PRF extension, a paired phone can
+enable the vault for that passkey, once. The unseal key is sealed by the phone to a
+one-time key the browser made, so the bridge relays a box it cannot open; the browser
+wraps it under the passkey's PRF output (AES-256-GCM from HKDF-SHA256, WebCrypto only)
+and keeps it in IndexedDB. After that, remembering, revealing, listing or forgetting a
+secret at `/secret/vault`, or answering an agent's `vault-read` there, is one passkey
+prompt. The bridge still starts `bao` for one operation and seals it again; it still never
+stores the key. `setup` stays on the phone. Without PRF, or for a passkey nobody enabled,
+nothing changes. The messages are in
+[the protocol](bridge-protocol.md#the-vault-from-a-desktop-browser).
+
+What each party gets:
+
+- **A stolen browser profile, without the authenticator:** the wrapped copy only. Its key
+  is derived from 256 bits that never leave the authenticator, so there is nothing to
+  guess offline.
+- **The profile and the authenticator (and the PIN or biometric it asks for):** the
+  vault, like a stolen unlocked phone. Removing the passkey makes the bridge refuse it at
+  once, but does not rotate the key itself: re-key the vault if both were taken.
+- **A malicious script on the same origin:** IndexedDB belongs to the origin, not a page,
+  so it can read the wrapped copy and ask for a passkey assertion with PRF. Each use still
+  needs a user-verified touch, and the prompt names only the site. The `/secret/` pages
+  run under a strict CSP with no third-party code; do not serve untrusted content from the
+  bridge's origin.
+- **A compromised bridge:** it never holds the key at rest, cannot enable a passkey (that
+  takes a phone's signature), cannot open the enabling box, and cannot change what a
+  passkey approved. It serves the page, though, so it can serve a hostile one and take the
+  key when the person next uses it; a phone's approval already hands it the key for each
+  operation.
+
 ## For the next steps
 - **V3 (phone):** keep the key under a biometric Keystore key, take part in setup, offer
   to remember a secret.
