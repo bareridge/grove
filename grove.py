@@ -6919,6 +6919,8 @@ def review_pr(a, gr, poster) -> None:
     cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True,
                                          no_install=fork))
     head = git_out("rev-parse", "HEAD", cwd=path)
+    if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
+        raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
@@ -12883,6 +12885,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
     sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
     sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs'")
+    sp.add_argument("--expect-head", metavar="<sha>", help="review only if the PR is at this commit (the schedule watcher passes the head its run was queued for)")
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")
     sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)

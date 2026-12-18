@@ -535,3 +535,60 @@ def test_autoreviewpost_is_a_policy_key(sb, gh_repo):
     sb.grove("policy", "demo", "--set", "autoReviewPost=true")
     assert "AUTOREVIEWPOST" in sb.grove("policy").out
     assert "one of true, false" in sb.grove("policy", "demo", "--set", "autoReviewPost=yes", ok=False).text
+
+
+def test_the_seen_heads_are_trimmed_by_age_and_a_current_head_is_never_dropped(sb, gh_repo):
+    """GH-93 review: past the limit the oldest heads go, not the ones that sort first; an open PR's head stays seen."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
+    sb.grove("schedule", "tick")
+    path = sb.home / ".grove" / "schedule" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["seen"]["bot"] = [f"{n}@{'0' * 40}" for n in range(900, 1500)] + [f"1@{'a' * 40}"]  # 1@... sorts before all the others
+    path.write_text(json.dumps(state), encoding="utf-8")
+    for _ in range(3):
+        assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")  # PR 1's head is not new, on any look
+    seen = json.loads(path.read_text(encoding="utf-8"))["seen"]["bot"]
+    assert f"1@{'a' * 40}" in seen and len(seen) == gs.SEEN_KEEP
+    assert f"900@{'0' * 40}" not in seen and f"1499@{'0' * 40}" in seen  # the oldest went
+
+
+def test_a_run_that_waited_reviews_only_the_head_it_was_queued_for_once_its_ci_is_done(sb, repo):
+    """GH-93 review: a push while a run waited is not reviewed under the old run, nor before its CI is finished."""
+    from test_review_bot import AGENT  # the fake agent
+    sb.env["GROVE_SCHEDULE_NO_RUNNER"] = "1"
+    sb.repos[0]["url"] = "https://github.com/acme/demo.git"
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    author = sb.root / "author"
+    sb.git("clone", "-q", str(sb.origin / "demo.git"), str(author), cwd=sb.root)
+    old = sb.commit(author, {"f.py": "x = 1\n"})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    new = sb.commit(author, {"f.py": "x = 2\n"})
+    sb.git("push", "-q", "origin", "+HEAD:refs/pull/12/head", cwd=author)
+    agent = sb.root / "agent.py"
+    agent.write_text(AGENT, encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent} {sb.root / 'brief.txt'}"
+    done, running = [{"__typename": "CheckRun", "conclusion": "SUCCESS"}], [{"__typename": "CheckRun", "conclusion": ""}]
+
+    def view(head, checks):
+        sb.set_pr(12, title="t", headRefOid=head, body="b", baseRefName="main", author={"login": "sam"}, isCrossRepository=False, labels=[],
+                  files=[{"path": "f.py"}], additions=1, deletions=1, statusCheckRollup=checks, state="OPEN")
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+    answer(sb, "pr-list.json", [])
+    sb.grove("schedule", "tick")
+    # the watcher saw `old` with CI done; by the time the run starts, the author pushed `new`, whose CI is running
+    answer(sb, "pr-list.json", [head_pr(12, old)])
+    view(new, running)
+    sb.grove("schedule", "tick")
+    run = runs(sb)[0]
+    assert run["steps"][0]["status"] == "skipped" and "newer head" in run["steps"][0]["result"] and run["status"] == "done"
+    assert not (sb.root / "brief.txt").exists()  # nothing reviewed the unfinished head
+    # the same head, its CI still running (a rerun): the run waits, then reviews it when the CI is done
+    answer(sb, "pr-list.json", [head_pr(12, new)])
+    sb.grove("schedule", "tick")
+    run = runs(sb)[-1]
+    assert run["steps"][0]["status"] == "waiting" and not (sb.root / "brief.txt").exists()
+    view(new, done)
+    sb.grove("schedule", "tick")
+    assert runs(sb)[-1]["status"] == "done" and f"head {new}" in (sb.root / "brief.txt").read_text(encoding="utf-8")

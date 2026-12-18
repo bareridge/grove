@@ -68,6 +68,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 START_STEPS = ("quick", "ticket", "review", "nudge", "review-bot")
 STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
 ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed", "pr-head", "console")
+SEEN_KEEP = 500                                                    # heads the pr-head watcher remembers, at most
+REVIEW_WAIT_LIMIT = 86400                                          # a review-bot step that cannot see its PR that long fails
 REVIEW_BASES = ("main", "edge")                                    # the branches whose PRs the review bot watches
 FINAL = ("done", "failed", "declined")
 KEEP_RUNS = 200
@@ -374,8 +376,26 @@ def step_argv(run: dict, st: dict, g=None) -> list[str]:
     if do == "review-bot":
         entry = g.find_repo(repo)
         post = bool(entry and g.policy(entry).get("autoReviewPost"))  # read when it runs: turning posting on takes effect at once
-        return ["review", repo, str(number), *(["--post"] if post else [])]
+        return ["review", repo, str(number), *(["--post"] if post else []), *(["--expect-head", ctx["sha"]] if ctx.get("sha") else [])]
     return ["nudge", repo, str(number), "--message", text or "Friendly reminder: this PR is waiting for a review."]
+
+
+def bot_head(g, ctx: dict) -> tuple[str, str]:
+    """Before a queued review starts: ("ok" | "stale" | "wait", why). The head the run was queued for must still be the PR's
+    head (a push since gets its own run) and its CI finished (a rerun, or a lookup that failed, waits)."""
+    slug = g.repo_slug(ctx.get("repo") or "")
+    if not slug:
+        return "wait", "waiting: the PR's repo is not known on GitHub here"
+    pr, why = g.gh_json(["pr", "view", str(ctx["number"]), "-R", slug, "--json", "headRefOid,state,statusCheckRollup"])
+    if not isinstance(pr, dict):
+        return "wait", f"waiting: cannot read PR #{ctx['number']} ({why})"
+    if pr.get("state") not in (None, "OPEN"):
+        return "stale", f"PR #{ctx['number']} is {str(pr['state']).lower()}"
+    if pr.get("headRefOid") and pr["headRefOid"] != ctx["sha"]:
+        return "stale", f"PR #{ctx['number']} has a newer head ({pr['headRefOid'][:8]}): it is reviewed on its own run, after its CI"
+    if g.pr_checks(pr)[2]:
+        return "wait", f"waiting for CI on {ctx['sha'][:8]}"
+    return "ok", ""
 
 
 def verdict_line(out: str) -> str:
@@ -405,6 +425,23 @@ def advance(g, run: dict, now: float) -> bool:
                     if run.get("note") != f"waiting for room: {why}":
                         run["note"], changed = f"waiting for room: {why}", True
                     return changed
+            if do == "review-bot" and run["ctx"].get("sha"):
+                verdict, why = bot_head(g, run["ctx"])
+                if verdict == "stale":  # pushed since: that head fires its own run once its CI is done
+                    st.update(status="skipped", result=why)
+                    run.pop("note", None)
+                    changed = True
+                    continue
+                if verdict == "wait":
+                    if "at" not in st:
+                        st["at"] = int(now)
+                    if now - st["at"] > REVIEW_WAIT_LIMIT:
+                        st.update(status="failed", result=f"{why} for a day")
+                        run.update(status="failed", result=f"{do}: {st['result']}")
+                        return True
+                    fresh = run.get("note") != why
+                    st["status"], run["note"] = "waiting", why
+                    return changed or fresh
             try:
                 argv = step_argv(run, st, g)
             except ScheduleError as e:
@@ -536,8 +573,18 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
     state["errors"].pop(name, None)
     seen = state["seen"].get(name)
     state["seen"][name] = sorted(items)
-    if kind == "pr-head" and seen is not None:  # a head stays seen: its checks rerunning (pending, then done) is not a new head
-        state["seen"][name] = sorted({*seen, *items})[-500:]
+    if kind == "pr-head" and seen is not None:
+        # A head stays seen: its checks rerunning (pending, then done) is not a new head. Oldest first, new ones last; past the
+        # limit the oldest go, and never a head that is open now (it would be reviewed again).
+        order = [*seen, *sorted(k for k in items if k not in seen)]
+        drop = len(order) - SEEN_KEEP
+        keep = []
+        for k in order:
+            if drop > 0 and k not in items:
+                drop -= 1
+                continue
+            keep.append(k)
+        state["seen"][name] = keep
     if seen is None:
         return []
     return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]
