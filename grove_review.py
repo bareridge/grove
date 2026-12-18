@@ -775,8 +775,7 @@ def last_bot_review(reviews: list[dict]) -> dict:
         if not sha:
             continue
         try:
-            blockers = [b for b in parse_review(r.get("body") or "")["blockers"]
-                        if b.lower().strip(".") != "none" and not no_blocker_with_remark(b)]  # an early bot body could say "None. <remark>"
+            blockers = [b for b in parse_review(r.get("body") or "")["blockers"] if b.lower().strip(".") != "none"]
         except ValueError:  # not proof of no blockers: the caller must not approve on it
             return {"sha": sha, "blockers": [], "unreadable": True}
         return {"sha": sha, "blockers": blockers}

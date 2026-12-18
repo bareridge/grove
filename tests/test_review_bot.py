@@ -1307,7 +1307,10 @@ def test_a_none_line_with_a_remark_is_no_blocker_when_the_agent_approves():
     assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None. But CI has not finished."]
 
 
-def test_an_early_bot_body_saying_none_with_a_remark_is_not_an_earlier_blocker():
+def test_a_posted_change_request_keeps_a_none_led_line_as_an_earlier_blocker():
+    """A posted body doesn't say what the agent's own verdict was, so "None. But CI has not finished." under
+    REQUEST_CHANGES may be a real concern: read back, it stays an earlier blocker that needs a fixed: answer."""
     sha = "f1463cbff48a" + "0" * 28
-    posted = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- None. All nine CI jobs passed.\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
-    assert gr.last_bot_review([{"commit_id": sha, "body": posted, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": []}
+    for line in ("None. All nine CI jobs passed.", "None. But CI has not finished."):
+        posted = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- {line}\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
+        assert gr.last_bot_review([{"commit_id": sha, "body": posted, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
