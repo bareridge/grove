@@ -1286,3 +1286,28 @@ def test_a_row_with_no_pr_or_sha_is_skipped_by_the_record_and_the_command(tiers,
     assert rep["n"] == 1 and [m["pr"] for m in rep["misses"]] == [5]
     r = tiers.grove("review-record")
     assert "miss: demo #5" in r.out and "Traceback" not in r.text
+
+
+def test_a_none_line_with_a_remark_is_no_blocker_when_the_agent_approves():
+    """The first real post (#114): "- None. All nine CI jobs passed." under MERGE was taken as a blocker."""
+    sha = "f1463cbff48a"
+    body = lambda verdict, blocker: f"Verdict: {verdict} at {sha}\nBlockers:\n- {blocker}\nChecked:\n- read it\nFollow-ups:\n- none\n"  # noqa: E731
+    got = gr.parse_review(body("MERGE", "None. All nine CI jobs passed."))
+    assert got["verdict"] == "MERGE" and got["blockers"] == ["none"]
+    assert got["checked"] == ["All nine CI jobs passed.", "read it"]  # the remark is kept, not lost
+    assert gr.event_for(got) == "APPROVE"
+    for b in ("None: nothing wrong.", "none - all good", "None \u2014 CI green"):
+        assert gr.parse_review(body("MERGE", b))["verdict"] == "MERGE", b
+    # Not a "None." line: a real blocker, so MERGE cannot approve
+    for b in ("None found by reading the diff, but the ubuntu job failed and is not diagnosed", "Nonexistent path read in foo.py:3"):
+        got = gr.parse_review(body("MERGE", b))
+        assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == [b], b
+    # The agent itself asks for changes: its words stay a blocker, never read away
+    got = gr.parse_review(body("REQUEST_CHANGES", "None. But CI has not finished."))
+    assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None. But CI has not finished."]
+
+
+def test_an_early_bot_body_saying_none_with_a_remark_is_not_an_earlier_blocker():
+    sha = "f1463cbff48a" + "0" * 28
+    posted = f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- None. All nine CI jobs passed.\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"
+    assert gr.last_bot_review([{"commit_id": sha, "body": posted, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": []}
