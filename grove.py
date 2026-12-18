@@ -840,8 +840,13 @@ def pack_plugins() -> list[dict]:
             if c in claimed:
                 raise Fail(f'{at}: "commands" "{c}" is already provided by plugin "{claimed[c]}".')
             claimed[c] = pid
+        steps = p.get("releaseSteps", {})
+        if (not isinstance(steps, dict) or not all(k in ("before-tag", "after-publish") and isinstance(h, str) and h.strip()
+                                                   for k, h in steps.items())):
+            raise Fail(f'{at}: "releaseSteps" is the grove release steps the plugin runs, "before-tag" and/or "after-publish", '
+                       f'each with its help, not {json.dumps(steps)}.')
         out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract,
-                    **({"commands": dict(cmds)} if cmds else {})})
+                    **({"commands": dict(cmds)} if cmds else {}), **({"releaseSteps": dict(steps)} if steps else {})})
     return out
 
 
@@ -867,6 +872,21 @@ def run_plugin_command(plugin: dict, name: str, args: list[str]) -> int:
     except OSError as e:
         raise Fail(f"grove {name}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
     return 128 - code if code < 0 else code  # killed by a signal: the shell's 128 + signal
+
+
+def run_plugin_release_step(plugin: dict, phase: str, extra_env: dict) -> int:
+    """A release step a plugin declared ("releaseSteps"): <command> grove-plugin release <phase>, with the terminal as it is,
+    the GROVE_RELEASE_* values and GROVE_DEV, GROVE_PACK, GROVE_PLUGIN set. Returns its exit code (non-zero stops the release)."""
+    if plugin["contract"] != CONTRACTS["plugins"]:
+        raise Fail(f"plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+    if not shutil.which(plugin["command"][0]):
+        raise Fail(f"plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+    env = {**os.environ, **extra_env, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
+    try:
+        code = subprocess.call([*plugin["command"], "grove-plugin", "release", phase], env=env)
+    except OSError as e:
+        raise Fail(f"plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+    return 128 - code if code < 0 else code
 
 
 def plugins_feature() -> list[dict]:
@@ -13226,6 +13246,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="print the plan (last tag, PRs since, next version) and stop; changes nothing")
     sp.add_argument("--hold", help="PR numbers held out of the test list's blocking boxes (comma separated), behind a flag that ships off")
     sp.add_argument("--restart", action="store_true", help="forget a release in progress and plan again")
+    sp.add_argument("--status", action="store_true", help="show each repo's unreleased PRs and a release in progress with its next step; read-only, no network")
     sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp.add_argument("--merge", action="store_true", help="after the release PR: ask, merge it, tag the merge commit and publish (the release workflow, or a GitHub release); resumable")
     sp.add_argument("--admin", action="store_true", help="with --merge: merge past a required review (never otherwise)")

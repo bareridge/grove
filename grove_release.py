@@ -30,7 +30,16 @@ The policy (`grove policy <repo> --set release='<json>'`, or `none`):
     {"stable": "main", "from": "edge", "versionFiles": ["pyproject.toml"], "prepare": ["uv lock"],
      "tag": "v{version}", "workflow": "release.yml", "approval": "phone", "preRelease": "{version}-edge.0",
      "downstream": [{"repo": "app", "pin": "package.json", "prepare": ["bun install"]}],
-     "announce": "notify"}
+     "announce": "notify", "plugins": ["lichen"]}
+
+`plugins` names the pack's plugins (pack.json) whose release steps run: a plugin that declares
+"releaseSteps" {"before-tag": ..., "after-publish": ...} is run as `<command> grove-plugin release <step>`
+with GROVE_RELEASE_REPO, _TAG, _VERSION, _SHA, _URL and _PR in its environment, right before the tag and right
+after publishing. A step that fails stops the release; running grove release again repeats it. Only plugins the
+policy names run, and none does by default.
+
+    grove release [<repo>] --status    each repo's unreleased PRs and a release in progress, with its next step
+                                       (read-only; grove tui shows the same on its repos screen, key R)
 """
 from __future__ import annotations
 
@@ -42,7 +51,7 @@ import sys
 import time
 from pathlib import Path
 
-RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "workflow", "approval", "preRelease", "downstream", "announce")
+RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "workflow", "approval", "preRelease", "downstream", "announce", "plugins")
 MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "build.gradle", "build.gradle.kts")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 BREAKING_LABELS = ("breaking", "breaking-change", "major")
@@ -158,6 +167,8 @@ def validate(raw) -> list[str]:
     for k in ("versionFiles", "prepare"):
         if k in raw and not (isinstance(raw[k], list) and all(isinstance(x, str) for x in raw[k])):
             out.append(f"'{k}' is a list of strings")
+    if "plugins" in raw and not (isinstance(raw["plugins"], list) and all(isinstance(x, str) and x.strip() for x in raw["plugins"])):
+        out.append("'plugins' is a list of plugin ids (pack.json's \"plugins\")")
     if raw.get("approval") not in (None, "phone", "auto"):
         out.append("'approval' is 'phone' (a paired phone is required, nothing falls back) or 'auto' (the default)")
     if isinstance(raw.get("tag"), str) and "{version}" not in raw["tag"]:
@@ -209,6 +220,7 @@ def normalize(raw: dict | None, default_branch: str, root: Path | None = None, s
         "preRelease": raw.get("preRelease") or None,
         "downstream": [dict(x, prepare=list(x.get("prepare") or [])) for x in raw.get("downstream") or []],
         "announce": raw.get("announce") or None,
+        "plugins": [x.strip() for x in raw.get("plugins") or []],
     }
 
 
@@ -959,6 +971,32 @@ class Release:
         if r.returncode:
             raise ReleaseError(f"The announce command failed (exit {r.returncode}). Run grove release {self.repo} --merge again to repeat it.")
 
+    # -- plugin steps (opt-in: only plugins the policy names)
+    def plugin_step(self, phase: str, p: dict) -> None:
+        g = self.g
+        names = self.policy["plugins"]
+        if not names:
+            return
+        known = {x["id"]: x for x in g.pack_plugins()}
+        for pid in names:
+            plug = known.get(pid)
+            if plug is None:
+                raise ReleaseError(f"The release policy names plugin '{pid}', which the pack does not declare (pack.json \"plugins\").")
+            if phase not in plug.get("releaseSteps", {}):
+                continue
+            key = f"{pid}:{phase}"
+            if key in (self.state.get("plugin_steps") or []):
+                g.ok(f"plugin {pid} {phase}: done already.")
+                continue
+            g.step(f"  plugin {pid}: {phase}")
+            env = {"GROVE_RELEASE_REPO": self.repo, "GROVE_RELEASE_TAG": p["tag"], "GROVE_RELEASE_VERSION": p["version"],
+                   "GROVE_RELEASE_SHA": self.state.get("merge_sha") or "", "GROVE_RELEASE_URL": self.state.get("release_url") or "",
+                   "GROVE_RELEASE_PR": self.state.get("pr_url") or ""}
+            code = g.run_plugin_release_step(plug, phase, env)
+            if code:
+                raise ReleaseError(f"Plugin {pid}'s {phase} step failed (exit {code}). Fix it and run grove release {self.repo} --merge again to repeat it.")
+            self.save(plugin_steps=[*(self.state.get("plugin_steps") or []), key])
+
     # -- the whole
     def run(self) -> None:
         g, a = self.g, self.a
@@ -988,8 +1026,9 @@ class Release:
             g.note(f"Next: grove release {self.repo} --merge (asks before merging, then tags and publishes), or merge the release PR yourself.")
             return
         all_held = held | set(self.state.get("held", []))
-        for name, step in (("merged", lambda: self.merge(p, all_held)), ("tagged", lambda: self.tag(p)), ("published", lambda: self.publish(p)),
-                           ("downstreams", lambda: self.downstreams(p)), ("nextpre", lambda: self.next_pre(p)),
+        for name, step in (("merged", lambda: self.merge(p, all_held)), ("pluginbefore", lambda: self.plugin_step("before-tag", p)),
+                           ("tagged", lambda: self.tag(p)), ("published", lambda: self.publish(p)),
+                           ("pluginafter", lambda: self.plugin_step("after-publish", p)), ("downstreams", lambda: self.downstreams(p)), ("nextpre", lambda: self.next_pre(p)),
                            ("announced", lambda: self.announce(p))):
             if self.done(name):
                 g.ok(f"{name}: done already.")
@@ -999,8 +1038,103 @@ class Release:
         g.ok(f"Released {p['tag']} of {self.repo}.")
 
 
+# --- what a release looks like from outside: grove release --status, grove tui ---------
+
+STEP_TEXT = (("prepared", "open the release PR"), ("merged", "merge the release PR (a person's step)"),
+             ("pluginbefore", "plugin steps before the tag"), ("tagged", "tag the merge commit"), ("published", "publish"),
+             ("pluginafter", "plugin steps after publishing"), ("downstreams", "pin PRs in the downstream repos"),
+             ("nextpre", "the next pre-release"), ("announced", "announce"))
+
+
+def next_step(state: dict, policy: dict) -> str | None:
+    """The step a release in progress waits at, or None when it is all done."""
+    skip = set()
+    if not policy.get("plugins"):
+        skip |= {"pluginbefore", "pluginafter"}
+    if not policy.get("downstream"):
+        skip.add("downstreams")
+    if not policy.get("preRelease") or policy.get("from") == policy.get("stable"):
+        skip.add("nextpre")
+    if not policy.get("announce"):
+        skip.add("announced")
+    done = set(state.get("done", []))
+    for key, text in STEP_TEXT:
+        if key not in done and key not in skip:
+            return text
+    return None
+
+
+def unreleased(log: str) -> list[dict]:
+    """PRs in `git log --first-parent --format=%s%x1f%b%x1e` output: number and title (a merge commit's title is its body's first line)."""
+    out, seen = [], set()
+    for rec in log.split("\x1e"):
+        subject, _, body = rec.strip("\n").partition("\x1f")
+        m = PR_REF_RE.search(subject)
+        n = int(m.group(1) or m.group(2)) if m else None
+        if n is None or n in seen:
+            continue
+        seen.add(n)
+        title = next((ln.strip() for ln in body.splitlines() if ln.strip()), "") if m.group(1) else re.sub(r"\s*\(#\d+\)\s*$", "", subject)
+        out.append({"number": n, "title": title or subject})
+    return out
+
+
+def repo_status(g, repo: str) -> dict:
+    """{"repo", "last_tag", "unreleased": [{"number", "title"}], "why": None | what could not be read, "in_progress": None | {"tag", "pr_url", "next"}} for one repo,
+    from its local clone and ~/.grove/release/<repo>.json: no network, nothing written."""
+    a = type("A", (), {"repo": repo, "version": None, "restart": False})()
+    r = Release(g, a)
+    src = f"{r.remote}/{r.policy['from']}"
+    last = r.last_tag()
+    rows, why = [], None
+    if not r.git("rev-parse", "--verify", "--quiet", src, check=False):
+        why = f"{src} is not there (fetch it, or set the release policy's 'from')"
+    else:
+        try:
+            rows = unreleased(r.git("log", "--first-parent", "--format=%s%x1f%b%x1e", f"{last}..{src}" if last else src))
+        except ReleaseError as e:
+            why = str(e)
+    prog = None
+    plan = r.state.get("plan")
+    if plan and next_step(r.state, r.policy):
+        prog = {"tag": plan.get("tag"), "pr_url": r.state.get("pr_url"), "next": next_step(r.state, r.policy)}
+    return {"repo": repo, "last_tag": last, "unreleased": rows, "why": why, "in_progress": prog}
+
+
+def all_status(g) -> list[dict]:
+    """repo_status of every repo with a base clone here; a repo that cannot be read is left out."""
+    out = []
+    for e in g.load_repos():
+        if not (Path(g.DEV_ROOT) / e["name"] / "main" / ".git").exists():
+            continue
+        try:
+            out.append(repo_status(g, e["name"]))
+        except (ReleaseError, g.Fail, OSError):
+            continue
+    return out
+
+
+def format_status(st: dict) -> str:
+    if st.get("why"):
+        lines = [f"{st['repo']}: last release {st['last_tag'] or 'none'}, unreleased PRs could not be read: {st['why']}"]
+    else:
+        lines = [f"{st['repo']}: last release {st['last_tag'] or 'none'}, {len(st['unreleased'])} unreleased PR(s)"]
+    lines += [f"  #{x['number']} {x['title']}" for x in st["unreleased"]]
+    if st["in_progress"]:
+        ip = st["in_progress"]
+        lines.append(f"  release {ip['tag']} in progress{' (' + ip['pr_url'] + ')' if ip['pr_url'] else ''}: next, {ip['next']}")
+    return "\n".join(lines)
+
+
 def main(g, a) -> int:
     try:
+        if getattr(a, "status", False):
+            name = getattr(a, "repo", None)
+            if name and not g.find_repo(name):
+                raise ReleaseError(f"{name} is not a repo grove manages (grove policy lists them).")
+            for st in ([repo_status(g, name)] if name else all_status(g)):
+                print(format_status(st))
+            return 0
         Release(g, a).run()
     except (ReleaseError, g.Fail) as e:
         print(f"\033[31m{e}\033[0m" if sys.stderr.isatty() else str(e), file=sys.stderr)
