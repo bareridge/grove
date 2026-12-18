@@ -92,9 +92,10 @@ REF_RE = re.compile(r"^op://[^/\s]{1,100}/[^/\s]{1,100}(/[^/\s]{1,100}){1,2}$") 
 class SecretError(Exception):
     """Why a secret was not given. Its text is safe to print: it never holds a value."""
 
-    def __init__(self, message: str, code: int = EXIT_FAIL):
+    def __init__(self, message: str, code: int = EXIT_FAIL, unpaired: bool = False):
         super().__init__(message)
         self.code = code
+        self.unpaired = unpaired  # the bridge answered, in its own words, that no phone is paired to approve
 
 
 def socket_path() -> Path:
@@ -109,9 +110,14 @@ def socket_path() -> Path:
     return Path(env.get("GM_SECRETS_DIR") or Path(home) / ".config" / "grove-bridge" / "secrets") / "secrets.sock"
 
 
+NOT_PAIRED = "No phone is paired to approve on this bridge."  # broker.ts, for an approve request
+
+
 def refusal(error: str, what: str) -> SecretError:
     """The broker's refusal as an exit: its sentences (broker.ts) say denied, lapsed or off."""
     low = error.lower()
+    if error.strip() == NOT_PAIRED:
+        return SecretError(f"The bridge refused: {error[:300]}", EXIT_FAIL, unpaired=True)
     if low.startswith("denied"):
         return SecretError(f"Denied: the request for {what} was not approved.", EXIT_DENIED)
     if "in time" in low:

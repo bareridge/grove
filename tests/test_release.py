@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sys
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -32,8 +34,52 @@ if args[:2] == ["pr", "edit"]:
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
     print("https://github.com/acme/demo/pull/99"); sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    prs = json.loads((here / "prs.json").read_text())
+    if "--match-head-commit" in args and args[args.index("--match-head-commit") + 1] != prs[args[2]]["headRefOid"]:
+        print("Pull request head branch was modified", file=sys.stderr); sys.exit(1)
+    prs[args[2]]["state"] = "MERGED"
+    prs[args[2]]["mergeCommit"] = {"oid": prs[args[2]]["willMerge"]}
+    (here / "prs.json").write_text(json.dumps(prs)); sys.exit(0)
+def answer(name, default):
+    f = here / name
+    return f.read_text() if f.exists() else default
+if args[:1] == ["api"]:
+    print(answer("protected.json", "true")); sys.exit(0)
+if args[:2] == ["run", "list"]:
+    print(answer("runs.json", '[{"databaseId": 5, "status": "completed", "conclusion": "success", "event": "push", "headBranch": "v0.1.1"}]')); sys.exit(0)
+if args[:2] == ["run", "watch"]:
+    sys.exit(0)
+if args[:2] == ["release", "view"]:
+    sys.exit(0 if (here / "releases.txt").exists() else 1)
+if args[:2] == ["release", "create"]:
+    (here / "releases.txt").write_text(args[2]); print("https://github.com/acme/demo/releases/tag/" + args[2]); sys.exit(0)
 sys.exit(1)
 '''
+
+
+@pytest.fixture(autouse=True)
+def no_real_bridge(sb):
+    """grove release --merge asks the grove bridge's phone: never this machine's own. The "real default place" of the bridge's
+    socket is a short folder of the test's (grove_release.real_default_sockets is replaced in the grove it runs, by a
+    sitecustomize on PYTHONPATH: code, not an environment variable a caller could set), the environment gives that same
+    place, and nothing is there until a test makes a fake bridge at it."""
+    import shutil
+    import tempfile
+    for k in ("GROVE_SECRETS_SOCKET", "GM_SECRETS_SOCKET", "GM_SECRETS_DIR"):
+        sb.env.pop(k, None)
+    real = Path(tempfile.mkdtemp(prefix="grr", dir="/tmp" if sys.platform != "win32" else None))
+    hook = real / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(sb.tool)!r})\nimport grove_release as gr\nfrom pathlib import Path\n"
+        f"gr.real_default_sockets = lambda: [Path({str(real / 'grove-bridge' / 'secrets.sock')!r}), "
+        f"Path({str(real / 'home' / '.config' / 'grove-bridge' / 'secrets' / 'secrets.sock')!r})]\n", encoding="utf-8")
+    sb.env["PYTHONPATH"] = str(hook) + os.pathsep + sb.env.get("PYTHONPATH", "")
+    sb.env["XDG_RUNTIME_DIR"] = str(real)
+    sb.real_bridge_dir = real
+    yield
+    shutil.rmtree(real, ignore_errors=True)
 
 
 # --- the pure parts -------------------------------------------------------------
@@ -365,3 +411,533 @@ def test_the_plan_shows_each_prs_test_line(sb):
     world(sb)
     r = sb.grove("release", "demo", "--dry-run")
     assert "test: ran a" in r.out and "test: none in the PR" in r.out
+
+
+# --- merge, tag, publish ------------------------------------------------------------------
+
+BOXES = "- [x] #3 Add a: ran a\n- [x] #4 Fix b\n"
+
+
+def merge_world(sb, body=BOXES, review="", **release):
+    """The release PR opened and, as GitHub would have, ready to merge: its merge commit made in the base clone."""
+    base = world(sb, **release)
+    sb.grove("release", "demo")
+    sb.git("fetch", "-q", "origin", cwd=base)
+    sb.git("merge", "-q", "--no-ff", "-m", "Merge pull request #99 from acme/quick-Release0.1.1", "origin/quick-Release0.1.1", cwd=base)
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sha = sb.git("rev-parse", "HEAD", cwd=base)
+    head = sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base)
+    sb.set_pr(99, body=body, willMerge=sha, reviewDecision=review, mergeable="MERGEABLE", mergeCommit=None,
+              baseRefName="main", headRefOid=head)
+    return base, sha
+
+
+def tty_grove(sb, answer, *args):
+    """grove with a real terminal on stdin and stdout, the answer typed ahead: (exit code, stderr)."""
+    import pty
+    master, slave = pty.openpty()
+    try:
+        os.write(master, answer.encode())
+        r = subprocess.run([sys.executable, str(sb.tool / "grove.py"), *args], cwd=sb.root, env=sb.env, stdin=slave, stdout=slave,
+                           stderr=subprocess.PIPE, text=True, errors="replace", timeout=180)
+    finally:
+        os.close(master)
+        os.close(slave)
+    return r.returncode, r.stderr
+
+
+def merges(sb):
+    return [json.loads(l) for l in sb.calls("gh") if json.loads(l)[:2] == ["pr", "merge"]]
+
+
+needs_tty = pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+
+
+def test_nobody_but_a_person_at_a_terminal_says_yes(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert gr.person_says_yes("Merge?") is False
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _="": "y")
+    assert gr.person_says_yes("Merge?") is True
+    monkeypatch.setattr("builtins.input", lambda _="": "")
+    assert gr.person_says_yes("Merge?") is False
+
+
+def test_without_merge_nothing_new_happens(sb):
+    merge_world(sb)
+    r = sb.grove("release", "demo")
+    assert "--merge" in r.out and not merges(sb)
+
+
+def test_no_terminal_no_merge_even_for_an_unprotected_branch(sb):
+    base, _ = merge_world(sb)
+    (sb.bin / "protected.json").write_text("false")
+    r = sb.grove("release", "demo", "--merge", input="y\n", ok=False)
+    assert "needs a yes" in r.err and not merges(sb)
+    assert sb.git("tag", "--list", "v0.1.1", cwd=base) == ""
+
+
+@needs_tty
+def test_a_no_at_the_prompt_merges_nothing(sb):
+    merge_world(sb)
+    code, err = tty_grove(sb, "n\n", "release", "demo", "--merge")
+    assert code == 1 and "needs a yes" in err and "(protected)" in err and not merges(sb)
+
+
+@needs_tty
+def test_a_yes_merges_tags_the_merge_commit_and_makes_the_release(sb):
+    base, sha = merge_world(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    [m] = merges(sb)
+    assert "--admin" not in m and "--merge" in m
+    assert m[m.index("--match-head-commit") + 1] == sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base)
+    email = sb.git("config", "user.email", cwd=base)
+    assert email and m[m.index("--author-email") + 1] == email
+    assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    assert (sb.bin / "releases.txt").read_text() == "v0.1.1"
+    # run again: everything happened, nothing is repeated
+    r = sb.grove("release", "demo", "--merge")
+    assert "done already" in r.out and len(merges(sb)) == 1
+
+
+@needs_tty
+def test_an_unticked_box_blocks_unless_held_out_or_allowed(sb):
+    merge_world(sb, body="- [x] #3 Add a\n- [ ] #4 Fix b\n")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "#4" in err and "unticked" in err and not merges(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge", "--allow-untested")
+    assert code == 0, err
+    assert len(merges(sb)) == 1
+
+
+@needs_tty
+def test_a_held_out_pr_does_not_block(sb):
+    world(sb)
+    sb.grove("release", "demo", "--hold", "4")
+    base = sb.dev / "demo" / "main"
+    sb.git("fetch", "-q", "origin", cwd=base)
+    sb.git("merge", "-q", "--no-ff", "-m", "Merge pull request #99", "origin/quick-Release0.1.1", cwd=base)
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sb.set_pr(99, body="- [x] #3 Add a\n- [ ] #4 Fix b (held out)\n", willMerge=sb.git("rev-parse", "HEAD", cwd=base), reviewDecision="",
+              baseRefName="main", headRefOid=sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base))
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+
+
+@needs_tty
+def test_a_required_review_is_only_passed_with_admin(sb):
+    merge_world(sb, review="REVIEW_REQUIRED")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "required review" in err and not merges(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge", "--admin")
+    assert code == 0, err
+    assert "--admin" in merges(sb)[0]
+
+
+@needs_tty
+def test_an_existing_tag_elsewhere_is_never_moved(sb):
+    base, sha = merge_world(sb)
+    sb.git("tag", "v0.1.1", "v0.1.0", cwd=base)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "already exists" in err
+    assert sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
+
+
+@needs_tty
+def test_resumes_after_the_merge_and_after_the_tag(sb):
+    base, sha = merge_world(sb, workflow="release.yml")
+    (sb.bin / "runs.json").write_text('[{"databaseId": 5, "status": "completed", "conclusion": "failure", "event": "push", "headBranch": "v0.1.1"}]')
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "release.yml finished failure" in err
+    assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    (sb.bin / "runs.json").write_text('[{"databaseId": 6, "status": "completed", "conclusion": "success", "event": "push", "headBranch": "v0.1.1"}]')
+    r = sb.grove("release", "demo", "--merge")  # no terminal needed: the merge is not asked again
+    assert "succeeded" in r.out and len(merges(sb)) == 1
+    assert not (sb.bin / "releases.txt").exists()  # the workflow makes the release, not grove
+
+
+def test_the_workflow_key_is_checked():
+    assert gr.validate({"workflow": 3}) == ["'workflow' is a string"]
+    assert gr.validate({"workflow": "release.yml"}) == []
+
+
+@needs_tty
+def test_without_a_git_email_the_flag_is_left_out(sb):
+    base, _ = merge_world(sb)
+    sb.git("config", "user.email", "", cwd=base)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "--author-email" not in merges(sb)[0]
+
+
+# --- review findings: a phone's yes, the checked commit, the base branch, the remote tag ------------
+
+class FakeBridge:
+    """The grove bridge's secrets socket: answers each request with replies(request) lines; keeps what it was asked."""
+
+    def __init__(self, path, replies):
+        import socket
+        import threading
+        self.requests, self.replies = [], replies
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(path))
+        self.srv.listen(4)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                req = json.loads(data)
+                self.requests.append(req)
+                for line in self.replies(req):
+                    conn.sendall((json.dumps(line) + "\n").encode())
+
+
+@pytest.fixture
+def bridge(sb):
+    import shutil
+    import socket
+    import tempfile
+    if not hasattr(socket, "AF_UNIX") or sys.platform == "win32":
+        pytest.skip("the bridge's local socket is a Unix socket")
+    d = Path(tempfile.mkdtemp(prefix="gr", dir="/tmp"))
+    sb.env["GROVE_SECRETS_SOCKET"] = str(d / "s.sock")
+    made = []
+
+    def make(replies):
+        made.append(FakeBridge(d / "s.sock", replies))
+        return made[0]
+    yield make
+    for b in made:
+        b.srv.close()
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_a_phones_yes_merges_without_any_terminal_and_names_what_it_approves(sb, bridge):
+    base, sha = merge_world(sb)
+    b = bridge(lambda q: [{"ok": True, "approved": True, "device": "pixel"}])
+    r = sb.grove("release", "demo", "--merge")
+    [q] = b.requests
+    head = sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base)
+    assert q["op"] == "approve" and "demo" in q["what"] and "#99" in q["what"] and "main" in q["what"] and head[:9] in q["what"]
+    assert head in q["detail"] and "main" in q["detail"]
+    assert "tag" in q["what"] and "publish" in q["what"] and "tags the merge commit v0.1.1 and publishes the release" in q["detail"]
+    assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    assert "cannot tell a person from a script" not in r.err
+
+
+@pytest.mark.parametrize("reply", [{"ok": False, "error": "Denied."}, {"ok": False, "error": "Nobody approved it in time."}])
+@needs_tty
+def test_a_phones_no_is_final_even_with_a_yes_typed_at_the_terminal(sb, bridge, reply):
+    merge_world(sb)
+    bridge(lambda q: [reply])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "not approved on the phone" in err and not merges(sb)
+
+
+@needs_tty
+def test_with_no_bridge_the_terminal_prompt_says_it_cannot_tell_a_person_from_a_script(sb):
+    merge_world(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "cannot tell a person from a script" in err
+
+
+@needs_tty
+def test_a_bridge_with_no_phone_paired_falls_back_to_the_prompt(sb, bridge):
+    merge_world(sb)
+    bridge(lambda q: [{"ok": False, "error": "No phone is paired to approve on this bridge."}])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "cannot tell a person" in err
+
+
+def test_a_push_while_the_phone_decides_is_not_merged_under_the_old_checks(sb, bridge):
+    base, _ = merge_world(sb)
+
+    def pushed_meanwhile(q):
+        prs = json.loads((sb.bin / "prs.json").read_text())
+        prs["99"]["headRefOid"] = "f" * 40
+        (sb.bin / "prs.json").write_text(json.dumps(prs))
+        return [{"ok": True, "approved": True, "device": "pixel"}]
+    bridge(pushed_meanwhile)
+    r = sb.grove("release", "demo", "--merge", ok=False)
+    assert "head branch was modified" in r.err and "afresh" in r.err
+    assert sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
+    [m] = merges(sb)
+    assert m[m.index("--match-head-commit") + 1] != "f" * 40
+
+
+def test_a_pr_retargeted_to_another_branch_is_refused_before_asking(sb, bridge):
+    merge_world(sb)
+    sb.set_pr(99, body=BOXES, baseRefName="edge", headRefOid="a" * 40, mergeable="MERGEABLE", willMerge="b" * 40)
+    b = bridge(lambda q: [{"ok": True, "approved": True}])
+    r = sb.grove("release", "demo", "--merge", ok=False)
+    assert "goes into edge, not main" in r.err and not b.requests and not merges(sb)
+
+
+def test_a_remote_tag_must_be_the_merge_commit():
+    sha, other = "a" * 40, "b" * 40
+    assert gr.remote_tag_commit("", "v1") is None
+    assert gr.remote_tag_commit(f"{other}\trefs/tags/v1\n", "v1") == other
+    assert gr.remote_tag_commit(f"{other}\trefs/tags/v1\n{sha}\trefs/tags/v1^{{}}\n", "v1") == sha  # annotated: the peeled commit
+    assert gr.remote_tag_commit(f"{other}\trefs/tags/v10\n", "v1") is None
+
+
+@needs_tty
+def test_a_tag_already_on_the_remote_at_the_merge_commit_is_done_not_repeated(sb):
+    base, sha = merge_world(sb)
+    sb.git("tag", "v0.1.1", sha, cwd=base)
+    sb.git("push", "-q", "origin", "v0.1.1", cwd=base)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+
+
+# --- review: only the bridge's own "no phone paired" falls back; a merge made elsewhere is approved too ---------------
+
+def merged_outside(sb):
+    base, sha = merge_world(sb)
+    sb.set_pr(99, state="MERGED", mergeCommit={"oid": sha}, willMerge=sha, body=BOXES, baseRefName="main",
+              headRefOid=sb.git("rev-parse", "origin/quick-Release0.1.1", cwd=base))
+    return base, sha
+
+
+def not_merged_and_not_tagged(sb):
+    return not merges(sb) and sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
+
+
+@needs_tty
+def test_a_socket_that_is_named_but_missing_is_never_a_reason_to_fall_back(sb):
+    merge_world(sb)
+    sb.env["GROVE_SECRETS_SOCKET"] = str(sb.root / "nope.sock")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "not approved on the phone" in err and "cannot tell a person" not in err
+    assert not merges(sb)
+
+
+@needs_tty
+def test_a_bridge_that_hangs_up_without_answering_refuses(sb, bridge):
+    merge_world(sb)
+    bridge(lambda q: [])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "not approved on the phone" in err and "cannot tell a person" not in err and not merges(sb)
+
+
+@needs_tty
+def test_a_socket_that_refuses_the_connection_refuses(sb):
+    import socket
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("no Unix sockets")
+    merge_world(sb)
+    path = Path("/tmp") / f"gr-stale-{os.getpid()}.sock"
+    path.unlink(missing_ok=True)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(path))
+    s.close()  # the file is left behind with nobody listening: connection refused
+    try:
+        sb.env["GROVE_SECRETS_SOCKET"] = str(path)
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    finally:
+        path.unlink(missing_ok=True)
+    assert code == 1 and "not approved on the phone" in err and "cannot tell a person" not in err and not merges(sb)
+
+
+@needs_tty
+def test_an_unrelated_error_that_mentions_paired_refuses(sb, bridge):
+    merge_world(sb)
+    bridge(lambda q: [{"ok": False, "error": "The paired device list could not be read."}])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "not approved on the phone" in err and "cannot tell a person" not in err and not merges(sb)
+
+
+@needs_tty
+def test_only_the_bridges_own_not_paired_answer_falls_back_and_the_warning_says_why(sb, bridge):
+    merge_world(sb)
+    bridge(lambda q: [{"ok": False, "error": "No phone is paired to approve on this bridge."}])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "no phone is paired" in err and "cannot tell a person from a script" in err
+
+
+@needs_tty
+def test_no_bridge_at_the_default_place_says_so_and_does_not_claim_a_phone_is_unpaired(sb):
+    merge_world(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "no grove bridge on this machine" in err and "no phone is paired" not in err
+
+
+@needs_tty
+def test_approval_phone_never_falls_back_with_no_bridge(sb):
+    merge_world(sb, approval="phone")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "release.approval is phone" in err and not merges(sb)
+
+
+@needs_tty
+def test_approval_phone_never_falls_back_when_no_phone_is_paired(sb, bridge):
+    merge_world(sb, approval="phone")
+    bridge(lambda q: [{"ok": False, "error": "No phone is paired to approve on this bridge."}])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "release.approval is phone" in err and not merges(sb)
+
+
+def test_approval_phone_with_a_phones_yes_merges_with_no_terminal(sb, bridge):
+    merge_world(sb, approval="phone")
+    bridge(lambda q: [{"ok": True, "approved": True, "device": "pixel"}])
+    sb.grove("release", "demo", "--merge")
+    assert len(merges(sb)) == 1
+
+
+def test_the_approval_key_is_checked():
+    assert gr.validate({"approval": "phone"}) == [] and gr.validate({"approval": "auto"}) == []
+    assert len(gr.validate({"approval": "terminal"})) == 1
+
+
+def test_a_merge_made_elsewhere_is_approved_before_the_tag_and_the_release(sb, bridge):
+    base, sha = merged_outside(sb)
+    b = bridge(lambda q: [{"ok": True, "approved": True, "device": "pixel"}])
+    sb.grove("release", "demo", "--merge")
+    [q] = b.requests
+    assert "v0.1.1" in q["what"] and sha[:9] in q["what"] and "outside grove" in q["detail"]
+    assert not merges(sb) and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    assert (sb.bin / "releases.txt").read_text() == "v0.1.1"
+
+
+def test_a_merge_made_elsewhere_with_nobody_to_ask_tags_nothing(sb):
+    merged_outside(sb)
+    r = sb.grove("release", "demo", "--merge", ok=False)
+    assert "needs a yes" in r.err and not (sb.bin / "releases.txt").exists()
+    assert not_merged_and_not_tagged(sb)
+
+
+def test_a_phones_no_to_a_merge_made_elsewhere_tags_nothing(sb, bridge):
+    merged_outside(sb)
+    bridge(lambda q: [{"ok": False, "error": "Denied."}])
+    sb.grove("release", "demo", "--merge", ok=False)
+    assert not_merged_and_not_tagged(sb)
+
+
+def test_the_tag_workflow_run_is_the_one_waited_for_not_the_push_to_stable(sb, bridge):
+    merge_world(sb, workflow="release.yml")
+    bridge(lambda q: [{"ok": True, "approved": True}])
+    (sb.bin / "runs.json").write_text(json.dumps([
+        {"databaseId": 9, "status": "completed", "conclusion": "failure", "event": "push", "headBranch": "main"},
+        {"databaseId": 8, "status": "completed", "conclusion": "success", "event": "workflow_dispatch", "headBranch": "v0.1.1"},
+        {"databaseId": 7, "status": "in_progress", "conclusion": None, "event": "push", "headBranch": "v0.1.1"}]))
+    r = sb.grove("release", "demo", "--merge")
+    assert "run 7" in r.out
+    watches = [json.loads(l) for l in sb.calls("gh") if json.loads(l)[:2] == ["run", "watch"]]
+    assert watches and watches[0][2] == "7"
+    lists = [json.loads(l) for l in sb.calls("gh") if json.loads(l)[:2] == ["run", "list"]]
+    assert "--event" in lists[0] and lists[0][lists[0].index("--branch") + 1] == "v0.1.1"
+
+
+def test_a_remote_tag_elsewhere_that_the_fetch_did_not_see_is_refused(sb, bridge):
+    """The race, end to end: another release makes the tag on the remote after grove's fetch (a git that does not fetch
+    tags stands for the fetch having come first), so only ls-remote sees it."""
+    import shutil
+    base, sha = merge_world(sb)
+    bridge(lambda q: [{"ok": True, "approved": True}])
+    real = shutil.which("git")
+    git_stub = ("import os, sys\nargs = sys.argv[1:]\n"
+                "if args[:1] == ['fetch']:\n    args = ['--no-tags' if a == '--tags' else a for a in args]\n"
+                f"os.execv({real!r}, [{real!r}] + args)\n")
+    sb._stub("git", git_stub)
+    sb.git("tag", "v0.1.1", "v0.1.0", cwd=sb.origin / "demo.git")
+    r = sb.grove("release", "demo", "--merge", ok=False)
+    assert "is on origin at" in r.err and "not treating it as done" in r.err
+    assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sb.git("rev-parse", "v0.1.0^{commit}", cwd=sb.origin / "demo.git")
+    assert sb.git("tag", "--list", "v0.1.1", cwd=base) == "" and not (sb.bin / "releases.txt").exists()
+
+
+# --- the default place is worked out from the account, not from variables a caller can set -----------------------
+
+def a_bridge_at_the_real_default_place(sb, bridge_cls=None):
+    """A fake bridge, listening where the real one would, that approves."""
+    d = sb.real_bridge_dir / "grove-bridge"
+    d.mkdir(parents=True, exist_ok=True)
+    return FakeBridge(d / "secrets.sock", lambda q: [{"ok": True, "approved": True, "device": "pixel"}])
+
+
+@needs_tty
+@pytest.mark.parametrize("moved", ["XDG_RUNTIME_DIR", "GM_SECRETS_DIR", "HOME"])
+def test_pointing_a_variable_at_an_empty_folder_does_not_make_the_bridge_vanish(sb, tmp_path, moved):
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    b = a_bridge_at_the_real_default_place(sb)
+    try:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        if moved == "HOME":  # grove's own state (~/.grove) moves with it; the bridge's socket does not
+            import shutil
+            shutil.copytree(sb.home / ".grove", empty / ".grove")
+        if moved != "XDG_RUNTIME_DIR":
+            sb.env.pop("XDG_RUNTIME_DIR")  # it comes first, so the later ones only show with it out of the way
+        sb.env[moved] = str(empty)
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+        assert code == 1 and "not approved on the phone" in err and "points the socket at" in err
+        assert "cannot tell a person" not in err and "no grove bridge" not in err and not merges(sb)
+        assert not b.requests
+    finally:
+        b.srv.close()
+
+
+@needs_tty
+def test_unsetting_the_runtime_dir_does_not_hide_a_bridge_that_exists_there(sb):
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    b = a_bridge_at_the_real_default_place(sb)
+    try:
+        sb.env.pop("XDG_RUNTIME_DIR")
+        sb.env["HOME"] = str(sb.real_bridge_dir / "home")  # the real home default: nothing there, but the runtime one has a socket
+        code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+        assert code == 1 and "cannot tell a person" not in err and "no grove bridge" not in err and not merges(sb)
+    finally:
+        b.srv.close()
+
+
+def test_real_defaults_come_from_the_account(monkeypatch):
+    if not hasattr(os, "getuid"):
+        pytest.skip("no user ids")
+    import pwd
+    monkeypatch.setenv("HOME", "/nowhere")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/nowhere")
+    real = [str(x) for x in gr.real_default_sockets()]
+    assert f"/run/user/{os.getuid()}/grove-bridge/secrets.sock" in real
+    assert str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".config/grove-bridge/secrets/secrets.sock") in real
+    assert not any("/nowhere" in x for x in real)
+
+
+@needs_tty
+def test_a_non_standard_runtime_dir_with_no_bridge_refuses_and_says_what_to_do_then_works_unset(sb, tmp_path):
+    import shutil
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets")
+    merge_world(sb)
+    sb.env["XDG_RUNTIME_DIR"] = str(tmp_path)  # WSLg's /mnt/wslg/runtime-dir, say: not where the account says
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and not merges(sb)
+    assert "run this command with XDG_RUNTIME_DIR unset" in err and "pair a phone" in err
+    # and the advice works: unset, with the home where the account says it is, it falls back to the prompt
+    home = sb.real_bridge_dir / "home"
+    shutil.copytree(sb.home / ".grove", home / ".grove")
+    sb.env["HOME"] = str(home)
+    sb.env.pop("XDG_RUNTIME_DIR")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert "no grove bridge on this machine" in err
