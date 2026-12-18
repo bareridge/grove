@@ -67,7 +67,26 @@ async function assertion(challenge, credentials, prf) {
 }
 
 // ---- turning it on for a passkey --------------------------------------------------------------------------------------
+/**
+ * Counts what is in flight and must not be undone by the page's own refresh (which deletes a copy the bridge doesn't list as
+ * enabled): an enabling, from the passkey touch until the bridge has accepted the confirm, and an answer.
+ */
+let working = 0;
+const exclusive = async (fn) => {
+  working++;
+  try {
+    return await fn();
+  } finally {
+    working--;
+  }
+};
+
 async function enable(p) {
+  await exclusive(() => enableOnce(p));
+  await load();
+}
+
+async function enableOnce(p) {
   try {
     say("Touch your passkey...");
     const mine = await newBoxKey();
@@ -105,7 +124,6 @@ async function enable(p) {
     $("matchbox").hidden = true;
     say("That didn't go through. Nothing was enabled.", true);
   }
-  await load();
 }
 
 /** Deletes this browser's copy only. The passkey stays enabled on the bridge, so another browser with a copy keeps working. */
@@ -117,22 +135,22 @@ async function forget(p) {
 
 /** Switches the passkey's vault off on the bridge for every browser (each one's copy is deleted the next time its page loads). */
 async function switchOff(p) {
+  try {
+    await api("/secret/vault/off", { credentialId: p.credentialId });
+  } catch {
+    // Not done: it is still on for the bridge, and this browser keeps its copy.
+    say("That didn't go through. The vault is still on for this passkey.", true);
+    return load();
+  }
   await dropCopy(p.credentialId).catch(() => {});
-  await api("/secret/vault/off", { credentialId: p.credentialId }).catch(() => {});
   say("The vault is off for this passkey, in every browser.");
   await load();
 }
 
 // ---- answering a vault request ---------------------------------------------------------------------------------------
 /** Unseals request `id` with the passkey: `value` for a store. Returns the bridge's answer (a reveal's value opened, a list's names). */
-let busy = false;
 async function answer(id, value) {
-  busy = true;
-  try {
-    return await answerOnce(id, value);
-  } finally {
-    busy = false;
-  }
+  return exclusive(() => answerOnce(id, value));
 }
 async function answerOnce(id, value) {
   const req = await api(`/secret/${encodeURIComponent(id)}/info`);
@@ -198,7 +216,8 @@ async function load() {
   }
   // A copy for a passkey the bridge no longer has enabled (removed, or switched off) is deleted here.
   const have = new Set(await copyIds().catch(() => []));
-  for (const id of have) if (!st.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
+  // Not while one is being enabled: its copy is saved before the bridge has been told, so /state can't list it yet.
+  if (!working) for (const id of have) if (!st.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
   const list = $("passkeys");
   list.replaceChildren();
   if (!st.passkeys.length) list.append(Object.assign(document.createElement("li"), { textContent: "No passkey is registered yet." }));
@@ -206,7 +225,11 @@ async function load() {
     const li = document.createElement("li");
     li.append(`${p.name} `);
     if (have.has(p.credentialId)) li.append("(on here) ", button("Forget the copy in this browser", () => forget(p)), button("Switch the vault off for this passkey everywhere", () => switchOff(p)));
-    else li.append(button(p.vault ? "Use the vault from this browser too" : "Use the vault from this browser", () => enable(p)));
+    else {
+      li.append(button(p.vault ? "Use the vault from this browser too" : "Use the vault from this browser", () => enable(p)));
+      // A browser with no copy may switch it off for everyone too (a lost device's copy is cleared the same way).
+      if (p.vault) li.append(button("Switch the vault off for this passkey everywhere", () => switchOff(p)));
+    }
     list.append(li);
   }
   if (!st.installed || !st.setup) say(st.installed ? "The vault isn't set up yet: set it up from the phone first." : "The vault isn't installed on this machine.", true);
@@ -237,5 +260,5 @@ if (!window.PublicKeyCredential || !navigator.credentials) say("This browser has
 else {
   load();
   // A request an agent opens while the page sits open shows up without a reload.
-  setInterval(() => document.visibilityState === "visible" && !busy && load(), 5000);
+  setInterval(() => document.visibilityState === "visible" && !working && load(), 5000);
 }

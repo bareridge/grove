@@ -29,7 +29,7 @@ export interface PendingRequest {
   /** Vault only: what is asked (`setup`, `store`, `read`, `reveal`, `list`, `forget`, or a browser's `enroll`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
   op?: string;
   vaultKey?: string;
-  /** Vault `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to, and the card's detail (browser, passkey name, match code). */
+  /** Vault `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to, and the card's detail (browser and passkey name; the phone derives the match code from `recipient` itself). */
   recipient?: string;
   /** Approve only: what is to be approved (one line) and the asker's detail text. `ref` is `approveRef(what, detail)`, which the phone signs like any ref and may check against both. */
   what?: string;

@@ -33,11 +33,13 @@ let intervals: (() => void)[];
 type Route = (path: string, init?: any) => { status?: number; body: any } | undefined | Promise<{ status?: number; body: any } | undefined>;
 let puts: Record<string, any>;
 let deleted: string[];
+let held: Set<string>; // the copies in this browser's IndexedDB right now
 const realSetTimeout = globalThis.setTimeout;
 
 const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => any; begin?: any; route?: Route; get?: (opts: any) => any } = {}) => {
   puts = {};
   deleted = [];
+  held = new Set(o.copies ?? []);
   els = new Proxy({} as Record<string, El>, { get: (t, k: string) => (t[k] ??= new El()) });
   fetched = [];
   intervals = [];
@@ -57,7 +59,7 @@ const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => an
   // IndexedDB with one store, "wrapped", whose keys are `copies`.
   g.indexedDB = {
     open: () => {
-      const req: any = { result: { createObjectStore() {}, close() {}, transaction: () => ({ objectStore: () => ({ getAllKeys: () => ({ get result() { return o.copies ?? []; } }), delete: (k: string) => (deleted.push(k), {}), put: (v: any, k: string) => ((puts[k] = v), {}) }), set oncomplete(f: () => void) { queueMicrotask(f); }, set onerror(_: any) {}, set onabort(_: any) {} }) } };
+      const req: any = { result: { createObjectStore() {}, close() {}, transaction: () => ({ objectStore: () => ({ getAllKeys: () => ({ get result() { return [...held]; } }), delete: (k: string) => (deleted.push(k), held.delete(k), {}), put: (v: any, k: string) => ((puts[k] = v), held.add(k), {}) }), set oncomplete(f: () => void) { queueMicrotask(f); }, set onerror(_: any) {}, set onabort(_: any) {} }) } };
       queueMicrotask(() => req.onsuccess());
       return req;
     },
@@ -153,6 +155,8 @@ describe("vault.js", () => {
         // The phone's side: the box is sealed to whatever key the page asked for.
         if (path === "/secret/vault/enroll/e1") return { body: seen.recipient ? { state: "ready", key: await seal.sealTo(new TextEncoder().encode(BOX_KEY), seen.recipient, "e1", "n1") } : { state: "waiting" } };
         if (path === "/secret/vault/enroll/e1/confirm") return ((seen.confirm = JSON.parse(init.body)), { status: confirmStatus, body: confirmStatus < 400 ? { ok: true } : { error: "no" } });
+        // Like the real bridge: the passkey is listed as enabled only once the confirm has been accepted.
+        if (path === "/secret/vault/state") return { body: { ...off, passkeys: [{ ...off.passkeys[0], vault: !!seen.confirm && confirmStatus < 400 }] } };
       };
       return { route, seen };
     };
@@ -183,6 +187,37 @@ describe("vault.js", () => {
       expect(deleted).toEqual([]);
     });
 
+    test("the periodic refresh can't delete the copy that was just saved while the confirm is still on its way", async () => {
+      const gate: { open?: () => void } = {};
+      const waiting = new Promise<void>((r) => (gate.open = r));
+      const e = enrolling(200);
+      const confirm = e.route;
+      let confirming = false;
+      const route: Route = async (path, init) => {
+        if (path.endsWith("/confirm")) {
+          confirming = true;
+          await waiting; // the bridge hasn't heard it yet: /state still says the passkey isn't enabled
+        }
+        return confirm(path, init);
+      };
+      install({ copies: [], state: off, route, get: assertion });
+      (globalThis as any).setTimeout = (f: () => void) => realSetTimeout(f, 0);
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      const clicked = click(els.passkeys.children[0], /Use the vault/);
+      await until(() => confirming);
+      expect(held.has(CRED)).toBe(true);
+      // The 5-second refresh fires now, and reads a /state that doesn't list the passkey as enabled yet.
+      intervals[0]();
+      await settle(100);
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+      gate.open!();
+      await clicked;
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+    });
+
     test("drops the copy again when the bridge doesn't confirm it", async () => {
       await enable(400);
       expect(deleted).toContain(CRED);
@@ -196,6 +231,27 @@ describe("vault.js", () => {
       await click(els.passkeys.children[0], /Forget the copy in this browser/);
       expect(deleted).toEqual([CRED]);
       expect(fetched).not.toContain("POST /secret/vault/off");
+    });
+
+    test("switching off says so only when the bridge did it, and keeps this browser's copy when it didn't", async () => {
+      install({ copies: [CRED], state: state([]), route: (path) => (path === "/secret/vault/off" ? { status: 500, body: { error: "no" } } : undefined) });
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      await click(els.passkeys.children[0], /off for this passkey everywhere/);
+      expect(fetched).toContain("POST /secret/vault/off");
+      expect(els.status.className).toBe("bad");
+      expect(els.status.textContent).not.toMatch(/is off for this passkey/);
+      expect(els.status.textContent).toMatch(/still on/);
+      expect(deleted).toEqual([]);
+    });
+
+    test("a browser with no copy can switch the vault off for the passkey too", async () => {
+      install({ copies: [], state: state([]) });
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      await click(els.passkeys.children[0], /off for this passkey everywhere/);
+      expect(fetched).toContain("POST /secret/vault/off");
+      expect(els.status.className).toBe("");
     });
 
     test("switching the vault off for the passkey is its own button, and says everywhere", async () => {
