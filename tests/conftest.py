@@ -122,6 +122,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
         shutil.copy2(CHECKOUT / "grove_review.py", self.tool / "grove_review.py")
+        shutil.copy2(CHECKOUT / "grove_fs.py", self.tool / "grove_fs.py")
         shutil.copy2(CHECKOUT / "grove_release.py", self.tool / "grove_release.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
