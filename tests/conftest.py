@@ -55,7 +55,8 @@ WINDOWS = os.name == "nt"
 # Never passed on to grove, git, gh or uv: whatever points them at real
 # accounts, real config or another environment.
 DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "JIRA_EMAIL", "JIRA_API_TOKEN",
-        "JIRA_SITE", "VIRTUAL_ENV", "OneDrive", "OneDriveCommercial", "XDG_CONFIG_HOME")
+        "JIRA_SITE", "VIRTUAL_ENV", "OneDrive", "OneDriveCommercial", "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")  # else ~/.cache etc. are the real ones, not the sandbox HOME's
 DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "UV_")  # GROVE_REAP_* is set again below
 
 GH_STUB = r'''
