@@ -1194,6 +1194,7 @@ def test_the_enablement_warning_also_runs_for_an_own_repo(tiers):
 
 # --- the follow-up review's four ------------------------------------------------------------
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows git has no real symlinks or exec bits in a checkout; review_files' own test covers the parsing")
 def test_a_symlink_or_a_mode_change_under_a_docs_name_is_never_light(tiers, pr):
     tiers.model["scores"] = {"docs": 1.0}
     tier_on(tiers)
