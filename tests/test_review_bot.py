@@ -1351,3 +1351,14 @@ def test_format_slips_fold_into_the_item_above_in_the_new_words():
 
 def test_the_agent_briefs_ask_for_the_new_words():
     assert "Result: approve|changes at" in gr.restate_brief("r", "e") and "Fix before merging:" in gr.restate_brief("r", "e")
+
+
+def test_a_changes_requested_body_with_no_fix_items_is_unreadable_not_clear():
+    sha = "f1463cbff48a" + "0" * 28
+    for body in (f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Verified**\n- x\n",
+                 f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Fix before merging**\n"):
+        with pytest.raises(ValueError):
+            gr.read_posted(body)
+        assert gr.last_bot_review([{"commit_id": sha, "body": body}]) == {"sha": sha, "blockers": [], "unreadable": True}
+    ok = f"**grove review: approved** \u00b7 `{sha[:12]}`\n\n**Verified**\n- x\n"
+    assert gr.last_bot_review([{"commit_id": sha, "body": ok}]) == {"sha": sha, "blockers": []}

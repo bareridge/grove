@@ -605,7 +605,8 @@ def format_review(parsed: dict, sha: str, triage_text: str = "", mode: str = "fu
 
 def read_posted(body: str) -> dict:
     """{"blockers"} from a posted body of the new format (ValueError for another text)."""
-    if not re.match(r"\s*\*\*grove review: (?:approved|changes requested)\*\*", body or ""):
+    head = re.match(r"\s*\*\*grove review: (approved|changes requested)\*\*", body or "")
+    if not head:
         raise ValueError("not a grove review body")
     items, on = [], False
     for line in body.splitlines():
@@ -616,7 +617,10 @@ def read_posted(body: str) -> dict:
             items.append(ITEM_MARK.sub("", line, count=1).strip())
         elif on and line.strip() and items:
             items[-1] += " " + line.strip()
-    return {"blockers": [b for b in items if not is_nothing(b)]}
+    items = [b for b in items if not is_nothing(b)]
+    if head.group(1) == "changes requested" and not items:  # truncated or hand-edited: it cannot be read as "nothing to fix"
+        raise ValueError("a changes-requested review with no item under Fix before merging")
+    return {"blockers": items}
 
 
 def event_for(parsed: dict) -> str:
