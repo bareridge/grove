@@ -2391,8 +2391,58 @@ p           pull every base clone that is behind (on main and clean only)
 f           fetch every base clone, to see what is behind
 i           install the managed files and git config (grove setup install)
 Enter       its worktrees, on the board
+R           releases: each repo's unreleased PRs and a release in progress with its next step (read-only)
 b or Esc    back to the board
 q           quit"""
+
+
+class Releases(ModalScreen):
+    """R on the repos screen: each repo's PRs merged since its last release tag and a release in progress with its next step,
+    from grove release's saved state (read-only: it runs nothing; Esc goes back)."""
+    BINDINGS = [Binding("escape", "back", "back")]
+
+    def __init__(self, rows: list[dict]):
+        super().__init__()
+        self.rows = rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog full"):
+            yield Static(Text("Releases", style=f"bold {BLUE}"), classes="title")
+            yield DataTable(id="releases", cursor_type="row", zebra_stripes=False)
+            yield Static("", id="release-prs")
+            yield Static(Text("↑↓ move · Esc back · grove release <repo> cuts one", style=GRAY), classes="keys")
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        for label in ("REPO", "LAST RELEASE", "UNRELEASED", "IN PROGRESS", "NEXT STEP"):
+            table.add_column(label)
+        for r in self.rows:
+            ip = r["in_progress"]
+            table.add_row(r["repo"], r["last_tag"] or "none", str(len(r["unreleased"])), ip["tag"] if ip else "", ip["next"] if ip else "",
+                          key=r["repo"])
+        if not self.rows:
+            self.query_one("#release-prs", Static).update("No repo with a base clone here.")
+        table.focus()
+        self.show_prs()
+
+    def show_prs(self) -> None:
+        table = self.query_one(DataTable)
+        if not self.rows or table.cursor_row is None:
+            return
+        r = self.rows[min(table.cursor_row, len(self.rows) - 1)]
+        text = Text(f"{r['repo']}: " + ("nothing unreleased" if not r["unreleased"] else f"{len(r['unreleased'])} PR(s) since {r['last_tag'] or 'the start'}"))
+        for x in r["unreleased"][:12]:
+            text.append(f"\n  #{x['number']} {x['title']}")
+        if len(r["unreleased"]) > 12:
+            text.append(f"\n  … and {len(r['unreleased']) - 12} more")
+        self.query_one("#release-prs", Static).update(text)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        event.stop()
+        self.show_prs()
+
+    def action_back(self) -> None:
+        self.dismiss(None)
 
 
 class ReposScreen(Screen):
@@ -2415,9 +2465,13 @@ class ReposScreen(Screen):
         Binding("f", "fetch", "fetch", show=False),
         Binding("i", "install", "install", show=False),
         Binding("E", "app.epics", "epics", show=False),
+        Binding("R", "releases", "releases", show=False),
         Binding("l", "app.toggle_log", "log", show=False),
         Binding("r", "reload", "reload", show=False),
     ]
+
+    def action_releases(self) -> None:
+        self.app.show_releases()
 
     def __init__(self):
         super().__init__()
@@ -4034,6 +4088,17 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
         (the worktree's first brief stays as it was), typed in once it is idle."""
         repo, folder, pr = row["repo"], row["path"].name, change["pr"]
         self.deliver(repo, folder, review_brief(repo, pr, change, mode, reopened), [], name=f"{repo}-{folder}-PR{pr['number']}-review")
+
+    @work(exclusive=True, group="action")
+    async def show_releases(self) -> None:
+        """R on the repos screen: grove release --status for every repo (local clones and saved state, no network); nothing runs."""
+        g = self.g
+        try:
+            rows = await asyncio.to_thread(lambda: g.sibling_module("grove_release").all_status(g))
+        except Exception as e:  # a broken release policy must not take the board down
+            self.notify(f"Releases not read: {e}", severity="warning")
+            return
+        await self.ask(Releases(rows))
 
     @work(exclusive=True, group="action")
     async def show_mine(self) -> None:

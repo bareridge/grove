@@ -1149,3 +1149,100 @@ def test_a_skipped_pre_finish_is_recorded_in_the_afterwards_prs(sb):
     assert len(pr_creates(sb)) == 3
     for c in pr_creates(sb)[1:]:
         assert "preFinish check skipped" in Path(c[c.index("--body-file") + 1]).read_text()
+
+
+# --- GH-107: release status and plugin steps ---------------------------------------
+
+STEP_PLUGIN = """#!/bin/sh
+[ "$1" = grove-plugin ] && [ "$2" = release ] || exit 64
+echo "$3 $GROVE_RELEASE_REPO $GROVE_RELEASE_TAG $GROVE_RELEASE_VERSION $GROVE_PLUGIN" >> "$STEP_LOG"
+[ -f "$STEP_FAIL" ] && [ "$3" = "$(cat "$STEP_FAIL")" ] && { echo "step refused" >&2; exit 4; }
+exit 0
+"""
+
+
+def install_step_plugin(sb, steps=None):
+    import stat
+    exe = sb.bin / "grove-steps"
+    exe.write_text(STEP_PLUGIN, encoding="utf-8")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    pack = json.loads((sb.tool / "pack.json").read_text(encoding="utf-8"))
+    pack["plugins"] = [{"id": "steps", "name": "Steps", "command": ["grove-steps"], "contract": 1,
+                        "releaseSteps": steps or {"before-tag": "check", "after-publish": "tell"}}]
+    (sb.tool / "pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    sb.env["STEP_LOG"] = str(sb.root / "steps.log")
+    sb.env["STEP_FAIL"] = str(sb.root / "steps.fail")
+    return sb.root / "steps.log", sb.root / "steps.fail"
+
+
+def test_status_lists_unreleased_prs_and_changes_nothing(sb):
+    world(sb)
+    r = sb.grove("release", "demo", "--status")
+    assert "last release v0.1.0, 2 unreleased" in r.out and "#3 Add a" in r.out and "#4 Fix b" in r.out
+    assert "in progress" not in r.out
+    assert not (sb.home / ".grove" / "release").exists() and not creates(sb)
+    assert "demo: last release" in sb.grove("release", "--status").out
+
+
+def test_status_shows_a_release_in_progress_with_its_next_step(sb):
+    world(sb)
+    sb.grove("release", "demo")
+    r = sb.grove("release", "demo", "--status")
+    assert "release v0.1.1 in progress" in r.out and "pull/99" in r.out and "next, merge the release PR" in r.out
+    assert len(creates(sb)) == 1
+
+
+def test_status_titles_merge_commits_and_squash_commits():
+    log = "Merge pull request #5 from o/x\x1fThe real title\n\x1e\nFix a thing (#4)\x1f\x1e\nplain\x1f\x1e"
+    assert gr.unreleased(log) == [{"number": 5, "title": "The real title"}, {"number": 4, "title": "Fix a thing"}]
+    pol = {"plugins": [], "downstream": [], "preRelease": None, "announce": None, "from": "main", "stable": "main"}
+    assert gr.next_step({"done": ["prepared"]}, pol).startswith("merge")
+    assert gr.next_step({"done": ["prepared", "merged", "tagged", "published"]}, pol) is None
+    assert gr.next_step({"done": ["prepared", "merged"]}, {**pol, "plugins": ["p"]}).startswith("plugin steps before")
+
+
+def test_the_plugins_key_is_checked():
+    assert gr.parse_policy_value('{"plugins": ["steps"]}') == {"plugins": ["steps"]}
+    with pytest.raises(ValueError):
+        gr.parse_policy_value('{"plugins": "steps"}')
+    assert gr.normalize(None, "main")["plugins"] == []
+
+
+@needs_tty
+def test_plugin_steps_run_before_the_tag_and_after_publishing_only_when_named(sb):
+    merge_world(sb, plugins=["steps"])
+    log, _ = install_step_plugin(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert log.read_text().splitlines() == ["before-tag demo v0.1.1 0.1.1 steps", "after-publish demo v0.1.1 0.1.1 steps"]
+
+
+@needs_tty
+def test_a_plugin_that_the_policy_does_not_name_never_runs(sb):
+    merge_world(sb)
+    log, _ = install_step_plugin(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    assert not log.exists()
+
+
+@needs_tty
+def test_a_failing_plugin_step_stops_before_the_tag_and_resumes(sb):
+    base, _ = merge_world(sb, plugins=["steps"])
+    log, fail = install_step_plugin(sb)
+    fail.write_text("before-tag")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "before-tag step failed (exit 4)" in err
+    assert sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == "" and len(merges(sb)) == 1
+    fail.unlink()
+    r = sb.grove("release", "demo", "--merge")
+    assert r.code == 0 and "merged: done already" in r.out and len(merges(sb)) == 1
+    assert log.read_text().splitlines().count("before-tag demo v0.1.1 0.1.1 steps") == 2  # repeated, once
+    assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git")
+
+
+@needs_tty
+def test_a_policy_naming_an_undeclared_plugin_stops(sb):
+    merge_world(sb, plugins=["ghost"])
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "'ghost'" in err and sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
