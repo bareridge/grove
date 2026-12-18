@@ -12,6 +12,9 @@
 //   -> {"op":"pair"}   <- {"ok":true,"code":"12345678","expires":<ms>}   (a code for a phone's secrets.register)
 //   -> {"op":"passkeys"}   <- {"ok":true,"passkeys":[{"id","name","created"}]}      -> {"op":"passkey-remove","id":"<passkey id>"}   <- {"ok":true}
 //   -> {"op":"pending"}   <- {"ok":true,"requests":[{"id","name","label","worktree","agent","expires","url"?}]}   (typed requests waiting, for grove tui; never a value)
+//      With GM_SECRETS_LINKS set, a linked peer's waiting requests are listed too, each with "machine", "linked":true and the url of the page on THIS bridge
+//      (https://<bridge>/secret/link/<peer>/<id>); with GM_SECRETS_TRUST set, "passkeys" also lists the passkeys this bridge's phone trusts for linked bridges
+//      (each with "origin"), and "passkey-remove" removes one of those too.
 //   -> {"op":"pair-browser"}   <- {"ok":true,"code":"12345678","expires":<ms>,"url":"https://<bridge>/secret/pair"}   (a code to register a passkey in a browser)
 //
 // Who may ask: the socket is in a folder only this user can open and is itself 0600, so only
@@ -36,6 +39,11 @@ export interface SocketOptions {
   ops?: VaultPart["socketOps"];
   /** This bridge's address for links (`https://<name>`), or null when it has none. */
   baseUrl?: () => Promise<string | null>;
+  /** Linked peers' waiting requests, by the key their page address names them by (GM_SECRETS_LINKS). */
+  linkPending?: () => { key: string; requests: { id: string; name: string; label: string; worktree: string; agent: string; machine: string; expires: number }[] }[];
+  /** Passkeys of linked bridges this bridge's phone approved (GM_SECRETS_TRUST), and removing one. */
+  linkedPasskeys?: () => { id: string; name: string; created: number; origin: string }[];
+  removeLinked?: (id: unknown) => Promise<boolean>;
   log?: (line: string) => void;
 }
 
@@ -55,13 +63,20 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     }
     if (m?.op === "pending") {
       const waiting = o.broker.pending().filter((r) => r.kind === "input");
+      const peers = o.linkPending?.() ?? [];
       // grove tui asks every few seconds: the address is looked up only when something is waiting.
-      const base = waiting.length ? await o.baseUrl?.().catch(() => null) : null;
-      const requests = waiting.map((r) => ({ id: r.id, name: r.name, label: r.label, worktree: r.worktree, agent: r.agent, expires: r.expires, ...(base ? { url: `${base}/secret/${r.id}` } : {}) }));
+      const base = waiting.length || peers.some((p) => p.requests.length) ? await o.baseUrl?.().catch(() => null) : null;
+      const requests: unknown[] = waiting.map((r) => ({ id: r.id, name: r.name, label: r.label, worktree: r.worktree, agent: r.agent, expires: r.expires, ...(base ? { url: `${base}/secret/${r.id}` } : {}) }));
+      // A linked peer's request can be answered here, but only when this bridge knows its own address (the passkey is bound to it).
+      if (base) for (const p of peers) for (const r of p.requests) requests.push({ id: r.id, name: r.name, label: r.label, worktree: r.worktree, agent: r.agent, expires: r.expires, machine: r.machine, linked: true, url: `${base}/secret/link/${p.key}/${r.id}` });
       return { ok: true, requests };
     }
-    if (m?.op === "passkeys") return { ok: true, passkeys: o.keys.passkeyList() };
+    if (m?.op === "passkeys") return { ok: true, passkeys: [...o.keys.passkeyList(), ...(o.linkedPasskeys?.() ?? [])] };
     if (m?.op === "passkey-remove") {
+      if (await o.removeLinked?.(m.id)) {
+        o.broker.record({ event: "unpaired", device: m.id, note: "linked passkey" });
+        return { ok: true };
+      }
       if (!(await o.keys.removePasskey(m.id))) return { ok: false, error: "No passkey has that id." };
       o.broker.record({ event: "unpaired", device: m.id, note: "passkey" });
       return { ok: true };

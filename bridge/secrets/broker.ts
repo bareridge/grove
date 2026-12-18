@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { fingerprint, hashOf, inputText, NAME, rawRequesterKey, sealedBytes } from "./input";
 import { approvalText, verifySignature, type DeviceKeys } from "./keys";
-import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "./passkey";
+import { challengeOf, PASSKEY_REFUSED, verifyAssertion, type PasskeyRecord } from "./passkey";
 
 export type Scope = "once" | "worktree";
 
@@ -76,6 +76,16 @@ export interface AuditEntry {
   note?: string;
 }
 
+/** A passkey a check can use: its stored key and counter, the one origin its assertion must be for, and where its counter is kept. */
+export interface PasskeyFound {
+  id: string;
+  key: PasskeyRecord;
+  origin: string;
+  setCounter: (counter: number) => Promise<void>;
+  /** The audit note: `passkey`, or `linked passkey`. */
+  note: string;
+}
+
 export interface Asker {
   ref: string;
   reason: string;
@@ -84,6 +94,8 @@ export interface Asker {
   command: string;
 }
 
+/** What the card says when a linked bridge asks to have a passkey trusted. */
+export const LINK_TRUST_WHAT = "trust a passkey from a linked bridge";
 export const APPROVE_WHAT_MAX = 120;
 export const APPROVE_DETAIL_MAX = 600;
 
@@ -386,6 +398,28 @@ export class Broker {
     m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
     origin: string,
   ): Promise<string | null> {
+    return this.providePasskeyFor(m, (id) => {
+      const device = this.o.keys.passkeyByCredential(id);
+      return device && { id: device.id, key: { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 }, origin, setCounter: (c) => this.o.keys.setCounter(device.id, c), note: "passkey" };
+    });
+  }
+
+  /**
+   * The same check for a passkey that was registered through a linked bridge (bridge/secrets/link.ts) and
+   * approved on a paired phone here. `find` gives only passkeys this bridge approved, each with the origin
+   * it was approved for: the assertion must be for that origin, never one the message names.
+   */
+  async provideLinked(
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    find: (credentialId: unknown) => PasskeyFound | undefined,
+  ): Promise<string | null> {
+    return this.providePasskeyFor(m, find);
+  }
+
+  private async providePasskeyFor(
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    find: (credentialId: unknown) => PasskeyFound | undefined,
+  ): Promise<string | null> {
     const refuse = (why: string, w?: Waiting, device?: string) => {
       this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, name: w?.req.name, device, note: `passkey: ${why}` });
       return PASSKEY_REFUSED;
@@ -394,24 +428,26 @@ export class Broker {
     if (!w) return refuse("that request isn't waiting");
     if (w.req.kind !== "input") return refuse("that request isn't a typed input", w);
     if (w.req.expires <= this.now()) return refuse("that request has lapsed", w);
-    const device = this.o.keys.passkeyByCredential(m.credentialId);
+    const device = find(m.credentialId);
     if (!device) return refuse("that passkey isn't registered", w);
     const bytes = sealedBytes(m.ciphertext);
     if (!bytes) return refuse("the ciphertext isn't a sealed value", w, device.id);
     const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes) });
-    const v = verifyAssertion(
-      { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 },
-      { origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
-    );
+    const v = verifyAssertion(device.key, { origin: device.origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
     if (!v.ok) return refuse(v.why, w, device.id);
 
     this.drop(w.req.id);
     // The counter moves in memory before anything awaits, so a replay of this assertion is refused at once.
-    const saved = this.o.keys.setCounter(device.id, v.counter);
-    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: "passkey" });
+    const saved = device.setCounter(v.counter);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: device.note });
     w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce });
     await saved.catch(() => {});
     return null;
+  }
+
+  /** The waiting typed-input requests, with what a linked bridge's page needs and nothing else (no value exists yet). */
+  waitingInputs(): PendingRequest[] {
+    return [...this.waiting.values()].filter((w) => w.req.kind === "input" && w.req.expires > this.now()).map((w) => w.req);
   }
 
   /** A waiting approval request, as the desktop page shows it (null once answered, lapsed or unknown). */
@@ -478,6 +514,21 @@ export class Broker {
     if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
     if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
     const detail = `Browser: ${a.browser.slice(0, 60) || "unknown"}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}\nMatch code: ${a.match.slice(0, 20)}`;
+    const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
+    return { ...r, expires: this.waiting.get(r.id)!.req.expires };
+  }
+
+  /**
+   * A linked bridge asks this bridge to trust a passkey registered there (bridge/secrets/link.ts). Only a
+   * paired phone's signed approval counts, as for a browser's registration. `origin`, `name` and the passkey's
+   * `match` code are the asking bridge's claims, shown on the card so the person approves what they just did.
+   */
+  linkTrustRequest(a: { origin: string; name: string; match: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
+    const none = { worktree: "", agent: "", command: "", reason: "" };
+    const what = LINK_TRUST_WHAT;
+    if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
+    if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
+    const detail = `Linked bridge: ${a.origin.slice(0, 100)}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}\nMatch code: ${a.match.slice(0, 20)}`;
     const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
     return { ...r, expires: this.waiting.get(r.id)!.req.expires };
   }

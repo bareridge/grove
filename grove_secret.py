@@ -498,7 +498,8 @@ def pair_browser(sock: Path | None = None) -> tuple[str, str]:
     return code, url if isinstance(url, str) and url.startswith("https://") else ""
 
 
-LINK_SHAPE = re.compile(r"https://[A-Za-z0-9.:_-]+/secret/[0-9a-f-]{36}")
+# A request on this bridge, or (with GM_SECRETS_LINKS) a linked peer's, answered on this bridge's own page.
+LINK_SHAPE = re.compile(r"https://[A-Za-z0-9.:_-]+/secret/(?:link/[0-9a-f]{8}/)?[0-9a-f-]{36}")
 
 
 def pending_requests(sock: Path | None = None) -> list[dict]:
@@ -511,7 +512,12 @@ def pending_requests(sock: Path | None = None) -> list[dict]:
     out = []
     for q in r.get("requests") if isinstance(r.get("requests"), list) else []:
         if isinstance(q, dict) and isinstance(q.get("url"), str) and LINK_SHAPE.fullmatch(q["url"]) and isinstance(q.get("name"), str):
-            out.append({k: q.get(k) for k in ("id", "name", "label", "worktree", "agent", "expires", "url")})
+            row = {k: q.get(k) for k in ("id", "name", "label", "worktree", "agent", "expires", "url")}
+            if q.get("linked") is True:
+                # A linked peer's request: the page is on this bridge, the request is on that machine.
+                row["linked"] = True
+                row["machine"] = q.get("machine") if isinstance(q.get("machine"), str) else ""
+            out.append(row)
     return out
 
 
@@ -537,7 +543,8 @@ def main_passkeys(a) -> int:
     for k in keys:
         if isinstance(k, dict):
             # `vault` only for a passkey a phone enabled to use the vault from its browser; the line is as it was for every other.
-            print(f"{k.get('id')}\t{k.get('name') or ''}" + ("\tvault" if k.get("vault") is True else ""))
+            # `origin` only for a passkey of a linked bridge that this bridge's phone approved.
+            print(f"{k.get('id')}\t{k.get('name') or ''}" + ("\tvault" if k.get("vault") is True else "") + (f"\tlinked {k['origin']}" if isinstance(k.get("origin"), str) else ""))
     if not keys:
         print("No passkey is registered: grove secret pair-browser.", file=sys.stderr)
     return 0
