@@ -14,6 +14,18 @@
 //   (finish takes {request: <id>, ...registration} in place of {code, ...})
 //   GET  /secret/_/<file>        the page's own script and style
 //
+// With the vault on (GM_VAULT=on; absent otherwise, and then none of these exist) a passkey can use it from the browser:
+//   GET  /secret/vault                 the page
+//   GET  /secret/vault/state           {installed, setup, passkeys: [{credentialId, name, vault}], pending: [{id, op, name, worktree, agent, expires}]}
+//   POST /secret/vault/enroll/begin    {credentialId} -> {challenge}
+//   POST /secret/vault/enroll          {credentialId, recipient, assertion...} -> {id, expires, nonce, claim}: asks a paired phone to seal the vault key to `recipient`
+//   GET  /secret/vault/enroll/<id>     -> {state, key?}: the phone's sealed box (kept until the page confirms, or a few minutes)
+//   POST /secret/vault/enroll/<id>/confirm {claim}: the page holds its wrapped copy; only now is the passkey enabled
+//   POST /secret/vault/request         {op, name?} -> {id, expires}: a store, reveal, list or forget of the page's own
+//   POST /secret/vault/off             {credentialId}: switches the passkey's vault off for every browser that has it
+//   POST /secret/<id>/unseal           a vault-enabled passkey answers a vault request
+//   (GET /secret/<id>/info of a vault request answers {kind: "vault", ...})
+//
 // Every route sits behind the bridge's login like the rest. The page loads no third-party code
 // (a strict CSP), nothing is cached, and no route ever receives a plain value: only sealed bytes
 // and signatures. Answers to a failed assertion are one fixed message.
@@ -22,13 +34,17 @@ import { join } from "node:path";
 import type { HttpContext, HttpHandler } from "../extension";
 import type { Broker } from "./broker";
 import type { DeviceKeys } from "./keys";
-import { challengeOf, checkRegistration, passkeyKey, PASSKEY_REFUSED, rpIdOf } from "./passkey";
+import { rawRequesterKey } from "./input";
+import { challengeOf, checkRegistration, enrollText, passkeyKey, PASSKEY_REFUSED, rpIdOf, verifyAssertion } from "./passkey";
+import type { BrowserVault } from "./browser-vault";
 
 const PAGE_DIR = join(import.meta.dir, "page");
 const ASSETS: Record<string, string> = {
   "page.js": "text/javascript; charset=utf-8",
   "seal.js": "text/javascript; charset=utf-8",
   "pair.js": "text/javascript; charset=utf-8",
+  "vault.js": "text/javascript; charset=utf-8",
+  "vaultseal.js": "text/javascript; charset=utf-8",
   "page.css": "text/css; charset=utf-8",
 };
 const ID = /^[0-9a-f-]{36}$/;
@@ -49,7 +65,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 const fixed = (status: number, message: string) => json({ error: message }, status);
 const file = (name: string, type: string) => new Response(Bun.file(join(PAGE_DIR, name)), { headers: { ...HEADERS, "content-type": type } });
 
-export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => number }): HttpHandler {
+export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: BrowserVault; now?: () => number }): HttpHandler {
   const now = o.now ?? Date.now;
   /** The challenge handed out for a pairing code, so the registration answers this one. */
   const challenges = new Map<string, { challenge: string; user: string }>();
@@ -57,6 +73,10 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
   let phone: { id: string; challenge: string; match: string; user: string; expires: number; state: "waiting" | "approved" | "denied" | "expired"; name: string; cancel: () => void } | null = null;
   let asks: number[] = [];
   let fails: number[] = [];
+  /** A challenge handed out for a passkey that wants the vault in its browser (one use, two minutes). */
+  const enrollChallenges = new Map<string, { challenge: string; expires: number }>();
+  let enrollAsks: number[] = [];
+  let vaultAsks: number[] = [];
   const tooMany = () => {
     fails = fails.filter((t) => t > now() - PAIR_WINDOW);
     return fails.length >= PAIR_FAILS;
@@ -85,17 +105,132 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
     return os ? `${n} on ${os}` : n;
   };
 
+  const vaultPasskeys = () => o.keys.list.filter((d) => d.kind === "passkey" && d.vault).map((d) => d.credentialId);
+
+  /** The routes of the vault in a browser: null when none of them is this request's. */
+  async function vaultRoutes(req: Request, ctx: HttpContext, parts: string[]): Promise<Response | null> {
+    const vault = o.vault!;
+    const [, a, b, c] = parts;
+    const get = req.method === "GET";
+    const post = req.method === "POST";
+
+    if (get && a === "vault" && parts.length === 2) return file("vault.html", "text/html; charset=utf-8");
+    if (get && a === "vault" && b === "state" && parts.length === 3) {
+      return json({
+        ...vault.status(),
+        passkeys: o.keys.list.filter((d) => d.kind === "passkey").map((d) => ({ credentialId: d.credentialId, name: d.name, vault: !!d.vault })),
+        pending: vault.pending().map((r) => ({ id: r.id, op: r.op, name: r.name, worktree: r.worktree, agent: r.agent, expires: r.expires })),
+      });
+    }
+
+    if (post && a === "vault" && b === "enroll" && c === "begin" && parts.length === 4) {
+      const m = await body(req, ctx);
+      const d = m ? o.keys.passkeyByCredential(m.credentialId) : undefined;
+      if (!m || !d) return fixed(400, PASSKEY_REFUSED);
+      const e = { challenge: randomBytes(32).toString("base64url"), expires: now() + 2 * 60000 };
+      enrollChallenges.set(d.credentialId!, e);
+      return json({ challenge: e.challenge });
+    }
+
+    if (post && a === "vault" && b === "enroll" && parts.length === 3) {
+      const m = await body(req, ctx);
+      const refuse = (why: string, device?: string) => {
+        o.broker.record({ event: "refused", device, note: `vault in a browser: ${why}` });
+        return fixed(400, PASSKEY_REFUSED);
+      };
+      if (!m) return refuse("not a JSON object");
+      const d = o.keys.passkeyByCredential(m.credentialId);
+      if (!d) return refuse("that passkey isn't registered");
+      const issued = enrollChallenges.get(d.credentialId!);
+      enrollChallenges.delete(d.credentialId!); // one use, whatever follows
+      if (!issued || issued.expires <= now()) return refuse("no live challenge for that passkey", d.id);
+      if (typeof m.recipient !== "string" || !rawRequesterKey(m.recipient)) return refuse("the recipient isn't an X25519 public key", d.id);
+      const v = verifyAssertion(
+        { credentialId: d.credentialId!, publicKey: d.publicKey, alg: d.alg!, counter: d.counter ?? 0 },
+        { origin: ctx.origin, challenge: challengeOf(enrollText({ credentialId: d.credentialId!, challenge: issued.challenge, recipient: m.recipient })), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
+      );
+      if (!v.ok) return refuse(v.why, d.id);
+      enrollAsks = enrollAsks.filter((t) => t > now() - PAIR_WINDOW);
+      if (enrollAsks.length >= PAIR_ASKS) return fixed(429, "Too many asks. Wait a few minutes.");
+      await o.keys.setCounter(d.id, v.counter);
+      // No match code here: the phone derives it from `recipient` itself, so nothing this bridge says can stand in for it.
+      const detail = `Browser: ${browserOf(req.headers.get("user-agent")).slice(0, 60)}\nPasskey name: ${d.name.slice(0, 60) || "Passkey"}`;
+      const r = await vault.enroll({ device: d.id, recipient: m.recipient, detail });
+      if ("error" in r) return fixed(409, r.error);
+      enrollAsks.push(now());
+      return json({ id: r.id, expires: r.expires, nonce: r.nonce, claim: r.claim });
+    }
+
+    if (get && a === "vault" && b === "enroll" && ID.test(c ?? "") && parts.length === 4) return json(vault.enrollState(c));
+
+    // The page has opened the box and keeps the wrapped copy: only now is the passkey enabled (and only for the asker, who holds the claim).
+    if (post && a === "vault" && b === "enroll" && ID.test(c ?? "") && parts.length === 5 && parts[4] === "confirm") {
+      const m = await body(req, ctx);
+      if (!m || !(await vault.enrollConfirm(c, m.claim))) return fixed(400, "That didn't go through. Nothing was enabled.");
+      return json({ ok: true });
+    }
+
+    if (post && a === "vault" && b === "request" && parts.length === 3) {
+      const m = await body(req, ctx);
+      if (!m || typeof m.op !== "string" || (m.name !== undefined && typeof m.name !== "string")) return fixed(400, "That request wasn't accepted.");
+      vaultAsks = vaultAsks.filter((t) => t > now() - PAIR_WINDOW);
+      if (vaultAsks.length >= 10) return fixed(429, "Too many asks. Wait a few minutes.");
+      if (!vaultPasskeys().length) return fixed(409, "No passkey is enabled for the vault in a browser. Enable one first.");
+      const r = await vault.open(m.op, m.name as string | undefined);
+      if ("error" in r) return fixed(400, r.error);
+      vaultAsks.push(now());
+      return json(r);
+    }
+
+    if (post && a === "vault" && b === "off" && parts.length === 3) {
+      const m = await body(req, ctx);
+      if (!m || !(await vault.off(m.credentialId))) return fixed(400, "That passkey doesn't use the vault.");
+      return json({ ok: true });
+    }
+
+    if (post && ID.test(a ?? "") && b === "unseal" && parts.length === 3) {
+      const m = await body(req, ctx);
+      if (!m) return fixed(400, PASSKEY_REFUSED);
+      const r = await vault.unseal({ ...m, request: a }, ctx.origin);
+      return json(r.body, r.status);
+    }
+    return null;
+  }
+
   return async (req, ctx) => {
     const path = ctx.url.pathname.replace(/\/+$/, "");
     const parts = path.split("/").filter(Boolean); // ["secret", ...]
     if (parts[0] !== "secret") return null;
     const [, a, b] = parts;
 
+    if (o.vault) {
+      const handled = await vaultRoutes(req, ctx, parts);
+      if (handled) return handled;
+    }
+
     if (req.method === "GET" && a === "_" && parts.length === 3) return Object.hasOwn(ASSETS, b) ? file(b, ASSETS[b]) : fixed(404, "Not found.");
     if (req.method === "GET" && a === "pair" && parts.length === 2) return file("pair.html", "text/html; charset=utf-8");
     if (req.method === "GET" && ID.test(a ?? "") && parts.length === 2) return file("request.html", "text/html; charset=utf-8");
 
     if (req.method === "GET" && ID.test(a ?? "") && b === "info" && parts.length === 3) {
+      const vr = o.vault?.info(a);
+      if (vr) {
+        return json({
+          kind: "vault",
+          id: vr.id,
+          op: vr.op,
+          name: vr.name ?? "",
+          vaultKey: vr.vaultKey,
+          fingerprint: vr.fingerprint,
+          nonce: vr.nonce,
+          expires: vr.expires,
+          reason: vr.reason,
+          worktree: vr.worktree,
+          agent: vr.agent,
+          machine: vr.machine,
+          credentials: vaultPasskeys(),
+        });
+      }
       const ap = o.broker.waitingApprove(a);
       if (ap) {
         return json({
@@ -164,7 +299,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       void r.done.then((out) => {
         if (mine.state === "waiting") mine.state = out.ok ? "approved" : /in time/.test(out.error) ? "expired" : "denied";
       });
-      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match });
+      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user, match: mine.match, ...(o.vault ? { prf: true } : {}) });
     }
 
     if (req.method === "GET" && a === "pair" && b === "phone" && parts.length === 4) {
@@ -180,7 +315,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       const code = m.code as string;
       const c = { challenge: randomBytes(32).toString("base64url"), user: randomBytes(16).toString("base64url") };
       challenges.set(code, c);
-      return json(c);
+      return json(o.vault ? { ...c, prf: true } : c);
     }
 
     if (req.method === "POST" && a === "pair" && b === "finish" && parts.length === 3) {

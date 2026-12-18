@@ -26,9 +26,11 @@ export interface PendingRequest {
   pubkey?: string;
   /** Input: the asker's key's fingerprint. Vault: the fingerprint of `vaultKey`. */
   fingerprint?: string;
-  /** Vault only: what is asked (`setup`, `store`, `read`, `list`, `forget`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
+  /** Vault only: what is asked (`setup`, `store`, `read`, `reveal`, `list`, `forget`, or a browser's `enroll`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
   op?: string;
   vaultKey?: string;
+  /** Vault `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to, and the card's detail (browser and passkey name; the phone derives the match code from `recipient` itself). */
+  recipient?: string;
   /** Approve only: what is to be approved (one line) and the asker's detail text. `ref` is `approveRef(what, detail)`, which the phone signs like any ref and may check against both. */
   what?: string;
   detail?: string;
@@ -245,7 +247,7 @@ export class Broker {
   }
 
   /** Opens a pending request for the phones to answer. */
-  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "what" | "detail" | "op" | "vaultKey" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
+  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "what" | "detail" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
     const id = crypto.randomUUID();
     const req: PendingRequest = {
       id,
@@ -458,7 +460,7 @@ export class Broker {
    * (checked by the vault part, which holds the one-time key) or a signed denial answers.
    * `tell: false` for a request the phone itself made: no push for what it just did.
    */
-  openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
+  openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; detail?: string; recipient?: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
     if (this.o.enabled && !this.o.enabled()) return this.none("Secrets are switched off on this bridge.", { ...b, ref: "" });
     if (!this.o.keys.phones.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
     return this.enqueue({ kind: "vault", ref: "", ...b }, ttl, tell);

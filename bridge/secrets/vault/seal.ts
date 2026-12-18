@@ -104,7 +104,7 @@ export function fingerprintOf(raw: Buffer): string {
   return hex.match(/.{4}/g)!.join("-");
 }
 
-export type VaultOp = "setup" | "store" | "read" | "reveal" | "list" | "forget";
+export type VaultOp = "setup" | "store" | "read" | "reveal" | "list" | "forget" | "enroll";
 
 /** What a device signs to unseal for one request: every field that makes it this request's, and a hash of each ciphertext. */
 export function vaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; keyHash: string; valueHash: string; recipient: string }): string {
@@ -116,4 +116,16 @@ export const TOGETHER_VERSION = "grove-together-v1";
 /** What a device signs to remember a typed value and hand it to its asker in one go: the vault text and the input text, as each is built alone. */
 export function togetherText(vault: string, input: string): string {
   return [TOGETHER_VERSION, vault, input].join("\n");
+}
+
+export const PASSKEY_VAULT_VERSION = "grove-vault-passkey-v1";
+
+/**
+ * What a vault-enabled passkey's assertion signs (its challenge is the SHA-256 of this): the request's own fields and the
+ * public key of an ephemeral Ed25519 key the page made. The same assertion also releases the PRF output that opens the
+ * page's copy of the unseal key, so the ciphertexts don't exist yet when the passkey signs; the ephemeral key then signs
+ * `vaultText` (the hashes of each ciphertext), and the passkey vouched for that key.
+ */
+export function passkeyVaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; recipient: string; ephemeral: string }): string {
+  return [PASSKEY_VAULT_VERSION, a.request, a.op, a.name, a.nonce, String(a.expires), a.fingerprint, a.recipient, a.ephemeral].join("\n");
 }

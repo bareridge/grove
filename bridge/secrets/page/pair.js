@@ -20,6 +20,9 @@ async function register(b, proof) {
       pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }],
       authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
       attestation: "none",
+      // Only where the bridge has the vault from a browser on (`b.prf`): a security key offers PRF only for a credential made
+      // with it. One without PRF registers as before; with the vault off nothing is added.
+      ...(b.prf === true ? { extensions: { prf: {} } } : {}),
       timeout: 60000,
     },
   });

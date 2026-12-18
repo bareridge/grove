@@ -15,12 +15,15 @@
 // anything but an approved request. Off unless GM_VAULT=on, and then still inert until set up.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { randomBytes, timingSafeEqual, verify as verifyEd } from "node:crypto";
 import type { Handler } from "../../extension";
-import type { Broker, Outcome } from "../broker";
+import type { Broker, Outcome, PendingRequest } from "../broker";
+import type { BrowserVault } from "../browser-vault";
 import { hashOf as inputHash, inputText, NAME, sealedBytes as inputSealed } from "../input";
-import { verifySignature } from "../keys";
+import { parsePublicKey, verifySignature } from "../keys";
+import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "../passkey";
 import { Bao, defaultVaultDir, VaultError } from "./bao";
-import { fingerprintOf, hashOf, newVaultKey, openSealed, rawKey, sealedBytes, sealTo, togetherText, vaultText, type VaultKey, type VaultOp } from "./seal";
+import { fingerprintOf, hashOf, newVaultKey, openSealed, passkeyVaultText, rawKey, sealedBytes, sealTo, togetherText, vaultText, type VaultKey, type VaultOp } from "./seal";
 
 export interface VaultConfig {
   /** The vault folder (GM_VAULT_DIR). */
@@ -58,12 +61,14 @@ export interface VaultPart {
   messages: Record<string, Handler>;
   /** Ops of the secrets socket, beside `read`, `ask` and `pair`. */
   socketOps: Record<string, (m: any, who: Who, cancelOn: (fn: () => void) => void) => Promise<unknown>>;
+  /** What the desktop pages (bridge/secrets/web.ts) may ask of the vault. */
+  browser: BrowserVault;
   stop(): void;
 }
 
 export type VaultFactory = (ctx: { broker: Broker; log: (line: string) => void }) => VaultPart;
 
-const OPS: readonly VaultOp[] = ["setup", "store", "read", "reveal", "list", "forget"];
+const OPS: readonly VaultOp[] = ["setup", "store", "read", "reveal", "list", "forget", "enroll"];
 /** What a phone may start by itself. A read is an agent's: the value goes to the asking process. A reveal is the phone's own: the value goes back to it, sealed. */
 const CLIENT_OPS: readonly VaultOp[] = ["setup", "store", "reveal", "list", "forget"];
 const UNSEAL_KEY = /^[A-Za-z0-9+/]{20,200}={0,2}$/;
@@ -111,12 +116,12 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     };
 
     /** Opens a request; returns what the broker gives, or the refusal. */
-    const begin = (op: string, name: string | undefined, who: Who, tell: boolean) => {
+    const begin = (op: string, name: string | undefined, who: Who, tell: boolean, extra?: { detail?: string; recipient?: string }) => {
       const bad = precheck(op, name);
       if (bad) return { error: bad };
       const key = newVaultKey();
       const r = broker.openVault(
-        { op, name, vaultKey: key.publicKey, fingerprint: fingerprintOf(Buffer.from(key.publicKey, "base64")), reason: oneLine(who.reason, 300), worktree: who.worktree, agent: who.agent, command: who.command },
+        { op, name, vaultKey: key.publicKey, fingerprint: fingerprintOf(Buffer.from(key.publicKey, "base64")), reason: oneLine(who.reason, 300), worktree: who.worktree, agent: who.agent, command: who.command, ...extra },
         ttl,
         tell,
       );
@@ -129,6 +134,113 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     const refuse = (conn: { send(m: unknown): void }, m: any, why: string, device?: string) => {
       broker.record({ event: "refused", request: typeof m?.request === "string" ? m.request : undefined, device, note: why });
       conn.send({ t: "error", id: m?.id, message: why });
+    };
+
+    /** What a request's answer must carry, checked for shape only: the same for a phone and for a browser's passkey. */
+    interface Parts {
+      op: VaultOp;
+      name: string;
+      keyBytes: Buffer | null;
+      valueBytes: Buffer | null;
+      recipient: Buffer | null;
+      /** What a device signs (`vaultText`). */
+      text: string;
+    }
+    const shape = (req: PendingRequest, m: any): Parts | string => {
+      const op = req.op as VaultOp;
+      const name = req.name ?? "";
+      // What each operation takes: setup a key to seal the new unseal key to; store the unseal key and the value; enroll the unseal key (sealed to the browser's key, so the bridge can't open it) and that key; the rest the unseal key.
+      const wantKey = op !== "setup";
+      const wantValue = op === "store";
+      const wantRecipient = op === "setup" || op === "reveal" || op === "enroll";
+      const keyBytes = sealedBytes(m.key);
+      const valueBytes = sealedBytes(m.value);
+      const recipient = rawKey(m.recipient);
+      if (wantKey !== (m.key !== undefined) || wantValue !== (m.value !== undefined) || wantRecipient !== (m.recipient !== undefined)) return `A ${op} takes ${[wantKey && "key", wantValue && "value", wantRecipient && "recipient"].filter(Boolean).join(", ")}, and nothing else.`;
+      if ((wantKey && !keyBytes) || (wantValue && !valueBytes) || (wantRecipient && !recipient)) return "The key, value or recipient isn't what it should be (sealed bytes, or a raw X25519 public key, base64).";
+      if (op === "enroll" && m.recipient !== req.recipient) return "The recipient isn't the key this request was made for.";
+      const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "" });
+      return { op, name, keyBytes, valueBytes, recipient, text };
+    };
+
+    /** Opens what was sealed to this request's key, before the request is taken (a key that isn't this request's wastes nothing). */
+    const openParts = (req: PendingRequest, key: VaultKey, p: Parts, m: any): { unsealKey: string; value: string } | string => {
+      let unsealKey = "";
+      let value = "";
+      if (p.keyBytes && p.op !== "enroll") {
+        const k = openSealed(m.key, key, req.id, req.nonce)?.toString("utf8") ?? "";
+        if (!UNSEAL_KEY.test(k)) return "The key couldn't be opened: it wasn't sealed to this request.";
+        unsealKey = k;
+      }
+      if (p.valueBytes) {
+        const v = openSealed(m.value, key, req.id, req.nonce)?.toString("utf8") ?? "";
+        if (!v) return "The value couldn't be opened: it wasn't sealed to this request.";
+        value = v;
+      }
+      return { unsealKey, value };
+    };
+
+    /** A browser's ask to use the vault: the box the phone sealed to the browser's key, once it has, until the page fetches it. */
+    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number; keepUntil: number }>();
+    /** How long an approved box waits for the page to fetch it and confirm (a lost response or a reload shouldn't cost a phone approval). */
+    const KEEP_BOX_MS = 5 * 60_000;
+
+    /**
+     * Takes the request and does the one thing it asks. `out` is what the caller sends back (a reveal's sealed value, a list's
+     * names...); an agent's `read` gets its value through `settle`. Null when the request is no longer waiting. Nothing here
+     * ever puts a key or a value in a log, the audit trail or an error.
+     */
+    const run = async (req: PendingRequest, p: Parts, opened: { unsealKey: string; value: string }, device: { id: string }, m: any, note?: string): Promise<{ ok: true; out: Record<string, unknown> } | { ok: false; error: string } | null> => {
+      const { op, name } = p;
+      const settle = broker.takeVault(req.id);
+      if (!settle) return null;
+      oneTime.delete(req.id);
+      broker.record({ event: "unsealed", request: req.id, op, name: name || undefined, worktree: req.worktree || undefined, device: device.id, ...(note ? { note } : {}) });
+      try {
+        const out: Record<string, unknown> = {};
+        let outcome: Outcome = { ok: true, value: "" };
+        if (op === "enroll") {
+          // The box is sealed to the browser's key: the bridge can't open it. It holds the box, and enables the passkey only when
+          // the page confirms it has its wrapped copy (`enrollConfirm`), so an approval whose answer never arrived enables nothing.
+          const e = enrolls.get(req.id);
+          if (e) {
+            e.cipher = m.key as string;
+            e.state = "ready";
+            e.keepUntil = Date.now() + KEEP_BOX_MS;
+          }
+        } else if (op === "setup") {
+          const k = await bao.setup();
+          out.key = sealTo(Buffer.from(k, "utf8"), p.recipient!, req.id, req.nonce);
+          saveNames([]);
+        } else if (op === "store") {
+          await bao.with(opened.unsealKey, (a) => a.put(name, opened.value));
+          saveNames([...names(), name]);
+        } else if (op === "read") {
+          const v = await bao.with(opened.unsealKey, (a) => a.get(name));
+          outcome = { ok: true, value: v };
+        } else if (op === "reveal") {
+          // The value leaves only sealed to the one-time key of the phone (or browser) that asked; it is in no log, audit line or error.
+          const v = await bao.with(opened.unsealKey, (a) => a.get(name));
+          out.value = sealTo(Buffer.from(v, "utf8"), p.recipient!, req.id, req.nonce);
+          broker.record({ event: "revealed", request: req.id, op, name, device: device.id });
+        } else if (op === "list") {
+          const list = await bao.with(opened.unsealKey, (a) => a.list());
+          out.names = list;
+          saveNames(list);
+        } else if (op === "forget") {
+          await bao.with(opened.unsealKey, (a) => a.forget(name));
+          saveNames(names().filter((n) => n !== name));
+        }
+        settle(outcome);
+        return { ok: true, out };
+      } catch (e: any) {
+        // A VaultError's message is fixed text; anything else may carry a path or a value's neighbour: say nothing of it.
+        const error = e instanceof VaultError ? e.message : "The vault failed.";
+        broker.record({ event: "vault-failed", request: req.id, op, name: name || undefined, note: error });
+        log(`vault: ${op} failed: ${e instanceof VaultError ? e.code : "unexpected"}`);
+        settle({ ok: false, error });
+        return { ok: false, error };
+      }
     };
 
     const socketOps: VaultPart["socketOps"] = {
@@ -144,6 +256,115 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         const name = typeof m.name === "string" ? m.name : "";
         if (!NAME.test(name)) return { ok: false, error: "A secret's name is an environment variable's: letters, digits and _, not starting with a digit." };
         return { ok: true, setup: bao.isSetUp, remembered: bao.isSetUp && names().includes(name) };
+      },
+    };
+
+    const BROWSER_OPS: readonly VaultOp[] = ["store", "reveal", "list", "forget"];
+    const noWho = { worktree: "", agent: "", command: "", reason: "" };
+    const errorOf = async (r: any): Promise<string> => (r.error === "refused" ? (((await r.refused) as { error?: string }).error ?? "Refused.") : String(r.error));
+
+    /** What a desktop browser may do (bridge/secrets/web.ts calls it): only with a passkey a phone enabled, and never `setup`. */
+    const browser: BrowserVault = {
+      status: () => ({ installed: bao.isInstalled, setup: bao.isSetUp }),
+      info: (id) => {
+        const r = broker.waitingVault(id);
+        return r && r.op !== "enroll" && r.op !== "setup" ? r : null;
+      },
+      // What the page may list to answer: not a setup or enroll (a phone's), nor a store (its value is typed in the page's own form).
+      pending: () => broker.pending().filter((r) => r.kind === "vault" && r.op !== "enroll" && r.op !== "setup" && r.op !== "store" && broker.waitingVault(r.id)),
+
+      open: async (op, name) => {
+        if (!BROWSER_OPS.includes(op as VaultOp)) return { error: `op is one of ${BROWSER_OPS.join(", ")} (a read is an agent's).` };
+        const r = begin(op, name, noWho, false);
+        if ("error" in r) return { error: await errorOf(r) };
+        return { id: r.id, expires: broker.waitingVault(r.id)?.expires ?? 0 };
+      },
+
+      // A browser asks a phone to put a copy of the unseal key behind one of its passkeys (the phone seals it to `recipient`).
+      enroll: async (a) => {
+        for (const [id, e] of enrolls) if (Math.max(e.expires + 60000, e.keepUntil) < Date.now()) enrolls.delete(id);
+        if ([...enrolls.values()].some((e) => e.state === "waiting" && e.expires > Date.now())) return { error: "Another browser is waiting for a phone to approve. Finish or wait for it, then try again." };
+        const r = begin("enroll", undefined, noWho, true, { detail: a.detail, recipient: a.recipient });
+        if ("error" in r) return { error: await errorOf(r) };
+        const expires = broker.waitingVault(r.id)?.expires ?? 0;
+        const claim = randomBytes(32).toString("base64url");
+        const e = { device: a.device, claim, state: "waiting" as "waiting" | "ready" | "denied" | "expired" | "done", cipher: undefined as string | undefined, expires, keepUntil: 0 };
+        enrolls.set(r.id, e);
+        void r.done.then((out) => {
+          if (e.state === "waiting") e.state = out.ok ? "ready" : /in time/.test(out.error) ? "expired" : "denied";
+        });
+        return { id: r.id, expires, nonce: broker.waitingVault(r.id)?.nonce ?? "", claim };
+      },
+      enrollState: (id) => {
+        const e = enrolls.get(id);
+        if (!e) return { state: "expired" };
+        if (e.state === "waiting" && e.expires <= Date.now()) return { state: "expired" };
+        if (e.state === "ready") {
+          // Kept (not handed over once) until the page confirms: a poll whose answer was lost, or a second tab, can ask again.
+          if (!e.cipher || Date.now() > e.keepUntil) {
+            e.cipher = undefined;
+            e.state = "expired";
+            return { state: "expired" };
+          }
+          return { state: "ready", key: e.cipher };
+        }
+        return { state: e.state };
+      },
+      enrollConfirm: async (id, claim) => {
+        const e = enrolls.get(id);
+        if (!e || e.state !== "ready" || !e.cipher || Date.now() > e.keepUntil) return false;
+        if (typeof claim !== "string" || claim.length !== e.claim.length || !timingSafeEqual(Buffer.from(claim), Buffer.from(e.claim))) return false;
+        if (!(await broker.keys.setVault(e.device, true))) return false;
+        e.cipher = undefined; // the bridge keeps nothing of the box once the page has its copy
+        e.state = "done";
+        broker.record({ event: "paired", device: e.device, request: id, note: "passkey's vault copy enabled in a browser" });
+        return true;
+      },
+      off: async (credentialId) => {
+        const d = broker.keys.passkeyByCredential(credentialId);
+        if (!d?.vault) return false;
+        await broker.keys.setVault(d.id, false);
+        broker.record({ event: "unpaired", device: d.id, note: "passkey's vault copy switched off" });
+        return true;
+      },
+
+      // A passkey answers a waiting vault request: the assertion (whose challenge covers the request and an ephemeral key) vouches for that key, and the key signs the same text a phone signs.
+      unseal: async (m, origin) => {
+        const request = typeof m.request === "string" ? m.request : undefined;
+        const fail = (why: string, device?: string) => {
+          broker.record({ event: "refused", request, device, note: `passkey: ${why}` });
+          return { status: 400, body: { error: PASSKEY_REFUSED } };
+        };
+        const req = broker.waitingVault(m.request);
+        if (!req || req.op === "enroll" || req.op === "setup") return fail("that request isn't a waiting vault request a browser may answer");
+        const key = oneTime.get(req.id);
+        if (!key) return fail("that request isn't waiting");
+        const device = broker.keys.passkeyByCredential(m.credentialId);
+        if (!device) return fail("that passkey isn't registered");
+        if (!device.vault) return fail("that passkey isn't enabled for the vault", device.id);
+        const p = shape(req, m);
+        if (typeof p === "string") return fail(p, device.id);
+        const ephemeral = parsePublicKey(m.ephemeral);
+        if (!ephemeral || typeof m.ephemeralSignature !== "string" || m.ephemeralSignature.length > 200) return fail("the ephemeral key or its signature is missing", device.id);
+        const challenge = challengeOf(passkeyVaultText({ request: req.id, op: p.op, name: p.name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", recipient: typeof m.recipient === "string" ? m.recipient : "", ephemeral: m.ephemeral as string }));
+        const v = verifyAssertion({ credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 }, { origin, challenge, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
+        if (!v.ok) return fail(v.why, device.id);
+        let sigOk = false;
+        try {
+          sigOk = verifyEd(null, Buffer.from(p.text), ephemeral, Buffer.from(m.ephemeralSignature, "base64"));
+        } catch {
+          sigOk = false;
+        }
+        if (!sigOk) return fail("the ephemeral key's signature doesn't match the ciphertexts", device.id);
+        const opened = openParts(req, key, p, m);
+        if (typeof opened === "string") return fail(opened, device.id);
+        // The counter moves in memory before anything awaits, so a replay of this assertion is refused at once.
+        const saved = broker.keys.setCounter(device.id, v.counter);
+        const r = await run(req, p, opened, device, m, "passkey");
+        await saved.catch(() => {});
+        if (!r) return fail("that request isn't waiting", device.id);
+        if (!r.ok) return { status: 200, body: { ok: false, error: r.error } };
+        return { status: 200, body: { ok: true, ...(p.name && p.op !== "list" ? { name: p.name } : {}), ...r.out } };
       },
     };
 
@@ -173,93 +394,35 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           const device = broker.keys.get(m.device);
           if (!key) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.");
           if (!device) return refuse(conn, m, "That device isn't registered.");
-          const op = req.op as VaultOp;
-          const name = req.name ?? "";
-          // What each operation takes: setup a key to seal the new unseal key to; store the unseal key and the value; the rest the unseal key.
-          const wantKey = op !== "setup";
-          const wantValue = op === "store";
-          const wantRecipient = op === "setup" || op === "reveal";
-          const keyBytes = sealedBytes(m.key);
-          const valueBytes = sealedBytes(m.value);
-          const recipient = rawKey(m.recipient);
-          if (wantKey !== (m.key !== undefined) || wantValue !== (m.value !== undefined) || wantRecipient !== (m.recipient !== undefined)) return refuse(conn, m, `A ${op} takes ${[wantKey && "key", wantValue && "value", wantRecipient && "recipient"].filter(Boolean).join(", ")}, and nothing else.`, device.id);
-          if ((wantKey && !keyBytes) || (wantValue && !valueBytes) || (wantRecipient && !recipient)) return refuse(conn, m, "The key, value or recipient isn't what it should be (sealed bytes, or a raw X25519 public key, base64).", device.id);
-          const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "" });
+          const p = shape(req, m);
+          if (typeof p === "string") return refuse(conn, m, p, device.id);
           // A `store` may carry the typed input it remembers: one signature then covers both, and everything is checked before anything runs.
-          let signed = text;
+          let signed = p.text;
           let together: { request: string; ciphertext: string } | null = null;
           if (m.input !== undefined) {
-            if (op !== "store") return refuse(conn, m, "Only a store takes an input.", device.id);
+            if (p.op !== "store") return refuse(conn, m, "Only a store takes an input.", device.id);
             const inp = m.input;
             if (!inp || typeof inp !== "object" || typeof inp.request !== "string" || typeof inp.ciphertext !== "string") return refuse(conn, m, "The input is { request, ciphertext }.", device.id);
             const ireq = broker.waitingInput(inp.request);
             if (!ireq) return refuse(conn, m, "The input request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
             const ibytes = inputSealed(inp.ciphertext);
             if (!ibytes) return refuse(conn, m, "The input's ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", device.id);
-            signed = togetherText(text, inputText({ request: ireq.id, name: ireq.name ?? "", nonce: ireq.nonce, expires: ireq.expires, fingerprint: ireq.fingerprint ?? "", ciphertextHash: inputHash(ibytes) }));
+            signed = togetherText(p.text, inputText({ request: ireq.id, name: ireq.name ?? "", nonce: ireq.nonce, expires: ireq.expires, fingerprint: ireq.fingerprint ?? "", ciphertextHash: inputHash(ibytes) }));
             together = { request: ireq.id, ciphertext: inp.ciphertext };
           }
           if (!verifySignature(device, signed, m.signature)) return refuse(conn, m, "The signature doesn't match this request.", device.id);
-
-          // Opened before the request is taken: a key that isn't this request's wastes nothing.
-          let unsealKey = "";
-          let value = "";
-          if (wantKey) {
-            const k = openSealed(m.key, key, req.id, req.nonce)?.toString("utf8") ?? "";
-            if (!UNSEAL_KEY.test(k)) return refuse(conn, m, "The key couldn't be opened: it wasn't sealed to this request.", device.id);
-            unsealKey = k;
-          }
-          if (wantValue) {
-            const v = openSealed(m.value, key, req.id, req.nonce)?.toString("utf8") ?? "";
-            if (!v) return refuse(conn, m, "The value couldn't be opened: it wasn't sealed to this request.", device.id);
-            value = v;
-          }
-          const settle = broker.takeVault(req.id);
-          if (!settle) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
-          oneTime.delete(req.id);
-          broker.record({ event: "unsealed", request: req.id, op, name: name || undefined, worktree: req.worktree || undefined, device: device.id });
-
-          try {
-            const out: Record<string, unknown> = {};
-            let outcome: Outcome = { ok: true, value: "" };
-            if (op === "setup") {
-              const k = await bao.setup();
-              out.key = sealTo(Buffer.from(k, "utf8"), recipient!, req.id, req.nonce);
-              saveNames([]);
-            } else if (op === "store") {
-              await bao.with(unsealKey, (a) => a.put(name, value));
-              saveNames([...names(), name]);
-            } else if (op === "read") {
-              const v = await bao.with(unsealKey, (a) => a.get(name));
-              outcome = { ok: true, value: v };
-            } else if (op === "reveal") {
-              // The value leaves only sealed to the phone's one-time key; it is in no log, audit line or error.
-              const v = await bao.with(unsealKey, (a) => a.get(name));
-              out.value = sealTo(Buffer.from(v, "utf8"), recipient!, req.id, req.nonce);
-              broker.record({ event: "revealed", request: req.id, op, name, device: device.id });
-            } else if (op === "list") {
-              const list = await bao.with(unsealKey, (a) => a.list());
-              out.names = list;
-              saveNames(list);
-            } else if (op === "forget") {
-              await bao.with(unsealKey, (a) => a.forget(name));
-              saveNames(names().filter((n) => n !== name));
-            }
-            settle(outcome);
-            // Only a store that succeeded hands the typed value on; if the input lapsed meanwhile, `provided` stays off.
-            const provided = together ? broker.handOver(together.request, together.ciphertext, device.id) : false;
-            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: true, ...(name && op !== "setup" && op !== "list" ? { name } : {}), ...out, ...(provided ? { provided: true } : {}) });
-          } catch (e: any) {
-            // A VaultError's message is fixed text; anything else may carry a path or a value's neighbour: say nothing of it.
-            const error = e instanceof VaultError ? e.message : "The vault failed.";
-            broker.record({ event: "vault-failed", request: req.id, op, name: name || undefined, note: error });
-            log(`vault: ${op} failed: ${e instanceof VaultError ? e.code : "unexpected"}`);
-            settle({ ok: false, error });
-            conn.send({ t: "vault.result", id: m.id, request: req.id, op, ok: false, error });
-          }
+          const opened = openParts(req, key, p, m);
+          if (typeof opened === "string") return refuse(conn, m, opened, device.id);
+          const r = await run(req, p, opened, device, m);
+          if (!r) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
+          if (!r.ok) return void conn.send({ t: "vault.result", id: m.id, request: req.id, op: p.op, ok: false, error: r.error });
+          // Only a store that succeeded hands the typed value on; if the input lapsed meanwhile, `provided` stays off.
+          const provided = together ? broker.handOver(together.request, together.ciphertext, device.id) : false;
+          conn.send({ t: "vault.result", id: m.id, request: req.id, op: p.op, ok: true, ...(p.name && p.op !== "setup" && p.op !== "list" ? { name: p.name } : {}), ...r.out, ...(provided ? { provided: true } : {}) });
         },
       },
       socketOps,
+      browser,
       stop: () => oneTime.clear(),
     };
     return part;
