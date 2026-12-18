@@ -197,12 +197,14 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
         o.broker.record({ event: "refused", note: `passkey registration: ${r.ok ? "bad key" : r.why}` });
         return bad();
       }
+      const phoneName = byPhone ? phone?.name : undefined;
       if (byPhone) phone = null;
       else {
         o.keys.spendCode(m.code);
         challenges.delete(m.code as string);
       }
-      const err = await o.keys.addPasskey({ ...r.passkey, name: byPhone ? (asked as { name: string }).name : typeof m.name === "string" ? m.name : "" });
+      const savedName: string = byPhone ? (phoneName ?? "") : typeof m.name === "string" ? m.name : "";
+      const err = await o.keys.addPasskey({ ...r.passkey, name: savedName });
       if (err) return fixed(400, err);
       o.broker.record({ event: "paired", device: o.keys.passkeyByCredential(r.passkey.credentialId)?.id, note: byPhone ? "passkey, approved on a phone" : "passkey" });
       return json({ ok: true });
