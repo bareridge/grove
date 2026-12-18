@@ -6820,6 +6820,18 @@ def bot_review_remember(slug: str, n: str, sha: str, blockers: list[str]) -> Non
     os.replace(tmp, path)
 
 
+def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "reply") -> Path:
+    """The agent's reply as it came, beside the review state, so a refused one can be read.
+    One file per run (a time and the process in the name): a repeated review never replaces an earlier reply."""
+    path = REVIEW_DIR / "raw" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}-{sha[:12]}-{time.time_ns()}-{os.getpid()}-{kind}.txt")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(reply, encoding="utf-8")
+    except OSError:
+        pass  # a reply that cannot be saved is still reviewed
+    return path
+
+
 def cmd_review(a) -> None:
     """grove review <repo> <PR> [--post]: review a PR in bot mode and print the verdict (nothing is posted without --post)."""
     import shlex
@@ -6857,21 +6869,38 @@ def cmd_review(a) -> None:
     print(f"  {triage_text}")
     print(f"  shadow: would be a {decision[0]} review ({decision[1]}); the full review runs regardless")
     ctx = gr.build_context(path, diff)
+    def related_base(name: str):
+        base_of = repo_root(name) / "main"
+        return base_of if find_repo(name) and (base_of / ".git").exists() else None
     brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff)
+                           last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff,
+                           related=gr.related_repos(rules, related_base))
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     agent = [t.strip("\"'") if os.name == "nt" else t
              for t in shlex.split(os.environ.get("GROVE_REVIEW_AGENT") or "claude -p", posix=os.name != "nt")]
     verdict = None
-    try:
-        r = subprocess.run(agent, cwd=path, input=brief, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+
+    def ask(prompt: str, kind: str):
+        r = subprocess.run(agent, cwd=path, input=prompt, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            text=True, encoding="utf-8", errors="replace")
+        raw = bot_review_save_raw(where, n, head, r.stdout or "", kind)  # saved before anything else, also from a failed agent
         if r.returncode:
-            raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]}")
+            raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]} Its output is saved in {raw}.")
+        return r.stdout, raw
+    try:
+        reply, raw = ask(brief, "reply")
         try:
-            parsed = gr.parse_review(r.stdout, head)
+            parsed = gr.parse_review(reply, head)
+        except gr.StaleReview as e:  # a review of another commit is not restated: that would relabel it
+            raise Fail(f"The agent's reply is not a review of this commit ({e}); nothing is posted. Saved in {raw}.")
         except ValueError as e:
-            raise Fail(f"The agent's reply is not a review ({e}); nothing is posted.")
+            warn(f"The agent's reply is not in the review format ({e}); asking it once to restate it. The reply is saved in {raw}.")
+            reply2, raw2 = ask(gr.restate_brief(reply, str(e)), "restated")
+            try:
+                parsed = gr.parse_review(reply2, head)
+            except ValueError as e2:
+                print(reply2 or reply)
+                raise Fail(f"The agent's reply is still not a review ({e2}); nothing is posted. What came back is printed above and saved in {raw} and {raw2}.")
         verdict = parsed["verdict"]
     finally:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"])  # one row per review
