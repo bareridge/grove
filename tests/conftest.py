@@ -71,6 +71,9 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
         sys.exit(0)
     print(f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", file=sys.stderr)
     sys.exit(1)
+if args[:2] == ["pr", "review"] and "--body-file" in args:
+    (here / "posted.md").write_text(pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"), encoding="utf-8")
+    sys.exit(0)
 lists = {"search prs": "search.json", "issue list": "issues.json", "pr list": "pr-list.json"}
 key = " ".join(args[:2])
 if key in lists and (here / lists[key]).exists():
@@ -118,6 +121,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
+        shutil.copy2(CHECKOUT / "grove_review.py", self.tool / "grove_review.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,
