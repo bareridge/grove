@@ -10,8 +10,9 @@
 3. Release PR  into the stable branch; its body is the notes plus a test list, a box per PR.
 Without --merge that is all it does. With --merge it goes on:
 
-4. Merge    asks first (only a person's yes at a terminal counts, protected branch or not; never past a
-            required review unless --admin), and refuses while a box in the release PR's test list is
+4. Merge    asks first: a paired phone's approval (grove approve) naming repo, PR, base and head commit, or,
+            with no bridge to ask, a yes at a terminal (which cannot tell a person from a script); never past a
+            required review unless --admin; only the commit that was checked is merged), and refuses while a box in the release PR's test list is
             unticked unless the PR is held out or --allow-untested is given.
 5. Tag      the merge commit, in the policy's tag format.
 6. Publish  waits for the repo's release workflow (policy `workflow`), else makes a GitHub release.
@@ -56,6 +57,31 @@ def person_says_yes(question: str) -> bool:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def phone_approval(secret, what: str, detail: str, say) -> bool | None:
+    """The paired phone's yes to this exact merge: True when it approved; None when there is no phone to ask (no bridge,
+    secrets off, no device paired); a ReleaseError when it was asked and said no or did not answer."""
+    try:
+        secret.approve(what, detail, "grove release --merge", 600, say=say)
+        return True
+    except secret.SecretError as e:
+        if e.code in (secret.EXIT_UNREACHABLE, secret.EXIT_OFF) or (e.code == secret.EXIT_FAIL and "paired" in str(e).lower()):
+            return None
+        raise ReleaseError(f"The merge was not approved on the phone: {e}") from None
+
+
+def remote_tag_commit(ls_remote: str, tag: str) -> str | None:
+    """The commit a tag points at on the remote, from `git ls-remote --tags <remote> refs/tags/<tag>*`: the peeled line
+    of an annotated tag, else the line itself; None when the remote has no such tag."""
+    direct = peeled = None
+    for line in ls_remote.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref == f"refs/tags/{tag}":
+            direct = sha
+        elif ref == f"refs/tags/{tag}^{{}}":
+            peeled = sha
+    return peeled or direct
 
 
 class ReleaseError(Exception):
@@ -567,7 +593,7 @@ class Release:
         if not n:
             raise ReleaseError("No release PR is recorded: run grove release " + self.repo + " first.")
         pr = self.gh_json("pr", "view", str(n), *self.R, "--json",
-                          "number,state,isDraft,mergeable,reviewDecision,baseRefName,body,mergeCommit,url")
+                          "number,state,isDraft,mergeable,reviewDecision,baseRefName,headRefOid,body,mergeCommit,url")
         if pr.get("state") == "MERGED":
             sha = (pr.get("mergeCommit") or {}).get("oid") or ""
             if not sha:
@@ -577,6 +603,12 @@ class Release:
             return
         if pr.get("state") == "CLOSED":
             raise ReleaseError(f"The release PR #{n} was closed without merging: grove release {self.repo} --restart starts again.")
+        if pr.get("baseRefName") != self.policy["stable"]:
+            raise ReleaseError(f"The release PR #{n} goes into {pr.get('baseRefName')}, not {self.policy['stable']} (the policy's stable branch): "
+                               f"retarget it, or grove release {self.repo} --restart.")
+        head = pr.get("headRefOid") or ""
+        if not head:
+            raise ReleaseError(f"gh gave no head commit for #{n}: the merge cannot be tied to what was checked.")
         left = unticked(pr.get("body") or "", held)
         if left and not getattr(a, "allow_untested", False):
             raise ReleaseError("Not releasing what was not tested: the box is unticked for "
@@ -592,17 +624,26 @@ class Release:
             raise ReleaseError(f"#{n} still needs its required review ({pr['reviewDecision'].lower().replace('_', ' ')}): "
                                "get it, or merge past it with an explicit --admin.")
         protected = self.protected()
-        if not person_says_yes(f"Merge release PR #{n} into {self.policy['stable']}"
-                               f"{' (protected)' if protected else ''}{' with --admin' if admin else ''}?"):
-            raise ReleaseError(f"Merging #{n} needs a person's yes, asked at a terminal"
-                               + (f" ({self.policy['stable']} is protected)" if protected else "")
-                               + f". Nothing was merged; run grove release {self.repo} --merge in one.")
-        # The merge commit carries the active git identity's address, not the GitHub account's default.
+        what = f"Merge {self.repo} #{n} into {self.policy['stable']} at {head[:9]}"
+        detail = (f"Release {p['tag']} of {self.slug or self.repo}: PR #{n} ({pr.get('url') or ''}) into {pr['baseRefName']}, "
+                  f"head commit {head}{', past the required review (--admin)' if admin else ''}.")
+        sec = g.secret_module()
+        approved = phone_approval(sec, what, detail, lambda m: print(m, file=sys.stderr))
+        if approved is None:
+            g.warn("No paired phone to ask (grove approve): a yes typed at a terminal is the only check, and it cannot tell a "
+                   "person from a script. Pair the grove bridge with a phone to have the merge approved there.")
+            if not person_says_yes(f"Merge release PR #{n} ({head[:9]}) into {self.policy['stable']}"
+                                   f"{' (protected)' if protected else ''}{' with --admin' if admin else ''}?"):
+                raise ReleaseError(f"Merging #{n} needs a yes, asked at a terminal"
+                                   + (f" ({self.policy['stable']} is protected)" if protected else "")
+                                   + f". Nothing was merged; run grove release {self.repo} --merge in one.")
+        # Only the commit that was checked and approved: a push since makes gh refuse, and a fresh check and yes are needed.
         email = self.git("config", "user.email", check=False)
-        code, out = g.gh_run(["pr", "merge", str(n), *self.R, "--merge", *(["--author-email", email] if email else []),
-                              *(["--admin"] if admin else [])], cwd=self.base)
+        code, out = g.gh_run(["pr", "merge", str(n), *self.R, "--merge", "--match-head-commit", head,
+                              *(["--author-email", email] if email else []), *(["--admin"] if admin else [])], cwd=self.base)
         if code:
-            raise ReleaseError(f"gh pr merge failed: {out.strip()}")
+            raise ReleaseError(f"gh pr merge failed ({'#' + str(n)} may have been pushed to since it was checked at {head[:9]}; "
+                               f"run grove release {self.repo} --merge again to check and ask afresh): {out.strip()}")
         pr = self.gh_json("pr", "view", str(n), *self.R, "--json", "state,mergeCommit")
         sha = (pr.get("mergeCommit") or {}).get("oid") or ""
         if pr.get("state") != "MERGED" or not sha:
@@ -636,8 +677,14 @@ class Release:
                                "not moving it. Look at it, delete or keep it by hand, and run again.")
         if not have:
             self.git("tag", "-a", tag, sha, "-m", f"Release {tag}")
-        on_remote = subprocess.run(["git", "ls-remote", "--exit-code", "--tags", self.remote, f"refs/tags/{tag}"], cwd=self.base,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        # The remote's tag, asked now (another release may have made it since the fetch): it must be the merge commit.
+        remote = remote_tag_commit(self.git("ls-remote", "--tags", self.remote, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", check=False), tag)
+        if remote and remote != sha:
+            if not have:
+                self.git("tag", "-d", tag, check=False)
+            raise ReleaseError(f"The tag {tag} is on {self.remote} at {remote[:9]}, not at the merge commit {sha[:9]}: not treating it as done "
+                               "and not moving it. Look at it, and run again.")
+        on_remote = remote == sha
         if not on_remote:
             self.git("push", self.remote, f"refs/tags/{tag}")
         g.ok(f"Tag {tag} -> {sha[:9]}" + (" (it was there already)" if have and on_remote else ""))
