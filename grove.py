@@ -6923,15 +6923,26 @@ def skip_noted(slug: str, n: str, sha: str | None = None) -> str:
     return sha
 
 
-def review_files(path: Path, rng: str) -> tuple[list[str], int]:
-    """(paths, lines changed) of the whole PR, from the checkout; both sides of a rename are listed, a binary file counts as huge."""
+def review_files(path: Path, rng: str) -> tuple[list[str], int, list[str]]:
+    """(paths, lines changed, special paths) of the whole PR, from the checkout; both sides of a rename are listed, a
+    binary file counts as huge. Special: a symlink (120000), a submodule (160000), an executable (100755) or a changed
+    file mode, whatever the file is called: never low risk."""
     names = [x for x in git_out("diff", "--name-only", "--no-renames", rng, cwd=path).splitlines() if x]
     lines = 0
     for row in git_out("diff", "--numstat", "--no-renames", rng, cwd=path).splitlines():
         a, _, rest = row.partition("\t")
         b = rest.partition("\t")[0]
         lines += 10**6 if a == "-" or b == "-" else int(a) + int(b)
-    return names, lines
+    special = []
+    for row in git_out("diff", "--raw", "--no-renames", rng, cwd=path).splitlines():
+        meta, _, name = row.partition("\t")
+        fields = meta.lstrip(":").split()
+        if len(fields) < 2 or not name:
+            continue
+        old, new = fields[0], fields[1]
+        if {old, new} & {"120000", "160000", "100755"} or (old != new and "000000" not in (old, new)):
+            special.append(name)
+    return names, lines, special
 
 
 def review_people() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -6966,7 +6977,7 @@ def cmd_review_record(a) -> None:
     table(["REPO", "REVIEWED", "WOULD SKIP", "WOULD LIGHT", "MISSES"], rows)
     for r in repos:
         for m in gr.shadow_report(path, r)["misses"]:
-            print(f"  miss: {r} #{m['pr']} at {m['sha'][:8]}: triage would have been a {m['would']} ({m['why']}); the full review requested changes")
+            print(f"  miss: {r} #{m.get('pr')} at {str(m.get('sha'))[:8]}: triage would have been a {m['would']} ({m.get('why', '')}); the full review requested changes")
         why = gr.record_warning(path, r)
         if why:
             warn(f"{r}: {why}.")
@@ -7016,9 +7027,9 @@ def review_pr(a, gr, poster) -> None:
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
     # The gates read the checkout, not gh's file list: that names only a rename's new path, and a pure rename is 0 lines.
     # --no-renames lists both sides of a rename (a delete and an add), so each is judged on its own path.
-    files, lines = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
+    files, lines, special = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
     facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
-             "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files,
+             "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files, "special": special,
              "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)

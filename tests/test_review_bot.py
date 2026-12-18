@@ -946,7 +946,7 @@ OWNER = "me"  # the gh user (the fake gh answers api user with it)
 COUNT = iter(range(1, 10**6))
 
 
-def owner_pr(sb, files=None, *, base="edge", labels=(), fork=False, author=None, setup=None, rename=None, number=12, body="docs"):
+def owner_pr(sb, files=None, *, base="edge", labels=(), fork=False, author=None, setup=None, rename=None, number=12, body="docs", links=None, chmod=None):
     """A real PR head on the fake origin: `setup` is committed to the base first (main and edge), then the head changes
     `files` (path: text) and moves `rename` {old: new}. gh's file list is what gh gives: a rename's new path only."""
     work = sb.root / "author"
@@ -959,9 +959,17 @@ def owner_pr(sb, files=None, *, base="edge", labels=(), fork=False, author=None,
     for old, new in (rename or {}).items():
         (work / new).parent.mkdir(parents=True, exist_ok=True)
         sb.git("mv", old, new, cwd=work)
+    for name, target in (links or {}).items():  # a symlink, whatever its name
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).unlink(missing_ok=True)
+        (work / name).symlink_to(target)
+    for name in chmod or {}:
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text((files or {}).get(name, "x\n"), encoding="utf-8")
+        (work / name).chmod(chmod[name])
     sha = sb.commit(work, files if files is not None else {"README.md": f"docs {next(COUNT)}\n"}, "pr")
     sb.git("push", "-q", "-f", "origin", "HEAD:refs/pull/%d/head" % number, cwd=work)
-    names = list(files if files is not None else ["README.md"]) + list((rename or {}).values())
+    names = list(files if files is not None else ["README.md"]) + list((rename or {}).values()) + list(links or []) + list(chmod or [])
     sb.set_pr(number, title="Docs", headRefOid=sha, body=body, baseRefName=base, author={"login": OWNER if author is None else author},
               isCrossRepository=fork, labels=[{"name": x} for x in labels], files=[{"path": x} for x in names],
               additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
@@ -1182,3 +1190,81 @@ def test_the_enablement_warning_also_runs_for_an_own_repo(tiers):
     tiers.grove("policy", "--init-local")
     r = tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
     assert "too short" in r.text
+
+
+# --- the follow-up review's four ------------------------------------------------------------
+
+def test_a_symlink_or_a_mode_change_under_a_docs_name_is_never_light(tiers, pr):
+    tiers.model["scores"] = {"docs": 1.0}
+    tier_on(tiers)
+    owner_pr(tiers, {"docs/real.md": "x\n"})
+    assert "Review type: light review" in tiers.grove("review", "demo", "12").out  # the control
+    owner_pr(tiers, {}, links={"docs/guide.md": "../grove.py"})  # a symlink named like a doc
+    r = tiers.grove("review", "demo", "12")
+    assert "Review type: light review" not in r.out and "symlink, a submodule or a changed file mode" in rows(tiers)[-1]["why"]
+    owner_pr(tiers, {"docs/run.txt": "echo hi\n"}, chmod={"docs/run.txt": 0o755})  # an executable named like a doc
+    assert "Review type: light review" not in tiers.grove("review", "demo", "12").out
+    owner_pr(tiers, {"docs/real.md": "y\n"})
+    sb_work = tiers.root / "author"
+    (sb_work / "docs" / "real.md").chmod(0o755)  # a mode change of an existing file
+    tiers.git("commit", "-q", "-am", "mode", cwd=sb_work)
+    tiers.git("push", "-q", "-f", "origin", "HEAD:refs/pull/12/head", cwd=sb_work)
+    new = tiers.git("rev-parse", "HEAD", cwd=sb_work)
+    tiers.set_pr(12, title="Docs", headRefOid=new, body="docs", baseRefName="edge", author={"login": OWNER}, isCrossRepository=False, labels=[],
+                 files=[{"path": "docs/real.md"}], additions=1, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    assert "Review type: light review" not in tiers.grove("review", "demo", "12").out
+
+
+def test_review_files_flags_a_submodule_a_symlink_and_a_mode_change(grove_mod, tmp_path):
+    import subprocess
+    def git(*a):
+        return subprocess.run(["git", "-c", "user.email=a@b", "-c", "user.name=n", *a], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    (tmp_path / "keep.md").write_text("k\n")
+    git("add", "-A"); git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "l.md").symlink_to("../keep.md")
+    (tmp_path / "plain.md").write_text("p\n")
+    git("add", "-A")
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},docs/sub")  # a submodule pin
+    git("commit", "-q", "-m", "pr")
+    names, lines, special = grove_mod.review_files(tmp_path, f"{base}..HEAD")
+    assert set(special) == {"docs/sub", "docs/l.md"} and "plain.md" in names and "plain.md" not in special
+
+
+@pytest.mark.parametrize("path", ["claude.md", "Agents.md", "GEMINI.md", "gemini.MD", ".github/copilot-instructions.md", ".GitHub/Copilot-Instructions.md",
+                                  ".cursor/rules/a.md", ".cursor/rules/a.txt", ".github/instructions/py.instructions.md", "CLAUDE.MD", ".Claude/x.md", "Claude/skills/a.md"])
+def test_more_agent_instruction_paths_are_never_low_risk_in_any_case(path):
+    assert light({"files": [path]}) == "full", path
+
+
+def test_an_unknown_owner_means_everything_is_the_full_review():
+    assert gr.effort(FACTS, SAFE, owners=(), agents=())[0] == "full"  # would be light
+    assert gr.effort({**FACTS, "author": "stranger", "body": ""}, {"spam": 1.0}, owners=(), agents=())[0] == "full"  # would be skip
+    assert gr.effort({**FACTS, "author": "stranger", "ci": "red"}, SAFE, owners=(), agents=())[0] == "full"
+    assert gr.effort(FACTS, SAFE, owners=(), agents=("owner",))[0] == "light"  # an agent list alone is enough to know someone
+
+
+def test_with_gh_down_and_nothing_configured_the_command_reviews_in_full(tiers, pr):
+    (tiers.bin / "gh-user.txt").unlink()  # gh api user fails
+    owner_pr(tiers)
+    tiers.model["scores"] = {"docs": 1.0}
+    tier_on(tiers)
+    r = tiers.grove("review", "demo", "12")
+    assert "owner is not known" not in r.err and (tiers.root / "brief.txt").exists() and not (tiers.root / "light-brief.txt").exists()
+    owner_pr(tiers, author="stranger", body="")
+    tiers.grove("review", "demo", "12", "--post")
+    assert not (tiers.bin / "commented.md").exists()  # not skipped either
+
+
+def test_a_row_with_no_pr_or_sha_is_skipped_by_the_record_and_the_command(tiers, tmp_path):
+    p = tiers.home / ".grove" / "review" / "shadow.jsonl"
+    gr.shadow_record(p, "demo", 5, "a" * 40, ("light", "why"), "REQUEST_CHANGES")
+    with open(p, "a", encoding="utf-8") as f:
+        f.write('{"repo": "demo", "would": "light", "verdict": "REQUEST_CHANGES"}\n{"repo": "demo", "would": "skip", "pr": 9, "verdict": "REQUEST_CHANGES"}\n'
+                '{"repo": "demo", "would": "skip", "sha": "abc", "verdict": "REQUEST_CHANGES"}\n{"repo": "demo", "would": "skip", "pr": "x", "sha": "abc"}\n')
+    rep = gr.shadow_report(p, "demo")
+    assert rep["n"] == 1 and [m["pr"] for m in rep["misses"]] == [5]
+    r = tiers.grove("review-record")
+    assert "miss: demo #5" in r.out and "Traceback" not in r.text

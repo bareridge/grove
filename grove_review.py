@@ -182,7 +182,8 @@ LOW_RISK = (re.compile(r"\.(md|rst)$"), re.compile(r"(^|/)(docs?|examples)/(?:[^
 GUARDED = (re.compile(r"^tests/contract/"), re.compile(r"^\.github/workflows/(release|edge-release)"),
            re.compile(r"(^|/)grove_secret\.py$"), re.compile(r"(^|/)(secrets?|vault)[^/]*$"), re.compile(r"^\.grove/"),
            # what an agent reads as instructions or runs as skills is behaviour, not documentation
-           re.compile(r"(^|/)(CLAUDE|AGENTS)\.md$", re.I), re.compile(r"(^|/)\.claude/"), re.compile(r"^claude/"))
+           re.compile(r"(^|/)(CLAUDE|AGENTS|GEMINI)\.md$", re.I), re.compile(r"(^|/)\.claude/", re.I), re.compile(r"^claude/", re.I),
+           re.compile(r"(^|/)\.github/(copilot-instructions\.md$|instructions/)", re.I), re.compile(r"(^|/)\.cursor/", re.I))
 LIGHT_MAX_LINES = 80
 
 
@@ -192,6 +193,10 @@ def effort(facts: dict, scores: dict, *, owners=(), agents=(), max_lines: int = 
     The scores steer; the facts decide. Skipping only withholds a review, so it can
     never let anything merge; a light review needs every fact and the score to agree.
     max_lines is the policy's limit for a light review's diff."""
+    if not owners and not agents:  # nobody known to be the owner: not one PR is skipped or read lightly
+        return "full", "the owner is not known (gh user unavailable, nothing in config.json), so every PR gets the full review"
+    if facts.get("special"):
+        return "full", "a symlink, a submodule or a changed file mode: " + ", ".join(facts["special"][:3])
     if facts.get("base") in protected:
         return "full", f"a PR into {facts.get('base')} (the stable branch) is always reviewed in full"
     if "full-review" in facts.get("labels", ()):
@@ -238,7 +243,8 @@ def shadow_rows(path: Path) -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict) and row.get("would") in ("skip", "light", "full") and "repo" in row:
+        if (isinstance(row, dict) and row.get("would") in ("skip", "light", "full") and row.get("repo")
+                and isinstance(row.get("pr"), int) and isinstance(row.get("sha"), str) and row["sha"]):
             out.append(row)
     return out
 
