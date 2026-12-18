@@ -30,7 +30,7 @@ let els: Record<string, El>;
 let fetched: string[];
 let intervals: (() => void)[];
 
-type Route = (path: string, init?: any) => { status?: number; body: any } | undefined;
+type Route = (path: string, init?: any) => { status?: number; body: any } | undefined | Promise<{ status?: number; body: any } | undefined>;
 let puts: Record<string, any>;
 let deleted: string[];
 const realSetTimeout = globalThis.setTimeout;
@@ -49,7 +49,7 @@ const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => an
   g.setInterval = (f: () => void) => void intervals.push(f);
   g.fetch = async (path: string, init?: any) => {
     fetched.push(`${init?.method ?? "GET"} ${path}`);
-    const routed = o.route?.(path, init);
+    const routed = await o.route?.(path, init);
     if (routed) return { ok: (routed.status ?? 200) < 400, status: routed.status ?? 200, json: async () => routed.body };
     const json = path === "/secret/vault/state" ? o.state : path === "/secret/pair/begin" ? (o.begin ?? { challenge: "AAAA", user: "AAAA" }) : { ok: true };
     return { ok: true, status: 200, json: async () => json };
@@ -64,6 +64,11 @@ const install = (o: { copies?: string[]; state?: any; create?: (opts: any) => an
   };
 };
 const settle = (ms = 30) => new Promise((r) => realSetTimeout(r, ms));
+/** Waits for `done()` (up to 10 s), so a slow machine only makes the test slower. */
+const until = async (done: () => unknown) => {
+  for (let i = 0; i < 1000 && !done(); i++) await settle(10);
+  if (!done()) throw new Error("timed out waiting");
+};
 let n = 0;
 const load = (file: string) => import(`../bridge/secrets/page/${file}?t=${n++}`);
 
@@ -103,7 +108,7 @@ describe("vault.js", () => {
   test("looks again for waiting requests while it sits open, but not while the tab is hidden", async () => {
     install({ copies: [CRED], state: state([]) });
     await load("vault.js");
-    await settle();
+    await until(() => els.passkeys.children.length);
     const first = fetched.filter((f) => f === "GET /secret/vault/state").length;
     expect(first).toBe(1);
     expect(intervals.length).toBe(1);
@@ -119,12 +124,12 @@ describe("vault.js", () => {
   test("offers only what a click can complete: never a store, and nothing when this browser holds no copy", async () => {
     install({ copies: [CRED], state: state(waiting) });
     await load("vault.js");
-    await settle();
+    await until(() => els.passkeys.children.length);
     expect(els.pending.children.map((li) => li.children[0].textContent)).toEqual([expect.stringContaining("reveal B"), expect.stringContaining("read C")]);
 
     install({ copies: [], state: state(waiting) });
     await load("vault.js");
-    await settle();
+    await until(() => els.passkeys.children.length);
     expect(els.pending.children).toEqual([]);
   });
 
@@ -132,20 +137,21 @@ describe("vault.js", () => {
     const BOX_KEY = "ZmFrZS11bnNlYWwta2V5LWZvci10ZXN0cy0xMjM0NTY=";
     const click = async (li: El, label: RegExp) => {
       await li.children.find((c) => c.handlers.click && label.test(c.textContent))!.handlers.click();
-      await settle(80);
+      await settle();
     };
 
     /** A bridge for the enrol steps: it answers the poll with a box sealed to whatever key the page asked for. */
     const enrolling = (confirmStatus: number) => {
       const seen: { recipient?: string; confirm?: any } = {};
-      const route: Route = (path, init) => {
+      const route: Route = async (path, init) => {
         if (path === "/secret/vault/enroll/begin") return { body: { challenge: "AAAA" } };
         if (path === "/secret/vault/enroll") {
           seen.recipient = JSON.parse(init.body).recipient;
           // `match` is what the old bridge sent: this page must not show it.
           return { body: { id: "e1", expires: Date.now() + 60000, nonce: "n1", claim: "the-claim", match: "DEAD-BEEF-0000" } };
         }
-        if (path === "/secret/vault/enroll/e1") return { body: seen.recipient ? { state: "ready", key: (globalThis as any).__box } : { state: "waiting" } };
+        // The phone's side: the box is sealed to whatever key the page asked for.
+        if (path === "/secret/vault/enroll/e1") return { body: seen.recipient ? { state: "ready", key: await seal.sealTo(new TextEncoder().encode(BOX_KEY), seen.recipient, "e1", "n1") } : { state: "waiting" } };
         if (path === "/secret/vault/enroll/e1/confirm") return ((seen.confirm = JSON.parse(init.body)), { status: confirmStatus, body: confirmStatus < 400 ? { ok: true } : { error: "no" } });
       };
       return { route, seen };
@@ -158,19 +164,13 @@ describe("vault.js", () => {
       install({ copies: [], state: off, route: e.route, get: assertion });
       (globalThis as any).setTimeout = (f: () => void) => realSetTimeout(f, 0);
       await load("vault.js");
-      await settle();
-      // The bridge's side of the box, sealed to the key the page sends (found when it asks).
-      const watch = setInterval0(async () => {
-        if (e.seen.recipient && !(globalThis as any).__box) (globalThis as any).__box = await seal.sealTo(new TextEncoder().encode(BOX_KEY), e.seen.recipient, "e1", "n1");
-      });
+      await until(() => els.passkeys.children.length);
       await click(els.passkeys.children[0], /Use the vault/);
-      await settle(200);
-      clearInterval(watch);
-      delete (globalThis as any).__box;
+      // It ends with the bridge's confirm (and a deleted copy if that was refused).
+      await until(() => e.seen.confirm);
+      await settle();
       return e;
     };
-    const setInterval0 = (f: () => void) => (globalThis as any).__realSetInterval(f, 1);
-    (globalThis as any).__realSetInterval = globalThis.setInterval;
 
     test("shows the code of its own key, never one from the bridge, and confirms only once its copy is saved", async () => {
       const e = await enable(200);
@@ -192,7 +192,7 @@ describe("vault.js", () => {
     test("'Forget the copy in this browser' deletes only this browser's copy and leaves the passkey enabled for the others", async () => {
       install({ copies: [CRED], state: state([]) });
       await load("vault.js");
-      await settle();
+      await until(() => els.passkeys.children.length);
       await click(els.passkeys.children[0], /Forget the copy in this browser/);
       expect(deleted).toEqual([CRED]);
       expect(fetched).not.toContain("POST /secret/vault/off");
@@ -201,7 +201,7 @@ describe("vault.js", () => {
     test("switching the vault off for the passkey is its own button, and says everywhere", async () => {
       install({ copies: [CRED], state: state([]) });
       await load("vault.js");
-      await settle();
+      await until(() => els.passkeys.children.length);
       await click(els.passkeys.children[0], /off for this passkey everywhere/);
       expect(fetched).toContain("POST /secret/vault/off");
       expect(deleted).toEqual([CRED]);
