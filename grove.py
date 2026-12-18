@@ -6832,16 +6832,72 @@ def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "re
     return path
 
 
+def review_lock(slug: str, n: str):
+    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
+    released after; one left by a process that is gone is taken over."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def held():
+        path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    pid = int(path.read_text(encoding="utf-8").strip() or 0)
+                except (OSError, ValueError):
+                    pid = 0
+                import psutil
+                if pid and psutil.pid_exists(pid):
+                    raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
+                path.unlink(missing_ok=True)  # its owner is gone
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            break
+        else:
+            raise Fail(f"Cannot take the review lock {path}.")
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)
+    return held()
+
+
+def review_app_poster(gr, post: bool):
+    """The GitHub App poster when one is configured (config.json "reviewApp") and a post is asked for, else None.
+    Its key must already be in the environment (grove secret run), so a missing one is found before any work is done."""
+    app = gr.app_config(config_data())
+    if not (post and app):
+        return None
+    pem = os.environ.get(gr.APP_KEY_ENV, "")
+    if not pem.strip():
+        raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
+                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post")
+    return gr.AppPoster(app, pem)
+
+
 def cmd_review(a) -> None:
     """grove review <repo> <PR> [--post]: review a PR in bot mode and print the verdict (nothing is posted without --post)."""
-    import shlex
-    import types
     gr = sibling_module("grove_review")
-    n = pr_number(a.pr)
-    base = ticket_base(a.repo)
+    poster = review_app_poster(gr, a.post)
     entry = find_repo(a.repo)
     if not (entry and policy(entry)["autoReview"]):
         raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
+    if not a.post:
+        return review_pr(a, gr, poster)
+    where, _ = review_home(a.repo, ticket_base(a.repo), getattr(a, "pr_repo", None) or "")
+    with review_lock(where, pr_number(a.pr)):
+        return review_pr(a, gr, poster)
+
+
+def review_pr(a, gr, poster) -> None:
+    import shlex
+    import types
+    n = pr_number(a.pr)
+    base = ticket_base(a.repo)
     path = review_path(a.repo, n)
     cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True))
     where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
@@ -6852,6 +6908,17 @@ def cmd_review(a) -> None:
     head = git_out("rev-parse", "HEAD", cwd=path)
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
+    if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
+        try:
+            mine = poster.reviews(where, n)
+        except (gr.GitHubError, ValueError) as e:
+            raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
+        if any((r.get("commit_id") or "") == head for r in mine):
+            ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
+            return
+        theirs = gr.last_bot_review(mine)
+        if theirs:
+            last = {"sha": theirs["sha"], "blockers": last["blockers"] if last.get("sha") == theirs["sha"] else theirs["blockers"]}
     rng_from = last.get("sha", "")
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
@@ -6904,10 +6971,18 @@ def cmd_review(a) -> None:
         verdict = parsed["verdict"]
     finally:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"])  # one row per review
-    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "")
+    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", fixed=parsed.get("earlier"))
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")
+        return
+    if poster:
+        try:
+            posted = poster.post(where, n, head, parsed, body, facts["files"])
+        except (gr.GitHubError, ValueError) as e:
+            raise Fail(f"The App could not post the review: {e}. The review is printed above.")
+        bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+        ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
         return
     import tempfile
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
@@ -12784,7 +12859,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
-    sp.add_argument("--post", action="store_true", help="post the review as a comment on the PR (default: a dry run that prints it)")
+    sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
     sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs'")
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")

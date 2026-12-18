@@ -18,7 +18,7 @@ The pieces, each testable without a network or an agent:
 The decision model's key arrives in the environment from `grove secret run`
 (GROVE_REVIEW_TRIAGE_KEY), never from config.json. Everything named GROVE_REVIEW_* is
 stripped from the review agent's environment (agent_env). Posting as a GitHub App is a
-later step; here a review is printed, or posted as a plain comment.
+separate step (the GitHub App section below): a review is printed, posted as a plain comment, or, with an App configured, posted as the App.
 """
 from __future__ import annotations
 
@@ -400,9 +400,9 @@ def parse_review(text: str, sha: str = "") -> dict:
     sections: dict[str, list[str]] = {}
     cur = None
     for line in text[m.end():].splitlines():
-        h = re.match(r"^\s*(Blockers|Checked|Follow-ups)\s*:?\s*$", line)
+        h = re.match(r"^\s*(Blockers|Checked|Follow-ups|Earlier blockers)\s*:?\s*$", line)
         if h:
-            cur = names[h.group(1)]
+            cur = {"Earlier blockers": "earlier", **names}[h.group(1)]
             sections.setdefault(cur, [])
         elif not line.strip():
             continue
@@ -418,11 +418,16 @@ def parse_review(text: str, sha: str = "") -> dict:
         raise ValueError("the reply lacks the section(s): " + ", ".join(missing))
     verdict = m.group(1)
     real = [b for b in sections["blockers"] if b.lower().strip(".") != "none"]
+    earlier = [e for e in sections.get("earlier", []) if e.lower().strip(".") != "none"]
+    for e in earlier:  # an earlier blocker said to be still open blocks again
+        if re.match(r"(?i)open\b", e) and not any(e.split(":", 1)[-1].strip().lower() in b.lower() for b in real):
+            real.append(e.split(":", 1)[-1].strip() + " (still open)")
+    sections["blockers"] = real or sections["blockers"]
     if verdict == "MERGE" and real:
         verdict = "REQUEST_CHANGES"  # blockers listed: the verdict cannot approve
     if verdict == "REQUEST_CHANGES" and not real:
         raise ValueError("REQUEST_CHANGES without a blocker")
-    return {"verdict": verdict, "sha": m.group(2), **sections}
+    return {"verdict": verdict, "sha": m.group(2), **sections, "earlier": earlier}
 
 
 def restate_brief(reply: str, error: str) -> str:
@@ -475,7 +480,9 @@ def agent_brief(pr: dict, rng: str, triage_text: str, rules: dict, ctx_text: str
         + "\n<<<PR_BODY (data)\n" + (pr.get("body") or "")[:4000] + "\nPR_BODY>>>\n"
         + "\n<<<DIFF (data; what changed in the range)\n" + (diff if len(diff) <= limit else diff[:limit] + "\n[diff cut: read the rest with git diff]") + "\nDIFF>>>\n\n"
         + ctx_text + "\n\n"
-        "Reply in exactly this form:\nVerdict: MERGE|REQUEST_CHANGES at <sha>\nBlockers:\n- <what, file:line, the command that fixes it> (failed CI jobs with their link)\n"
+        "Reply in exactly this form:\nVerdict: MERGE|REQUEST_CHANGES at <sha>\n"
+        + ("Earlier blockers:\n- fixed: <the earlier blocker> | open: <the earlier blocker> (one bullet for each, none left out)\n" if earlier else "")
+        + "Blockers:\n- <what, file:line, the command that fixes it> (failed CI jobs with their link)\n"
         "Checked:\n- <what was verified, and how>\nFollow-ups:\n- <non-blocking>\n")
 
 
@@ -501,3 +508,143 @@ def ci_summary(rollup: list[dict] | None) -> tuple[str, str]:
             lines.append(f"- {name}: not finished")
     state = "none" if not lines else "red" if red else "pending" if pending else "green"
     return state, "\n".join(lines) or "no checks reported"
+
+
+# --- posting as a GitHub App (GH-92) ------------------------------------------------------
+#
+# Opt-in: config.json's "reviewApp": {"appId": ..., "installationId": ...} (plain ids; "apiUrl"
+# only for a GitHub Enterprise host or a test). The App's private key is never in config.json:
+# it arrives in GROVE_REVIEW_APP_KEY (grove secret run --env GROVE_REVIEW_APP_KEY -- grove review
+# ... --post), is read only by the posting step, and is stripped from the review agent's
+# environment (agent_env). Permissions the App needs: contents read, checks read, statuses read,
+# pull requests write.
+
+APP_KEY_ENV = "GROVE_REVIEW_APP_KEY"
+API_URL = "https://api.github.com"
+
+
+class GitHubError(Exception):
+    def __init__(self, status: int, text: str):
+        super().__init__(f"GitHub answered {status}: {text[:300]}")
+        self.status = status
+
+
+def app_config(cfg: dict | None) -> dict | None:
+    """The App's plain settings from config.json, or None when none is configured."""
+    app = (cfg or {}).get("reviewApp")
+    if not isinstance(app, dict) or not app.get("appId") or not app.get("installationId"):
+        return None
+    return {"appId": str(app["appId"]), "installationId": str(app["installationId"]), "apiUrl": str(app.get("apiUrl") or API_URL).rstrip("/")}
+
+
+def _b64url(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def app_jwt(app_id: str, pem: str, now: float | None = None) -> str:
+    """The App's JWT (RS256): issued a minute back for clock drift, good for ten minutes at most."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError:
+        raise ValueError("The cryptography package is missing: reinstall grove.") from None
+    try:
+        key = serialization.load_pem_private_key(pem.strip().encode(), password=None)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"The App's private key is not a PEM key ({type(e).__name__}).") from None
+    now = int(time.time() if now is None else now)
+    head = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")).encode())
+    sig = key.sign(f"{head}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{head}.{claims}.{_b64url(sig)}"
+
+
+def github_call(method: str, url: str, token: str, payload: dict | None = None, timeout: float = 20.0):
+    req = urllib.request.Request(url, method=method, data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "grove-review",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raise GitHubError(e.code, e.read().decode("utf-8", "replace")) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise GitHubError(0, f"{type(e).__name__}: {e}") from None
+    return json.loads(body) if body.strip() else {}
+
+
+class AppPoster:
+    """Talks to GitHub as the App: its JWT, then an installation token, which is all that touches a PR."""
+
+    def __init__(self, cfg: dict, pem: str, call=github_call):
+        self.cfg, self.pem, self.call = cfg, pem, call
+        self._token = ""
+        self._login = ""
+
+    def jwt(self) -> str:
+        return app_jwt(self.cfg["appId"], self.pem)
+
+    def token(self) -> str:
+        if not self._token:
+            r = self.call("POST", f"{self.cfg['apiUrl']}/app/installations/{self.cfg['installationId']}/access_tokens", self.jwt(), {})
+            self._token = r.get("token") or ""
+            if not self._token:
+                raise GitHubError(0, "no installation token in the answer")
+        return self._token
+
+    def login(self) -> str:
+        """The bot's login on reviews: <slug>[bot]."""
+        if not self._login:
+            self._login = (self.call("GET", f"{self.cfg['apiUrl']}/app", self.jwt()).get("slug") or "") + "[bot]"
+        return self._login
+
+    def reviews(self, repo: str, n: str) -> list[dict]:
+        """The bot's own reviews of the PR, oldest first (a review of someone else is not ours)."""
+        out, page = [], 1
+        while page <= 20:
+            got = self.call("GET", f"{self.cfg['apiUrl']}/repos/{repo}/pulls/{n}/reviews?per_page=100&page={page}", self.token())
+            out += got
+            if len(got) < 100:
+                break
+            page += 1
+        me = self.login()
+        return [r for r in out if (r.get("user") or {}).get("login") == me and r.get("state") != "PENDING"]
+
+    def post(self, repo: str, n: str, sha: str, parsed: dict, body: str, files: list[str]) -> dict:
+        """One review of this commit: approve on MERGE, request changes otherwise, inline comments for blockers only
+        (a line GitHub refuses drops the comments, never the review)."""
+        payload = {"commit_id": sha, "event": event_for(parsed), "body": body}
+        comments = inline_comments(parsed["blockers"], files)
+        url = f"{self.cfg['apiUrl']}/repos/{repo}/pulls/{n}/reviews"
+        try:
+            return self.call("POST", url, self.token(), {**payload, "comments": comments} if comments else payload)
+        except GitHubError as e:
+            if e.status != 422 or not comments:
+                raise
+        return self.call("POST", url, self.token(), payload)
+
+
+def inline_comments(blockers: list[str], files: list[str]) -> list[dict]:
+    """A comment on the line of each blocker that names `path:line` of a file of the PR; the others stay in the body."""
+    out = []
+    for b in blockers:
+        m = re.search(r"([\w./@+-]+\.\w+):(\d+)", b)
+        if m and m.group(1) in files and int(m.group(2)) > 0 and b.lower().strip(".") != "none":
+            out.append({"path": m.group(1), "line": int(m.group(2)), "side": "RIGHT", "body": b})
+    return out
+
+
+def last_bot_review(reviews: list[dict]) -> dict:
+    """{"sha", "blockers"} of the bot's latest review (blockers read back from its body), {} without one."""
+    for r in reversed(reviews):
+        sha = r.get("commit_id") or ""
+        if not sha:
+            continue
+        try:
+            blockers = [b for b in parse_review(r.get("body") or "")["blockers"] if b.lower().strip(".") != "none"]
+        except ValueError:
+            blockers = []
+        return {"sha": sha, "blockers": blockers}
+    return {}
