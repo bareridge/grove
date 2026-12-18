@@ -553,6 +553,7 @@ class FakeGitHub:
         import http.server
         import threading
         self.calls, self.reviews, self.pub, self.refuse_comments = [], [], pubkey, False
+        self.repo_labels, self.pr_labels, self.labels_status = {}, [], 200
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -567,7 +568,7 @@ class FakeGitHub:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = handle_any  # noqa: N815
+            do_GET = do_POST = do_DELETE = handle_any  # noqa: N815
 
             def log_message(self, *a):
                 pass
@@ -584,6 +585,29 @@ class FakeGitHub:
             return 201, {"token": "inst-token"}
         if auth != "Bearer inst-token":
             return 401, {}
+        if "/labels" in path:
+            if self.labels_status != 200:
+                return self.labels_status, {"message": "Resource not accessible by integration"}
+            from urllib.parse import unquote
+            if method == "GET" and "/issues/" not in path:
+                name = unquote(path.rsplit("/", 1)[1])
+                return (200, self.repo_labels[name]) if name in self.repo_labels else (404, {})
+            if method == "POST" and path.endswith("/labels") and "/issues/" not in path:
+                if body["name"] in self.repo_labels:
+                    return 422, {}
+                self.repo_labels[body["name"]] = body
+                return 201, body
+            if method == "POST":  # issue labels
+                self.pr_labels += [l for l in body["labels"] if l not in self.pr_labels]
+                return 200, [{"name": l} for l in self.pr_labels]
+            if method == "DELETE":
+                name = unquote(path.rsplit("/", 1)[1])
+                if name not in self.pr_labels:
+                    return 404, {}
+                self.pr_labels.remove(name)
+                return 200, []
+        if method == "POST" and path.endswith("/comments"):
+            return 201, {"id": 1}
         if method == "GET" and _re.search(r"/pulls/\d+/reviews", path):
             return 200, self.reviews
         if method == "POST" and path.endswith("/reviews"):
@@ -1342,3 +1366,118 @@ def test_a_changes_requested_body_with_no_fix_items_is_unreadable_not_clear():
         assert gr.last_bot_review([{"commit_id": sha, "body": body}]) == {"sha": sha, "blockers": [], "unreadable": True}
     ok = f"**grove review: approved** \u00b7 `{sha[:12]}`\n\n**Verified**\n- x\n"
     assert gr.last_bot_review([{"commit_id": sha, "body": ok}]) == {"sha": sha, "blockers": []}
+
+
+# --- GH-119: triage's labels on the PR (a fake GitHub only) ----------------------------------
+
+def app_with_triage(sb, pr, app, scores, labels=()):
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    srv, url, _ = fake_decisions_server(lambda: (200, {"answers": {k: {"noul": v} for k, v in scores.items()}}))
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = url
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[{"name": l} for l in labels], files=[{"path": "feature.py"}], additions=2, deletions=0,
+              statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    app.pr_labels = list(labels)
+    return srv
+
+
+def test_label_names_use_the_prefix_and_the_rules_can_rename_them(tmp_path):
+    scores = {"docs": 0.9, "userspace": 0.8, "tested": 0.1, "bug": 0.2}
+    assert sorted(gr.label_names(scores)) == ["grove: docs", "grove: no-test-line", "grove: userspace-risk"]
+    (tmp_path / ".grove").mkdir()
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- docs: documentation\n", encoding="utf-8")
+    assert "documentation" in gr.label_names(scores, gr.load_rules(tmp_path))
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- post: off\n", encoding="utf-8")
+    assert gr.label_plan({"ok": True, "scores": scores}, gr.load_rules(tmp_path), []) is None
+    assert gr.label_plan({"ok": False, "scores": {}}, gr.load_rules(tmp_path / "none"), []) is None
+
+
+def test_labels_are_added_created_once_and_follow_a_re_score(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9}, labels=["full-review", "mine", "grove: bug"])
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Labels: added grove: docs; removed grove: bug" in r.out
+    assert sorted(app.pr_labels) == ["full-review", "grove: docs", "mine"]  # not a label without the prefix was touched
+    creates = [c for c in app.calls if c[0] == "POST" and c[1].endswith("/labels") and "/issues/" not in c[1]]
+    assert [c[3]["name"] for c in creates] == ["grove: docs"] and creates[0][3]["color"] and creates[0][3]["description"]
+    assert len(post_calls(app)) == 1
+
+
+def test_a_dry_run_applies_no_label(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    try:
+        r = sb.grove("review", "demo", "12")
+    finally:
+        srv.shutdown()
+    assert "would add grove: docs" in r.out and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_no_triage_key_leaves_the_labels_alone(sb, pr, app):
+    sb.env.pop("GROVE_REVIEW_TRIAGE_KEY", None)
+    app.pr_labels = ["grove: bug"]
+    sb.grove("review", "demo", "12", "--post")
+    assert app.pr_labels == ["grove: bug"] and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_a_refused_label_call_is_reported_and_the_review_is_still_posted(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    app.labels_status = 403
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Posted as the App" in r.out and len(post_calls(app)) == 1
+    assert "Labels not fully applied" in r.text and "Pull requests: read and write" in r.text
+
+
+def test_without_an_app_the_labels_go_through_gh(tiers, pr):
+    tiers.model["scores"] = {"docs": 0.9, "tested": 0.9}
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "Labels: added grove: docs" in r.out
+    calls = (tiers.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert "api -X GET /repos/" in calls and "api -X POST /repos/" in calls and "/issues/12/labels" in calls
+
+
+
+def test_a_failed_add_is_not_reported_as_added():
+    calls = []
+
+    def api(method, path, payload=None):
+        calls.append((method, path))
+        if method == "GET":
+            raise gr.GitHubError(404, "")
+        if method == "POST" and path.endswith("/issues/12/labels"):
+            raise gr.GitHubError(500, "boom")
+        return {}
+    got = gr.sync_labels(api, "o/r", "12", ["grove: docs"], ["grove: bug"])
+    assert got["added"] == [] and got["error"] and got["removed"] == []  # the removal is not reached after the failed add
+
+
+def test_a_rerun_at_the_same_commit_retries_the_labels_without_a_second_review(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9})
+    app.labels_status = 403
+    try:
+        sb.grove("review", "demo", "12", "--post")
+        assert app.pr_labels == [] and len(post_calls(app)) == 1
+        app.labels_status = 200
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "never two reviews for one commit" in r.out and "Labels: added grove: docs" in r.out
+    assert app.pr_labels == ["grove: docs"] and len(post_calls(app)) == 1
+
+
+def test_a_rerun_after_a_skip_note_retries_the_labels_without_a_second_note(tiers, pr, app):
+    tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 0.9}
+    app.labels_status = 403
+    notes = lambda: [c for c in app.calls if c[0] == "POST" and c[1].endswith("/comments")]  # noqa: E731
+    tiers.grove("review", "demo", "12", "--post")
+    assert len(notes()) == 1 and app.pr_labels == []
+    app.labels_status = 200
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "not posted again" in r.out and len(notes()) == 1 and sorted(app.pr_labels) == ["grove: docs", "grove: no-test-line"]
