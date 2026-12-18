@@ -7070,6 +7070,11 @@ def review_pr(a, gr, poster) -> None:
             raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
         if any((r.get("commit_id") or "") == head for r in mine):
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
+            # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
+            rules = gr.load_rules(path)
+            diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules), rules,
+                          [l["name"] for l in pr.get("labels") or []], bool(a.post))
             return
         theirs = gr.last_bot_review(mine)
         if theirs:
@@ -7119,6 +7124,7 @@ def review_pr(a, gr, poster) -> None:
             return
         if skip_noted(where, n) == head:
             ok(f"PR #{n} already has its skip note for {head[:8]}: not posted again.")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)  # a rerun retries the labels only
             return
         if poster:
             try:

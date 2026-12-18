@@ -597,7 +597,7 @@ class FakeGitHub:
                     return 422, {}
                 self.repo_labels[body["name"]] = body
                 return 201, body
-            if method == "POST":
+            if method == "POST":  # issue labels
                 self.pr_labels += [l for l in body["labels"] if l not in self.pr_labels]
                 return 200, [{"name": l} for l in self.pr_labels]
             if method == "DELETE":
@@ -606,6 +606,8 @@ class FakeGitHub:
                     return 404, {}
                 self.pr_labels.remove(name)
                 return 200, []
+        if method == "POST" and path.endswith("/comments"):
+            return 201, {"id": 1}
         if method == "GET" and _re.search(r"/pulls/\d+/reviews", path):
             return 200, self.reviews
         if method == "POST" and path.endswith("/reviews"):
@@ -1437,3 +1439,45 @@ def test_without_an_app_the_labels_go_through_gh(tiers, pr):
     calls = (tiers.bin / "gh-calls.log").read_text(encoding="utf-8")
     assert "api -X GET /repos/" in calls and "api -X POST /repos/" in calls and "/issues/12/labels" in calls
 
+
+
+def test_a_failed_add_is_not_reported_as_added():
+    calls = []
+
+    def api(method, path, payload=None):
+        calls.append((method, path))
+        if method == "GET":
+            raise gr.GitHubError(404, "")
+        if method == "POST" and path.endswith("/issues/12/labels"):
+            raise gr.GitHubError(500, "boom")
+        return {}
+    got = gr.sync_labels(api, "o/r", "12", ["grove: docs"], ["grove: bug"])
+    assert got["added"] == [] and got["error"] and got["removed"] == []  # the removal is not reached after the failed add
+
+
+def test_a_rerun_at_the_same_commit_retries_the_labels_without_a_second_review(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9})
+    app.labels_status = 403
+    try:
+        sb.grove("review", "demo", "12", "--post")
+        assert app.pr_labels == [] and len(post_calls(app)) == 1
+        app.labels_status = 200
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "never two reviews for one commit" in r.out and "Labels: added grove: docs" in r.out
+    assert app.pr_labels == ["grove: docs"] and len(post_calls(app)) == 1
+
+
+def test_a_rerun_after_a_skip_note_retries_the_labels_without_a_second_note(tiers, pr, app):
+    tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 0.9}
+    app.labels_status = 403
+    notes = lambda: [c for c in app.calls if c[0] == "POST" and c[1].endswith("/comments")]  # noqa: E731
+    tiers.grove("review", "demo", "12", "--post")
+    assert len(notes()) == 1 and app.pr_labels == []
+    app.labels_status = 200
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "not posted again" in r.out and len(notes()) == 1 and sorted(app.pr_labels) == ["grove: docs", "grove: no-test-line"]

@@ -204,6 +204,7 @@ def sync_labels(api, repo: str, n: str, wanted: list[str], current: list[str]) -
     from urllib.parse import quote
     out = {"added": [], "removed": [], "error": ""}
     try:
+        pending = []  # named only once GitHub has accepted the request that adds them
         for name in wanted:
             if name in current:
                 continue
@@ -218,9 +219,10 @@ def sync_labels(api, repo: str, n: str, wanted: list[str], current: list[str]) -
                 except GitHubError as e2:
                     if e2.status != 422:  # 422: made meanwhile
                         raise
-            out["added"].append(name)
-        if out["added"]:
-            api("POST", label_path(repo, n), {"labels": out["added"]})
+            pending.append(name)
+        if pending:
+            api("POST", label_path(repo, n), {"labels": pending})
+            out["added"] = pending
         for name in current:
             if name.startswith(LABEL_PREFIX) and name not in wanted:
                 try:
