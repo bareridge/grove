@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sys
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -32,6 +34,24 @@ if args[:2] == ["pr", "edit"]:
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
     print("https://github.com/acme/demo/pull/99"); sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    prs = json.loads((here / "prs.json").read_text())
+    prs[args[2]]["state"] = "MERGED"
+    prs[args[2]]["mergeCommit"] = {"oid": prs[args[2]]["willMerge"]}
+    (here / "prs.json").write_text(json.dumps(prs)); sys.exit(0)
+def answer(name, default):
+    f = here / name
+    return f.read_text() if f.exists() else default
+if args[:1] == ["api"]:
+    print(answer("protected.json", "true")); sys.exit(0)
+if args[:2] == ["run", "list"]:
+    print(answer("runs.json", '[{"databaseId": 5, "status": "completed", "conclusion": "success"}]')); sys.exit(0)
+if args[:2] == ["run", "watch"]:
+    sys.exit(0)
+if args[:2] == ["release", "view"]:
+    sys.exit(0 if (here / "releases.txt").exists() else 1)
+if args[:2] == ["release", "create"]:
+    (here / "releases.txt").write_text(args[2]); print("https://github.com/acme/demo/releases/tag/" + args[2]); sys.exit(0)
 sys.exit(1)
 '''
 
@@ -365,3 +385,154 @@ def test_the_plan_shows_each_prs_test_line(sb):
     world(sb)
     r = sb.grove("release", "demo", "--dry-run")
     assert "test: ran a" in r.out and "test: none in the PR" in r.out
+
+
+# --- merge, tag, publish ------------------------------------------------------------------
+
+BOXES = "- [x] #3 Add a: ran a\n- [x] #4 Fix b\n"
+
+
+def merge_world(sb, body=BOXES, review="", **release):
+    """The release PR opened and, as GitHub would have, ready to merge: its merge commit made in the base clone."""
+    base = world(sb, **release)
+    sb.grove("release", "demo")
+    sb.git("fetch", "-q", "origin", cwd=base)
+    sb.git("merge", "-q", "--no-ff", "-m", "Merge pull request #99 from acme/quick-Release0.1.1", "origin/quick-Release0.1.1", cwd=base)
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sha = sb.git("rev-parse", "HEAD", cwd=base)
+    sb.set_pr(99, body=body, willMerge=sha, reviewDecision=review, mergeable="MERGEABLE", mergeCommit=None)
+    return base, sha
+
+
+def tty_grove(sb, answer, *args):
+    """grove with a real terminal on stdin and stdout, the answer typed ahead: (exit code, stderr)."""
+    import pty
+    master, slave = pty.openpty()
+    try:
+        os.write(master, answer.encode())
+        r = subprocess.run([sys.executable, str(sb.tool / "grove.py"), *args], cwd=sb.root, env=sb.env, stdin=slave, stdout=slave,
+                           stderr=subprocess.PIPE, text=True, errors="replace", timeout=180)
+    finally:
+        os.close(master)
+        os.close(slave)
+    return r.returncode, r.stderr
+
+
+def merges(sb):
+    return [json.loads(l) for l in sb.calls("gh") if json.loads(l)[:2] == ["pr", "merge"]]
+
+
+needs_tty = pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+
+
+def test_nobody_but_a_person_at_a_terminal_says_yes(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert gr.person_says_yes("Merge?") is False
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _="": "y")
+    assert gr.person_says_yes("Merge?") is True
+    monkeypatch.setattr("builtins.input", lambda _="": "")
+    assert gr.person_says_yes("Merge?") is False
+
+
+def test_without_merge_nothing_new_happens(sb):
+    merge_world(sb)
+    r = sb.grove("release", "demo")
+    assert "--merge" in r.out and not merges(sb)
+
+
+def test_no_terminal_no_merge_even_for_an_unprotected_branch(sb):
+    base, _ = merge_world(sb)
+    (sb.bin / "protected.json").write_text("false")
+    r = sb.grove("release", "demo", "--merge", input="y\n", ok=False)
+    assert "person's yes" in r.err and not merges(sb)
+    assert sb.git("tag", "--list", "v0.1.1", cwd=base) == ""
+
+
+@needs_tty
+def test_a_no_at_the_prompt_merges_nothing(sb):
+    merge_world(sb)
+    code, err = tty_grove(sb, "n\n", "release", "demo", "--merge")
+    assert code == 1 and "person's yes" in err and "(protected)" in err and not merges(sb)
+
+
+@needs_tty
+def test_a_yes_merges_tags_the_merge_commit_and_makes_the_release(sb):
+    base, sha = merge_world(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    [m] = merges(sb)
+    assert "--admin" not in m and "--merge" in m
+    assert sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    assert (sb.bin / "releases.txt").read_text() == "v0.1.1"
+    # run again: everything happened, nothing is repeated
+    r = sb.grove("release", "demo", "--merge")
+    assert "done already" in r.out and len(merges(sb)) == 1
+
+
+@needs_tty
+def test_an_unticked_box_blocks_unless_held_out_or_allowed(sb):
+    merge_world(sb, body="- [x] #3 Add a\n- [ ] #4 Fix b\n")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "#4" in err and "unticked" in err and not merges(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge", "--allow-untested")
+    assert code == 0, err
+    assert len(merges(sb)) == 1
+
+
+@needs_tty
+def test_a_held_out_pr_does_not_block(sb):
+    world(sb)
+    sb.grove("release", "demo", "--hold", "4")
+    base = sb.dev / "demo" / "main"
+    sb.git("fetch", "-q", "origin", cwd=base)
+    sb.git("merge", "-q", "--no-ff", "-m", "Merge pull request #99", "origin/quick-Release0.1.1", cwd=base)
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    sb.set_pr(99, body="- [x] #3 Add a\n- [ ] #4 Fix b (held out)\n", willMerge=sb.git("rev-parse", "HEAD", cwd=base), reviewDecision="")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+
+
+@needs_tty
+def test_a_required_review_is_only_passed_with_admin(sb):
+    merge_world(sb, review="REVIEW_REQUIRED")
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "required review" in err and not merges(sb)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge", "--admin")
+    assert code == 0, err
+    assert "--admin" in merges(sb)[0]
+
+
+@needs_tty
+def test_an_existing_tag_elsewhere_is_never_moved(sb):
+    base, sha = merge_world(sb)
+    sb.git("tag", "v0.1.1", "v0.1.0", cwd=base)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "already exists" in err
+    assert sb.git("tag", "--list", "v0.1.1", cwd=sb.origin / "demo.git") == ""
+
+
+@needs_tty
+def test_resumes_after_the_merge_and_after_the_tag(sb):
+    base, sha = merge_world(sb, workflow="release.yml")
+    (sb.bin / "runs.json").write_text('[{"databaseId": 5, "status": "completed", "conclusion": "failure"}]')
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 1 and "release.yml finished failure" in err
+    assert len(merges(sb)) == 1 and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+    (sb.bin / "runs.json").write_text('[{"databaseId": 6, "status": "completed", "conclusion": "success"}]')
+    r = sb.grove("release", "demo", "--merge")  # no terminal needed: the merge is not asked again
+    assert "succeeded" in r.out and len(merges(sb)) == 1
+    assert not (sb.bin / "releases.txt").exists()  # the workflow makes the release, not grove
+
+
+def test_a_merged_pr_is_not_merged_again(sb):
+    base, sha = merge_world(sb)
+    sb.set_pr(99, state="MERGED", mergeCommit={"oid": sha}, willMerge=sha, body=BOXES)
+    sb.grove("release", "demo", "--merge")
+    assert not merges(sb) and sb.git("rev-parse", "v0.1.1^{commit}", cwd=sb.origin / "demo.git") == sha
+
+
+def test_the_workflow_key_is_checked():
+    assert gr.validate({"workflow": 3}) == ["'workflow' is a string"]
+    assert gr.validate({"workflow": "release.yml"}) == []

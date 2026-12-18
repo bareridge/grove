@@ -525,11 +525,16 @@ Some projects (the Linux kernel and bootloaders among them) require a human `Sig
 
 ### `grove release`
 
-`grove release [<repo>] [<version>|patch|minor|major] [--dry-run] [--hold <PR#,...>] [--restart] [--skip-pre-finish]`: cut a release of a repo, driven by the repo's `release` policy rather than by steps of grove's own. This first part plans a release and opens its release PR; merging, tagging, publishing, downstream pins and the announcement come later, so the PR is merged and tagged by hand for now. A new command: nothing changes until it is run.
+`grove release [<repo>] [<version>|patch|minor|major] [--dry-run] [--hold <PR#,...>] [--restart] [--skip-pre-finish] [--merge [--admin] [--allow-untested]]`: cut a release of a repo, driven by the repo's `release` policy rather than by steps of grove's own. Without `--merge` it plans a release and opens its release PR, and the PR is merged and tagged by hand; downstream pins and the announcement come later. A new command: nothing changes until it is run, and `--merge` is a step you ask for.
 
 1. **Plan.** The last release tag (by the policy's `tag` format, default `v{version}`), the PRs merged since (found in the merge and squash subjects of `origin/<from>`, then read with `gh`: title, labels, the issues they close, their test line), and the next version. Every release is +0.0.1 (`patch`); `minor`, `major` or an exact `X.Y.Z` only when asked. `--dry-run` prints the plan and stops, changing nothing.
 2. **Prepare.** A worktree and branch of their own (`quick-Release<version>`, cut from `origin/<from>`): the version set in each version file (only the file's own version, not a dependency's), then the policy's `prepare` commands (lockfiles, generated files); one commit, pushed.
 3. **Release PR.** Into the stable branch; its body is the release notes (grouped by label: breaking, features, fixes, other; breaking and `userspace` changes called out first) and a test list, a box per PR with its test line. `--hold 12,13` marks PRs held out of the blocking boxes. Before anything is pushed the release commit goes through the same checks as any push of grove's: the repo's `commitRules` (a required sign-off is added with `-s`), its identity, and its `preFinish` check (`--skip-pre-finish` skips it, recorded in the PR body). `grove release minor` inside a repo's folder is that repo's minor release; an unknown name is refused. Pre-release tags (`v1.3.0-edge.7`) are not releases, the version files are read from the branch being released rather than the base clone's checkout, and a version file that links outside the worktree is refused. An open release PR for the branch is reused, not created again.
+4. **Merge** (`--merge`). Asks before merging, and only a person's yes at a terminal counts: piped input, a script or an agent gets no merge, protected branch or not (the prompt says when the branch is protected, by the policy's `protected` or by GitHub, or when that cannot be told). It refuses while a box in the release PR's test list is unticked, unless that PR was held out (`--hold`) or `--allow-untested` is given, while the PR is a draft or conflicts, and while a required review is missing or changes are requested, unless `--admin` is given (that passes `--admin` to `gh pr merge`; it is never added otherwise). The merge is a merge commit; a PR merged already is not merged again.
+5. **Tag.** The merge commit, in the policy's `tag` format, pushed. A tag that exists at the merge commit is kept; one that exists anywhere else is refused and never moved.
+6. **Publish.** With the policy's `workflow` (a workflow file name, e.g. `release.yml`) it waits for that workflow's run on the merge commit and fails if it does not succeed, leaving the release to the workflow; without one it makes the GitHub release from the notes (`gh release create --verify-tag`), unless it exists.
+
+Each step is recorded: run `grove release <repo> --merge` again after a failed one and it resumes from there, without merging, tagging or releasing twice.
 
 Progress is kept in `~/.grove/release/<repo>.json`: run again after a failed step (a `prepare` command, `gh`) and it resumes, without opening a second PR; `--restart` forgets it.
 
@@ -540,7 +545,7 @@ The `release` section of the policy (`grove policy <repo> --set release='<json>'
   "stable": "main", "from": "edge",
   "versionFiles": ["pyproject.toml", "package.json"],
   "prepare": ["uv lock", "bun install"],
-  "tag": "v{version}", "preRelease": "{version}-edge.0",
+  "tag": "v{version}", "workflow": "release.yml", "preRelease": "{version}-edge.0",
   "downstream": [{"repo": "my-app", "pin": "package.json", "prepare": ["bun install"]}],
   "announce": "notify"
 }

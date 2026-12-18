@@ -1,14 +1,21 @@
 """grove release: cut a release of any repo grove manages, driven by the repo's `release` policy.
 
     grove release [<repo>] [<version>|patch|minor|major] [--dry-run] [--hold <PR#,...>] [--restart]
+                  [--merge [--admin] [--allow-untested]]
 
 1. Plan     the last release tag, the PRs merged since (title, labels, linked issue), the next version
             (+0.0.1 unless minor, major or a version is asked for).
 2. Prepare  a branch of its own: the version set in every version file, the repo's `prepare`
             commands, release notes written from the PRs.
 3. Release PR  into the stable branch; its body is the notes plus a test list, a box per PR.
-This is the first part: plan, --dry-run, prepare and the release PR. Merging, tagging, publishing,
-downstream pins and the announcement are later parts; the policy already accepts their keys.
+Without --merge that is all it does. With --merge it goes on:
+
+4. Merge    asks first (only a person's yes at a terminal counts, protected branch or not; never past a
+            required review unless --admin), and refuses while a box in the release PR's test list is
+            unticked unless the PR is held out or --allow-untested is given.
+5. Tag      the merge commit, in the policy's tag format.
+6. Publish  waits for the repo's release workflow (policy `workflow`), else makes a GitHub release.
+Downstream pins and the announcement are a later part; the policy already accepts their keys.
 
 It stops where a person must act (the merge) or a step fails, and runs again from
 there: its progress is kept in ~/.grove/release/<repo>.json. A repo with no `release` policy gets
@@ -17,7 +24,7 @@ the defaults detected from its manifests and its default branch. Nothing happens
 The policy (`grove policy <repo> --set release='<json>'`, or `none`):
 
     {"stable": "main", "from": "edge", "versionFiles": ["pyproject.toml"], "prepare": ["uv lock"],
-     "tag": "v{version}", "preRelease": "{version}-edge.0",
+     "tag": "v{version}", "workflow": "release.yml", "preRelease": "{version}-edge.0",
      "downstream": [{"repo": "app", "pin": "package.json", "prepare": ["bun install"]}],
      "announce": "notify"}
 """
@@ -27,9 +34,10 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "preRelease", "downstream", "announce")
+RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "workflow", "preRelease", "downstream", "announce")
 MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "build.gradle", "build.gradle.kts")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 BREAKING_LABELS = ("breaking", "breaking-change", "major")
@@ -37,6 +45,17 @@ FEATURE_LABELS = ("feature", "enhancement", "feat", "minor")
 SECTIONS = (("Breaking changes", BREAKING_LABELS), ("Features", FEATURE_LABELS),
             ("Fixes", ("bug", "fix", "bugfix")), ("Other changes", ()))
 USERSPACE_LABELS = ("userspace", "userspace-change")
+
+
+RUN_POLLS, RUN_POLL_SECONDS = 20, 6  # how long to look for the release workflow's run on the tag's commit
+
+
+def person_says_yes(question: str) -> bool:
+    """A person's yes to a merge: asked at a terminal, and only there. Piped input, a script or an agent
+    is no person, so with no terminal the answer is no (and nothing is merged)."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
 class ReleaseError(Exception):
@@ -65,7 +84,7 @@ def validate(raw) -> list[str]:
     if not isinstance(raw, dict):
         return ["release is an object"]
     out = [f"unknown key '{k}' (one of {', '.join(RELEASE_KEYS)})" for k in raw if k not in RELEASE_KEYS]
-    for k in ("stable", "from", "tag", "preRelease", "announce"):
+    for k in ("stable", "from", "tag", "workflow", "preRelease", "announce"):
         if k in raw and raw[k] is not None and not isinstance(raw[k], str):
             out.append(f"'{k}' is a string")
     for k in ("versionFiles", "prepare"):
@@ -115,6 +134,7 @@ def normalize(raw: dict | None, default_branch: str, root: Path | None = None, s
         "versionFiles": list(files),
         "prepare": list(raw.get("prepare") or []),
         "tag": raw.get("tag") or "v{version}",
+        "workflow": raw.get("workflow") or None,
         "preRelease": raw.get("preRelease") or None,
         "downstream": [dict(x, prepare=list(x.get("prepare") or [])) for x in raw.get("downstream") or []],
         "announce": raw.get("announce") or None,
@@ -540,6 +560,122 @@ class Release:
         self.save(pr=number, pr_url=url, branch=branch, notes=notes)
         g.ok(f"Release PR: {url}")
 
+    # -- 4. merge
+    def merge(self, p: dict, held: set[int]) -> None:
+        g, a = self.g, self.a
+        n = self.state.get("pr")
+        if not n:
+            raise ReleaseError("No release PR is recorded: run grove release " + self.repo + " first.")
+        pr = self.gh_json("pr", "view", str(n), *self.R, "--json",
+                          "number,state,isDraft,mergeable,reviewDecision,baseRefName,body,mergeCommit,url")
+        if pr.get("state") == "MERGED":
+            sha = (pr.get("mergeCommit") or {}).get("oid") or ""
+            if not sha:
+                raise ReleaseError(f"#{n} is merged but gh gave no merge commit: tag it by hand.")
+            g.ok(f"#{n} is merged already ({sha[:9]}): not merging again.")
+            self.save(merge_sha=sha)
+            return
+        if pr.get("state") == "CLOSED":
+            raise ReleaseError(f"The release PR #{n} was closed without merging: grove release {self.repo} --restart starts again.")
+        left = unticked(pr.get("body") or "", held)
+        if left and not getattr(a, "allow_untested", False):
+            raise ReleaseError("Not releasing what was not tested: the box is unticked for "
+                               + ", ".join(f"#{x}" for x in left)
+                               + f" in the release PR ({pr.get('url') or n}). Tick it once tested, hold the PR out"
+                               + " (--hold), or pass --allow-untested.")
+        if pr.get("isDraft"):
+            raise ReleaseError(f"#{n} is a draft: mark it ready first.")
+        if str(pr.get("mergeable", "")).upper() == "CONFLICTING":
+            raise ReleaseError(f"#{n} conflicts with {self.policy['stable']}: resolve it, then run grove release {self.repo} --merge again.")
+        admin = bool(getattr(a, "admin", False))
+        if str(pr.get("reviewDecision") or "").upper() in ("REVIEW_REQUIRED", "CHANGES_REQUESTED") and not admin:
+            raise ReleaseError(f"#{n} still needs its required review ({pr['reviewDecision'].lower().replace('_', ' ')}): "
+                               "get it, or merge past it with an explicit --admin.")
+        protected = self.protected()
+        if not person_says_yes(f"Merge release PR #{n} into {self.policy['stable']}"
+                               f"{' (protected)' if protected else ''}{' with --admin' if admin else ''}?"):
+            raise ReleaseError(f"Merging #{n} needs a person's yes, asked at a terminal"
+                               + (f" ({self.policy['stable']} is protected)" if protected else "")
+                               + f". Nothing was merged; run grove release {self.repo} --merge in one.")
+        code, out = g.gh_run(["pr", "merge", str(n), *self.R, "--merge", *(["--admin"] if admin else [])], cwd=self.base)
+        if code:
+            raise ReleaseError(f"gh pr merge failed: {out.strip()}")
+        pr = self.gh_json("pr", "view", str(n), *self.R, "--json", "state,mergeCommit")
+        sha = (pr.get("mergeCommit") or {}).get("oid") or ""
+        if pr.get("state") != "MERGED" or not sha:
+            raise ReleaseError(f"#{n} is not merged yet ({pr.get('state')}): checks may still be running. "
+                               f"Run grove release {self.repo} --merge again when it is.")
+        self.save(merge_sha=sha)
+        g.ok(f"Merged #{n}: {sha[:9]}")
+
+    def protected(self) -> bool:
+        """The policy says protected, or GitHub does (or cannot be asked: then it is treated as protected)."""
+        if self.g.policy(self.entry).get("protected"):
+            return True
+        data, _ = self.g.gh_json(["api", f"repos/{self.slug or '{owner}/{repo}'}/branches/{self.policy['stable']}", "--jq", ".protected"],
+                                 cwd=self.base)
+        return data is not False
+
+    # -- 5. tag
+    def tag(self, p: dict) -> None:
+        g = self.g
+        sha, tag = self.state.get("merge_sha"), p["tag"]
+        if not sha:
+            raise ReleaseError("The merge commit is not known: run grove release " + self.repo + " --merge again.")
+        self.git("fetch", "--tags", "--quiet", self.remote)
+        stable = f"{self.remote}/{self.policy['stable']}"
+        r = subprocess.run(["git", "merge-base", "--is-ancestor", sha, stable], cwd=self.base)
+        if r.returncode:
+            raise ReleaseError(f"The merge commit {sha[:9]} is not on {stable}: fetch and look before tagging.")
+        have = self.git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False)
+        if have and have != sha:
+            raise ReleaseError(f"The tag {tag} already exists at {have[:9]}, not at the merge commit {sha[:9]}: "
+                               "not moving it. Look at it, delete or keep it by hand, and run again.")
+        if not have:
+            self.git("tag", "-a", tag, sha, "-m", f"Release {tag}")
+        on_remote = subprocess.run(["git", "ls-remote", "--exit-code", "--tags", self.remote, f"refs/tags/{tag}"], cwd=self.base,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        if not on_remote:
+            self.git("push", self.remote, f"refs/tags/{tag}")
+        g.ok(f"Tag {tag} -> {sha[:9]}" + (" (it was there already)" if have and on_remote else ""))
+
+    # -- 6. publish
+    def publish(self, p: dict) -> None:
+        g = self.g
+        tag, sha, wf = p["tag"], self.state.get("merge_sha"), self.policy.get("workflow")
+        if wf:
+            run = None
+            for i in range(RUN_POLLS):
+                runs = self.gh_json("run", "list", *self.R, "--workflow", wf, "--commit", sha, "--json",
+                                    "databaseId,status,conclusion", "--limit", "5")
+                if runs:
+                    run = runs[0]
+                    break
+                if i + 1 < RUN_POLLS:
+                    time.sleep(RUN_POLL_SECONDS)
+            if not run:
+                raise ReleaseError(f"No run of {wf} on {sha[:9]} yet: is it triggered by the tag? Run grove release {self.repo} --merge again to keep waiting.")
+            if run.get("status") == "completed":
+                if run.get("conclusion") != "success":
+                    raise ReleaseError(f"{wf} finished {run.get('conclusion')} (run {run['databaseId']}): fix it and re-run it, then grove release {self.repo} --merge.")
+            else:
+                g.step(f"Waiting for {wf} (run {run['databaseId']}) ...")
+                code, out = g.gh_run(["run", "watch", str(run["databaseId"]), *self.R, "--exit-status"], cwd=self.base)
+                if code:
+                    raise ReleaseError(f"{wf} failed (run {run['databaseId']}): {g.last_line(out)}. Fix it and re-run it, then grove release {self.repo} --merge.")
+            g.ok(f"{wf} succeeded for {tag}.")
+            return
+        code, _ = g.gh_run(["release", "view", tag, *self.R], cwd=self.base)
+        if code == 0:
+            g.ok(f"The GitHub release {tag} exists already.")
+            return
+        notes_file = self.state_path.with_suffix(".notes.md")
+        notes_file.write_text(self.state.get("notes") or f"Release {tag}\n", encoding="utf-8")
+        code, out = g.gh_run(["release", "create", tag, *self.R, "--title", tag, "--notes-file", str(notes_file), "--verify-tag"], cwd=self.base)
+        if code:
+            raise ReleaseError(f"gh release create failed: {out.strip()}")
+        g.ok(f"GitHub release {tag}: {g.last_line(out)}")
+
     # -- the whole
     def run(self) -> None:
         g, a = self.g, self.a
@@ -565,7 +701,17 @@ class Release:
         else:
             self.prepare(p, held | set(self.state.get("held", [])))
             self.mark("prepared")
-        g.note("Next: review and merge the release PR (a person's step), then tag it. grove release does not merge or tag yet.")
+        if not getattr(a, "merge", False):
+            g.note(f"Next: grove release {self.repo} --merge (asks before merging, then tags and publishes), or merge the release PR yourself.")
+            return
+        all_held = held | set(self.state.get("held", []))
+        for name, step in (("merged", lambda: self.merge(p, all_held)), ("tagged", lambda: self.tag(p)), ("published", lambda: self.publish(p))):
+            if self.done(name):
+                g.ok(f"{name}: done already.")
+                continue
+            step()
+            self.mark(name)
+        g.ok(f"Released {p['tag']} of {self.repo}.")
 
 
 def main(g, a) -> int:
