@@ -8,6 +8,9 @@
 //   GET  /secret/pair            the page that registers a passkey
 //   POST /secret/pair/begin      {code} -> a challenge, if the code is live
 //   POST /secret/pair/finish     {code, ...registration} -> registers the passkey
+//   POST /secret/pair/phone      {name} -> {id, expires, challenge, user}: asks a paired phone to approve a registration (no code)
+//   GET  /secret/pair/phone/<id>  -> {state: "waiting" | "approved" | "denied" | "expired"}
+//   (finish takes {request: <id>, ...registration} in place of {code, ...})
 //   GET  /secret/_/<file>        the page's own script and style
 //
 // Every route sits behind the bridge's login like the rest. The page loads no third-party code
@@ -48,6 +51,8 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
   const now = o.now ?? Date.now;
   /** The challenge handed out for a pairing code, so the registration answers this one. */
   const challenges = new Map<string, { challenge: string; user: string }>();
+  /** The one registration waiting on a phone: a new ask replaces it. `state` follows the phone's answer. */
+  let phone: { id: string; challenge: string; user: string; expires: number; state: "waiting" | "approved" | "denied"; cancel: () => void } | null = null;
   let fails: number[] = [];
   const tooMany = () => {
     fails = fails.filter((t) => t > now() - PAIR_WINDOW);
@@ -68,6 +73,14 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       return null;
     }
   }
+
+  /** A short browser name from the User-Agent, for the card (it is only a label). */
+  const browserOf = (ua: string | null) => {
+    const m = /(Edg|OPR|Firefox|Chrome|Safari)\/[\d.]+/.exec(ua ?? "");
+    const n = m ? { Edg: "Edge", OPR: "Opera" }[m[1] as string] ?? m[1] : "a browser";
+    const os = /Windows|Android|iPhone|iPad|Mac OS X|Linux/.exec(ua ?? "")?.[0];
+    return os ? `${n} on ${os}` : n;
+  };
 
   return async (req, ctx) => {
     const path = ctx.url.pathname.replace(/\/+$/, "");
@@ -129,6 +142,28 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
       return err ? fixed(400, err) : json({ ok: true });
     }
 
+    if (req.method === "POST" && a === "pair" && b === "phone" && parts.length === 3) {
+      const m = await body(req, ctx);
+      if (!m) return fixed(400, "That request wasn't accepted.");
+      phone?.cancel();
+      phone = null;
+      const name = typeof m.name === "string" ? m.name.trim().slice(0, 60) : "";
+      const r = o.broker.pairRequest({ browser: browserOf(req.headers.get("user-agent")), name });
+      if (!r.id) return fixed(409, "No phone is paired to approve this. Use the code from the terminal.");
+      const mine = { id: r.id, challenge: randomBytes(32).toString("base64url"), user: randomBytes(16).toString("base64url"), expires: r.expires, state: "waiting" as "waiting" | "approved" | "denied", cancel: r.cancel };
+      phone = mine;
+      void r.done.then((out) => {
+        if (mine.state === "waiting") mine.state = out.ok ? "approved" : "denied";
+      });
+      return json({ id: mine.id, expires: mine.expires, challenge: mine.challenge, user: mine.user });
+    }
+
+    if (req.method === "GET" && a === "pair" && b === "phone" && parts.length === 4) {
+      if (!phone || phone.id !== parts[3]) return json({ state: "expired" });
+      if (phone.state === "waiting" && phone.expires <= now()) return json({ state: "expired" });
+      return json({ state: phone.state });
+    }
+
     if (req.method === "POST" && a === "pair" && b === "begin" && parts.length === 3) {
       const m = await body(req, ctx);
       if (!m || tooMany()) return fixed(400, "That code isn't valid.");
@@ -142,19 +177,25 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; now?: () => num
     if (req.method === "POST" && a === "pair" && b === "finish" && parts.length === 3) {
       const m = await body(req, ctx);
       const bad = () => (fails.push(now()), fixed(400, "That registration wasn't accepted."));
-      if (!m || tooMany() || typeof m.code !== "string") return bad();
-      const asked = challenges.get(m.code);
-      if (!asked || !o.keys.codeValid(m.code)) return bad();
+      if (!m || tooMany()) return bad();
+      // Either a live one-time code, or the registration a paired phone approved.
+      const byPhone = typeof m.request === "string" && typeof m.code !== "string";
+      if (!byPhone && typeof m.code !== "string") return bad();
+      const asked = byPhone ? (phone && phone.id === m.request && phone.state === "approved" && phone.expires > now() ? phone : undefined) : challenges.get(m.code as string);
+      if (!asked || (!byPhone && !o.keys.codeValid(m.code))) return bad();
       const r = checkRegistration({ origin: ctx.origin, challenge: asked.challenge, credentialId: m.credentialId, publicKey: m.publicKey, alg: m.alg, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON });
       if (!r.ok || !rpIdOf(ctx.origin) || !passkeyKey(r.passkey.publicKey, r.passkey.alg)) {
         o.broker.record({ event: "refused", note: `passkey registration: ${r.ok ? "bad key" : r.why}` });
         return bad();
       }
-      o.keys.spendCode(m.code);
-      challenges.delete(m.code);
+      if (byPhone) phone = null;
+      else {
+        o.keys.spendCode(m.code);
+        challenges.delete(m.code as string);
+      }
       const err = await o.keys.addPasskey({ ...r.passkey, name: typeof m.name === "string" ? m.name : "" });
       if (err) return fixed(400, err);
-      o.broker.record({ event: "paired", device: o.keys.passkeyByCredential(r.passkey.credentialId)?.id, note: "passkey" });
+      o.broker.record({ event: "paired", device: o.keys.passkeyByCredential(r.passkey.credentialId)?.id, note: byPhone ? "passkey, approved on a phone" : "passkey" });
       return json({ ok: true });
     }
 

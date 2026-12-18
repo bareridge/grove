@@ -16,7 +16,7 @@ export type Scope = "once" | "worktree";
 export interface PendingRequest {
   id: string;
   /** What is asked for: absent (a bridge before secure input) or `read` for a 1Password reference, `input` for a value the phone's user types. */
-  kind?: "read" | "input" | "vault" | "approve";
+  kind?: "read" | "input" | "vault" | "approve" | "pair";
   /** The 1Password reference (`""` for an input or vault request). */
   ref: string;
   /** Input: the environment variable's name, and what to call it on the phone. Vault: the secret's name (`grove/<name>`), when the operation has one. */
@@ -325,7 +325,7 @@ export class Broker {
     }
     if (m.decision === "approve" && w.req.kind === "input") return refuse("That request wants a typed value: answer it with secrets.provide.", w, device.id);
     if (m.decision === "approve" && w.req.kind === "vault") return refuse("That request unseals the vault: answer it with vault.unseal.", w, device.id);
-    if (m.decision === "approve" && w.req.kind === "approve" && scope !== "once") return refuse("An approval is for this request only: the scope is once.", w, device.id);
+    if (m.decision === "approve" && (w.req.kind === "approve" || w.req.kind === "pair") && scope !== "once") return refuse("An approval is for this request only: the scope is once.", w, device.id);
     if (m.decision === "approve" && scope === "worktree" && !w.worktree) return refuse("This request has no worktree to scope an approval to.", w, device.id);
 
     this.drop(w.req.id);
@@ -334,7 +334,7 @@ export class Broker {
       w.settle({ ok: false, error: "Denied." });
       return null;
     }
-    if (w.req.kind === "approve") {
+    if (w.req.kind === "approve" || w.req.kind === "pair") {
       this.o.audit({ at: this.now(), event: "approved", request: w.req.id, ref: w.req.ref, what: w.req.what, detail: w.req.detail, worktree: w.worktree, agent: w.req.agent, command: w.req.command, device: device.id, scope });
       w.settle({ ok: true, approved: true, device: device.id, request: w.req.id });
       return null;
@@ -462,6 +462,22 @@ export class Broker {
     if (this.o.enabled && !this.o.enabled()) return this.none("Secrets are switched off on this bridge.", { ...b, ref: "" });
     if (!this.o.keys.phones.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
     return this.enqueue({ kind: "vault", ref: "", ...b }, ttl, tell);
+  }
+
+  /**
+   * A desktop browser asks for its passkey registration to be approved from a paired phone
+   * (the page at /secret/pair). The phone's signed approval is the same as a valid pairing code.
+   * `browser` and `name` are shown on the card; neither is a secret. With no phone paired the
+   * answer is an immediate refusal, and the page keeps the code path.
+   */
+  pairRequest(a: { browser: string; name: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
+    const none = { worktree: "", agent: "", command: "", reason: "" };
+    const what = "register a browser passkey";
+    if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
+    if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
+    const detail = `Browser: ${a.browser.slice(0, 60) || "unknown"}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}`;
+    const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
+    return { ...r, expires: this.waiting.get(r.id)!.req.expires };
   }
 
   /** A waiting request, as the vault part checks it (null once answered, lapsed or unknown). */
