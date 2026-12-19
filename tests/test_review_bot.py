@@ -314,6 +314,79 @@ def test_review_post_comments_and_the_next_one_builds_on_it(sb, pr):
     assert "def f():" in (sb.root / "brief.txt").read_text(encoding="utf-8")
 
 
+def test_non_app_same_head_rerun_keeps_earlier_blockers(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    blocker = "feature.py:1 f returns 1 instead of 2"
+
+    # First run posts changes requested with a blocker and saves it in last/*#12.json.
+    changes_agent = sb.root / "changes_agent.py"
+    changes_agent.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        f"print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. {blocker}\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {changes_agent}"
+    first = sb.grove("review", "demo", "12", "--post")
+    assert "Posted as a comment" in first.out
+    first_posted = (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert "**grove review: changes requested** \u00b7 `" + pr[:12] + "`" in first_posted
+    assert blocker in first_posted
+    (last,) = (sb.home / ".grove" / "review" / "last").glob("*#12.json")
+    assert json.loads(last.read_text(encoding="utf-8")) == {"sha": pr, "blockers": [blocker]}
+    calls_after_first = (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert calls_after_first.count("--comment") == 1
+    assert "--approve" not in calls_after_first
+
+    # Same-head rerun where the agent approves without answering the earlier blocker is refused.
+    unans_agent = sb.root / "unans_agent.py"
+    unans_agent.write_text(
+        "import pathlib, re, sys\nbrief = sys.stdin.read()\np = pathlib.Path(sys.argv[1])\n"
+        "if not p.exists(): p.write_text(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief)\n"
+        "tag = sha.group(1)[:12] if sha else re.search(r'approve at ([0-9a-f]{12})', brief).group(1)\n"
+        "print('Result: approve at ' + tag + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    first_brief = sb.root / "first-brief.txt"
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {unans_agent} {first_brief}"
+    unanswered = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert unanswered.code != 0
+    assert "does not answer earlier item(s) 1" in unanswered.text
+    assert f"{pr}..{pr}" not in unanswered.out and f"{pr[:12]}..{pr[:12]}" not in unanswered.out
+    assert "the whole PR" in unanswered.out
+    brief = first_brief.read_text(encoding="utf-8")
+    assert f"{pr}..{pr}" not in brief and f"{pr[:12]}..{pr[:12]}" not in brief
+    assert "def f():" in brief
+    assert f"Earlier items to say are fixed or not:\n1. {blocker}" in brief
+    assert json.loads(last.read_text(encoding="utf-8")) == {"sha": pr, "blockers": [blocker]}
+    assert (sb.bin / "gh-calls.log").read_text(encoding="utf-8").count("--comment") == 1
+
+    # Same-head rerun that answers the blocker as still open keeps it and posts changes requested as a comment.
+    open_agent = sb.root / "open_agent.py"
+    open_agent.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- open: 1 still returns 1\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {open_agent}"
+    rerun = sb.grove("review", "demo", "12", "--post")
+    assert "Posted as a comment" in rerun.out
+    posted = (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert "**grove review: changes requested** \u00b7 `" + pr[:12] + "`" in posted
+    assert "**Since the last review**" in posted and blocker in posted
+    assert json.loads(last.read_text(encoding="utf-8")) == {
+        "sha": pr,
+        "blockers": [f"{blocker} (earlier item, not confirmed fixed)"],
+    }
+    calls_after_rerun = (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert calls_after_rerun.count("--comment") == 2 and "--approve" not in calls_after_rerun
+    rows = [json.loads(l) for l in (sb.home / ".grove" / "review" / "shadow.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["verdict"] == "REQUEST_CHANGES"
+
+
 def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
     sb.repos[0]["autoReview"] = True
     sb.save_repos()
