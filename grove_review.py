@@ -646,8 +646,9 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
         norm = lambda t: re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()  # noqa: E731
         earlier = []
         for b in expected:
-            fixed = any(re.match(r"(?i)fixed\b", a) and norm(b) and (norm(b) in norm(a.split(":", 1)[-1]) or norm(a.split(":", 1)[-1]) in norm(b))
-                        for a in answers)
+            fixed = any(re.match(r"(?i)fixed\b", a) and norm(b) and norm(a.split(":", 1)[-1])
+                        and (norm(b) in norm(a.split(":", 1)[-1]) or norm(a.split(":", 1)[-1]) in norm(b))
+                        for a in answers)  # a bare "fixed:" names nothing: it confirms nothing
             earlier.append(f"fixed: {b}" if fixed else f"open: {b}")
             if not fixed and not any(norm(b) in norm(x) for x in real):
                 real.append(b + " (earlier item, not confirmed fixed)")

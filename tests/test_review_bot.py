@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 
 import pytest
 
@@ -527,6 +528,16 @@ def test_an_earlier_blocker_not_marked_fixed_is_open_and_blocks():
     assert gr.parse_review(head + tail)["verdict"] == "MERGE"  # a first review has nothing to answer
 
 
+def test_a_bare_fixed_answer_confirms_no_earlier_item():
+    head = "Result: approve at abc1234\n"
+    tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    old = ["the flag is dropped"]
+    for bare in ("- fixed:\n", "- fixed: \n", "- fixed: .\n"):
+        p = gr.parse_review(head + "Since the last review:\n" + bare + tail, expected=old)
+        assert p["verdict"] == "REQUEST_CHANGES" and "open: the flag is dropped" in p["earlier"]
+        assert "the flag is dropped (earlier item, not confirmed fixed)" in p["blockers"]
+
+
 def test_an_unreadable_earlier_review_cannot_be_approved_over_and_is_said():
     tail = "Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
     assert gr.last_bot_review([{"commit_id": "c" * 40, "body": "a hand-written review"}]) == {"sha": "c" * 40, "blockers": [], "unreadable": True}
@@ -759,6 +770,36 @@ def test_the_key_is_not_in_the_environment_of_the_checkouts_installs(sb, pr, app
     sb.grove("review", "demo", "12", "--post")
     assert seen.read_text(encoding="utf-8") == "False"  # npm ran, without the key
     assert len(post_calls(app)) == 1  # and the poster still had it
+
+
+def test_the_triage_key_is_not_in_the_environment_of_the_checkouts_installs(sb, pr):
+    """A non-fork PR's install scripts run in the review checkout: the triage key (from grove secret run) must not be there either."""
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    seen = sb.root / "npm-env.txt"
+    sb._stub("npm", "import os, pathlib\npathlib.Path(%r).write_text(repr(any(k.startswith('GROVE_REVIEW_') and k.endswith('_KEY') for k in os.environ)))\n" % str(seen))
+    author = sb.root / "author"
+    new = sb.commit(author, {"package.json": '{"name": "x", "version": "1.0.0"}\n'})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "package.json"}], additions=1, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = "http://127.0.0.1:1/unreachable"
+    sb.grove("review", "demo", "12")
+    assert seen.read_text(encoding="utf-8") == "False"  # npm ran, without any review key
+
+
+def test_a_dry_run_takes_the_review_lock_too(sb, pr, grove_mod, monkeypatch):
+    """Both runs refresh the same review-PR<N> checkout, so a dry run must not move it under a posted review."""
+    g = grove_mod
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    monkeypatch.setattr(g, "REVIEW_DIR", sb.home / ".grove" / "review")
+    held = []
+    monkeypatch.setattr(g, "review_pr", lambda *a, **k: held.append(list((g.REVIEW_DIR / "locks").glob("*#12.lock"))))
+    g.cmd_review(types.SimpleNamespace(repo="demo", pr="12", post=False))
+    assert len(held) == 1 and len(held[0]) == 1
+    assert not list((g.REVIEW_DIR / "locks").glob("*#12.lock"))  # released afterwards
 
 
 def test_a_lock_is_never_seen_empty(sb, grove_mod, monkeypatch):

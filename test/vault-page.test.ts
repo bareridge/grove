@@ -218,6 +218,45 @@ describe("vault.js", () => {
       expect(held.has(CRED)).toBe(true);
     });
 
+    test("another tab enabling a passkey (it holds the shared lock) keeps this tab's refresh from deleting the shared copy", async () => {
+      // IndexedDB is shared by every tab, and this tab's own `working` count can't see the other tab's enabling.
+      install({ copies: [CRED], state: off });
+      let otherTabEnabling = true;
+      const modes: string[] = [];
+      (globalThis as any).navigator.locks = {
+        request: async (_name: string, opts: any, fn: (lock: any) => any) => {
+          modes.push(opts.mode);
+          return opts.mode === "exclusive" && opts.ifAvailable && otherTabEnabling ? fn(null) : fn({});
+        },
+      };
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      expect(modes).toContain("exclusive");
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+      // Once nobody is enabling, the stale copy goes as before.
+      otherTabEnabling = false;
+      intervals[0]();
+      await until(() => deleted.length);
+      expect(deleted).toEqual([CRED]);
+    });
+
+    test("a state read before another tab finished enabling can't delete the copy it just confirmed: the deciding state is read inside the lock", async () => {
+      let reads = 0;
+      const route: Route = (path) => {
+        if (path !== "/secret/vault/state") return undefined;
+        // The first answer is old (the passkey not enabled yet); by the time the lock is free, the other tab's confirm has landed.
+        return { body: { ...off, passkeys: [{ ...off.passkeys[0], vault: ++reads > 1 }] } };
+      };
+      install({ copies: [CRED], state: off, route });
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      await settle(100);
+      expect(reads).toBeGreaterThan(1);
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+    });
+
     test("drops the copy again when the bridge doesn't confirm it", async () => {
       await enable(400);
       expect(deleted).toContain(CRED);

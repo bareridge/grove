@@ -72,13 +72,21 @@ async function assertion(challenge, credentials, prf) {
  * enabled): an enabling, from the passkey touch until the bridge has accepted the confirm, and an answer.
  */
 let working = 0;
+// IndexedDB is shared by every tab of this origin, so `working` alone can't protect another tab's fresh copy: an enabling
+// also holds a shared Web Lock, and the cleanup deletes only when it can take the lock exclusively (nobody is enabling).
+const LOCK = "grove-vault-enroll";
 const exclusive = async (fn) => {
   working++;
   try {
-    return await fn();
+    return navigator.locks?.request ? await navigator.locks.request(LOCK, { mode: "shared" }, fn) : await fn();
   } finally {
     working--;
   }
+};
+/** Runs `fn` only when no tab (this one included) is enabling a passkey; without Web Locks, only this tab's own count is known. */
+const whenIdle = async (fn) => {
+  if (!navigator.locks?.request) return working ? undefined : fn();
+  return navigator.locks.request(LOCK, { mode: "exclusive", ifAvailable: true }, (lock) => (lock && !working ? fn() : undefined));
 };
 
 async function enable(p) {
@@ -216,8 +224,18 @@ async function load() {
   }
   // A copy for a passkey the bridge no longer has enabled (removed, or switched off) is deleted here.
   const have = new Set(await copyIds().catch(() => []));
-  // Not while one is being enabled: its copy is saved before the bridge has been told, so /state can't list it yet.
-  if (!working) for (const id of have) if (!st.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
+  // Not while one is being enabled, here or in another tab: its copy is saved before the bridge has been told, so /state can't list it yet.
+  // The state that decides a deletion is read inside the lock: the one above may be older than an enabling another tab just finished.
+  await whenIdle(async () => {
+    if (![...have].some((id) => !st.passkeys.some((p) => p.credentialId === id && p.vault))) return;
+    let fresh;
+    try {
+      fresh = await api("/secret/vault/state");
+    } catch {
+      return;
+    }
+    for (const id of have) if (!fresh.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
+  });
   const list = $("passkeys");
   list.replaceChildren();
   if (!st.passkeys.length) list.append(Object.assign(document.createElement("li"), { textContent: "No passkey is registered yet." }));

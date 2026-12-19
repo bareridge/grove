@@ -6918,10 +6918,13 @@ def review_app_poster(gr, post: bool):
     return gr.AppPoster(app, pem)
 
 
-def review_triage_env(gr):
-    """The environment triage reads its key from: None (the process's own, from grove secret run) when it holds the key,
-    else a copy with a kept key (grove secret keep) for this one step. A kept key is never put in os.environ."""
+def review_triage_env(gr, held: str = ""):
+    """The environment triage reads its key from: a copy with `held` (the key cmd_review took out of os.environ, from grove
+    secret run), or None (the process's own) when it still holds the key, else a copy with a kept key (grove secret keep)
+    for this one step. A key is never left in os.environ while the checkout installs the PR's dependencies."""
     name = gr.ENV_PREFIX + "TRIAGE_KEY"
+    if held:
+        return {name: held}
     if os.environ.get(name):
         return None
     say = lambda m: print(m + " This review runs on triage's defaults.", file=sys.stderr)  # noqa: E731
@@ -6932,15 +6935,15 @@ def review_triage_env(gr):
 def cmd_review(a) -> None:
     """grove review <repo> <PR> [--post]: review a PR in bot mode and print the verdict (nothing is posted without --post)."""
     gr = sibling_module("grove_review")
+    # Both keys leave os.environ now: the checkout's installs run a PR's scripts, which must not inherit them.
+    triage_key = os.environ.pop(gr.ENV_PREFIX + "TRIAGE_KEY", "")
     poster = review_app_poster(gr, a.post)
     entry = find_repo(a.repo)
     if not (entry and policy(entry)["autoReview"]):
         raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
-    if not a.post:
-        return review_pr(a, gr, poster)
     where, _ = review_home(a.repo, ticket_base(a.repo), getattr(a, "pr_repo", None) or "")
-    with review_lock(where, pr_number(a.pr)):
-        return review_pr(a, gr, poster)
+    with review_lock(where, pr_number(a.pr)):  # a dry run refreshes the same review-PR<N> checkout a posted review reads
+        return review_pr(a, gr, poster, triage_key)
 
 
 def skip_noted(slug: str, n: str, sha: str | None = None) -> str:
@@ -7054,7 +7057,7 @@ def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, curren
         ok("Labels: added " + (", ".join(res["added"]) or "none") + "; removed " + (", ".join(res["removed"]) or "none") + ".")
 
 
-def review_pr(a, gr, poster) -> None:
+def review_pr(a, gr, poster, triage_key: str = "") -> None:
     import shlex
     import types
     n = pr_number(a.pr)
@@ -7087,7 +7090,7 @@ def review_pr(a, gr, poster) -> None:
             # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
             rules = gr.load_rules(path)
             diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
-            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules), rules,
+            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules, env=review_triage_env(gr, triage_key)), rules,
                           [l["name"] for l in pr.get("labels") or []], bool(a.post))
             return
         theirs = gr.last_bot_review(mine)
@@ -7110,7 +7113,7 @@ def review_pr(a, gr, poster) -> None:
              "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)
-    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr))
+    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr, triage_key))
     pol = policy(find_repo(a.repo))
     owners, agents = review_people()
     protected = review_protected(find_repo(a.repo))
