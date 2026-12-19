@@ -218,6 +218,29 @@ describe("vault.js", () => {
       expect(held.has(CRED)).toBe(true);
     });
 
+    test("another tab enabling a passkey (it holds the shared lock) keeps this tab's refresh from deleting the shared copy", async () => {
+      // IndexedDB is shared by every tab, and this tab's own `working` count can't see the other tab's enabling.
+      install({ copies: [CRED], state: off });
+      let otherTabEnabling = true;
+      const modes: string[] = [];
+      (globalThis as any).navigator.locks = {
+        request: async (_name: string, opts: any, fn: (lock: any) => any) => {
+          modes.push(opts.mode);
+          return opts.mode === "exclusive" && opts.ifAvailable && otherTabEnabling ? fn(null) : fn({});
+        },
+      };
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      expect(modes).toContain("exclusive");
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+      // Once nobody is enabling, the stale copy goes as before.
+      otherTabEnabling = false;
+      intervals[0]();
+      await until(() => deleted.length);
+      expect(deleted).toEqual([CRED]);
+    });
+
     test("drops the copy again when the bridge doesn't confirm it", async () => {
       await enable(400);
       expect(deleted).toContain(CRED);

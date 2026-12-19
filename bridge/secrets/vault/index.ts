@@ -324,6 +324,12 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         const d = broker.keys.passkeyByCredential(credentialId);
         if (!d?.vault) return false;
         await broker.keys.setVault(d.id, false);
+        // An enrollment still waiting (or ready, unconfirmed) would turn it back on at its confirm: switching off cancels them.
+        for (const e of enrolls.values()) {
+          if (e.device !== d.id || (e.state !== "waiting" && e.state !== "ready")) continue;
+          e.state = "denied";
+          e.cipher = undefined;
+        }
         broker.record({ event: "unpaired", device: d.id, note: "passkey's vault copy switched off" });
         return true;
       },
