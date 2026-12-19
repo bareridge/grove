@@ -1514,3 +1514,32 @@ def test_a_rerun_after_a_skip_note_retries_the_labels_without_a_second_note(tier
     app.labels_status = 200
     r = tiers.grove("review", "demo", "12", "--post")
     assert "not posted again" in r.out and len(notes()) == 1 and sorted(app.pr_labels) == ["grove: docs", "grove: no-test-line"]
+
+
+def test_an_approval_whose_item_opens_with_nothing_is_kept_only_when_plain():
+    """The second real post (#114): "1. nothing (all CI jobs passed ...)" under approve became a change request."""
+    sha = "f1463cbff48a"
+    body = lambda v, item: f"Result: {v} at {sha}\nFix before merging:\n1. {item}\nVerified:\n- read it\nLater:\n- none\n"  # noqa: E731
+    got = gr.parse_review(body("approve", "nothing (all CI jobs passed, including Windows)"))
+    assert got["verdict"] == "MERGE" and got["blockers"] == [] and got["checked"][0] == "all CI jobs passed, including Windows"
+    assert gr.parse_review(body("approve", "nothing [CI green]"))["verdict"] == "MERGE"
+    for unclear in ("None found by reading the diff, but the ubuntu job failed", "nothing obvious, yet the test is missing"):
+        with pytest.raises(ValueError) as e:  # neither approved nor turned into an item: the agent is asked to restate
+            gr.parse_review(body("approve", unclear))
+        assert "1. nothing" in str(e.value)
+    got = gr.parse_review(body("changes", "None found, but CI has not finished"))  # asking for changes: the words stay an item
+    assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None found, but CI has not finished"]
+    assert gr.parse_review(body("approve", "Nonexistent path read in foo.py:3"))["verdict"] == "REQUEST_CHANGES"  # not the word
+
+
+def test_an_unclear_nothing_is_restated_and_never_posted_as_a_change_request(sb, pr, app):
+    agent = sb.root / "unclear_agent.py"
+    agent.write_text("import re, sys, pathlib\nbrief = sys.stdin.read()\nn = pathlib.Path(sys.argv[1])\nfirst = not n.exists()\nn.write_text(brief)\n"
+                     "sha = re.search(r'([0-9a-f]{12})', brief.split('head ')[1] if 'head ' in brief else brief).group(1)\n"
+                     "item = 'nothing obvious, but I am unsure' if first else 'nothing'\n"
+                     "print('Result: approve at ' + sha + '\\nFix before merging:\\n1. ' + item + '\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent} {sb.root / 'seen.txt'}"
+    r = sb.grove("review", "demo", "12", "--post")
+    assert "asking it once to restate it" in r.err + r.out
+    (call,) = post_calls(app)
+    assert call[3]["event"] == "APPROVE" and "nothing obvious" not in call[3]["body"]
