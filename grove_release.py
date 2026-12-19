@@ -62,8 +62,12 @@ MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "build.gradle", "bu
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 BREAKING_LABELS = ("breaking", "breaking-change", "major")
 FEATURE_LABELS = ("feature", "enhancement", "feat", "minor")
+DOC_LABELS = ("docs", "documentation", "doc")
 SECTIONS = (("Breaking changes", BREAKING_LABELS), ("Features", FEATURE_LABELS),
-            ("Fixes", ("bug", "fix", "bugfix")), ("Other changes", ()))
+            ("Fixes", ("bug", "fix", "bugfix")), ("Docs", DOC_LABELS), ("Other changes", ()))
+TRIAGE_PREFIX = "grove: "  # the review bot's labels (`grove: feature`) count like the repo's own (`enhancement`)
+TITLE_FIXES_RE = re.compile(r"^\s*fix(?:es|ed)?\b\s*[:(!]?", re.I)
+TITLE_DOCS_RE = re.compile(r"^\s*(?:docs?\b\s*[:(!]|readme\b)", re.I)
 USERSPACE_LABELS = ("userspace", "userspace-change")
 
 
@@ -436,17 +440,29 @@ def shape_pr(raw: dict) -> dict:
             "test": test[1] if test else ""}
 
 
+def label_words(pr: dict) -> set[str]:
+    """The PR's labels as plain words: `grove: feature` and `feature` are the same word."""
+    return {l[len(TRIAGE_PREFIX):].strip() if l.startswith(TRIAGE_PREFIX) else l for l in pr["labels"]}
+
+
 def section_of(pr: dict) -> str:
+    words = label_words(pr)
     for title, labels in SECTIONS:
-        if labels and set(pr["labels"]) & set(labels):
+        if labels and words & set(labels):
             return title
+    # no label says what it is: the title does, when it starts with Fix or docs
+    title = pr["title"]
+    if TITLE_FIXES_RE.match(title):
+        return "Fixes"
+    if TITLE_DOCS_RE.match(title):
+        return "Docs"
     return SECTIONS[-1][0]
 
 
 def release_notes(prs: list[dict], version: str, tag: str) -> str:
     """Notes from the PRs, grouped by label, a breaking or userspace change called out first."""
     out = [f"## {tag}", ""]
-    callouts = [p for p in prs if set(p["labels"]) & set(BREAKING_LABELS + USERSPACE_LABELS)]
+    callouts = [p for p in prs if label_words(p) & set(BREAKING_LABELS + USERSPACE_LABELS)]
     if callouts:
         out += ["> **Heads up:** " + ", ".join(f"#{p['number']}" for p in callouts)
                 + " change what people run today (breaking or userspace). Read them before updating.", ""]
