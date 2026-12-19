@@ -228,6 +228,8 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     for rel in changed:
         if matches(rel, IGNORED):
             continue
+        if rel.endswith(".md") and rel.startswith(("dev/", "claude/")):  # the skills and dev/CLAUDE.md pin grove calls, read by many tests
+            return full(f"{rel} is pinned Markdown (the skills and dev/ are part of the contract)")
         if rel.endswith(".md"):  # Markdown some test reads (README.md, dev/CLAUDE.md): the tests naming the file run
             if tests is None:
                 tests = test_texts(root)

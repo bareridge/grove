@@ -81,12 +81,17 @@ def test_docs_only_needs_nothing_beyond_the_contract(tmp_path):
 
 
 def test_markdown_a_test_reads_runs_that_test(tmp_path):
-    BASE["tests/test_ref.py"] = "def test_r():\n    open('dev/CLAUDE.md')\n"
+    BASE["tests/test_ref.py"] = "def test_r():\n    open('README.md')\n"
     try:
-        r = pick(tmp_path, {"dev/CLAUDE.md": "new\n"})
+        r = pick(tmp_path, {"README.md": "new\n"})
     finally:
         BASE.pop("tests/test_ref.py")
     assert r["mode"] == "subset" and r["files"] == ["tests/test_ref.py"]
+
+
+def test_pinned_markdown_is_full(tmp_path):
+    assert pick(tmp_path / "a", {"dev/CLAUDE.md": "x\n"})["mode"] == "full"
+    assert pick(tmp_path / "b", {"claude/skills/s/SKILL.md": "x\n"})["mode"] == "full"
 
 
 def test_infrastructure_is_full(tmp_path):
