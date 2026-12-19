@@ -6914,7 +6914,7 @@ def review_app_poster(gr, post: bool):
         pem = sibling_module("grove_secret").kept_value(gr.APP_KEY_ENV, say=lambda m: print(m, file=sys.stderr))  # kept here: no phone
     if not pem.strip():
         raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
-                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post")
+                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post (asks the phone once for this run)")
     return gr.AppPoster(app, pem)
 
 
@@ -6924,7 +6924,8 @@ def review_triage_env(gr):
     name = gr.ENV_PREFIX + "TRIAGE_KEY"
     if os.environ.get(name):
         return None
-    kept = sibling_module("grove_secret").kept_value(name)
+    say = lambda m: print(m + " This review runs on triage's defaults.", file=sys.stderr)  # noqa: E731
+    kept = sibling_module("grove_secret").kept_value(name, say=say)
     return {name: kept} if kept else None
 
 

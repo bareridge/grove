@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from conftest import CHECKOUT
+from conftest import CHECKOUT, WINDOWS
 from test_board import grove_mod  # noqa: F401 (fixture)
 
 sys.path.insert(0, str(CHECKOUT))
@@ -44,9 +44,7 @@ else:
 
 @pytest.fixture
 def creds(sb, grove_mod, monkeypatch):  # noqa: F811
-    prog = sb.bin / "systemd-creds"
-    prog.write_text(FAKE, encoding="utf-8")
-    prog.chmod(0o755)
+    sb._stub("systemd-creds", FAKE)  # a .bat beside it on Windows
     hostkey = sb.root / "credential.secret"
     hostkey.write_text("not a real key", encoding="utf-8")
     log = sb.root / "creds.log"
@@ -54,6 +52,7 @@ def creds(sb, grove_mod, monkeypatch):  # noqa: F811
         monkeypatch.setenv(k, v)
         sb.env[k] = v
     gs = grove_mod.sibling_module("grove_secret")
+    monkeypatch.setattr(gs, "_on_linux", lambda: True)  # the fake stands in for systemd on any platform
     asked = []
     monkeypatch.setattr(gs, "obtain", lambda name, source, reason, sock, say, stored=True: asked.append(name) or VALUE)
     gs.asked, gs.hostkey, gs.log = asked, hostkey, log
@@ -64,8 +63,9 @@ def test_keep_use_and_drop(creds, capsys):
     gs = creds
     path = gs.keep(APP)
     assert gs.asked == [APP]
-    assert path == gs.kept_path(APP) and stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert path == gs.kept_path(APP)
+    if not WINDOWS:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert VALUE.encode() not in path.read_bytes()  # nothing in plain text
     assert [n for n, _ in gs.kept_list()] == [APP]
     assert gs.kept_value(APP) == VALUE
@@ -105,11 +105,32 @@ def test_an_old_systemd_a_missing_program_or_another_os_refuses(creds, monkeypat
     monkeypatch.setattr(creds.shutil, "which", lambda n: None)
     with pytest.raises(creds.SecretError, match="not installed"):
         creds.keep(APP)
-    monkeypatch.undo()
-    monkeypatch.setattr(creds.sys, "platform", "darwin")
-    with pytest.raises(creds.SecretError, match="Linux"):
-        creds.keep(APP)
     assert creds.asked == []
+
+
+def test_another_os_refuses_before_asking(creds, monkeypatch):
+    for plat in ("darwin", "win32"):
+        monkeypatch.setattr(creds, "_on_linux", lambda: False)
+        monkeypatch.setattr(creds.sys, "platform", plat)
+        with pytest.raises(creds.SecretError, match="Linux"):
+            creds.keep(APP)
+    assert creds.asked == [] and not creds.creds_dir().exists()
+
+
+def test_the_real_platform_check():
+    import grove_secret
+    for plat, want in (("linux", True), ("darwin", False), ("win32", False)):
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(grove_secret.sys, "platform", plat)
+            assert grove_secret._on_linux() is want
+
+
+def test_each_keep_has_its_own_temp_file(creds):
+    creds.keep(APP)
+    creds.keep(APP)
+    outs = [ln.split()[-1] for ln in creds.log.read_text().splitlines() if " encrypt " in ln]
+    assert len(outs) == 2 and outs[0] != outs[1] and all(str(creds.creds_dir()) in o for o in outs)
+    assert [p.name for p in creds.creds_dir().iterdir()] == [f"{APP}.cred"] and creds.kept_value(APP) == VALUE
 
 
 def test_an_encrypt_failure_stores_nothing_and_says_nothing_of_the_value(creds, monkeypatch):
@@ -125,7 +146,7 @@ def test_a_kept_secret_that_will_not_open_falls_back_without_a_value(creds, monk
     monkeypatch.setenv("FAKE_CREDS_FAIL", "1")
     said = []
     assert creds.kept_value(APP, say=said.append) == ""
-    assert said and VALUE not in " ".join(said)
+    assert said and VALUE not in " ".join(said) and f"grove secret keep {APP}" in said[0]
 
 
 def test_review_uses_the_kept_app_key_without_the_phone_and_the_environment_stays_clean(creds, grove_mod, monkeypatch, capsys):
@@ -172,6 +193,7 @@ def test_the_commands(sb, creds):
     assert "No secret is kept" in sb.grove("secret", "kept").out
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the subprocess runs the real platform check")
 def test_keep_on_a_machine_without_the_host_key_refuses_before_asking(sb, creds):
     creds.hostkey.unlink()
     r = sb.grove("secret", "keep", APP, "--for", "review", ok=None)

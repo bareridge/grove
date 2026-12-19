@@ -78,6 +78,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -499,9 +500,13 @@ def check_kept_name(name: str) -> str:
     return name
 
 
+def _on_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
 def creds_ready() -> str:
     """The systemd-creds program's path, or raise saying exactly what is missing. Nothing is stored on a refusal."""
-    if not sys.platform.startswith("linux"):
+    if not _on_linux():
         raise SecretError("Keeping a secret needs systemd on Linux: here, reviews keep asking the phone.")
     prog = shutil.which("systemd-creds")
     if not prog:
@@ -526,9 +531,10 @@ def keep(name: str, reason: str = "", sock: Path | None = None, say=None) -> Pat
     d = creds_dir()
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)
-    final, tmp = kept_path(name), d / f".{name}.cred.new"
-    tmp.unlink(missing_ok=True)
+    final = kept_path(name)
+    work = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=d))  # its own, inside the 0700 folder: two keeps never share a temp file
     try:
+        tmp = work / "new.cred"
         r = subprocess.run([prog, "--user", "encrypt", f"--name={name}", "-", str(tmp)], input=value.encode(), capture_output=True, timeout=60)
         if r.returncode != 0 or not tmp.exists():
             raise SecretError("systemd-creds could not encrypt it; nothing was stored.")
@@ -537,7 +543,7 @@ def keep(name: str, reason: str = "", sock: Path | None = None, say=None) -> Pat
     except (OSError, subprocess.SubprocessError):
         raise SecretError("systemd-creds could not encrypt it; nothing was stored.") from None
     finally:
-        tmp.unlink(missing_ok=True)
+        shutil.rmtree(work, ignore_errors=True)
     return final
 
 
@@ -554,7 +560,7 @@ def kept_value(name: str, say=None) -> str:
         r = None
     if r is None or r.returncode != 0:
         if say:
-            say(f"The kept {name} could not be opened on this machine: asking the phone instead.")
+            say(f"The kept {name} could not be opened on this machine. To replace it: grove secret drop {name}, then grove secret keep {name}.")
         return ""
     return r.stdout.decode("utf-8", "replace")
 
