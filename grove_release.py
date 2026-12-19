@@ -17,8 +17,9 @@ Without --merge that is all it does. With --merge it goes on:
 5. Tag      the merge commit, in the policy's tag format.
 6. Publish  waits for the repo's release workflow (policy `workflow`), else makes a GitHub release.
 7. Afterwards  (each opt-in through the policy, none merges anything): a PR into every repo listed in `downstream`
-            moving its pin to the new tag (its own `prepare` commands run); a PR moving the integration branch
-            (`from`, when it is not the stable branch) to the next version's `preRelease`; the announcement
+            moving its pin to the new tag (its own `prepare` commands run); the integration branch
+            (`from`, when it is not the stable branch) gets the stable branch merged back and moves to the next
+            version's `preRelease`, pushed directly (a PR only when the push is refused); the announcement
             (`announce`: "notify", or a command run with GROVE_RELEASE_* in its environment).
 
 It stops where a person must act (the merge) or a step fails, and runs again from
@@ -30,7 +31,12 @@ The policy (`grove policy <repo> --set release='<json>'`, or `none`):
     {"stable": "main", "from": "edge", "versionFiles": ["pyproject.toml"], "prepare": ["uv lock"],
      "tag": "v{version}", "workflow": "release.yml", "approval": "phone", "preRelease": "{version}-edge.0",
      "downstream": [{"repo": "app", "pin": "package.json", "prepare": ["bun install"]}],
-     "announce": "notify", "plugins": ["lichen"]}
+     "announce": "notify", "plugins": ["lichen"], "advanceEdge": true}
+
+`advanceEdge` (off by default) changes the afterwards step for a repo released from an integration branch: instead of a
+PR that only moves the version, grove merges the release back into the integration branch, moves it to the next
+`preRelease`, and pushes that straight to it (no second CI run: the code was tested before it reached the stable branch).
+A push the branch refuses falls back to the PR.
 
 `plugins` names the pack's plugins (pack.json) whose release steps run: a plugin that declares
 "releaseSteps" {"before-tag": ..., "after-publish": ...} is run as `<command> grove-plugin release <step>`
@@ -51,7 +57,7 @@ import sys
 import time
 from pathlib import Path
 
-RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "workflow", "approval", "preRelease", "downstream", "announce", "plugins")
+RELEASE_KEYS = ("stable", "from", "versionFiles", "prepare", "tag", "workflow", "approval", "preRelease", "downstream", "announce", "plugins", "advanceEdge")
 MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "build.gradle", "build.gradle.kts")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 BREAKING_LABELS = ("breaking", "breaking-change", "major")
@@ -167,6 +173,8 @@ def validate(raw) -> list[str]:
     for k in ("versionFiles", "prepare"):
         if k in raw and not (isinstance(raw[k], list) and all(isinstance(x, str) for x in raw[k])):
             out.append(f"'{k}' is a list of strings")
+    if "advanceEdge" in raw and not isinstance(raw["advanceEdge"], bool):
+        out.append("'advanceEdge' is true or false")
     if "plugins" in raw and not (isinstance(raw["plugins"], list) and all(isinstance(x, str) and x.strip() for x in raw["plugins"])):
         out.append("'plugins' is a list of plugin ids (pack.json's \"plugins\")")
     if raw.get("approval") not in (None, "phone", "auto"):
@@ -221,6 +229,7 @@ def normalize(raw: dict | None, default_branch: str, root: Path | None = None, s
         "downstream": [dict(x, prepare=list(x.get("prepare") or [])) for x in raw.get("downstream") or []],
         "announce": raw.get("announce") or None,
         "plugins": [x.strip() for x in raw.get("plugins") or []],
+        "advanceEdge": raw.get("advanceEdge") is True,
     }
 
 
@@ -985,11 +994,59 @@ class Release:
         if not pre:
             g.note("No next pre-release: the policy has no preRelease, or releases from its stable branch.")
             return
-        ref = f"{self.remote}/{self.policy['from']}"
+        src = self.policy["from"]
+        ref = f"{self.remote}/{src}"
         self.git("fetch", "--quiet", self.remote)
         branch = f"quick-Next{pre}"
         wt = self.base.parent / branch
         self.fresh_worktree(self.base, self.remote, wt, branch, ref)
+        if not self.policy["advanceEdge"]:
+            self.next_pre_pr(p, pre, ref, branch, wt)
+            return
+        # The release came through the stable branch: bring it back into the integration branch (already tested there, so
+        # no second CI run) and move the version on, in one push.
+        sha = self.state.get("merge_sha") or f"{self.remote}/{self.policy['stable']}"
+        rules = (g.policy(self.entry).get("commitRules") or {})
+        sign = ["-s"] if rules.get("signoff") == "required" else []
+        r = subprocess.run(["git", "merge", "--no-edit", *sign, "-m", f"Merge {self.policy['stable']} ({p['tag']}) into {src}", sha],
+                           cwd=wt, capture_output=True, text=True)
+        if r.returncode:
+            subprocess.run(["git", "merge", "--abort"], cwd=wt, capture_output=True)
+            raise ReleaseError(f"Merging {p['tag']} back into {src} conflicts: resolve it in {wt} (git merge {sha[:9]}), "
+                               f"then run grove release {self.repo} --merge again.\n{(r.stdout + r.stderr).strip()}")
+        for f in p["versionFiles"]:  # the plan's own list, read from the source branch: not what the base clone detects now
+            if not (wt / f).resolve().is_relative_to(wt.resolve()) or not (wt / f).is_file():
+                raise ReleaseError(f"{f} is not a file in {src} (policy release.versionFiles).")
+            if set_version(wt / f, pre) is None:
+                raise ReleaseError(f"{f} has no version to set (policy release.versionFiles).")
+        for c in self.policy["prepare"]:  # the fast check: the lockfile follows the version
+            self.shell(c, wt)
+        self.git("add", "-A", cwd=wt)
+        if self.git("status", "--porcelain", cwd=wt):
+            self.git("commit", *sign, "-m", f"Start {pre}", cwd=wt)
+        rng = [f"{ref}..HEAD"]
+        why = g.commit_rules_refusal(wt, self.repo, rng, base=ref) or g.identity_refusal(wt, self.repo, rng)
+        if why:
+            raise ReleaseError(why)
+        head = self.git("rev-parse", "HEAD", cwd=wt)
+        if head == self.git("rev-parse", ref, cwd=wt):
+            g.ok(f"{src} -> {pre}: already there")
+            return
+        pushed = subprocess.run(["git", "push", self.remote, f"{head}:refs/heads/{src}"], cwd=wt, capture_output=True, text=True)
+        if pushed.returncode == 0:
+            self.save(next_pr="", next_sha=head)
+            g.ok(f"{src} <- {p['tag']} merged, and moved to {pre} ({head[:9]}); no PR, no second CI run.")
+            return
+        # Refused (a protected branch, or it moved on): the same change as a PR, as before.
+        g.warn(f"{src} did not take the push ({(pushed.stderr or pushed.stdout).strip().splitlines()[-1:] or ['?']}): opening a PR instead.")
+        url = self.branch_pr(self.repo, self.entry, wt, branch, ref, src, f"Start {pre}", f"Start {pre}",
+                             f"Merges {self.policy['stable']} back into {src} and moves it to {pre}, after {p['tag']} was released.\n", "next")
+        self.save(next_pr=url)
+        g.ok(f"{src} -> {pre}: {url or 'already there'}")
+
+    def next_pre_pr(self, p: dict, pre: str, ref: str, branch: str, wt: Path) -> None:
+        """The default: a PR into the integration branch that only moves the version."""
+        g = self.g
         for f in p["versionFiles"]:  # the plan's own list, read from the source branch: not what the base clone detects now
             if not (wt / f).resolve().is_relative_to(wt.resolve()) or not (wt / f).is_file():
                 raise ReleaseError(f"{f} is not a file in {self.policy['from']} (policy release.versionFiles).")
