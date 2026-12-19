@@ -220,6 +220,18 @@ def test_pyproject_gets_the_pre_release_in_pep_440_and_other_files_as_configured
     assert gr.file_version("pyproject.toml", "1.2.3-custom.1") == "1.2.3-custom.1"
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_python_modules_version_line_is_read_and_written(tmp_path, quote):
+    f = tmp_path / "__init__.py"
+    f.write_text(f'"""Doc."""\n__version__ = {quote}1.2.2a0{quote}\n__all__ = ["__version__"]\n  __version__ = "9.9.9"\n', encoding="utf-8")
+    assert gr.read_version(f) == "1.2.2a0"
+    assert gr.set_version(f, "1.2.3-edge.0") == "1.2.2a0"
+    assert gr.read_version(f) == "1.2.3a0"
+    assert f'__version__ = {quote}1.2.3a0{quote}' in f.read_text(encoding="utf-8") and '  __version__ = "9.9.9"' in f.read_text(encoding="utf-8")
+    gr.set_version(f, "1.2.3")
+    assert gr.read_version(f) == "1.2.3"
+
+
 @pytest.mark.parametrize("current", ["1.2.3a0", "1.2.3-edge.0"])
 def test_a_release_from_a_pre_release_gives_the_plain_version(sb, current):
     base = world(sb)

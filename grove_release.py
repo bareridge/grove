@@ -285,6 +285,7 @@ def write_text(path: Path, text: str) -> None:
     """Write text exactly (no newline translation); Path.write_text only takes newline= from Python 3.10."""
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
+_PY_VERSION = re.compile(r'^(__version__\s*(?::\s*str\s*)?=\s*)(["\'])([^"\']+)\2', re.M)
 _GRADLE_VERSION = re.compile(r'^(\s*version\s*=?\s*)(["\'])([^"\']+)\2', re.M)
 
 
@@ -305,6 +306,8 @@ def _find(name: str, text: str):
     if name.endswith(".toml"):
         span = _table_span(text, ("project", "package", "tool.poetry"))
         m = _TOML_VERSION.search(text, *span) if span else None
+    elif name.endswith(".py"):
+        m = _PY_VERSION.search(text)
     elif name.endswith((".gradle", ".kts")):
         m = _GRADLE_VERSION.search(text)
     else:
@@ -335,9 +338,9 @@ _PEP440_PRE = {"edge": "a", "alpha": "a", "a": "a", "beta": "b", "b": "b", "rc":
 
 
 def file_version(name: str, v: str) -> str:
-    """v as the file spells it: pyproject.toml is PEP 440 (1.2.3-edge.0 -> 1.2.3a0); other files get v as configured."""
+    """v as the file spells it: pyproject.toml and a Python module's __version__ are PEP 440 (1.2.3-edge.0 -> 1.2.3a0); other files get v as configured."""
     m = _PRE_RE.match(v)
-    if name == "pyproject.toml" and m and m[2].lower() in _PEP440_PRE:
+    if (name == "pyproject.toml" or name.endswith(".py")) and m and m[2].lower() in _PEP440_PRE:
         return f"{m[1]}{_PEP440_PRE[m[2].lower()]}{m[3]}"
     return v
 
