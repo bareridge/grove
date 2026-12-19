@@ -538,6 +538,11 @@ def test_earlier_items_are_answered_by_number():
     assert p["verdict"] == "MERGE" and p["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
     p = gr.parse_review(head + "Since the last review:\n- fixed: 1\n- open: 2 still no test\n" + tail, expected=old)
     assert p["verdict"] == "REQUEST_CHANGES" and p["blockers"] == ["the test is missing (earlier item, not confirmed fixed)"]
+    for a in ("fixed: 1.", "fixed: 1,", "fixed: 1)", "fixed: 1: done", "fixed: #1."):
+        p = gr.parse_review(head + f"Since the last review:\n- {a}\n- fixed: 2\n" + tail, expected=old)
+        assert p["verdict"] == "MERGE", a
+    with pytest.raises(ValueError):  # "1.2" is a version, not item 1: item 1 is unanswered
+        gr.parse_review(head + "Since the last review:\n- fixed: 1.2 upgraded\n- fixed: 2\n" + tail, expected=old)
     with pytest.raises(ValueError):  # item 2 is not mentioned: restated, not a blocker
         gr.parse_review(head + "Since the last review:\n- fixed: 1\n" + tail, expected=old)
     assert "1. the flag is dropped" in gr.agent_brief({"number": 1, "title": "t", "headRefOid": "a"}, "r", "t", {"text": ""}, "c", "ci", old)

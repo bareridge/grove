@@ -652,7 +652,7 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
                 continue
             state = "fixed" if m2.group(1).lower() == "fixed" else "open"
             rest = m2.group(2).strip()
-            num = re.match(r"#?(\d+)(?![\w.])\s*[:.)-]?\s*(.*)$", rest)
+            num = re.match(r"#?(\d+)(?!\w)(?!\.\d)\s*[:.,)-]?\s*(.*)$", rest)
             if num and 1 <= int(num.group(1)) <= len(expected):
                 n = int(num.group(1))
                 if by_number.get(n) != "open":  # an item said both fixed and open is open
