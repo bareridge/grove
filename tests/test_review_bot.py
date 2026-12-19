@@ -647,6 +647,17 @@ def test_app_posts_one_review_as_the_app_and_never_a_second_for_the_commit(sb, p
     assert "never two reviews for one commit" in again.out and len(post_calls(app)) == 1
 
 
+def test_a_dismissed_review_of_the_commit_makes_way_for_a_new_one(sb, pr, app):
+    """Someone dismissed the App's review (a wrong one): the same commit is reviewed again, as a first review."""
+    sb.grove("review", "demo", "12", "--post")
+    app.reviews[0]["state"] = "DISMISSED"
+    again = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" not in again.out and len(post_calls(app)) == 2
+    assert "Since the last review" not in post_calls(app)[1][3]["body"]  # nothing is carried over from the withdrawn one
+    third = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2  # the new one is live: no third
+
+
 def test_the_agent_never_sees_the_key_and_a_missing_key_fails_before_the_work(sb, pr, app):
     spy = sb.root / "spy_agent.py"
     spy.write_text("import os, re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(repr(sorted(k for k in os.environ if k.startswith('GROVE_REVIEW_'))))\n"
