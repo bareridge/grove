@@ -872,6 +872,27 @@ def test_approval_phone_with_a_phones_yes_merges_with_no_terminal(sb, bridge):
     assert len(merges(sb)) == 1
 
 
+def test_approval_phone_requests_phone_only_and_suppresses_desktop_link(sb, bridge):
+    url = "https://box.example.ts.net/secret/" + "0123abcd-0123-4abc-8def-0123456789ab"
+    merge_world(sb, approval="phone")
+    b = bridge(lambda q: [{"pending": True, "id": "x", "url": url}, {"ok": True, "approved": True, "device": "pixel"}])
+    r = sb.grove("release", "demo", "--merge")
+    [q] = b.requests
+    assert q.get("phoneOnly") is True and "link" not in q
+    assert url not in r.err and "desktop" not in r.err.lower()
+    assert len(merges(sb)) == 1
+
+
+def test_approval_auto_still_offers_desktop_link(sb, bridge):
+    url = "https://box.example.ts.net/secret/" + "0123abcd-0123-4abc-8def-0123456789ab"
+    merge_world(sb)
+    b = bridge(lambda q: [{"pending": True, "id": "x", "url": url}, {"ok": True, "approved": True, "device": "desk"}])
+    r = sb.grove("release", "demo", "--merge")
+    [q] = b.requests
+    assert q.get("link") is True and "phoneOnly" not in q
+    assert url in r.err
+
+
 def test_the_approval_key_is_checked():
     assert gr.validate({"approval": "phone"}) == [] and gr.validate({"approval": "auto"}) == []
     assert len(gr.validate({"approval": "terminal"})) == 1
