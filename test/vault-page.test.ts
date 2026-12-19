@@ -241,6 +241,22 @@ describe("vault.js", () => {
       expect(deleted).toEqual([CRED]);
     });
 
+    test("a state read before another tab finished enabling can't delete the copy it just confirmed: the deciding state is read inside the lock", async () => {
+      let reads = 0;
+      const route: Route = (path) => {
+        if (path !== "/secret/vault/state") return undefined;
+        // The first answer is old (the passkey not enabled yet); by the time the lock is free, the other tab's confirm has landed.
+        return { body: { ...off, passkeys: [{ ...off.passkeys[0], vault: ++reads > 1 }] } };
+      };
+      install({ copies: [CRED], state: off, route });
+      await load("vault.js");
+      await until(() => els.passkeys.children.length);
+      await settle(100);
+      expect(reads).toBeGreaterThan(1);
+      expect(deleted).toEqual([]);
+      expect(held.has(CRED)).toBe(true);
+    });
+
     test("drops the copy again when the bridge doesn't confirm it", async () => {
       await enable(400);
       expect(deleted).toContain(CRED);

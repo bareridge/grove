@@ -225,8 +225,16 @@ async function load() {
   // A copy for a passkey the bridge no longer has enabled (removed, or switched off) is deleted here.
   const have = new Set(await copyIds().catch(() => []));
   // Not while one is being enabled, here or in another tab: its copy is saved before the bridge has been told, so /state can't list it yet.
+  // The state that decides a deletion is read inside the lock: the one above may be older than an enabling another tab just finished.
   await whenIdle(async () => {
-    for (const id of have) if (!st.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
+    if (![...have].some((id) => !st.passkeys.some((p) => p.credentialId === id && p.vault))) return;
+    let fresh;
+    try {
+      fresh = await api("/secret/vault/state");
+    } catch {
+      return;
+    }
+    for (const id of have) if (!fresh.passkeys.some((p) => p.credentialId === id && p.vault)) (await dropCopy(id).catch(() => {}), have.delete(id));
   });
   const list = $("passkeys");
   list.replaceChildren();

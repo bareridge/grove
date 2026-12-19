@@ -361,6 +361,31 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
     }
   });
 
+  test("switching the vault off before the phone approves a waiting enrollment: the late approval enables nothing", async () => {
+    const h = await rig();
+    try {
+      const first = await enable(h);
+      const askFirst = await first.res.json();
+      const cardFirst = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === askFirst.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(cardFirst, { key: UNSEAL_KEY, keyTo: first.mine.publicKey, recipient: first.mine.publicKey }) });
+      await h.get(`/secret/vault/enroll/${askFirst.id}`);
+      expect(await confirm(h, askFirst)).toBe(200);
+      // Another browser starts enabling; the vault is switched off while it is still waiting for the phone.
+      const later = await enable(h);
+      const ask = await later.res.json();
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === ask.id);
+      expect((await h.post("/secret/vault/off", { credentialId: first.cred })).status).toBe(200);
+      // The phone answers late: whatever it is told, the enrollment stays denied.
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: later.mine.publicKey, recipient: later.mine.publicKey }) }).catch(() => {});
+      expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "denied" });
+      expect(await confirm(h, ask)).toBe(400);
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+      expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
+    } finally {
+      h.close();
+    }
+  });
+
   test("an approval the page never confirms lapses: the box is dropped and the passkey stays off", async () => {
     const h = await rig();
     const real = Date.now;
