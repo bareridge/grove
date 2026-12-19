@@ -9,6 +9,9 @@
 # grove calls are pinned), so a change to them runs too. The userspace gate
 # job checks that a change to the contract, rather than an addition, is a
 # commit of its own saying "userspace change", named in the PR description by its subject line.
+# `edge` is not in the push list: Edge release (edge-release.yml) calls this
+# workflow on every edge push, and a standalone run would share its concurrency
+# group and be cancelled by it.
 name: tests
 
 on:
@@ -17,7 +20,7 @@ on:
     types: [opened, synchronize, reopened, edited]
     paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
   push:
-    branches: [main, edge]
+    branches: [main]
     paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
   workflow_call:
 
