@@ -485,6 +485,27 @@ def test_the_brief_has_the_diff_and_the_body_as_data():
     assert "[diff cut" in gr.agent_brief(pr, "r", "t", {"text": ""}, "c", "ci", [], diff="x" * 100, limit=10)
 
 
+def test_green_ci_on_the_new_head_settles_an_earlier_ci_red_item():
+    pr = {"number": 1, "title": "T", "headRefOid": "b" * 40}
+    earlier = ["pytest (macos-latest) failed: open the run log and name the failing test"]
+    state, text = gr.ci_summary([{"conclusion": "SUCCESS", "name": "pytest (macos-latest)"}, {"conclusion": "SUCCESS", "name": "lint"}])
+    assert state == "green"
+    green = gr.agent_brief(pr, "r", "t", {"text": ""}, "c", text, earlier, ci_state=state)
+    assert "Every CI check is green on this head" in green and "1. " + earlier[0] in green
+    for other in ("red", "pending", ""):
+        assert "Every CI check is green" not in gr.agent_brief(pr, "r", "t", {"text": ""}, "c", text, earlier, ci_state=other)
+    assert "Every CI check is green" not in gr.agent_brief(pr, "r", "t", {"text": ""}, "c", text, [], ci_state="green")
+
+
+def test_a_skipped_or_neutral_job_is_not_a_success_that_clears_an_earlier_failure():
+    ok = {"conclusion": "SUCCESS", "name": "a"}
+    assert gr.ci_all_succeeded([ok, {"__typename": "StatusContext", "state": "SUCCESS", "context": "s"}])
+    assert gr.ci_summary([ok, {"conclusion": "SKIPPED", "name": "b"}])[0] == "green"
+    for other in ("SKIPPED", "NEUTRAL", "CANCELLED", "FAILURE", ""):
+        assert not gr.ci_all_succeeded([ok, {"conclusion": other, "name": "b"}])
+    assert not gr.ci_all_succeeded([]) and not gr.ci_all_succeeded(None)
+
+
 def test_state_is_per_pr_and_per_github_repo_and_never_overwritten(sb, grove_mod):
     g = grove_mod
     g.bot_review_remember("owner/demo", "12", "a" * 40, ["one"])

@@ -7474,7 +7474,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     else:
         brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
                                expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
-                               related=gr.related_repos(rules, related_base))
+                               related=gr.related_repos(rules, related_base), ci_state="green" if gr.ci_all_succeeded(pr.get("statusCheckRollup")) else "")
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
     # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
