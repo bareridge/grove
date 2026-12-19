@@ -1773,3 +1773,84 @@ def test_an_unclear_nothing_is_restated_and_never_posted_as_a_change_request(sb,
     assert "asking it once to restate it" in r.err + r.out
     (call,) = post_calls(app)
     assert call[3]["event"] == "APPROVE" and "nothing obvious" not in call[3]["body"]
+
+
+def set_pr_sequence(sb, n: int, seq: list[dict]) -> None:
+    """Answer successive `gh pr view <n>` calls with entries from `seq`, repeating the last once exhausted."""
+    import conftest
+    defaults = {"number": n, "title": f"PR {n}", "state": "OPEN", "isDraft": False, "reviewDecision": "",
+                "headRefName": f"feature-{n}", "url": f"https://example.invalid/pull/{n}"}
+    path = sb.bin / "pr-seq.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data[str(n)] = [{**defaults, **item} for item in seq]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    needle = 'if args[:2] == ["pr", "view"] and len(args) > 2:\n'
+    assert needle in conftest.GH_STUB
+    seq_block = (
+        needle
+        + '    seq_path = here / "pr-seq.json"\n'
+        + '    if seq_path.exists():\n'
+        + '        seqs = json.loads(seq_path.read_text(encoding="utf-8"))\n'
+        + '        if args[2] in seqs and seqs[args[2]]:\n'
+        + '            cur = seqs[args[2]].pop(0) if len(seqs[args[2]]) > 1 else seqs[args[2]][0]\n'
+        + '            seq_path.write_text(json.dumps(seqs), encoding="utf-8")\n'
+        + '            print(json.dumps(cur))\n'
+        + '            sys.exit(0)\n'
+    )
+    sb._stub("gh", conftest.GH_STUB.replace(needle, seq_block, 1))
+
+
+def test_review_rereads_pr_when_head_moves_between_read_and_checkout(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    author = sb.root / "author"
+    new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    sb.git("push", "-q", "-f", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    common = {"baseRefName": "main", "author": {"login": "someone"}, "isCrossRepository": False,
+              "labels": [], "files": [{"path": "feature.py"}], "additions": 2, "deletions": 0}
+    old_pr = {**common, "headRefOid": pr, "title": "Old title", "body": "old body",
+              "statusCheckRollup": [{"conclusion": "FAILURE", "name": "old-ci"}]}
+    new_pr = {**common, "headRefOid": new, "title": "New title", "body": "new body",
+              "statusCheckRollup": [{"conclusion": "SUCCESS", "name": "new-ci"}]}
+    set_pr_sequence(sb, 12, [old_pr, new_pr])
+    r = sb.grove("review", "demo", "12", "--post")
+    assert "Posted as a comment" in r.out
+    brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
+    assert f"head {new}" in brief and "New title" in brief and "new-ci: passed" in brief and "return 2" in brief
+    assert pr not in brief and "Old title" not in brief and "old-ci" not in brief
+    assert f"**grove review: approved** \u00b7 `{new[:12]}`" in (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert sum(line.startswith("pr view 12 ") for line in sb.gh_calls()) == 3
+
+
+def test_review_stops_when_reread_head_still_differs_from_checkout(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    author = sb.root / "author"
+    mid = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    sb.git("push", "-q", "-f", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    common = {"title": "Add f", "body": "b", "baseRefName": "main", "author": {"login": "someone"}, "isCrossRepository": False,
+              "labels": [], "files": [{"path": "feature.py"}], "additions": 2, "deletions": 0,
+              "statusCheckRollup": [{"conclusion": "SUCCESS", "name": "test"}]}
+    set_pr_sequence(sb, 12, [{**common, "headRefOid": pr}, {**common, "headRefOid": mid}, {**common, "headRefOid": "f" * 40}])
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "moved while preparing the review" in r.err and mid[:8] in r.err and "ffffffff" in r.err
+    assert not (sb.root / "brief.txt").exists()
+    assert not (sb.bin / "posted.md").exists()
+    assert not (sb.home / ".grove" / "review" / "shadow.jsonl").exists()
+
+
+def test_review_expect_head_stops_without_reviewing_when_head_moves(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    author = sb.root / "author"
+    new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    sb.git("push", "-q", "-f", "origin", "HEAD:refs/pull/12/head", cwd=author)
+    common = {"title": "Add f", "body": "b", "baseRefName": "main", "author": {"login": "someone"}, "isCrossRepository": False,
+              "labels": [], "files": [{"path": "feature.py"}], "additions": 2, "deletions": 0,
+              "statusCheckRollup": [{"conclusion": "SUCCESS", "name": "test"}]}
+    set_pr_sequence(sb, 12, [{**common, "headRefOid": pr}, {**common, "headRefOid": new}])
+    r = sb.grove("review", "demo", "12", "--post", "--expect-head", pr, ok=False)
+    assert "the head this review was queued for" in r.err
+    assert not (sb.root / "brief.txt").exists()
+    assert not (sb.bin / "posted.md").exists()
+    assert sum(line.startswith("pr view 12 ") for line in sb.gh_calls()) == 2
