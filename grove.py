@@ -6911,9 +6911,22 @@ def review_app_poster(gr, post: bool):
         return None
     pem = os.environ.pop(gr.APP_KEY_ENV, "")  # out of the environment now: the checkout's installs and the agent never inherit it
     if not pem.strip():
+        pem = sibling_module("grove_secret").kept_value(gr.APP_KEY_ENV, say=lambda m: print(m, file=sys.stderr))  # kept here: no phone
+    if not pem.strip():
         raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
-                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post")
+                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post (asks the phone once for this run)")
     return gr.AppPoster(app, pem)
+
+
+def review_triage_env(gr):
+    """The environment triage reads its key from: None (the process's own, from grove secret run) when it holds the key,
+    else a copy with a kept key (grove secret keep) for this one step. A kept key is never put in os.environ."""
+    name = gr.ENV_PREFIX + "TRIAGE_KEY"
+    if os.environ.get(name):
+        return None
+    say = lambda m: print(m + " This review runs on triage's defaults.", file=sys.stderr)  # noqa: E731
+    kept = sibling_module("grove_secret").kept_value(name, say=say)
+    return {name: kept} if kept else None
 
 
 def cmd_review(a) -> None:
@@ -7097,7 +7110,7 @@ def review_pr(a, gr, poster) -> None:
              "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)
-    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules)
+    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr))
     pol = policy(find_repo(a.repo))
     owners, agents = review_people()
     protected = review_protected(find_repo(a.repo))
@@ -12733,7 +12746,8 @@ def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "forget": grove_secret.main_forget, "keep": grove_secret.main_keep,
+            "kept": grove_secret.main_kept, "drop": grove_secret.main_drop, "backup": grove_secret.main_backup,
             "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
             "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
     if code:
@@ -13265,7 +13279,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--reason", metavar="<text>", help="why now")
     sp.add_argument("--timeout", default="10m", metavar="<time>", help="how long to wait for an answer: 90s, 10m, 1h (default 10m, 10s to 1h)")
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|keep|kept|drop|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -13285,6 +13299,12 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
     ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
     ssp.add_argument("id", metavar="ID")
+    ssp = ssub.add_parser("keep", allow_abbrev=False, help="keep a review key on this machine, encrypted at rest (systemd-creds); one phone approval now, none per review")
+    ssp.add_argument("name", metavar="GROVE_REVIEW_APP_KEY|GROVE_REVIEW_TRIAGE_KEY")
+    ssp.add_argument("--for", dest="reason_for", metavar="review", help="what it is kept for (review, the only one)")
+    ssub.add_parser("kept", allow_abbrev=False, help="the names kept on this machine and when (never a value)")
+    ssp = ssub.add_parser("drop", allow_abbrev=False, help="delete a kept secret")
+    ssp.add_argument("name", metavar="NAME")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
