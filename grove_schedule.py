@@ -555,13 +555,25 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
                 state["errors"][name] = f"{s['repo']} has no autoReview in its policy (grove policy {s['repo']} --set autoReview=true)"
                 return []
             found, why = g.gh_json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json",
-                                    "number,title,url,headRefOid,baseRefName,isDraft,author,statusCheckRollup"])
-            # one row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not
-            rows = {f"{p['number']}@{p['headRefOid']}": ({"repo": s["repo"], "number": p["number"], "title": p["title"],
-                                                         "url": p["url"], "sha": p["headRefOid"],
-                                                         "author": (p.get("author") or {}).get("login", "")},
-                                                        f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
-                    for p in found or [] if p.get("baseRefName") in REVIEW_BASES and not p.get("isDraft") and g.pr_checks(p)[2] == 0}
+                                    "number,title,url,headRefOid,baseRefName,isDraft,author,labels,statusCheckRollup"])
+            # One row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not.
+            # Adding full-review queues a skipped/already-seen head once (`<n>@<sha>:full`); removing it does not re-queue.
+            rows = {}
+            live_keys: set[str] = set()
+            for p in found or []:
+                if p.get("baseRefName") not in REVIEW_BASES or p.get("isDraft") or g.pr_checks(p)[2] != 0:
+                    continue
+                head_key = f"{p['number']}@{p['headRefOid']}"
+                full = any((l.get("name") if isinstance(l, dict) else l) == "full-review" for l in (p.get("labels") or ()))
+                key = f"{head_key}:full" if full else head_key
+                live_keys.add(head_key)
+                if full:
+                    live_keys.add(key)
+                why_text = (f"full-review requested for {p['headRefOid'][:8]} on PR #{p['number']}" if full
+                            else f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
+                rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
+                              "url": p["url"], "sha": p["headRefOid"],
+                              "author": (p.get("author") or {}).get("login", "")}, why_text)
         else:
             found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
                                     "number,title,url,headRefOid,statusCheckRollup"])
@@ -574,19 +586,23 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = rows
     state["errors"].pop(name, None)
     seen = state["seen"].get(name)
-    state["seen"][name] = sorted(items)
-    if kind == "pr-head" and seen is not None:
+    if kind == "pr-head":
+        if seen is None:
+            state["seen"][name] = sorted(live_keys)
+            return []
         # A head stays seen: its checks rerunning (pending, then done) is not a new head. Oldest first, new ones last; past the
-        # limit the oldest go, and never a head that is open now (it would be reviewed again).
-        order = [*seen, *sorted(k for k in items if k not in seen)]
+        # limit the oldest go, and never a key that is open now (it would be reviewed again).
+        order = [*seen, *sorted(k for k in live_keys if k not in seen)]
         drop = len(order) - SEEN_KEEP
         keep = []
         for k in order:
-            if drop > 0 and k not in items:
+            if drop > 0 and k not in live_keys:
                 drop -= 1
                 continue
             keep.append(k)
         state["seen"][name] = keep
+        return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]
+    state["seen"][name] = sorted(items)
     if seen is None:
         return []
     return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]

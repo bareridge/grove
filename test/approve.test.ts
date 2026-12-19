@@ -29,8 +29,8 @@ async function setup(over: { approveTtlMs?: number } = {}) {
   await keys.addPasskey({ credentialId: auth.credentialId, publicKey: auth.publicKey, alg: -7, counter: 0, name: "Desk" });
   const audit: AuditEntry[] = [];
   const broker = new Broker({ keys, machine: "node", vault: "Grove", now: () => t, audit: (e) => void audit.push(e), onChange: () => {}, readSecret: async () => "never-read", ...over });
-  const ask = (what = "boot a test kernel", detail = "on the bench board", timeoutMs?: number) =>
-    broker.approve({ what, detail, reason: "stage 1", timeoutMs, worktree: "repo/GH-5-x", agent: "claude", command: "grove approve" });
+  const ask = (what = "boot a test kernel", detail = "on the bench board", timeoutMs?: number, phoneOnly?: boolean) =>
+    broker.approve({ what, detail, reason: "stage 1", timeoutMs, ...(phoneOnly ? { phoneOnly: true } : {}), worktree: "repo/GH-5-x", agent: "claude", command: "grove approve" });
   const answer = (r: PendingRequest, decision = "approve", scope = "once", over: Partial<Parameters<typeof approvalText>[0]> = {}, key = pair.privateKey) => ({
     request: r.id,
     device: "pixel",
@@ -173,6 +173,21 @@ describe("grove approve: the broker", () => {
     expect(req.detail).toBe("line1\nline2"); // newlines in the detail are kept
     r.cancel();
   });
+
+  test("phoneOnly requires a paired phone even when a passkey is registered", async () => {
+    const keys = new DeviceKeys(join(dir, "passkey-only.json"));
+    const auth = authenticator();
+    await keys.addPasskey({ credentialId: auth.credentialId, publicKey: auth.publicKey, alg: -7, counter: 0, name: "Desk" });
+    const broker = new Broker({ keys, machine: "n", vault: "Grove", audit: () => {}, onChange: () => {}, readSecret: async () => "" });
+    expect(await broker.approve({ what: "release v1", detail: "", reason: "", phoneOnly: true, worktree: "", agent: "", command: "" }).done).toEqual({
+      ok: false,
+      error: "No phone is paired to approve on this bridge.",
+    });
+    const normal = broker.approve({ what: "boot kernel", detail: "", reason: "", worktree: "", agent: "", command: "" });
+    expect(broker.pending()).toHaveLength(1);
+    normal.cancel();
+    expect(await normal.done).toMatchObject({ ok: false });
+  });
 });
 
 describe("grove approve: the socket", () => {
@@ -183,6 +198,15 @@ describe("grove approve: the socket", () => {
       c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
       c.on("data", (d) => (buf += d));
       c.on("end", () => resolve(JSON.parse(buf)));
+      c.on("error", reject);
+    });
+  const askLines = (path: string, msg: unknown) =>
+    new Promise<any[]>((resolve, reject) => {
+      const c = connect(path);
+      let buf = "";
+      c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
+      c.on("data", (d) => (buf += d));
+      c.on("end", () => resolve(buf.trim().split("\n").map((l) => JSON.parse(l))));
       c.on("error", reject);
     });
 
@@ -215,6 +239,30 @@ describe("grove approve: the socket", () => {
       for (let i = 0; i < 200 && !req; i++) (req = s.broker.pending()[0]), await Bun.sleep(10);
       await s.broker.decide(s.answer(req!, "deny"));
       expect(await got).toEqual({ ok: false, error: "Denied." });
+    } finally {
+      l.stop();
+    }
+  });
+
+  test("op approve with phoneOnly suppresses the desktop link and marks the request", async () => {
+    const s = await setup();
+    const path = join(dir, "s3.sock");
+    const l = listenSecrets({
+      path,
+      broker: s.broker,
+      keys: s.keys,
+      baseUrl: async () => ORIGIN,
+      locate: () => ({ worktree: "repo/GH-5-x", agent: "claude" }),
+      peer: (pid) => ({ pid: pid as number, cwd: "/x", command: "grove release --merge" }),
+    });
+    try {
+      await Bun.sleep(50);
+      const got = askLines(path, { op: "approve", what: "release v1", detail: "tag v1", phoneOnly: true, link: true, pid: process.pid, cwd: "/x" });
+      let req: PendingRequest | undefined;
+      for (let i = 0; i < 200 && !req; i++) (req = s.broker.pending()[0]), await Bun.sleep(10);
+      expect(req).toMatchObject({ kind: "approve", what: "release v1", phoneOnly: true });
+      expect(await s.broker.decide(s.answer(req!))).toBeNull();
+      expect(await got).toEqual([{ ok: true, approved: true, device: "pixel", request: req!.id }]);
     } finally {
       l.stop();
     }
@@ -263,5 +311,23 @@ describe("grove approve: the desktop page", () => {
     expect((await s.call("POST", url, good, { origin: ORIGIN })).status).toBe(200);
     expect((await s.call("POST", url, good, { origin: ORIGIN })).status).toBe(400); // replay
     await r.done;
+  });
+
+  test("a phoneOnly approval is hidden from /info, refuses passkey approval, and still accepts a phone", async () => {
+    const s = await web();
+    const r = s.ask("Merge, tag, publish demo #99", "release v1.2.2", undefined, true);
+    const req = s.broker.pending()[0];
+    expect(req.phoneOnly).toBe(true);
+    expect(s.broker.waitingApprove(req.id)).toBeNull();
+    expect((await s.call("GET", `/secret/${req.id}/info`)).status).toBe(404);
+    const text = textOf(s, req);
+    const assertBody = s.auth.assert(text, { counter: 1 });
+    const res = await s.call("POST", `/secret/${req.id}/approve`, assertBody, { origin: ORIGIN });
+    expect({ status: res.status, error: (await res.json()).error }).toEqual({ status: 400, error: PASSKEY_REFUSED });
+    expect(await s.broker.approvePasskey({ ...assertBody, request: req.id }, ORIGIN)).toBe(PASSKEY_REFUSED);
+    expect(s.audit.at(-1)).toMatchObject({ event: "refused", request: req.id, note: "passkey: that request requires a phone" });
+    expect(s.broker.pending()).toHaveLength(1);
+    expect(await s.broker.decide(s.answer(req))).toBeNull();
+    expect(await r.done).toEqual({ ok: true, approved: true, device: "pixel", request: req.id });
   });
 });
