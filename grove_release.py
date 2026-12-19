@@ -330,8 +330,21 @@ def read_version(path: Path) -> str | None:
         return None
 
 
+_PRE_RE = re.compile(r"^(\d+\.\d+\.\d+)-([A-Za-z]+)\.?(\d+)$")
+_PEP440_PRE = {"edge": "a", "alpha": "a", "a": "a", "beta": "b", "b": "b", "rc": "rc"}
+
+
+def file_version(name: str, v: str) -> str:
+    """v as the file spells it: pyproject.toml is PEP 440 (1.2.3-edge.0 -> 1.2.3a0); other files get v as configured."""
+    m = _PRE_RE.match(v)
+    if name == "pyproject.toml" and m and m[2].lower() in _PEP440_PRE:
+        return f"{m[1]}{_PEP440_PRE[m[2].lower()]}{m[3]}"
+    return v
+
+
 def set_version(path: Path, new: str) -> str | None:
     """Write new as the file's version; the old one, or None when the file has none."""
+    new = file_version(path.name, new)
     text = read_text(path)
     hit = _find(path.name, text)
     if not hit:
@@ -526,6 +539,16 @@ class Release:
             raise ReleaseError(f"gh {' '.join(args[:3])} failed: {why}")
         return data
 
+    def gh_pr(self, n: int):
+        """gh's JSON for PR #n, or None when this repo has no such PR (a subject from copied history); any other gh failure
+        (auth, network, rate limit) is a ReleaseError naming the repo and the PR."""
+        data, why = self.g.gh_json(["pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body"], cwd=self.base)
+        if data is not None:
+            return data
+        if why == "not found":
+            return None
+        raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: {why}")
+
     def shell(self, command: str, cwd: Path) -> None:
         self.g.step(f"  $ {command}")
         r = subprocess.run(command, shell=True, cwd=cwd)
@@ -561,14 +584,17 @@ class Release:
         subjects = self.git("log", "--first-parent", "--format=%s", rng, check=False).splitlines()
         prs = []
         for n in pr_numbers(subjects):
-            raw = self.gh_json("pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body")
+            raw = self.gh_pr(n)
+            if raw is None:
+                self.g.note(f"#{n}: no such PR in {self.slug or self.repo} (a subject from copied history?)")
+                continue
             prs.append(shape_pr(raw))
         current = version_from_tag(self.policy, last) if last else None
         if current is None:
             files = self.policy["versionFiles"]
             text = self.show(src, files[0]) if files else None
             current = (version_in(files[0], text) if text is not None else None) or "0.0.0"
-            current = re.sub(r"-.*$", "", current)
+            current = re.sub(r"(?:-|(?<=\d)(?:a|b|rc)\d).*$", "", current)
         want = self.version_arg or "patch"  # every release is +0.0.1 unless minor, major or a version is asked for
         version = bump_version(current, want)
         if last and parse_version(version) <= parse_version(current):

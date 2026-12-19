@@ -24,9 +24,11 @@ with open(here / "gh-calls.log", "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\n")
 if args[:2] == ["pr", "view"]:
     prs = json.loads((here / "prs.json").read_text())
+    if (here / "gh-fail.txt").exists():
+        print((here / "gh-fail.txt").read_text(), file=sys.stderr); sys.exit(1)
     if args[2] in prs:
         print(json.dumps(prs[args[2]])); sys.exit(0)
-    sys.exit(1)
+    print(f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", file=sys.stderr); sys.exit(1)
 if args[:2] == ["pr", "list"]:
     f = here / "open-prs.json"
     print(f.read_text() if f.exists() else "[]"); sys.exit(0)
@@ -183,6 +185,50 @@ def test_dry_run_plans_and_changes_nothing(sb):
     assert not (sb.dev / "demo" / "quick-Release0.1.1").exists() and not creates(sb)
     assert sb.git("branch", "-r", cwd=base).count("Release") == 0
     assert not (sb.home / ".grove" / "release").exists()
+
+
+def test_a_pr_the_repo_does_not_have_is_skipped_and_noted(sb):
+    base = world(sb)
+    sb.commit(base, {"c.txt": "3\n"}, "Merge pull request #57 from other/copied")
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    r = sb.grove("release", "demo", "--dry-run")
+    assert "#3 Add a" in r.out and "#4 Fix b" in r.out
+    assert "#57: no such PR in" in (r.out + r.err) and "copied history" in (r.out + r.err)
+
+
+def test_any_other_gh_failure_stops_the_plan_naming_the_repo_and_pr(sb):
+    world(sb)
+    (sb.bin / "gh-fail.txt").write_text("HTTP 403: API rate limit exceeded", encoding="utf-8")
+    r = sb.grove("release", "demo", "--dry-run", ok=None)
+    assert r.code != 0
+    out = r.out + r.err
+    assert "gh pr view " in out and " failed for demo" in out and "rate limit" in out and "demo" in out
+
+
+def test_pyproject_gets_the_pre_release_in_pep_440_and_other_files_as_configured(tmp_path):
+    py, js = tmp_path / "pyproject.toml", tmp_path / "package.json"
+    py.write_text(PYPROJECT, encoding="utf-8")
+    js.write_text('{"name": "x", "version": "1.2.2"}\n', encoding="utf-8")
+    for f in (py, js):
+        gr.set_version(f, "1.2.3-edge.0")
+    assert gr.read_version(py) == "1.2.3a0" and gr.read_version(js) == "1.2.3-edge.0"
+    assert 'version = "9.9.9"' in py.read_text(encoding="utf-8")  # another table's version stays
+    for f in (py, js):
+        gr.set_version(f, "1.2.3")
+    assert gr.read_version(py) == "1.2.3" == gr.read_version(js)
+    assert gr.file_version("pyproject.toml", "1.2.3-rc.2") == "1.2.3rc2"
+    assert gr.file_version("pyproject.toml", "1.2.3-custom.1") == "1.2.3-custom.1"
+
+
+@pytest.mark.parametrize("current", ["1.2.3a0", "1.2.3-edge.0"])
+def test_a_release_from_a_pre_release_gives_the_plain_version(sb, current):
+    base = world(sb)
+    sb.git("tag", "-d", "v0.1.0", cwd=base)  # no release yet: the version comes from the file
+    sb.git("push", "-q", "origin", ":refs/tags/v0.1.0", cwd=base)
+    sb.commit(base, {"pyproject.toml": PYPROJECT.replace("0.1.0", current)}, "pre-release")
+    sb.git("push", "-q", "origin", "main", cwd=base)
+    assert "-> v1.2.3" not in sb.grove("release", "demo", "--dry-run").out  # patch bump of 1.2.3 is 1.2.4
+    assert "-> v1.2.4" in sb.grove("release", "demo", "--dry-run").out
 
 
 def test_a_feature_label_still_gives_a_patch_and_minor_is_asked_for(sb):
@@ -1008,7 +1054,7 @@ def test_the_integration_branch_moves_to_the_next_pre_release(sb):
     assert code == 0, err
     branch = "quick-Next0.1.2-edge.0"
     wt = sb.dev / "demo" / branch
-    assert 'version = "0.1.2-edge.0"' in (wt / "pyproject.toml").read_text() and 'version = "9.9.9"' in (wt / "pyproject.toml").read_text()
+    assert 'version = "0.1.2a0"' in (wt / "pyproject.toml").read_text() and 'version = "9.9.9"' in (wt / "pyproject.toml").read_text()
     assert branch in sb.git("branch", cwd=sb.origin / "demo.git")
     [nxt] = [c for c in pr_creates(sb) if c[c.index("--head") + 1] == branch]
     assert nxt[nxt.index("--base") + 1] == "edge"
@@ -1134,7 +1180,7 @@ def test_the_next_pre_release_uses_the_plans_version_files(sb):
     code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
     assert code == 0, err
     assert not (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "package.json").exists()
-    assert 'version = "0.1.2-edge.0"' in (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "pyproject.toml").read_text()
+    assert 'version = "0.1.2a0"' in (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "pyproject.toml").read_text()
 
 
 @needs_tty
