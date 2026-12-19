@@ -246,7 +246,7 @@ def test_windows_task_xml_omits_user_when_unset_and_escapes(monkeypatch):
     root = _parse_task(gb.service_text())
     assert root.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=NS) == "A&B\\u<1>"
     assert root.findtext("t:Principals/t:Principal/t:UserId", namespaces=NS) == "A&B\\u<1>"
-    assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=NS) == "/tmp/a&b/<c>"
+    assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=NS) == str(Path("/tmp/a&b/<c>"))  # backslashes on Windows
 
 
 def test_windows_service_install_uses_utf16_xml_and_cleans_up(monkeypatch):
