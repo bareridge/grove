@@ -593,3 +593,43 @@ def test_a_run_that_waited_reviews_only_the_head_it_was_queued_for_once_its_ci_i
     view(new, done)
     sb.grove("schedule", "tick")
     assert runs(sb)[-1]["status"] == "done" and f"head {new}" in (sb.root / "brief.txt").read_text(encoding="utf-8")
+
+
+def test_pr_head_and_bot_head_use_the_fork_repo_from_pr_home(sb, repo):
+    """When gh-resolved or the tracker picks a fork, pr-head and bot_head query that fork, not the repo URL."""
+    base = sb.dev / "demo" / "main"
+    sb.repos[0]["url"] = "https://github.com/upstream/demo.git"
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.git("remote", "add", "fork", "https://github.com/fork/demo.git", cwd=base)
+    sb.git("config", "remote.fork.gh-resolved", "base", cwd=base)
+
+    sha = "a" * 40
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+    answer(sb, "pr-list.json", [])
+    sb.grove("schedule", "tick")
+
+    answer(sb, "pr-list.json", [{**head_pr(42, sha), "url": "https://github.com/fork/demo/pull/42"}])
+    sb.set_pr(42, title="Fork PR", headRefOid=sha, state="OPEN",
+              statusCheckRollup=[{"__typename": "CheckRun", "conclusion": ""}])
+    sb.grove("schedule", "tick")
+
+    calls = sb.gh_calls()
+    list_calls = [c for c in calls if "pr list" in c]
+    view_calls = [c for c in calls if "pr view 42" in c]
+    assert list_calls and all("-R fork/demo" in c and "upstream/demo" not in c for c in list_calls)
+    assert view_calls and all("-R fork/demo" in c and "upstream/demo" not in c for c in view_calls)
+
+    # Also verify tracker=github:fork/demo without gh-resolved selects fork/demo.
+    sb.git("config", "--unset", "remote.fork.gh-resolved", cwd=base)
+    sb.repos[0]["tracker"] = {"type": "github", "repo": "fork/demo"}
+    sb.save_repos()
+    sb.set_pr(42, title="Fork PR", headRefOid=sha, state="OPEN",
+              statusCheckRollup=[{"__typename": "CheckRun", "conclusion": "SUCCESS"}])
+    answer(sb, "pr-list.json", [{**head_pr(43, "b" * 40), "url": "https://github.com/fork/demo/pull/43"}])
+    before = len(sb.gh_calls())
+    sb.grove("schedule", "tick")
+    after_calls = sb.gh_calls()[before:]
+    assert any("pr list" in c and "-R fork/demo" in c for c in after_calls)
+    assert any("pr view 42" in c and "-R fork/demo" in c for c in after_calls)
+    assert all("upstream/demo" not in c for c in after_calls)

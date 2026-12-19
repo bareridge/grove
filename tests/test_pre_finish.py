@@ -96,3 +96,41 @@ def test_a_check_leaving_the_tree_as_it_was_is_fine(sb):
     base, wt, sha = quick_with_commit(sb, preFinish=PY + " -c \"print('ok')\"")
     sb.grove("publish", "ws", "quick-Tiny")
     assert sb.git("rev-parse", "HEAD", cwd=base) == sha
+
+
+def test_a_check_that_re_edits_an_already_modified_tracked_file_fails(sb):
+    _, wt, _ = quick_with_commit(sb, preFinish=PY + " -c \"open('t.txt', 'w').write('second edit\\n')\"")
+    (wt / "t.txt").write_text("first edit\n", encoding="utf-8")
+    r = sb.grove("pre-finish", str(wt), ok=False)
+    assert "changed the worktree" in r.err
+
+
+def test_a_check_that_edits_an_already_untracked_file_fails(sb):
+    _, wt, _ = quick_with_commit(sb, preFinish=PY + " -c \"open('notes.txt', 'w').write('edited\\n')\"")
+    (wt / "notes.txt").write_text("initial\n", encoding="utf-8")
+    r = sb.grove("pre-finish", str(wt), ok=False)
+    assert "changed the worktree" in r.err
+
+
+def test_a_check_that_adds_a_file_in_an_already_untracked_directory_fails(sb):
+    _, wt, _ = quick_with_commit(sb, preFinish=PY + " -c \"open('extra/two.txt', 'w').write('2\\n')\"")
+    (wt / "extra").mkdir()
+    (wt / "extra" / "one.txt").write_text("1\n", encoding="utf-8")
+    r = sb.grove("pre-finish", str(wt), ok=False)
+    assert "changed the worktree" in r.err
+
+
+def test_a_check_that_edits_and_restages_an_already_staged_file_fails(sb):
+    _, wt, _ = quick_with_commit(sb, preFinish=PY + " -c \"import subprocess; open('t.txt', 'w').write('second\\n'); subprocess.check_call(['git', 'add', 't.txt'])\"")
+    (wt / "t.txt").write_text("first\n", encoding="utf-8")
+    sb.git("add", "t.txt", cwd=wt)
+    r = sb.grove("pre-finish", str(wt), ok=False)
+    assert "changed the worktree" in r.err
+
+
+def test_a_check_leaving_existing_dirty_and_untracked_files_untouched_passes(sb):
+    _, wt, _ = quick_with_commit(sb, preFinish=PY + " -c \"print('ok')\"")
+    (wt / "t.txt").write_text("already dirty\n", encoding="utf-8")
+    (wt / "notes.txt").write_text("already untracked\n", encoding="utf-8")
+    r = sb.grove("pre-finish", str(wt))
+    assert "preFinish passed" in r.out

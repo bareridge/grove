@@ -383,7 +383,8 @@ def step_argv(run: dict, st: dict, g=None) -> list[str]:
 def bot_head(g, ctx: dict) -> tuple[str, str]:
     """Before a queued review starts: ("ok" | "stale" | "wait", why). The head the run was queued for must still be the PR's
     head (a push since gets its own run) and its CI finished (a rerun, or a lookup that failed, waits)."""
-    slug = g.repo_slug(ctx.get("repo") or "")
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
     if not slug:
         return "wait", "waiting: the PR's repo is not known on GitHub here"
     pr, why = g.gh_json(["pr", "view", str(ctx["number"]), "-R", slug, "--json", "headRefOid,state,statusCheckRollup"])
@@ -496,7 +497,8 @@ def persist(g, run: dict) -> None:
 
 
 def find_pr(g, ctx: dict) -> dict | None:
-    slug = g.repo_slug(ctx.get("repo") or "")
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
     if not slug:
         return None
     args = ["pr", "list", "-R", slug, "--state", "all", "--limit", "5", "--json", "number,url,state"]
@@ -537,7 +539,7 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = {u: ({"repo": cloned[p["repo"].lower()], "number": p["number"], "title": p["title"], "url": u,
                       "author": p["author"]}, f"review of {p['repo']}#{p['number']} requested") for u, p in cur.items()}
     else:
-        slug = g.repo_slug(s["repo"])
+        slug = g.repo_slug(s["repo"]) if kind == "issue-labeled" else g.pr_slug(s["repo"])
         if not slug:
             state["errors"][name] = f"{s['repo']} is not a GitHub repo known here"
             return []
