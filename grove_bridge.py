@@ -4,7 +4,7 @@
     grove bridge status | logs [-f] | restart | uninstall
 
 The settings are a "bridge" section of config.json (allow, name, port, previews,
-vault, channel); a GM_* variable in the environment wins over it. The service runs
+vault, channel, groves); a GM_* variable in the environment wins over it. The service runs
 `grove bridge run`, which turns the section into variables and keeps `bun bridge/main.ts`
 going: it starts it again when it exits, and when grove's checkout moves (a pull, an
 update) it restarts it on the new code. That bridge does not update itself.
@@ -19,22 +19,71 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 HERE = Path(__file__).resolve().parent
 NAME = "grove-bridge"
 PORT = 7341
-# config.json's "bridge" key -> the bridge's variable. A bool is "1"/"0"; a list is joined with commas.
+# config.json's "bridge" key -> the bridge's variable. A bool is "1"/"0"; a list is joined with commas,
+# except "groves" which is serialized as JSON.
 SETTINGS = {"allow": "GM_ALLOW_USERS", "name": "GM_NAME", "port": "GM_PORT", "previews": "GM_PREVIEW",
-            "vault": "GM_VAULT", "channel": "GM_UPDATE_CHANNEL"}
+            "vault": "GM_VAULT", "channel": "GM_UPDATE_CHANNEL", "groves": "GM_GROVES"}
+GROVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$")
 LOG = Path.home() / ".grove" / "bridge.log"
 
 
 class Problem(Exception):
     pass
+
+
+def _format_groves(value) -> str:
+    """Validate config.json's bridge.groves list and serialize it as compact JSON for GM_GROVES."""
+    if not isinstance(value, list) or not value:
+        raise Problem('config.json: "bridge.groves" must be a non-empty list of grove objects.')
+    seen = set()
+    for i, entry in enumerate(value):
+        where = f"grove {i + 1}"
+        if not isinstance(entry, dict):
+            raise Problem(f'config.json: "bridge.groves" {where} must be an object.')
+        gid = entry.get("id")
+        if not isinstance(gid, str) or not GROVE_ID.match(gid):
+            raise Problem(f'config.json: "bridge.groves" {where}: an id is letters, digits, - and _ (up to 31).')
+        low = gid.lower()
+        if low in seen:
+            raise Problem(f'config.json: "bridge.groves": duplicate grove id "{gid}".')
+        seen.add(low)
+    return json.dumps(value, separators=(",", ":"))
+
+
+def groves_summary(section: dict, environ) -> str:
+    """A short human-readable summary of the effective GM_GROVES, or '' when unset."""
+    raw = (bridge_env(section, environ).get("GM_GROVES") or "").strip()
+    if not raw:
+        return ""
+    source = " (from GM_GROVES)" if (environ.get("GM_GROVES") or "").strip() else ""
+    try:
+        items = json.loads(raw)
+        if not isinstance(items, list) or not items:
+            return f"invalid{source}"
+        parts = []
+        for entry in items:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+                return f"invalid{source}"
+            label = entry["id"]
+            wsl = entry.get("wsl")
+            if wsl is True:
+                label += " (wsl)"
+            elif isinstance(wsl, str) and wsl:
+                label += f" (wsl: {wsl})"
+            parts.append(label)
+        return ", ".join(parts) + source
+    except (ValueError, TypeError):
+        return f"invalid{source}"
 
 
 def bridge_env(section: dict, environ) -> dict:
@@ -47,7 +96,9 @@ def bridge_env(section: dict, environ) -> dict:
         var = SETTINGS.get(key)
         if var is None:
             raise Problem(f'config.json: "bridge" has no setting "{key}" (it has {", ".join(SETTINGS)}).')
-        if isinstance(value, bool):
+        if key == "groves":
+            value = _format_groves(value)
+        elif isinstance(value, bool):
             value = "1" if value else "0"
         elif isinstance(value, list):
             value = ",".join(str(v) for v in value)
@@ -88,8 +139,26 @@ def service_path(environ=os.environ) -> str:
     return os.pathsep.join(out)
 
 
+def is_admin() -> bool:
+    """Whether this Windows process is elevated (Administrator)."""
+    if kind() != "windows":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def windows_user(environ=os.environ) -> str:
+    """DOMAIN\\user for the Windows scheduled task's trigger and principal, or '' when unset."""
+    user = environ.get("USERNAME", "").strip()
+    domain = environ.get("USERDOMAIN", "").strip()
+    return f"{domain}\\{user}" if user and domain else user
+
+
 def service_text() -> str:
-    """The systemd user unit, the launchd agent, or the scheduled task's command, for this machine."""
+    """The systemd user unit, the launchd agent, or the scheduled task XML, for this machine."""
     cmd = command()
     if kind() == "linux":
         quoted = " ".join('"' + c.replace('"', '\\"') + '"' for c in cmd)
@@ -104,7 +173,55 @@ def service_text() -> str:
                 f"  <key>EnvironmentVariables</key>\n  <dict><key>PATH</key><string>{service_path()}</string></dict>\n"
                 "  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\n")
     # no console window: conhost --headless, as the old install script did
-    return "conhost.exe --headless " + " ".join(f'"{c}"' for c in cmd)
+    args = "--headless " + " ".join(f'"{c}"' for c in cmd)
+    user = windows_user()
+    user_xml = f"      <UserId>{xml_escape(user)}</UserId>\n" if user else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>Grove bridge</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        f"{user_xml}"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"{user_xml}"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>false</StartWhenAvailable>\n"
+        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        "    <Enabled>true</Enabled>\n"
+        "    <Hidden>false</Hidden>\n"
+        "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        "    <WakeToRun>false</WakeToRun>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <RestartOnFailure>\n"
+        "      <Interval>PT1M</Interval>\n"
+        "      <Count>3</Count>\n"
+        "    </RestartOnFailure>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        "      <Command>conhost.exe</Command>\n"
+        f"      <Arguments>{xml_escape(args)}</Arguments>\n"
+        f"      <WorkingDirectory>{xml_escape(str(HERE))}</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
 
 
 def run(args: list[str], check=True) -> subprocess.CompletedProcess:
@@ -141,10 +258,20 @@ def service(action: str) -> None:
         else:
             unit_path().unlink(missing_ok=True)
     else:
+        if action == "install" and not is_admin():
+            raise Problem("Creating the Windows logon task requires an elevated shell (Run as administrator).")
+        if action == "remove" and installed() and not is_admin():
+            raise Problem("Removing the Windows logon task requires an elevated shell (Run as administrator).")
         run(["schtasks", "/End", "/TN", NAME], check=False)
         if action in ("install", "restart"):
             if action == "install":
-                run(["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", NAME, "/TR", service_text()])
+                with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-16", delete=False) as f:
+                    f.write(service_text())
+                    xml_path = f.name
+                try:
+                    run(["schtasks", "/Create", "/F", "/TN", NAME, "/XML", xml_path])
+                finally:
+                    Path(xml_path).unlink(missing_ok=True)
             run(["schtasks", "/Run", "/TN", NAME])
         else:
             run(["schtasks", "/Delete", "/F", "/TN", NAME], check=False)
@@ -196,7 +323,31 @@ def serve_hint(port: int) -> str:
     return f"Then let your phone and other machines in (tailnet only): tailscale serve --bg {port}"
 
 
+def detect_wsl_grove() -> dict | None:
+    """On Windows, return a WSL grove entry if wsl.exe has grove on its login shell PATH."""
+    if kind() != "windows" or not shutil.which("wsl.exe"):
+        return None
+    try:
+        r = subprocess.run(
+            ["wsl.exe", "--cd", "~", "-e", "bash", "-lc", "command -v grove"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return {"id": "wsl", "name": "WSL", "wsl": True}
+
+
 def setup(g, a) -> None:
+    if kind() == "windows" and not a.dry_run and not is_admin():
+        raise Problem("Creating the Windows logon task requires an elevated shell (Run as administrator).\n"
+                      "  Re-run this command from an Administrator terminal (or pass --dry-run to preview without admin).")
     for tool, need in (("bun", True), ("herdr", False)):
         if not shutil.which(tool):
             if need:
@@ -214,6 +365,18 @@ def setup(g, a) -> None:
         section["allow"] = [x.strip() for x in answer.split(",") if x.strip()]
         if not section["allow"]:
             raise Problem("Who may connect? Pass --allow you@example.com (your Tailscale login, comma-separated for more).")
+    if "groves" not in section and kind() == "windows":
+        wsl_grove = detect_wsl_grove()
+        if wsl_grove is not None:
+            both = [{"id": "windows", "name": "Windows"}, wsl_grove]
+            try:  # Windows calls its null device a terminal: EOFError means non-interactive
+                answer = input("Found grove in WSL. Serve both Windows and WSL groves? [Y/n]: ") if sys.stdin.isatty() else None
+            except EOFError:
+                answer = None
+            if answer is None:
+                print(f'Found grove in WSL. To serve both groves, add to config.json "bridge": "groves": {json.dumps(both)}')
+            elif answer.strip().lower() in ("", "y", "yes"):
+                section["groves"] = both
     bridge_env(section, {})  # refuses an unknown setting
     port = port_of(section, os.environ)
     found = old_way(port)
@@ -243,6 +406,9 @@ def status(g, a) -> None:
     print(f"service: {'installed' if installed() else 'not installed'}")
     herdr = "" if not h else ", herdr connected" if h.get("herdr") else ", herdr not connected"
     print(f"bridge:  {'running on port ' + str(port) + herdr if h is not None else 'not answering on port ' + str(port)}")
+    groves = groves_summary(section or {}, os.environ)
+    if groves:
+        print(f"groves:  {groves}")
     print(f"log:     {LOG}")
     if h is None:
         raise SystemExit(1)
