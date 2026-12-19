@@ -2,7 +2,7 @@
 
 The worktree workflow engine: working tickets (Jira, or a repo's own GitHub Issues) and quick changes in parallel with git worktrees and Claude Code, one command for Windows, WSL / Linux and macOS.
 
-**This repo is the engine, and holds no environment's details.** It is `grove.py` (the `grove` command), `grove_tui.py` (`grove tui`), the tracker-neutral Claude Code skills, the generic practice text installed as `<dev>/CLAUDE.md` and `<desk>/CLAUDE.md`, and its tests. What is one team's or one person's (their repos, Jira site and statuses, conventions, worktree profiles, tasks, logo) is a **pack**: a repo of their own that holds this engine as its `grove/` git submodule, pinned to an exact commit. Every grove runs the same engine; a change to it reaches a pack when that pack bumps its pin.
+**This repo is the engine, and holds no environment's details.** It is `grove.py` (the `grove` command), `grove_tui.py` (`grove tui`), the tracker-neutral Claude Code skills, the generic practice text installed as `<dev>/CLAUDE.md` and `<desk>/CLAUDE.md`, and its tests. What is one team's or one person's (their repos, Jira site and statuses, conventions, worktree profiles, tasks, logo) is a **pack**: a repo of their own whose `pack.json` declares which engine release it follows (normally the `stable` channel: `grove/` is a gitignored clone updated in place with `grove update`; holding at a tag or pinning as a git submodule are also supported). Every grove runs the same engine.
 
 One change = one branch = one worktree = one agent session:
 
@@ -23,7 +23,7 @@ The full lifecycle, with what each command does and how to recover when somethin
   .gitignore_global             git's global excludes file (core.excludesFile)
   team-pack/                    the pack's repo
     main/                       its base clone; config.json and repos.local.json live here
-      grove/                    this engine, a submodule: what the grove command runs
+      grove/                    this engine, a checkout (gitignored clone, or submodule): what the grove command runs
   work-app/
     main/                       base clone: main only, only ever pulled, never edited
     PROJ-123-ShortName/         one worktree per ticket, branch name = folder name
@@ -86,6 +86,7 @@ At the pack's root. Every key is optional; the engine's built-in default, used w
 | Key | Example | Built in | What it does |
 |---|---|---|---|
 | `repo` | `"team-pack"` | the repo the pack is a checkout of | The pack's repo under `<dev>`: whose base clone holds `config.json` and `repos.local.json`, and where `--share` opens its `repos.json` PR (`quick-AddRepo-<name>`, `quick-Policy-<name>`). |
+| `engine` | `{"channel": "stable"}` | none (submodule or local checkout) | Which engine release the pack follows: `{"channel": "stable"}` (latest `vX.Y.Z` tag), `{"channel": "edge"}`, or `{"tag": "v1.2.1"}` to hold at one release. Optional `"url"` documents the engine clone URL. Updated on each machine with [`grove update`](#grove-update) — no commit, PR or CI run in the pack. |
 | `jira` | `site` `"jira.example.com"`, `cloudId` `"<uuid>"`, `mcp` `"mcp__jira__"`, `statuses` review `"Code Review"` | no site (grove never calls Jira and shows a key without a link), no cloudId, no MCP named (the skills use whichever Jira MCP the session has), statuses `In Progress`, `In Review`, `Done`, `Declined` | The pack's Jira. `site`: the REST calls and ticket links (`JIRA_SITE` still wins). `cloudId` and `mcp` (the MCP server's tool prefix): what the skills and briefs reach Jira through. `statuses`: the project's status for each role a ticket passes through: `start` (work begun: `new-ticket`, a step), `review` (its PR is open: `/finish-ticket`), `done` (merged: `remove`, `done`, `epic --merge`) and `declined` (with done, a step that is finished). The skills and the briefs grove writes name a status by its role and read the names with `grove policy` / `grove info --json`, so they carry no Jira of their own. |
 | `githubOrg` | `"acme"` | none: `add-repo` asks for the URL | The owner of a new repo's default URL, `https://github.com/<org>/<name>.git`, and the GitHub Issues tracker `grove tui` offers it. |
 | `defaultPolicy` | `{"tracker": "jira:PROJ", "defaultChange": "ticket"}` | no tracker (so quick changes); a repo whose entry names a tracker gets tickets | The policy of a repo whose entry leaves `tracker` or `defaultChange` out, and `add-repo`'s defaults. `tracker` is `jira:<PROJECT>` or `none`. |
@@ -105,19 +106,29 @@ A plugin is a program beside grove that adds to what a client shows for it: badg
 
 ### How a pack uses the engine
 
-- **A submodule.** The pack holds this repo as `grove/`, pinned to one commit: `git submodule add https://github.com/<owner>/grove.git grove`. The dependency is visible in the tree and in `git log`, and there is no release step: bumping the engine is a one-line PR in the pack that moves the pin (`git -C grove checkout <commit>`, commit `grove`).
+- **Following a channel (recommended).** `pack.json` sets `"engine": {"channel": "stable"}` (or `"edge"`), and `grove/` is a **gitignored clone** of this repo in the pack's base clone. Taking a new stable release is one command on each machine — `grove update` — with no commit, PR or CI run in the pack. `grove update` fetches the newest release on the channel, checks it out, reinstalls the command when `pyproject.toml`, `constraints.txt` or `uv.lock` changed, runs `grove setup install`, and prints what changed (release notes).
+- **Holding at a tag.** A pack that wants to hold at one release sets `"engine": {"tag": "v1.2.1"}` in `pack.json`. Moving to another release is a one-line change to `pack.json`, and `grove update` checks out that exact tag. `grove info` and `grove setup status` warn when the running checkout does not match the held tag.
+- **Going back.** `grove update --to vX.Y.Z` checks out an earlier release, reinstalls if `pyproject.toml`, `constraints.txt` or `uv.lock` changed, runs `grove setup install`, and prints what changed. On a channel pack, the next plain `grove update` moves forward to the latest release again; to stay on `vX.Y.Z`, set `"engine": {"tag": "vX.Y.Z"}` in `pack.json`.
+- **No engine checks in the pack's CI.** A pack following `stable` has no engine pin to test — a stable release has already passed the engine's own CI. A pack that holds a tag only changes one line in `pack.json` to move it.
+- **Notifications.** `grove setup status` checks `origin` (read-only) and says when a newer release is out on the channel. `grove tui` checks at most once an hour (cached in `~/.grove/engine-update.json`) and shows a banner line when a newer release (or held tag update) is out.
+- **A submodule (still supported).** Packs that omit `"engine"` and keep this repo as a `grove/` git submodule continue to work unchanged: `git submodule add https://github.com/<owner>/grove.git grove`, `submodule.recurse true` moves it on `git pull`, and `grove info` / `grove setup status` warn on drift from the pinned commit.
+- **Moving from a submodule.** In a worktree of the pack (a quick change):
+  1. Remove the submodule: `git rm grove` (and remove the `[submodule "grove"]` section from `.gitmodules` if empty, deleting `.gitmodules` if nothing else is in it).
+  2. Ignore the clone: add `/grove/` to the pack's `.gitignore`.
+  3. Set `"engine": {"channel": "stable"}` (or `{"tag": "vX.Y.Z"}`) in `pack.json`.
+  4. Commit and merge the PR.
+  5. On each machine, pull the pack's base clone, clone the engine into `<dev>/<pack repo>/main/grove` (`git clone <engine URL> grove`), check out the latest release tag (or run `grove update`), and reinstall if needed (`uv tool install --editable --reinstall <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`).
 - **The install** is `uv tool install --editable <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`: the `grove` command runs the `grove.py` the pack's base clone has checked out, and reads the pack around it.
-- **`grove setup install`** lays down the managed files (the engine's, with the pack's conventions put in), sets the global git config, `submodule.recurse true` among it, so `git pull` in the pack's base clone also moves `grove/` to the commit it pins, and clones the repos this machine works with.
-- **Worktrees.** Any repo with a `.gitmodules`, the pack's own included, gets `git submodule update --init --recursive` as part of worktree setup (`new-ticket`, `new-quick`, `new-review`, `deps`), since `git worktree add` leaves submodules empty.
-- **Drift.** The install is editable, so a pull or checkout inside `grove/` moves the engine while the pin stays. `grove info` and `grove setup status` compare the running engine's commit with the one the pack records and warn when they differ or the folder has uncommitted changes (`engine: 3f2a1c0, but the pack pins 9b8e7d6 (move the pin, or check out the pinned commit)`); they say nothing when grove is not run from a pack. They only warn.
-- **`grove setup status`** reports a pack whose submodule is not as it pins it: **moved** (the checkout is another commit: `git submodule update --init` there), **not initialised**, **dirty** or **unpushed** (an edit made inside the pack's `grove/`: engine changes are PRs to this repo, from a [worktree of it](#working-on-the-engine), never edits in a pack's `grove/` folder; `grove setup capture` refuses to write there).
+- **`grove setup install`** lays down the managed files (the engine's, with the pack's conventions put in), sets the global git config, and clones the repos this machine works with.
+- **Worktrees.** Any repo with a `.gitmodules`, a submodule-based pack included, gets `git submodule update --init --recursive` as part of worktree setup (`new-ticket`, `new-quick`, `new-review`, `deps`), since `git worktree add` leaves submodules empty.
+- **Drift.** The install is editable, so a pull or checkout inside `grove/` moves the engine. `grove info` and `grove setup status` warn when a submodule checkout drifts from its pin, when a tag-held checkout differs from `pack.json`'s `"tag"`, when a submodule is still present while `pack.json` sets `"engine"`, or when `grove/` has uncommitted changes (`engine changes are PRs, from a worktree of the engine`). They only warn.
 
 ### Start your own pack
 
 [examples/pack/](examples/pack/) is a pack to copy, with every `pack.json` key commented in its README:
 
-1. Make a repo for the pack from `examples/pack/`, and clone it as `<dev>/<pack repo>/main`.
-2. Add this repo as its `grove/` submodule (`git submodule add <engine URL> grove`), commit and push.
+1. Make a repo for the pack from `examples/pack/` (it sets `"engine": {"channel": "stable"}` and ignores `/grove/`), and clone it as `<dev>/<pack repo>/main`.
+2. Clone this repo into `<dev>/<pack repo>/main/grove` (`git clone <engine URL> grove`), and check out the latest release tag (e.g. `git -C grove checkout v1.2.1`).
 3. Install: `uv tool install --editable <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`.
 4. Fill in `pack.json`, `repos.example.json` and `dev/conventions.md`; then `grove setup install`.
 
@@ -523,6 +534,16 @@ Some projects (the Linux kernel and bootloaders among them) require a human `Sig
 ### `grove publish-quick`
 `grove publish-quick <repo> <shortname>`: the same as `grove publish <repo> quick-<shortname>` (`--anyway` and `--skip-pre-finish` included), by its older name.
 
+### `grove update`
+`grove update [--to <tag>] [--check]`: update the engine checkout to the newest release on the pack's channel (`pack.json`'s `"engine": {"channel": "stable"}` or `"edge"`) or to the tag the pack holds (`"engine": {"tag": "v1.2.1"}`), with no commit, PR or CI run in the pack.
+- Fetches release tags from `origin` and checks out the target tag detached.
+- Reinstalls the `grove` command (`uv tool install --editable --reinstall ... --constraints ...`) when `pyproject.toml`, `constraints.txt` or `uv.lock` changed (or the installed `textual` drifts from `constraints.txt`).
+- Runs `grove setup install` from the newly checked-out release so updated managed files and skills take effect immediately.
+- Prints what changed (release notes via `gh release view` when available, else `git log` between the old and new commits).
+- `--to <tag>`: check out a specific release tag (e.g. `grove update --to v1.2.0` to go back). Prints a reminder if the pack's `pack.json` names a channel or different held tag.
+- `--check`: check whether a newer release is out without changing anything.
+- Refuses when the pack pins `grove/` as a git submodule (move the pin, or see [Moving from a submodule](#how-a-pack-uses-the-engine)), when running from a worktree rather than the installed engine home, or when `grove/` has uncommitted changes or unpushed commits.
+
 ### `grove release`
 
 `grove release [<repo>] [<version>|patch|minor|major] [--dry-run] [--hold <PR#,...>] [--restart] [--skip-pre-finish] [--merge [--admin] [--allow-untested]]`: cut a release of a repo, driven by the repo's `release` policy rather than by steps of grove's own. Without `--merge` it plans a release and opens its release PR, and the PR is merged and tagged by hand. With `--merge` it goes on to merge, tag, publish and, where the policy names them, the afterwards steps. A new command: nothing changes until it is run, and `--merge` is a step you ask for.
@@ -836,8 +857,8 @@ Actions: `run`, `get`, `list`, `forget`, `keep`, `kept`, `drop`, `backup`, `pair
 
 ### `grove info`
 `grove info [--json] [--name <text>|none]`: who this grove is, one `<dev>` folder with its repos, worktrees, herdr and trackers. A client working with several groves (grove-mobile: a work PC, WSL on the same PC, another person's machine, one bridge each) tells them apart by it. It reads this machine only, nothing over the network.
-- `grove info`: the same, one line each, for a person.
-- `--json`: one JSON document on stdout and nothing else (a warning goes to stderr): `version` (1, the `info` contract), `name` (the display name: `config.json`'s `"name"`, else `<host> (<environment>)`, such as `WORKPC (Windows)` and `WORKPC (WSL)`), `environment` (`windows`, `wsl`, `linux` or `macos`), `host` (the machine's name), `dev_root`, `pack` and `pack_path` ([the pack](#packs), as grove resolves it: the folder holding this machine's `config.json` and `repos.local.json`, named for its repo when it is a base clone), `grove_version` (`pyproject.toml`'s version plus the installed checkout's short commit, `1.0.0+54b22eb`), `contracts` (the JSON documents it speaks and their versions, `{"board": 1, "epic": 1, "info": 1, "handoff": 1, "plugins": 1}`: a new field is no new version, a field that goes or changes meaning is), `jira` (the pack's Jira, as `grove policy` shows it: `site`, `cloudId`, `mcp`, each `null` when unset, and `statuses`, the name of each role), and `features`, what it can do here, absent or false rather than guessed: `trackers` (the trackers of the repos with a base clone here, of `jira`, `github`, `none`), and `epics` (a Jira-tracked repo, a Jira site and `JIRA_EMAIL` / `JIRA_API_TOKEN`, or a GitHub-tracked repo and `gh`), `herdr` (a herdr server answering), `tasks` (`repos`: each repo's [task](#grove-task) names) and `serve` (`repos`: those with a `serve` task; `grove serve` may still find a checkout's own way to run), and `handoff` (continuing a change pushed from another machine: [`grove handoff`](#grove-handoff) there, `--from-branch` here; git alone, so always available), each `{"available": ..., "why": ...}` with `why` saying what is missing, and `plugins` (the pack's [plugins](#plugins), a list, each with `available` and `why`); and `commands`, each command this grove takes with its options (`"new-quick --base --from-branch --model --note"`), so another grove or a program can tell what it may ask of this one. `board --json` and `epic --json` start with the same object as `grove`.
+- `grove info`: the same, one line each, for a person, including `engine` (the release tag and channel, held tag or submodule mode).
+- `--json`: one JSON document on stdout and nothing else (a warning goes to stderr): `version` (1, the `info` contract), `name` (the display name: `config.json`'s `"name"`, else `<host> (<environment>)`, such as `WORKPC (Windows)` and `WORKPC (WSL)`), `environment` (`windows`, `wsl`, `linux` or `macos`), `host` (the machine's name), `dev_root`, `pack` and `pack_path` ([the pack](#packs), as grove resolves it: the folder holding this machine's `config.json` and `repos.local.json`, named for its repo when it is a base clone), `grove_version` (`pyproject.toml`'s version plus the installed checkout's short commit, `1.0.0+54b22eb`), `engine` (`mode` of `channel`, `tag`, `submodule` or `local`, `channel`, `tag`, `release` from local git tags, and `path`), `contracts` (the JSON documents it speaks and their versions, `{"board": 1, "epic": 1, "info": 1, "handoff": 1, "plugins": 1}`: a new field is no new version, a field that goes or changes meaning is), `jira` (the pack's Jira, as `grove policy` shows it: `site`, `cloudId`, `mcp`, each `null` when unset, and `statuses`, the name of each role), and `features`, what it can do here, absent or false rather than guessed: `trackers` (the trackers of the repos with a base clone here, of `jira`, `github`, `none`), and `epics` (a Jira-tracked repo, a Jira site and `JIRA_EMAIL` / `JIRA_API_TOKEN`, or a GitHub-tracked repo and `gh`), `herdr` (a herdr server answering), `tasks` (`repos`: each repo's [task](#grove-task) names) and `serve` (`repos`: those with a `serve` task; `grove serve` may still find a checkout's own way to run), and `handoff` (continuing a change pushed from another machine: [`grove handoff`](#grove-handoff) there, `--from-branch` here; git alone, so always available), each `{"available": ..., "why": ...}` with `why` saying what is missing, and `plugins` (the pack's [plugins](#plugins), a list, each with `available` and `why`); and `commands`, each command this grove takes with its options (`"new-quick --base --from-branch --model --note"`), so another grove or a program can tell what it may ask of this one. `board --json` and `epic --json` start with the same object as `grove`.
 - `--name <text>`: set this grove's display name, `config.json`'s `"name"`; `--name none` drops it, back to the default.
 
 ### `grove triage`
@@ -845,7 +866,7 @@ Actions: `run`, `get`, `list`, `forget`, `keep`, `kept`, `drop`, `backup`, `pair
 
 ### `grove setup`
 `grove setup [status|install|capture]`:
-- `status` (the default): which commit identities differ from [`identities`](#commit-identity) (a table of repo, wanted, current, where it comes from, only when `identities` is set), which managed files (`<dev>/CLAUDE.md`, `<desk>/CLAUDE.md`, `.gitignore_global`, the skills) differ between the engine and pack and the machine (`outdated` or `edited`), the pack's submodules that are not as the pack pins them (moved, not initialised, dirty, unpushed), which repos have no base clone yet, and any old shim or profile. Writes nothing.
+- `status` (the default): which commit identities differ from [`identities`](#commit-identity) (a table of repo, wanted, current, where it comes from, only when `identities` is set), which managed files (`<dev>/CLAUDE.md`, `<desk>/CLAUDE.md`, `.gitignore_global`, the skills) differ between the engine and pack and the machine (`outdated` or `edited`), the engine's release status (whether a newer release is out on the pack's channel, or drift from a held tag), the pack's submodules that are not as the pack pins them (moved, not initialised, dirty, unpushed), which repos have no base clone yet, and any old shim or profile. Writes nothing.
 - `install`: copy the managed files into place (backing up live edits first), set the global git config (`submodule.recurse` among it), clone missing base clones, and set each base clone's [commit identity](#commit-identity).
 - `capture`: copy live edits back: the managed files into the engine, a part such as the conventions into the pack. Refused into a base clone, and into the engine inside a pack (its `grove/` submodule): run `GROVE_PACK=<pack> uv run grove setup capture` from a worktree of the engine, and a conventions edit from a worktree of the pack.
 
@@ -902,7 +923,7 @@ One version names the whole distro: `pyproject.toml` (grove), `package.json` (th
 
 `grove --version` shows the exact build on edge (`1.2.0-edge.7`, from the tag) and the plain version on stable.
 
-A downstream (the phone app, a pack) pins a tag and moves it in a PR of its own: the grove checkout at `vX.Y.Z` (or `vX.Y.Z-edge.N`), its `protocol/v1/` and the Python client (`grove-bridge-client @ git+https://github.com/bareridge/grove@vX.Y.Z#subdirectory=python`). The old `bridge-v1.2.0-edge.4` tag and release stay for the build that pins it; there are no new `bridge-v*` tags.
+A pack normally follows the `stable` channel (`"engine": {"channel": "stable"}` in `pack.json`) and updates on each machine with [`grove update`](#grove-update), or holds at a tag (`"engine": {"tag": "vX.Y.Z"}`). A downstream that pins a tag in code (the phone app, a submodule-based pack) moves it in a PR of its own: the grove checkout at `vX.Y.Z` (or `vX.Y.Z-edge.N`), its `protocol/v1/` and the Python client (`grove-bridge-client @ git+https://github.com/bareridge/grove@vX.Y.Z#subdirectory=python`). The old `bridge-v1.2.0-edge.4` tag and release stay for the build that pins it; there are no new `bridge-v*` tags.
 
 ## Tests
 

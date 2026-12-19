@@ -252,6 +252,7 @@ class Board:
         self.open_prs: dict[str, list[dict]] = {}  # Jira key -> anyone's open PRs naming it (open_ticket_prs)
         self.open_why = ""
         self.slug_of: dict[str, str] = {}    # repo here -> <owner>/<name>, lower case
+        self.engine_update: dict | None = None
 
     def read_trees(self) -> None:
         g = self.g
@@ -326,10 +327,13 @@ class Board:
             status = pool.submit(g.ticket_statuses, keys, self.hdr)
             asked = pool.submit(g.review_requests)
             mine = pool.submit(self.read_mine)
+            upd = pool.submit(self.read_engine_update) if self.record else None
             listed = list(pool.map(lambda r: g.repo_prs(r, branches[r]), repos))
             status = status.result()
             self.reviews, self.reviews_why = asked.result()
             mine.result()
+            if upd is not None:
+                upd.result()
         # My PRs' tickets: a branch with a worktree here is looked up already; any other, now.
         here = self.slugs()
         self.mine_keys = {p["url"]: k for p in self.mine
@@ -369,6 +373,18 @@ class Board:
         if not why:
             self.mine = prs
             self.mine_changes += changes
+
+    def read_engine_update(self) -> None:
+        """Check for a newer engine release on the pack's channel (cached 1h)."""
+        if not self.record:
+            return
+        eng = getattr(self.g, "PACK_ENGINE", None) or {}
+        if not (eng.get("channel") or eng.get("tag")):
+            return
+        try:
+            self.engine_update = self.g.check_engine_update(max_age=3600, write_cache=True)
+        except Exception:  # noqa: BLE001 - an update check must never break the board
+            self.engine_update = None
 
     # --- merged, and the ticket not moved yet ---
 
@@ -1891,6 +1907,14 @@ class BoardScreen(Screen):
         if t.undecided or b.unmoved or any(r["state"] in FINISHED and not r.get("peer") for r in rows):
             text.append("  (X wraps up)", style=GRAY)
         text.append("\n")
+        if b.engine_update:
+            u = b.engine_update
+            if u.get("mode") == "tag":
+                text.append(f"update  pack holds grove at {u['latest']} (now {u['current']}) · run grove update\n",
+                            style=f"bold {YELLOW}")
+            else:
+                text.append(f"update  grove {u['latest']} ({u['channel']}) is out (now {u['current']}) · run grove update\n",
+                            style=f"bold {YELLOW}")
         if t.links:
             text.append("machines  ", style=GRAY)
             text.append(f"{here_name()} (here)", style="bold" if t.machine == "" else GRAY)

@@ -412,11 +412,25 @@ def engine_home() -> Path:
 ENGINE_HOME = engine_home()
 
 
+def engine_submodule_pin() -> str | None:
+    """The commit SHA the pack pins ENGINE_DIR to as a git submodule, or None
+    when grove is not inside a pack or is a plain (untracked) checkout there."""
+    if not ENGINE_IN_PACK:
+        return None
+    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
+    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
+    return m.group(1) if m else None
+
+
 def holds_grove(base: Path) -> bool:
     """Whether pulling the base clone base updates the grove that runs: it is
     the engine's checkout, or the pack's that holds it as its grove/ submodule."""
     b = os.path.realpath(base)
-    return any(e == b or e.startswith(b.rstrip(os.sep) + os.sep) for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)})
+    sub = bool(engine_submodule_pin())
+    for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)}:
+        if e == b or (sub and e.startswith(b.rstrip(os.sep) + os.sep)):
+            return True
+    return False
 # <desk>: the folder for the user's sessions that are no repo change (its
 # desk/CLAUDE.md is a managed file), beside <dev>: C:\desk, ~/desk.
 DESK_ROOT = DEV_ROOT.parent / "desk"
@@ -462,6 +476,52 @@ def pack_jira() -> dict:
 
 
 JIRA = pack_jira()
+ENGINE_KEYS = ("channel", "tag", "url")
+ENGINE_CHANNELS = ("stable", "edge")
+STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+EDGE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-edge\.(\d+)$")
+RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+
+
+def pack_engine() -> dict:
+    """pack.json's "engine", {"channel", "tag", "url"}: channel or tag (not both)
+    chooses which release the pack follows; a malformed one is an error (PACK_ERRORS)."""
+    where = f'{PACK_DIR / PACK_JSON}: "engine"'
+    raw = PACK.get("engine")
+    if raw is None:
+        return {"channel": "", "tag": "", "url": ""}
+    if not isinstance(raw, dict) or set(raw) - set(ENGINE_KEYS):
+        PACK_ERRORS.append(f'{where} is an object with any of {", ".join(ENGINE_KEYS)}.')
+        return {"channel": "", "tag": "", "url": ""}
+    out = {"channel": "", "tag": "", "url": ""}
+    err_before = len(PACK_ERRORS)
+    for k in ENGINE_KEYS:
+        v = raw.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            PACK_ERRORS.append(f'{where}: "{k}" is a string, not {json.dumps(v)}.')
+            continue
+        out[k] = v.strip()
+    if isinstance(raw.get("channel"), str) and not out["channel"]:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(raw["channel"])}.')
+    elif out["channel"] and out["channel"] not in ENGINE_CHANNELS:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(out["channel"])}.')
+        out["channel"] = ""
+    if isinstance(raw.get("tag"), str) and not out["tag"]:
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(raw["tag"])}.')
+    elif out["tag"] and not RELEASE_TAG_RE.match(out["tag"]):
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(out["tag"])}.')
+        out["tag"] = ""
+    if out["channel"] and out["tag"]:
+        PACK_ERRORS.append(f'{where}: set "channel" or "tag", not both.')
+        out["tag"] = ""
+    elif not out["channel"] and not out["tag"] and len(PACK_ERRORS) == err_before:
+        PACK_ERRORS.append(f'{where}: set either "channel" ({", ".join(ENGINE_CHANNELS)}) or "tag" (like v1.2.1).')
+    return out
+
+
+PACK_ENGINE = pack_engine()
 # The Jira site: JIRA_SITE, else the pack's. Without one, grove never calls
 # Jira (jira_headers is None) and shows a ticket's key without a link.
 JIRA_SITE = os.environ.get("JIRA_SITE") or JIRA["site"]
@@ -9100,12 +9160,46 @@ def agents_feature() -> dict:
     return out
 
 
+def engine_release(path: Path = HERE) -> str:
+    """The release tag path is on, or nearest tag and distance (local git only,
+    no network). Returns "" when path is not a git checkout or has no release tags."""
+    if not (path / ".git").exists():
+        return ""
+    tags = [t.strip() for t in git_out("tag", "--points-at", "HEAD", cwd=path).splitlines() if t.strip()]
+    stable = [(tuple(int(x) for x in m.groups()), t) for t in tags if (m := STABLE_TAG_RE.match(t))]
+    if stable:
+        return max(stable)[1]
+    edge = [((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t)
+            for t in tags if (m := EDGE_TAG_RE.match(t))]
+    if edge:
+        return max(edge)[1]
+    return git_out("describe", "--tags", "--match", "v[0-9]*.[0-9]*.[0-9]*", "--abbrev=7", "HEAD", cwd=path)
+
+
+def engine_info() -> dict:
+    """How this pack gets the engine and which release it is on (local only)."""
+    channel = PACK_ENGINE["channel"] or None
+    tag = PACK_ENGINE["tag"] or None
+    sub = bool(engine_submodule_pin())
+    mode = "channel" if channel else "tag" if tag else "submodule" if sub else "local"
+    return {"mode": mode, "channel": channel, "tag": tag, "release": engine_release() or None, "path": str(ENGINE_HOME)}
+
+
+def check_engine_update(max_age: float = 0, write_cache: bool = False) -> dict | None:
+    """Check whether a newer engine release (or held tag mismatch) applies.
+    Returns None immediately when pack.json sets neither channel nor tag."""
+    if not (PACK_ENGINE["channel"] or PACK_ENGINE["tag"]):
+        return None
+    return sibling_module("grove_update").check_update(grove_module(), max_age=max_age, write_cache=write_cache)
+
+
 def grove_info(herdr: tuple[bool, str] | None = None) -> dict:
     """Who this grove is: grove info --json, and the "grove" object at the top
     of board --json and epic --json."""
     pack, pack_path = grove_pack()
     doc = {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
             "dev_root": str(DEV_ROOT), "pack": pack, "pack_path": str(pack_path), "grove_version": grove_version(),
+            "engine": engine_info(),
             "contracts": dict(CONTRACTS), "jira": jira_details(), "features": grove_features(herdr),
             "commands": grove_commands()}
     if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
@@ -9128,23 +9222,38 @@ def grove_commands() -> list[str]:
 
 
 def engine_drift() -> list[str]:
-    """Why the engine that runs is not the one its pack pins: [] when it is, or
-    when grove is not run from a pack (a plain clone pins nothing). The install
-    is editable, so a pull or checkout inside the pack's grove/ moves the
-    engine while the pin stays where it was."""
-    if not ENGINE_IN_PACK:
-        return []
-    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
-    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
-    running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
-    if not m or not running:
-        return []
-    pinned, out = m.group(1), []
-    if running != pinned:
-        out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
-    if git_out("status", "--porcelain", cwd=ENGINE_DIR):
-        out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
-    return out
+    """Why the engine that runs is not the one its pack pins or holds: [] when
+    it is, or when grove is not run from a pack (a plain clone pins nothing).
+    The install is editable, so a pull or checkout inside the pack's grove/
+    moves the engine while the pin stays where it was."""
+    pinned = engine_submodule_pin()
+    if pinned:
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        if not running:
+            return []
+        out = []
+        if running != pinned:
+            out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        if PACK_ENGINE["channel"] or PACK_ENGINE["tag"]:
+            out.append(f"engine: {ENGINE_DIR} is still a git submodule while pack.json sets \"engine\" (see README: Moving from a submodule)")
+        return out
+    held = PACK_ENGINE["tag"]
+    if held and (ENGINE_DIR / ".git").exists():
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        want = git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{held}^{{commit}}", cwd=ENGINE_DIR)
+        out = []
+        if running and running != want:
+            cur = engine_release(ENGINE_DIR) or running[:7]
+            out.append(f"engine: {cur}, but the pack holds at {held} (run grove update)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        return out
+    if PACK_ENGINE["channel"] and (ENGINE_DIR / ".git").exists():
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            return [f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)"]
+    return []
 
 
 CONSTRAINTS_FILE = HERE / "constraints.txt"  # exported from uv.lock; the install pins its dependencies to it
@@ -9200,9 +9309,19 @@ def cmd_info(a) -> None:
     f = info["features"]
     rows = [["name", info["name"]], ["environment", info["environment"]], ["host", info["host"]],
             ["dev root", info["dev_root"]], ["pack", f"{info['pack']} ({info['pack_path']})"],
-            ["grove", info["grove_version"] or "?"],
-            ["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
-            ["trackers", ", ".join(f["trackers"]) or "-"]]
+            ["grove", info["grove_version"] or "?"]]
+    eng = info["engine"]
+    rel = eng["release"] or "untagged"
+    if eng["channel"]:
+        rows.append(["engine", f"{rel} (channel: {eng['channel']})"])
+    elif eng["tag"]:
+        rows.append(["engine", f"{rel} (held at {eng['tag']})"])
+    elif eng["mode"] == "submodule":
+        rows.append(["engine", f"{rel} (submodule)"])
+    elif eng["release"]:
+        rows.append(["engine", eng["release"]])
+    rows += [["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
+             ["trackers", ", ".join(f["trackers"]) or "-"]]
     for k in ("epics", "herdr", "tasks", "serve", "handoff"):
         x = f[k]
         detail = ", ".join(x["repos"]) if k in ("tasks", "serve") else ""
@@ -11799,7 +11918,8 @@ def capture_refusal(folder: Path) -> str:
     never edited, and neither is the engine inside a pack (its grove/
     submodule): engine changes are PRs to the engine's repo."""
     if folder == ENGINE_DIR and ENGINE_IN_PACK:
-        return (f"capture writes the managed files into the engine, here {folder}, the pack's submodule, which is"
+        kind = "submodule" if engine_submodule_pin() else "engine checkout"
+        return (f"capture writes the managed files into the engine, here {folder}, the pack's {kind}, which is"
                 f" never edited: engine changes are PRs to the engine's repo. Run it from a worktree of that repo"
                 f" under {DEV_ROOT}, with GROVE_PACK naming this pack: uv run grove setup capture there.")
     base = checkout_base(folder)
@@ -11992,8 +12112,21 @@ def setup_status() -> None:
     print()
     explain_submodules()
     drift = [*engine_drift(), *([dependency_drift("textual")[2]] if dependency_drift("textual")[2] else [])]
-    if drift:
+    if PACK_ENGINE["channel"] or PACK_ENGINE["tag"] or drift:
         step("Engine")
+        if PACK_ENGINE["channel"]:
+            summary = sibling_module("grove_update").status_summary(grove_module())
+            ch = summary["channel"]
+            rel = summary["current"] or "untagged"
+            if summary["newer"]:
+                print(f"  {rel} (channel: {ch})")
+                note(f"  Newer {ch} release available: {summary['latest']} (run grove update)")
+            elif summary["error"]:
+                dim(f"  {rel} (channel: {ch}; could not check for newer releases)")
+            else:
+                print(f"  {rel} (channel: {ch}, up to date)")
+        elif PACK_ENGINE["tag"]:
+            print(f"  {engine_release() or 'untagged'} (held at {PACK_ENGINE['tag']} in pack.json)")
         for why in drift:
             warn(f"  {why}")
         print()
@@ -12836,6 +12969,13 @@ def cmd_secret(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_update(a) -> None:
+    """grove update [--to <tag>] [--check]: update the engine to the newest release on the pack's channel or its held tag (grove_update.py)."""
+    code = sibling_module("grove_update").main(grove_module(), a)
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_release(a) -> None:
     """grove release [<repo>] [<version>|patch|minor|major] [--dry-run]: plan a release and open its release PR (grove_release.py)."""
     code = sibling_module("grove_release").main(grove_module(), a)
@@ -13392,6 +13532,9 @@ def parser() -> argparse.ArgumentParser:
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
     ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
     ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
+    sp = add("update", cmd_update, "update the engine to the newest release on the pack's channel (or its held tag), reinstall if needed, run setup install and print release notes")
+    sp.add_argument("--to", metavar="<tag>", help="check out a specific release tag (e.g. v1.2.0 to go back)")
+    sp.add_argument("--check", action="store_true", help="check whether a newer release is out without changing anything")
     sp = add("release", cmd_release, "cut a release of a repo from its release policy (detected defaults): plan, prepare, the release PR with notes and a test list; +0.0.1 unless asked")
     sp.add_argument("repo", nargs="?", help=repo_help + "; without it, the repo whose folder this is run in")
     sp.add_argument("version", nargs="?", help="patch (the default), minor, major, or an exact X.Y.Z")
