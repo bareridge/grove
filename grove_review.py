@@ -814,6 +814,12 @@ def ci_summary(rollup: list[dict] | None) -> tuple[str, str]:
     return state, "\n".join(lines) or "no checks reported"
 
 
+def ci_all_succeeded(rollup: list[dict] | None) -> bool:
+    """True only when there are checks and every one ended SUCCESS: a skipped or neutral job is not evidence that an earlier failure is gone."""
+    results = [(c.get("state") if c.get("__typename") == "StatusContext" else c.get("conclusion")) or "" for c in rollup or []]
+    return bool(results) and all(r == "SUCCESS" for r in results)
+
+
 # --- posting as a GitHub App (GH-92) ------------------------------------------------------
 #
 # Opt-in: config.json's "reviewApp": {"appId": ..., "installationId": ...} (plain ids; "apiUrl"

@@ -497,6 +497,15 @@ def test_green_ci_on_the_new_head_settles_an_earlier_ci_red_item():
     assert "Every CI check is green" not in gr.agent_brief(pr, "r", "t", {"text": ""}, "c", text, [], ci_state="green")
 
 
+def test_a_skipped_or_neutral_job_is_not_a_success_that_clears_an_earlier_failure():
+    ok = {"conclusion": "SUCCESS", "name": "a"}
+    assert gr.ci_all_succeeded([ok, {"__typename": "StatusContext", "state": "SUCCESS", "context": "s"}])
+    assert gr.ci_summary([ok, {"conclusion": "SKIPPED", "name": "b"}])[0] == "green"
+    for other in ("SKIPPED", "NEUTRAL", "CANCELLED", "FAILURE", ""):
+        assert not gr.ci_all_succeeded([ok, {"conclusion": other, "name": "b"}])
+    assert not gr.ci_all_succeeded([]) and not gr.ci_all_succeeded(None)
+
+
 def test_state_is_per_pr_and_per_github_repo_and_never_overwritten(sb, grove_mod):
     g = grove_mod
     g.bot_review_remember("owner/demo", "12", "a" * 40, ["one"])
