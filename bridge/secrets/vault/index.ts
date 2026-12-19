@@ -324,14 +324,15 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
       off: async (credentialId) => {
         const d = broker.keys.passkeyByCredential(credentialId);
         if (!d?.vault) return false;
-        await broker.keys.setVault(d.id, false);
-        // An enrollment still waiting (or ready, unconfirmed) would turn it back on at its confirm: switching off cancels them.
+        // An enrollment still waiting (or ready, unconfirmed) would turn it back on at its confirm: switching off cancels them,
+        // before the first await, so no confirm can slip in while the switch-off is being saved.
         for (const e of enrolls.values()) {
           if (e.device !== d.id || (e.state !== "waiting" && e.state !== "ready")) continue;
           e.state = "denied";
           e.cipher = undefined;
           e.cancel?.(); // and the phone's card for it goes away
         }
+        await broker.keys.setVault(d.id, false);
         broker.record({ event: "unpaired", device: d.id, note: "passkey's vault copy switched off" });
         return true;
       },
