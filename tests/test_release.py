@@ -1105,6 +1105,34 @@ def test_the_integration_branch_moves_to_the_next_pre_release(sb):
 
 
 @needs_tty
+def test_advance_edge_pushes_the_merge_back_and_the_next_version_directly(sb):
+    merge_world(sb, edge=True, preRelease="{version}-edge.0", advanceEdge=True, **{"from": "edge"})
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    org = sb.origin / "demo.git"
+    # pushed straight to edge: main merged back in, the version moved on, no PR and no branch for it
+    assert 'version = "0.1.2a0"' in sb.git("show", "edge:pyproject.toml", cwd=org)
+    r = subprocess.run(["git", "merge-base", "--is-ancestor", "main", "edge"], cwd=org)
+    assert r.returncode == 0
+    assert not [c for c in pr_creates(sb) if c[c.index("--head") + 1] == "quick-Next0.1.2-edge.0"]
+    assert len(merges(sb)) == 1
+
+
+@needs_tty
+def test_a_refused_push_to_the_integration_branch_falls_back_to_a_pr(sb):
+    merge_world(sb, edge=True, preRelease="{version}-edge.0", advanceEdge=True, **{"from": "edge"})
+    hook = sb.origin / "demo.git" / "hooks" / "update"
+    hook.write_text("#!/bin/sh\n[ \"$1\" = refs/heads/edge ] && exit 1\nexit 0\n")
+    hook.chmod(0o755)
+    code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
+    assert code == 0, err
+    branch = "quick-Next0.1.2-edge.0"
+    assert branch in sb.git("branch", cwd=sb.origin / "demo.git")
+    [nxt] = [c for c in pr_creates(sb) if c[c.index("--head") + 1] == branch]
+    assert nxt[nxt.index("--base") + 1] == "edge"
+
+
+@needs_tty
 def test_a_pre_release_without_an_integration_branch_is_skipped(sb):
     merge_world(sb, preRelease="{version}-edge.0")
     code, err = tty_grove(sb, "y\n", "release", "demo", "--merge")
@@ -1224,6 +1252,7 @@ def test_the_next_pre_release_uses_the_plans_version_files(sb):
     assert code == 0, err
     assert not (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "package.json").exists()
     assert 'version = "0.1.2a0"' in (sb.dev / "demo" / "quick-Next0.1.2-edge.0" / "pyproject.toml").read_text()
+
 
 
 @needs_tty
@@ -1629,3 +1658,9 @@ def test_stale_release_lock_recovers_without_psutil_including_windows(sb, monkey
                 with gr.release_lock(g, state_path, "demo"):
                     pass
             lock_path.unlink(missing_ok=True)
+
+
+def test_advance_edge_is_a_boolean_and_off_by_default():
+    assert gr.validate({"advanceEdge": "yes"}) == ["'advanceEdge' is true or false"]
+    assert gr.validate({"advanceEdge": True}) == []
+    assert gr.normalize(None, "main")["advanceEdge"] is False
