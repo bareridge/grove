@@ -19,7 +19,7 @@ import { randomBytes, timingSafeEqual, verify as verifyEd } from "node:crypto";
 import type { Handler } from "../../extension";
 import type { Broker, Outcome, PendingRequest } from "../broker";
 import type { BrowserVault } from "../browser-vault";
-import { hashOf as inputHash, inputText, NAME, sealedBytes as inputSealed } from "../input";
+import { fileMeta, hashOf as inputHash, inputText, NAME, sealedBytes as inputSealed, type FileMeta } from "../input";
 import { parsePublicKey, verifySignature } from "../keys";
 import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "../passkey";
 import { Bao, defaultVaultDir, VaultError } from "./bao";
@@ -143,6 +143,8 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
       keyBytes: Buffer | null;
       valueBytes: Buffer | null;
       recipient: Buffer | null;
+      /** A `store`'s value is a file (its kind and name), or null for text. */
+      file: FileMeta | null;
       /** What a device signs (`vaultText`). */
       text: string;
     }
@@ -153,18 +155,21 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
       const wantKey = op !== "setup";
       const wantValue = op === "store";
       const wantRecipient = op === "setup" || op === "reveal" || op === "enroll";
+      const file = fileMeta(m);
+      if (typeof file === "string") return file;
+      if (file && op !== "store") return "Only a store takes a file.";
       const keyBytes = sealedBytes(m.key);
-      const valueBytes = sealedBytes(m.value);
+      const valueBytes = sealedBytes(m.value, !!file);
       const recipient = rawKey(m.recipient);
       if (wantKey !== (m.key !== undefined) || wantValue !== (m.value !== undefined) || wantRecipient !== (m.recipient !== undefined)) return `A ${op} takes ${[wantKey && "key", wantValue && "value", wantRecipient && "recipient"].filter(Boolean).join(", ")}, and nothing else.`;
       if ((wantKey && !keyBytes) || (wantValue && !valueBytes) || (wantRecipient && !recipient)) return "The key, value or recipient isn't what it should be (sealed bytes, or a raw X25519 public key, base64).";
       if (op === "enroll" && m.recipient !== req.recipient) return "The recipient isn't the key this request was made for.";
-      const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "" });
-      return { op, name, keyBytes, valueBytes, recipient, text };
+      const text = vaultText({ request: req.id, op, name, nonce: req.nonce, expires: req.expires, fingerprint: req.fingerprint ?? "", keyHash: keyBytes ? hashOf(keyBytes) : "", valueHash: valueBytes ? hashOf(valueBytes) : "", recipient: wantRecipient ? (m.recipient as string) : "", file });
+      return { op, name, keyBytes, valueBytes, recipient, file, text };
     };
 
     /** Opens what was sealed to this request's key, before the request is taken (a key that isn't this request's wastes nothing). */
-    const openParts = (req: PendingRequest, key: VaultKey, p: Parts, m: any): { unsealKey: string; value: string } | string => {
+    const openParts = (req: PendingRequest, key: VaultKey, p: Parts, m: any): { unsealKey: string; value: string; file: FileMeta | null } | string => {
       let unsealKey = "";
       let value = "";
       if (p.keyBytes && p.op !== "enroll") {
@@ -173,11 +178,13 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         unsealKey = k;
       }
       if (p.valueBytes) {
-        const v = openSealed(m.value, key, req.id, req.nonce)?.toString("utf8") ?? "";
+        // A file is kept as base64 of its exact bytes; a text value as the UTF-8 text it is.
+        const raw = openSealed(m.value, key, req.id, req.nonce, !!p.file);
+        const v = raw ? (p.file ? raw.toString("base64") : raw.toString("utf8")) : "";
         if (!v) return "The value couldn't be opened: it wasn't sealed to this request.";
         value = v;
       }
-      return { unsealKey, value };
+      return { unsealKey, value, file: p.file };
     };
 
     /** A browser's ask to use the vault: the box the phone sealed to the browser's key, once it has, until the page fetches it. */
@@ -190,7 +197,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
      * names...); an agent's `read` gets its value through `settle`. Null when the request is no longer waiting. Nothing here
      * ever puts a key or a value in a log, the audit trail or an error.
      */
-    const run = async (req: PendingRequest, p: Parts, opened: { unsealKey: string; value: string }, device: { id: string }, m: any, note?: string): Promise<{ ok: true; out: Record<string, unknown> } | { ok: false; error: string } | null> => {
+    const run = async (req: PendingRequest, p: Parts, opened: { unsealKey: string; value: string; file: FileMeta | null }, device: { id: string }, m: any, note?: string): Promise<{ ok: true; out: Record<string, unknown> } | { ok: false; error: string } | null> => {
       const { op, name } = p;
       const settle = broker.takeVault(req.id);
       if (!settle) return null;
@@ -214,15 +221,19 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           out.key = sealTo(Buffer.from(k, "utf8"), p.recipient!, req.id, req.nonce);
           saveNames([]);
         } else if (op === "store") {
-          await bao.with(opened.unsealKey, (a) => a.put(name, opened.value));
+          await bao.with(opened.unsealKey, (a) => a.put(name, opened.value, opened.file ?? undefined));
           saveNames([...names(), name]);
         } else if (op === "read") {
-          const v = await bao.with(opened.unsealKey, (a) => a.get(name));
-          outcome = { ok: true, value: v };
+          const e = await bao.with(opened.unsealKey, (a) => a.entry(name));
+          outcome = e.kind === "file" ? { ok: true, value: e.value, kind: "file", filename: e.filename! } : { ok: true, value: e.value };
         } else if (op === "reveal") {
           // The value leaves only sealed to the one-time key of the phone (or browser) that asked; it is in no log, audit line or error.
-          const v = await bao.with(opened.unsealKey, (a) => a.get(name));
-          out.value = sealTo(Buffer.from(v, "utf8"), p.recipient!, req.id, req.nonce);
+          const e = await bao.with(opened.unsealKey, (a) => a.entry(name));
+          if (e.kind === "file") {
+            out.value = sealTo(Buffer.from(e.value, "base64"), p.recipient!, req.id, req.nonce);
+            out.kind = "file";
+            out.filename = e.filename;
+          } else out.value = sealTo(Buffer.from(e.value, "utf8"), p.recipient!, req.id, req.nonce);
           broker.record({ event: "revealed", request: req.id, op, name, device: device.id });
         } else if (op === "list") {
           const list = await bao.with(opened.unsealKey, (a) => a.list());
@@ -380,7 +391,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     const part: VaultPart = {
       messages: {
         "vault.status": (conn, m) => {
-          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true, reveal: true });
+          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true, reveal: true, files: true });
         },
 
         "vault.request": async (conn, m) => {
@@ -407,17 +418,19 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           if (typeof p === "string") return refuse(conn, m, p, device.id);
           // A `store` may carry the typed input it remembers: one signature then covers both, and everything is checked before anything runs.
           let signed = p.text;
-          let together: { request: string; ciphertext: string } | null = null;
+          let together: { request: string; ciphertext: string; file: FileMeta | null } | null = null;
           if (m.input !== undefined) {
             if (p.op !== "store") return refuse(conn, m, "Only a store takes an input.", device.id);
             const inp = m.input;
             if (!inp || typeof inp !== "object" || typeof inp.request !== "string" || typeof inp.ciphertext !== "string") return refuse(conn, m, "The input is { request, ciphertext }.", device.id);
+            const ifile = fileMeta(inp);
+            if (typeof ifile === "string") return refuse(conn, m, ifile, device.id);
             const ireq = broker.waitingInput(inp.request);
             if (!ireq) return refuse(conn, m, "The input request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
-            const ibytes = inputSealed(inp.ciphertext);
+            const ibytes = inputSealed(inp.ciphertext, !!ifile);
             if (!ibytes) return refuse(conn, m, "The input's ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", device.id);
-            signed = togetherText(p.text, inputText({ request: ireq.id, name: ireq.name ?? "", nonce: ireq.nonce, expires: ireq.expires, fingerprint: ireq.fingerprint ?? "", ciphertextHash: inputHash(ibytes) }));
-            together = { request: ireq.id, ciphertext: inp.ciphertext };
+            signed = togetherText(p.text, inputText({ request: ireq.id, name: ireq.name ?? "", nonce: ireq.nonce, expires: ireq.expires, fingerprint: ireq.fingerprint ?? "", ciphertextHash: inputHash(ibytes), file: ifile }));
+            together = { request: ireq.id, ciphertext: inp.ciphertext, file: ifile };
           }
           if (!verifySignature(device, signed, m.signature)) return refuse(conn, m, "The signature doesn't match this request.", device.id);
           const opened = openParts(req, key, p, m);
@@ -426,7 +439,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           if (!r) return refuse(conn, m, "That request isn't waiting: it was answered, has lapsed, or never existed.", device.id);
           if (!r.ok) return void conn.send({ t: "vault.result", id: m.id, request: req.id, op: p.op, ok: false, error: r.error });
           // Only a store that succeeded hands the typed value on; if the input lapsed meanwhile, `provided` stays off.
-          const provided = together ? broker.handOver(together.request, together.ciphertext, device.id) : false;
+          const provided = together ? broker.handOver(together.request, together.ciphertext, device.id, together.file) : false;
           conn.send({ t: "vault.result", id: m.id, request: req.id, op: p.op, ok: true, ...(p.name && p.op !== "setup" && p.op !== "list" ? { name: p.name } : {}), ...r.out, ...(provided ? { provided: true } : {}) });
         },
       },

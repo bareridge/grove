@@ -37,10 +37,10 @@ export function wrap(unsealKey: string, prf: Uint8Array, credentialId: string, o
 export function unwrap(w: Wrapped, prf: Uint8Array, credentialId: string, origin: string): Promise<string>;
 export function newEphemeral(): Promise<Ephemeral>;
 export function hashOfB64(c: string | undefined): Promise<string>;
-export function vaultText(req: VaultRequest, parts: { key?: string; value?: string; recipient?: string }): Promise<string>;
+export function vaultText(req: VaultRequest, parts: { key?: string; value?: string; recipient?: string }, file?: { filename: string }): Promise<string>;
 export function passkeyVaultText(req: VaultRequest, recipient: string, ephemeral: string): string;
 export function enrollText(credentialId: string, challenge: string, recipient: string): string;
 export function challengeOf(text: string): Promise<string>;
 export function matchCode(recipient: string): Promise<string>;
 export function beginAnswer(req: VaultRequest): Promise<Answer>;
-export function finishAnswer(req: VaultRequest, step: Answer, unsealKey: string, value?: string): Promise<{ key: string; value?: string; recipient?: string; ephemeral: string; ephemeralSignature: string }>;
+export function finishAnswer(req: VaultRequest, step: Answer, unsealKey: string, value?: string | Uint8Array, file?: { filename: string }): Promise<{ key: string; value?: string; recipient?: string; kind?: "file"; filename?: string; ephemeral: string; ephemeralSignature: string }>;

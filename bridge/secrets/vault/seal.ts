@@ -21,6 +21,7 @@ export const VAULT_VERSION = "grove-vault-v1";
 export const MAX_SEALED_VALUE = 4096;
 const MIN_SEALED = 32 + 12 + 16;
 const MAX_SEALED = 32 + 12 + MAX_SEALED_VALUE + 16;
+const MAX_SEALED_FILE = 32 + 12 + 64 * 1024 + 16;
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 // The DER prefixes of an X25519 SubjectPublicKeyInfo and PKCS#8 private key; the raw key follows.
@@ -64,15 +65,16 @@ export function sealTo(plain: Buffer, recipient: Buffer, request: string, nonce:
 }
 
 /** The bytes of a sealed value if `b64` could be one (size and shape only), else null. */
-export function sealedBytes(b64: unknown): Buffer | null {
-  if (typeof b64 !== "string" || b64.length > Math.ceil((MAX_SEALED * 4) / 3) + 4 || !B64.test(b64) || b64.length % 4 !== 0) return null;
+export function sealedBytes(b64: unknown, file = false): Buffer | null {
+  const max = file ? MAX_SEALED_FILE : MAX_SEALED;
+  if (typeof b64 !== "string" || b64.length > Math.ceil((max * 4) / 3) + 4 || !B64.test(b64) || b64.length % 4 !== 0) return null;
   const raw = Buffer.from(b64, "base64");
-  return raw.length >= MIN_SEALED && raw.length <= MAX_SEALED ? raw : null;
+  return raw.length >= MIN_SEALED && raw.length <= max ? raw : null;
 }
 
 /** Opens what a phone sealed to this request's key; null when it isn't this request's, or was altered. */
-export function openSealed(b64: unknown, key: VaultKey, request: string, nonce: string): Buffer | null {
-  const bytes = sealedBytes(b64);
+export function openSealed(b64: unknown, key: VaultKey, request: string, nonce: string, file = false): Buffer | null {
+  const bytes = sealedBytes(b64, file);
   if (!bytes) return null;
   try {
     const epk = bytes.subarray(0, 32);
@@ -107,8 +109,9 @@ export function fingerprintOf(raw: Buffer): string {
 export type VaultOp = "setup" | "store" | "read" | "reveal" | "list" | "forget" | "enroll";
 
 /** What a device signs to unseal for one request: every field that makes it this request's, and a hash of each ciphertext. */
-export function vaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; keyHash: string; valueHash: string; recipient: string }): string {
-  return [VAULT_VERSION, a.request, a.op, a.name, a.nonce, String(a.expires), a.fingerprint, a.keyHash, a.valueHash, a.recipient].join("\n");
+export function vaultText(a: { request: string; op: string; name: string; nonce: string; expires: number; fingerprint: string; keyHash: string; valueHash: string; recipient: string; file?: { kind: "file"; filename: string } | null }): string {
+  // A text value's text is what it always was; a stored file adds its kind and name.
+  return [VAULT_VERSION, a.request, a.op, a.name, a.nonce, String(a.expires), a.fingerprint, a.keyHash, a.valueHash, a.recipient, ...(a.file ? [a.file.kind, a.file.filename] : [])].join("\n");
 }
 
 export const TOGETHER_VERSION = "grove-together-v1";

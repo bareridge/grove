@@ -995,6 +995,18 @@ The push for it is a `waiting` notice like any request (`what: "secret requested
 
 **What this does not protect against:** a process running as the same user on that machine, which could read the child's environment (or the token file), as the socket trusts the machine's user. Typed input keeps the value out of transcripts, the bridge and its logs; it does not isolate a hostile process of the same user. `GM_SECRETS=off` is the kill switch: the extension isn't loaded, there is no socket, and the messages below are unknown.
 
+**Files as secrets.** A secret can be a file (a GitHub App's `.pem` key, a service-account JSON, a `.p12`, an SSH key). Everything below is additive: a request, phone or asker that doesn't use it behaves exactly as before, and a text value is still UTF-8 of at most 4096 bytes.
+
+- **The capability.** A bridge that takes files says `files: true` in `secrets.pending` and in `vault.status` (the places a phone already reads). A phone shows its file picker only for a bridge that says so; a bridge without it gets a UTF-8 text file of at most 4096 bytes as an ordinary text value, which every bridge takes.
+- **A file value.** `secrets.provide` (and the browser's `POST /secret/<id>/provide`, and a linked bridge's) may carry `kind: "file"` and `filename: string` next to `ciphertext`. `filename` is a base name only: 1 to 255 bytes of UTF-8, no `/`, `\` or control characters, not `.` or `..`. It is shown to the person and never used as a path. Without `kind` the value is text, as before. `kind` with any other value, or `filename` without `kind: "file"`, is refused.
+- **The seal.** The same `grove-input-v1` box; the sealed bytes are the file's raw bytes, **1 to 65536 bytes** (a text value is at most 4096). The ciphertext on the wire is therefore at most 32 + 12 + 65536 + 16 bytes before base64. The bridge refuses a bigger one with `The ciphertext isn't a sealed file (... a file of at most 64 KiB).`; so does the vault.
+- **The signature.** For a file the signed text is the lines above plus two more: `file` and the `filename`, joined by `\n` like the rest (`grove-input-v1`, id, name, nonce, expires, fingerprint, hash, `file`, `<filename>`). A text value's signed text is unchanged. So a relay can't turn a text into a file, or rename one.
+- **What the asker is told.** The answer to `ask` carries `"kind":"file","filename":"<name>"` next to `ciphertext`; the asker opens the box to the file's exact bytes.
+- **What the asker may want.** `{"op":"ask", ..., "want":"file"}` says the asker wants a file; the request in `secrets.pending` has `want: "file"` and a phone leads with "Choose file" rather than the secure field. It is a hint: a phone may still send text, and the asker takes either.
+- **Nothing leaks.** The bridge relays only ciphertext for typed input, and a file's bytes and its name are in no log, audit line, error, notice or push.
+
+Test vectors: [`protocol/v1/vectors/secret-file.json`](../protocol/v1/vectors/secret-file.json) holds a binary file sealed to a made-up asker key, with its hash, the exact signed text and the Ed25519 signature, from made-up keys. `test/secret-file.test.ts` checks the bridge and the vector agree byte for byte.
+
 A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or no token for 1Password is answered with an error at once.
 
 `PendingRequest`:
@@ -1006,6 +1018,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 | `ref` | `string` | The 1Password reference asked for (`op://Grove/item/field`); `""` for `input` |
 | `name`, `label` | `string?` | `input` only: the environment variable and what to call it on the phone |
 | `pubkey`, `fingerprint` | `string?` | `input` only: the asker's X25519 public key (base64) to seal to, and its fingerprint |
+| `want` | `"file"?` | `input` only: the asker asked for a file ([files as secrets](#secrets)); a phone leads with its file picker. A hint, never a requirement |
 | `op`, `vaultKey` | `string?` | `vault` only: what is asked, and the bridge's one-time X25519 public key (base64) to seal to; its fingerprint is in `fingerprint`, and `name` may name the secret. `op` `enroll` is a desktop browser's ask ([below](#the-vault-from-a-desktop-browser)): there `vaultKey` is not what the phone seals to |
 | `recipient` | `string?` | `vault` `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to. `detail` names the browser and the passkey and nothing that vouches for the key: the phone derives the [match code](#the-vault-from-a-desktop-browser) from `recipient` itself |
 | `phoneOnly` | `true?` | `approve` only: only a paired phone may approve; desktop passkeys are refused and no desktop link is offered |
@@ -1030,7 +1043,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.pending` (from the bridge)
 
-`requests: PendingRequest[]`: every request waiting for an answer (empty when none).
+`requests: PendingRequest[]`: every request waiting for an answer (empty when none). `files?: true`: the bridge takes [files as secrets](#secrets) (`kind: "file"` on `secrets.provide`, up to 64 KiB).
 
 ### `secrets.decide` (to the bridge)
 
@@ -1038,7 +1051,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.provide` (to the bridge)
 
-`id`, `request: string`, `device: string`, `ciphertext: string` (the sealed value, [above](#secrets)), `signature: string` (base64 Ed25519 over the lines above). For a request of `kind` `input`. Answered by `ok` once the ciphertext was handed to the asker, or `error` (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`, `The ciphertext isn't a sealed value...`).
+`id`, `request: string`, `device: string`, `ciphertext: string` (the sealed value, [above](#secrets)), `kind?: "file"`, `filename?: string` (a file value, only to a bridge that says `files: true`; [above](#secrets)), `signature: string` (base64 Ed25519 over the lines above, with `file` and the name added for a file). For a request of `kind` `input`. Answered by `ok` once the ciphertext was handed to the asker, or `error` (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`, `The ciphertext isn't a sealed value...`).
 
 
 ### `secrets.passkeys` (to the bridge)
@@ -1109,7 +1122,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 <- {"ok":true,"setup":true,"remembered":true}                       (no approval, nothing unsealed)
 ```
 
-`vault-read` has the same peer checks as `read`. `vault-has` answers from an index of names the bridge keeps (`names.json` in the vault folder, mode `0600`, names only) that `store`, `forget` and `list` update, so a process can tell whether to ask the phone at all.
+A remembered **file** comes back as `{"ok":true,"value":"<base64 of the file's bytes>","kind":"file","filename":"..."}` (to the asking process only); a text value is as before. `vault-read` has the same peer checks as `read`. `vault-has` answers from an index of names the bridge keeps (`names.json` in the vault folder, mode `0600`, names only) that `store`, `forget` and `list` update, so a process can tell whether to ask the phone at all.
 
 **What is and isn't sent.** A vault request is told to phones like any other (the `secrets.pending` list; a push for an agent's request, `an agent wants to unseal the vault to read API_TOKEN`, and none for one the phone itself opened). The value goes to the asking process only (a `read`), or to the vault (a `store`). The unseal key reaches the bridge sealed and goes to `bao` over its Unix socket in a request body: never argv, the environment, a file, a log or the audit trail. The audit trail (`audit.log`) records `unsealed` with the op, the name and the device (and `revealed`, naming the device, once a reveal's value has been sealed to the phone), and `vault-failed` with a fixed message, never a value or a key; the vault keeps its own audit log, which hashes values (HMAC).
 
@@ -1139,7 +1152,7 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.status` (from the bridge)
 
-`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so).
+`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so), `files?: true` (the bridge takes a `store` of a file, and `reveal` gives one back; [files as secrets](#secrets)).
 
 ### `vault.request` (to the bridge)
 
@@ -1151,13 +1164,13 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.unseal` (to the bridge)
 
-`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `input?: { request: string, ciphertext: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
+`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `kind?: "file"`, `filename?: string` (the `store`'s value is a file of at most 64 KiB; the vault text gains the lines `file` and the name, as for `secrets.provide`), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `input?: { request: string, ciphertext: string, kind?: "file", filename?: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them, a file's `kind` and `filename` too), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
 
 With `input`, the one `signature` covers both: it is over `grove-together-v1`, the vault text above and the input text of `secrets.provide`, joined by `\n`, each built exactly as it is alone from its own request. Everything is checked before anything runs: both requests waiting and not lapsed, the input ciphertext well formed, the signature. Any failure is an `error` and nothing is stored or handed over. Then the `store` runs, and only if it succeeded the ciphertext goes to the input's asker, as `secrets.provide` does (the audit trail has `unsealed`, then `provided`). If the store fails nothing is handed over and the input request stays waiting, so the phone can still send it with `secrets.provide`. Without `input`, nothing changes.
 
 ### `vault.result` (from the bridge)
 
-`id`, `request: string`, `op`, `ok: boolean`, and: for `store`, `read`, `reveal` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, and for `reveal` the `value`, each sealed to the `recipient` (a name the vault doesn't have is the fixed error below, with no `value`); `provided: true` for a `store` that carried an `input` once the ciphertext was handed to the asker; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
+`id`, `request: string`, `op`, `ok: boolean`, and: for `store`, `read`, `reveal` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, and for `reveal` the `value` (a stored file also has `kind: "file"` and its `filename`, and the sealed bytes are the file's), each sealed to the `recipient` (a name the vault doesn't have is the fixed error below, with no `value`); `provided: true` for a `store` that carried an `input` once the ciphertext was handed to the asker; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
 
 ## Schedules
 
