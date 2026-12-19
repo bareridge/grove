@@ -9,6 +9,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { secrets } from "../bridge/secrets";
+import { DeviceKeys } from "../bridge/secrets/keys";
 import { challengeOf, enrollText } from "../bridge/secrets/passkey";
 import { hashOf, openSealed, newVaultKey, passkeyVaultText, sealTo as bridgeSealTo, vaultText } from "../bridge/secrets/vault/seal";
 import { vault } from "../bridge/secrets/vault";
@@ -376,9 +377,31 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === ask.id);
       await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: later.mine.publicKey, recipient: later.mine.publicKey }) });
       await h.get(`/secret/vault/enroll/${ask.id}`);
-      const [off] = await Promise.all([h.post("/secret/vault/off", { credentialId: first.cred }), confirm(h, ask)]);
-      expect(off.status).toBe(200);
-      // Whichever answer the confirm got, the switch-off wins.
+      // Hold the switch-off's save open, confirm while it is held, then let the save finish.
+      const proto = DeviceKeys.prototype as any; // save is private: the test reaches it to hold it open
+      const save = proto.save;
+      let held: () => void = () => {};
+      let reached: () => void = () => {};
+      const atSave = new Promise<void>((r) => (reached = r));
+      let first_ = true;
+      proto.save = async function (this: DeviceKeys, ...a: any[]) {
+        if (first_) {
+          first_ = false;
+          reached();
+          await new Promise<void>((r) => (held = r));
+        }
+        return save.apply(this, a);
+      };
+      try {
+        const off = h.post("/secret/vault/off", { credentialId: first.cred });
+        await atSave;
+        expect(await confirm(h, ask)).toBe(400);
+        held();
+        expect((await off).status).toBe(200);
+      } finally {
+        proto.save = save;
+      }
+      // The switch-off wins.
       expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
       expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
     } finally {
