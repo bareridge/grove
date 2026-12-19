@@ -148,6 +148,12 @@ def test_valid_pack_engine_configs(sb, repo, eng):
 
 @pytest.mark.parametrize("eng", [
     "stable",
+    {},
+    {"channel": ""},
+    {"tag": ""},
+    {"tag": "   "},
+    {"url": "https://github.com/acme/grove.git"},
+    {"channel": "stable", "tag": ""},
     {"channel": "nightly"},
     {"tag": "not-a-tag"},
     {"tag": "1.2.1"},
@@ -325,6 +331,117 @@ def test_update_refusals(sb):
     assert "Not a release tag" in r_bad.stderr
     r_missing = _run_script(sb, engine / "grove.py", "update", "--to", "v9.9.9", ok=False)
     assert "was not found on origin" in r_missing.stderr
+
+
+def test_update_refuses_withdrawn_and_local_only_tags(sb):
+    pack, engine, work = _channel_world(sb, {"channel": "stable"})
+    # Make sure v1.2.1 is fetched locally in engine, then withdraw it from origin.
+    sb.git("fetch", "--tags", "origin", cwd=engine)
+    assert sb.git("tag", "-l", "v1.2.1", cwd=engine) == "v1.2.1"
+    sb.git("push", "-q", "origin", ":refs/tags/v1.2.1", cwd=work)
+
+    r_to = _run_script(sb, engine / "grove.py", "update", "--to", "v1.2.1", ok=False)
+    assert "was not found on origin" in r_to.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.0"
+
+    _set_pack_engine(pack, {"tag": "v1.2.1"})
+    r_held = _run_script(sb, engine / "grove.py", "update", ok=False)
+    assert "was not found on origin" in r_held.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.0"
+
+    # A locally created release-shaped tag not on origin is also refused.
+    _set_pack_engine(pack, {"channel": "stable"})
+    sb.git("tag", "-a", "v9.8.7", "v1.2.1", "-m", "local only", cwd=engine)
+    r_local = _run_script(sb, engine / "grove.py", "update", "--to", "v9.8.7", ok=False)
+    assert "was not found on origin" in r_local.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.0"
+
+
+def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
+    pack, engine, work = _channel_world(sb, {"channel": "stable"})
+    pyproject = (work / "pyproject.toml").read_text(encoding="utf-8")
+    _push_release(sb, work, "v1.2.2", {"pyproject.toml": pyproject + "\n# bump\n"}, "bump pyproject for 1.2.2")
+
+    # 1. Fail reinstall after checkout: retry must still run reinstall + setup install.
+    failing_uv = (
+        "import pathlib, sys\n"
+        "with open(pathlib.Path(__file__).resolve().parent / 'uv-calls.log', 'a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "print('uv boom', file=sys.stderr)\n"
+        "sys.exit(1)\n"
+    )
+    sb._stub("uv", failing_uv)
+    r_fail = _run_script(sb, engine / "grove.py", "update", ok=False)
+    assert "Reinstall failed" in r_fail.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2"
+    assert (sb.home / ".grove" / "engine-update-pending.json").is_file()
+
+    sb._stub("uv", UV_STUB)
+    r_retry = _run_script(sb, engine / "grove.py", "update")
+    assert "Already on" not in r_retry.stdout
+    assert "Reinstalled grove command." in r_retry.stdout
+    assert "bump pyproject for 1.2.2" in r_retry.stdout
+    assert len(sb.calls("uv")) == 2
+    assert not (sb.home / ".grove" / "engine-update-pending.json").exists()
+
+    # Third run is clean and idempotent.
+    r_done = _run_script(sb, engine / "grove.py", "update")
+    assert "Already on v1.2.2 (channel: stable)" in r_done.stdout
+    assert len(sb.calls("uv")) == 2
+
+    # 2. Fail setup install after reinstall succeeded: retry skips uv and finishes setup.
+    _push_release(sb, work, "v1.2.3", {"pyproject.toml": pyproject + "\n# bump 1.2.3\n"}, "bump 1.2.3")
+    conv = pack / "dev" / "conventions.md"
+    conv_text = conv.read_text(encoding="utf-8")
+    conv.unlink()
+    r_setup_fail = _run_script(sb, engine / "grove.py", "update", ok=False)
+    assert "grove setup install exited" in r_setup_fail.stderr
+    assert len(sb.calls("uv")) == 3
+    pending = json.loads((sb.home / ".grove" / "engine-update-pending.json").read_text(encoding="utf-8"))
+    assert pending["reinstall"] is False and pending["setup"] is True
+
+    conv.write_text(conv_text, encoding="utf-8")
+    r_setup_retry = _run_script(sb, engine / "grove.py", "update")
+    assert "Already on" not in r_setup_retry.stdout
+    assert len(sb.calls("uv")) == 3  # reinstall already finished; not re-run
+    assert "bump 1.2.3" in r_setup_retry.stdout
+    assert not (sb.home / ".grove" / "engine-update-pending.json").exists()
+
+    # 3. Repair textual dependency drift even when already on the target tag.
+    g = _load_mod(sb, monkeypatch, engine / "grove.py", f"grove_upd_drift_{id(sb)}")
+    upd = g.sibling_module("grove_update")
+    monkeypatch.setattr(
+        g,
+        "dependency_drift",
+        lambda name="textual": ("9.0.0", "8.2.8", "textual 9.0.0 is installed, but constraints.txt pins 8.2.8"),
+    )
+    import argparse
+    assert upd.main(g, argparse.Namespace(to=None, check=False)) == 0
+    assert len(sb.calls("uv")) == 4
+
+
+def test_offline_check_throttled_by_cache(sb, monkeypatch):
+    pack, engine, _ = _channel_world(sb, {"channel": "stable"})
+    sb.git("remote", "set-url", "origin", str(sb.root / "nonexistent.git"), cwd=engine)
+    g = _load_mod(sb, monkeypatch, engine / "grove.py", f"grove_upd_offline_{id(sb)}")
+    upd = g.sibling_module("grove_update")
+    calls = []
+
+    def fake_ls_remote(engine_dir, timeout=5):
+        calls.append(engine_dir)
+        return None
+
+    monkeypatch.setattr(upd, "ls_remote", fake_ls_remote)
+    assert upd.check_update(g, max_age=3600, write_cache=True) is None
+    assert len(calls) == 1
+    cache_file = sb.home / ".grove" / "engine-update.json"
+    assert cache_file.is_file()
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["latest"] == "" and cached["checked_at"] > 0
+
+    # Second check within max_age returns None without calling ls_remote again.
+    assert upd.check_update(g, max_age=3600, write_cache=True) is None
+    assert len(calls) == 1
 
 
 def test_release_notes_uses_gh_when_available(sb, monkeypatch):

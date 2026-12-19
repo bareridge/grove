@@ -494,6 +494,7 @@ def pack_engine() -> dict:
         PACK_ERRORS.append(f'{where} is an object with any of {", ".join(ENGINE_KEYS)}.')
         return {"channel": "", "tag": "", "url": ""}
     out = {"channel": "", "tag": "", "url": ""}
+    err_before = len(PACK_ERRORS)
     for k in ENGINE_KEYS:
         v = raw.get(k)
         if v is None:
@@ -502,15 +503,21 @@ def pack_engine() -> dict:
             PACK_ERRORS.append(f'{where}: "{k}" is a string, not {json.dumps(v)}.')
             continue
         out[k] = v.strip()
-    if out["channel"] and out["channel"] not in ENGINE_CHANNELS:
+    if isinstance(raw.get("channel"), str) and not out["channel"]:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(raw["channel"])}.')
+    elif out["channel"] and out["channel"] not in ENGINE_CHANNELS:
         PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(out["channel"])}.')
         out["channel"] = ""
-    if out["tag"] and not RELEASE_TAG_RE.match(out["tag"]):
+    if isinstance(raw.get("tag"), str) and not out["tag"]:
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(raw["tag"])}.')
+    elif out["tag"] and not RELEASE_TAG_RE.match(out["tag"]):
         PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(out["tag"])}.')
         out["tag"] = ""
     if out["channel"] and out["tag"]:
         PACK_ERRORS.append(f'{where}: set "channel" or "tag", not both.')
         out["tag"] = ""
+    elif not out["channel"] and not out["tag"] and len(PACK_ERRORS) == err_before:
+        PACK_ERRORS.append(f'{where}: set either "channel" ({", ".join(ENGINE_CHANNELS)}) or "tag" (like v1.2.1).')
     return out
 
 

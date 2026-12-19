@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 CACHE_NAME = "engine-update.json"
+PENDING_NAME = "engine-update-pending.json"
 DEFAULT_MAX_AGE = 3600
 CHECK_TIMEOUT = 5
 FETCH_TIMEOUT = 60
@@ -191,23 +192,15 @@ def _read_cache(g) -> dict | None:
     return data
 
 
-def _write_cache(g, channel: str, origin: str, latest: str, latest_sha: str) -> None:
-    path = _cache_path(g)
+def _atomic_write_json(g, path: Path, payload: dict) -> None:
     if path.exists() and g.state_newer(path):
         return
-    payload = g.stamped({
-        "channel": channel,
-        "origin": origin,
-        "latest": latest,
-        "latest_sha": latest_sha,
-        "checked_at": time.time(),
-    })
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".engine-update-", suffix=".tmp", dir=str(path.parent))
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+                json.dump(g.stamped(payload), f, indent=2)
                 f.write("\n")
             g.sibling_module("grove_fs").replace(tmp_name, path)
         except Exception:
@@ -216,6 +209,51 @@ def _write_cache(g, channel: str, origin: str, latest: str, latest_sha: str) -> 
             except OSError:
                 pass
             raise
+    except OSError:
+        pass
+
+
+def _write_cache(g, channel: str, origin: str, latest: str, latest_sha: str) -> None:
+    _atomic_write_json(g, _cache_path(g), {
+        "channel": channel,
+        "origin": origin,
+        "latest": latest,
+        "latest_sha": latest_sha,
+        "checked_at": time.time(),
+    })
+
+
+def _pending_path(g) -> Path:
+    return Path(g.STATE_DIR) / PENDING_NAME
+
+
+def _read_pending(g, engine_dir: Path) -> dict | None:
+    path = _pending_path(g)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if g.state_newer(path, data):
+        return None
+    if data.get("engine") != os.path.realpath(engine_dir):
+        return None
+    return data
+
+
+def _write_pending(g, data: dict) -> None:
+    _atomic_write_json(g, _pending_path(g), data)
+
+
+def _clear_pending(g) -> None:
+    path = _pending_path(g)
+    if path.exists() and g.state_newer(path):
+        return
+    try:
+        path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -250,24 +288,31 @@ def check_update(g, *, max_age: float = 0, write_cache: bool = False) -> dict | 
     current_tag = g.engine_release(engine_dir)
     latest_tag = ""
     latest_sha = ""
+    used_cache = False
     if max_age > 0:
         cached = _read_cache(g)
         if (
             cached
             and cached.get("channel") == channel
             and cached.get("origin") == origin
-            and cached.get("latest")
             and (time.time() - float(cached.get("checked_at", 0))) < max_age
         ):
+            used_cache = True
             latest_tag = str(cached.get("latest") or "")
             latest_sha = str(cached.get("latest_sha") or "")
-    if not latest_tag:
+            if not latest_tag:
+                return None
+    if not used_cache:
         found = ls_remote(engine_dir, timeout=CHECK_TIMEOUT)
         if found is None:
+            if write_cache:
+                _write_cache(g, channel, origin, "", "")
             return None
         remote_tags, edge_head = found
         picked = latest_for_channel(g, remote_tags, channel, edge_head)
         if not picked:
+            if write_cache:
+                _write_cache(g, channel, origin, "", "")
             return None
         latest_tag, latest_sha = picked
         if write_cache:
@@ -490,11 +535,6 @@ def main(g, a) -> int:
         raise g.Fail(f"Could not reach origin ({origin}) to read release tags.")
     remote_tags, edge_head = remote_info
 
-    fetch_r = _git_run(["fetch", "--tags", "--force", "origin"], cwd=engine_dir, timeout=FETCH_TIMEOUT)
-    if fetch_r.returncode != 0:
-        msg = (fetch_r.stderr or fetch_r.stdout).strip()
-        raise g.Fail(f"git fetch --tags --force origin failed: {msg}")
-
     remote_latest: tuple[str, str] | None = None
     if channel:
         remote_latest = latest_for_channel(g, remote_tags, channel, edge_head)
@@ -508,24 +548,72 @@ def main(g, a) -> int:
             raise g.Fail(f"No {channel} release tags found on origin.")
         target_tag = remote_latest[0]
 
+    if target_tag not in remote_tags:
+        raise g.Fail(f"Release tag {target_tag} was not found on origin.")
+
+    fetch_r = _git_run(["fetch", "--tags", "--force", "origin"], cwd=engine_dir, timeout=FETCH_TIMEOUT)
+    if fetch_r.returncode != 0:
+        msg = (fetch_r.stderr or fetch_r.stdout).strip()
+        raise g.Fail(f"git fetch --tags --force origin failed: {msg}")
+
     new_sha = g.git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{target_tag}^{{commit}}", cwd=engine_dir)
     if not new_sha:
         raise g.Fail(f"Release tag {target_tag} was not found on origin.")
+    if new_sha != remote_tags[target_tag]:
+        raise g.Fail(f"Release tag {target_tag} on origin ({remote_tags[target_tag][:7]}) did not match fetched tag.")
+
+    pending = _read_pending(g, engine_dir)
+    real_engine = os.path.realpath(engine_dir)
 
     if old_sha == new_sha:
-        if channel and remote_latest:
-            _write_cache(g, channel, origin, remote_latest[0], remote_latest[1])
-        g.ok(f"Already on {target_tag}" + (f" (channel: {channel})" if channel and not to_arg else "") + ".")
-        return 0
+        pending_for_here = pending if (pending and pending.get("to_sha") == new_sha) else None
+        reinstall_reasons = (
+            list(pending_for_here.get("reinstall_reasons") or [])
+            if (pending_for_here and pending_for_here.get("reinstall"))
+            else []
+        )
+        _, _, dep_warning = g.dependency_drift("textual")
+        if dep_warning and dep_warning not in reinstall_reasons:
+            reinstall_reasons.append(dep_warning)
+        need_setup = bool(pending_for_here and pending_for_here.get("setup")) or bool(reinstall_reasons)
+        if not reinstall_reasons and not need_setup:
+            if pending:
+                _clear_pending(g)
+            if channel and remote_latest:
+                _write_cache(g, channel, origin, remote_latest[0], remote_latest[1])
+            g.ok(f"Already on {target_tag}" + (f" (channel: {channel})" if channel and not to_arg else "") + ".")
+            return 0
+        orig_sha = pending_for_here["from_sha"] if pending_for_here and pending_for_here.get("from_sha") else old_sha
+        orig_rel = pending_for_here.get("from_rel", old_rel) if pending_for_here else old_rel
+        pending_data = dict(pending_for_here) if pending_for_here else None
+    else:
+        if pending and pending.get("to_sha") == old_sha and pending.get("from_sha"):
+            orig_sha = pending["from_sha"]
+            orig_rel = pending.get("from_rel", old_rel)
+            reinstall_reasons = needs_reinstall(g, engine_dir, orig_sha, new_sha)
+        else:
+            orig_sha = old_sha
+            orig_rel = old_rel
+            reinstall_reasons = needs_reinstall(g, engine_dir, old_sha, new_sha)
 
-    reinstall_reasons = needs_reinstall(g, engine_dir, old_sha, new_sha)
-
-    g.step(f"Checking out {target_tag}")
-    co_r = _git_run(["checkout", "--detach", f"refs/tags/{target_tag}"], cwd=engine_dir)
-    if co_r.returncode != 0:
-        msg = (co_r.stderr or co_r.stdout).strip()
-        raise g.Fail(f"Could not check out {target_tag}: {msg}")
-    g.ok(f"Checked out {target_tag} ({old_rel or old_sha[:7]} -> {target_tag}).")
+        g.step(f"Checking out {target_tag}")
+        co_r = _git_run(["checkout", "--detach", f"refs/tags/{target_tag}"], cwd=engine_dir)
+        if co_r.returncode != 0:
+            msg = (co_r.stderr or co_r.stdout).strip()
+            raise g.Fail(f"Could not check out {target_tag}: {msg}")
+        pending_data = {
+            "engine": real_engine,
+            "from_sha": orig_sha,
+            "from_rel": orig_rel,
+            "to_sha": new_sha,
+            "to_tag": target_tag,
+            "reinstall": bool(reinstall_reasons),
+            "reinstall_reasons": reinstall_reasons,
+            "setup": True,
+        }
+        _write_pending(g, pending_data)
+        need_setup = True
+        g.ok(f"Checked out {target_tag} ({old_rel or old_sha[:7]} -> {target_tag}).")
 
     if reinstall_reasons:
         g.step("Reinstalling grove command (" + ", ".join(reinstall_reasons[:3]) + ")")
@@ -542,23 +630,32 @@ def main(g, a) -> int:
             raise g.Fail(
                 f"Reinstall failed: {msg}\nRun manually:\n  {_reinstall_display(engine_dir)}"
             )
+        if pending_data is not None:
+            pending_data["reinstall"] = False
+            pending_data["reinstall_reasons"] = []
+            _write_pending(g, pending_data)
         g.ok("Reinstalled grove command.")
 
-    g.step("Running grove setup install")
-    si_r = subprocess.run(
-        [sys.executable, str(engine_dir / "grove.py"), "setup", "install"],
-        cwd=engine_dir,
-        stdin=subprocess.DEVNULL,
-        capture_output=False,
-    )
-    if si_r.returncode != 0:
-        raise g.Fail(f"grove setup install exited with {si_r.returncode}.")
+    if need_setup:
+        g.step("Running grove setup install")
+        si_r = subprocess.run(
+            [sys.executable, str(engine_dir / "grove.py"), "setup", "install"],
+            cwd=engine_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=False,
+        )
+        if si_r.returncode != 0:
+            raise g.Fail(f"grove setup install exited with {si_r.returncode}.")
 
+    _clear_pending(g)
     if channel and remote_latest:
         _write_cache(g, channel, origin, remote_latest[0], remote_latest[1])
 
     print()
-    print(release_notes(g, engine_dir, old_sha, new_sha, old_rel, target_tag, channel))
+    if orig_sha != new_sha:
+        print(release_notes(g, engine_dir, orig_sha, new_sha, orig_rel, target_tag, channel))
+    else:
+        g.ok(f"Repaired grove install on {target_tag}.")
 
     if to_arg:
         if channel and remote_latest and target_tag != remote_latest[0]:
