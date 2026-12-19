@@ -579,6 +579,13 @@ def git_out(*args: str, cwd: Path | str | None = None) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def git_bytes(*args: str, cwd: Path | str | None = None) -> bytes:
+    """Run git and return its raw stdout bytes (b"" on failure)."""
+    cmd = ["git"] + (["-C", str(cwd)] if cwd else []) + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return r.stdout if r.returncode == 0 else b""
+
+
 def git_ok(*args: str, cwd: Path | str | None = None) -> bool:
     cmd = ["git"] + ([f"-C", str(cwd)] if cwd else []) + list(args)
     return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -3726,7 +3733,9 @@ def account_isolation(acct: dict) -> str | None:
         return acct["isolate"]
     if acct.get("env"):
         return "env"
-    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent")) if acct["name"] != "default" else None
+    if acct["name"] == "default":
+        return None
+    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent") or default_agent())
 
 
 def account_dir(acct: dict) -> Path:
@@ -3766,12 +3775,12 @@ def claude_homes() -> list[Path]:
     homes = [Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")]
     try:
         cfg = accounts_config()
+        for name, a in (cfg.get("accounts") or {}).items():
+            d = account_claude_dir({"name": name, **a})
+            if d and d not in homes:
+                homes.append(d)
     except Fail:
         return homes
-    for name, a in (cfg.get("accounts") or {}).items():
-        d = account_claude_dir({"name": name, **a})
-        if d and d not in homes:
-            homes.append(d)
     return homes
 
 
@@ -6631,6 +6640,76 @@ def cmd_publish(a) -> None:
 # project's own precheck) that must pass before anything is pushed. /finish-ticket
 # runs grove pre-finish before its push, grove publish runs it itself.
 
+def _file_digest(p: Path, _seen: frozenset[str] = frozenset()) -> tuple:
+    """Content fingerprint of one worktree path (never follows symlinks)."""
+    import hashlib
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return ("missing",)
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("link", os.readlink(p))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(st.st_mode):
+        if (p / ".git").exists():
+            return ("gitdir", stat.S_IMODE(st.st_mode), worktree_snapshot(p, _seen))
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
+    h = hashlib.sha256()
+    try:
+        with open(p, "rb") as f:
+            while chunk := f.read(65536):
+                h.update(chunk)
+    except OSError:
+        return ("unreadable", stat.S_IMODE(st.st_mode))
+    return ("file", stat.S_IMODE(st.st_mode), h.hexdigest())
+
+
+def worktree_snapshot(path: Path, _seen: frozenset[str] = frozenset()) -> tuple[bytes, dict[str, tuple]]:
+    """State of a worktree: git status --porcelain=v2 (HEAD, index hashes, modes,
+    untracked paths) plus content digests of every dirty or untracked path (and
+    nested snapshots of dirty submodules), so a second edit to an already-modified,
+    untracked, or submodule file is still detected."""
+    key = os.path.realpath(path)
+    if key in _seen:
+        return b"", {}
+    seen = _seen | {key}
+    raw = git_bytes("status", "--porcelain=v2", "--branch", "-uall", "-z", cwd=path)
+    if not raw:
+        return raw, {}
+    root: Path | None = None
+    digests: dict[str, tuple] = {}
+    records = iter(raw.split(b"\0"))
+    for rec in records:
+        if not rec or rec.startswith(b"#"):
+            continue
+        kind = rec[:1]
+        if kind == b"1":
+            parts = rec.split(b" ", 8)
+            rel_b = parts[8] if len(parts) > 8 else b""
+        elif kind == b"2":
+            parts = rec.split(b" ", 9)
+            rel_b = parts[9] if len(parts) > 9 else b""
+            next(records, None)  # skip <origPath>
+        elif kind == b"u":
+            parts = rec.split(b" ", 10)
+            rel_b = parts[10] if len(parts) > 10 else b""
+        elif kind == b"?":
+            rel_b = rec[2:]
+        else:
+            continue
+        if rel_b:
+            if root is None:
+                top = git_bytes("rev-parse", "--show-toplevel", cwd=path).rstrip(b"\r\n")
+                root = Path(os.fsdecode(top)) if top else path
+            rel = os.fsdecode(rel_b)
+            digests[rel] = _file_digest(root / rel, seen)
+    return raw, digests
+
+
 def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     """Run the repo's preFinish command in path. Returns "" when there is none or
     it passed, else the line for the PR body (skipped). A failure raises Fail,
@@ -6643,7 +6722,7 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
         warn(f"preFinish skipped (--skip-pre-finish): {command}")
         return f"preFinish check skipped (`{command}` was not run before this push)."
     step(f"preFinish: {command}")
-    before = git_out("status", "--porcelain", cwd=path)
+    before = worktree_snapshot(path)
     try:
         # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
         code = subprocess.run(command, shell=True, cwd=path).returncode
@@ -6655,7 +6734,7 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     if code:
         raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
                    f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
-    if git_out("status", "--porcelain", cwd=path) != before:
+    if worktree_snapshot(path) != before:
         raise Fail(f"preFinish changed the worktree ({command}): its edits are not in the commits, so they would stay behind. "
                    f"Nothing was pushed. Review and commit them, then finish again.")
     ok("preFinish passed")
