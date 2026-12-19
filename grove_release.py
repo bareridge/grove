@@ -477,10 +477,19 @@ def pr_body(notes: str, prs: list[dict], held: set[int]) -> str:
 
 # --- the run ----------------------------------------------------------------------------
 
+def release_lock(g, state_path: Path, repo: str):
+    """Per-repo lock beside ~/.grove/release/<repo>.json: never two mutating release runs of one repo at once."""
+    return g.pid_lock(
+        state_path.with_suffix(".lock"),
+        lambda pid: f"A release of {repo} is already in progress (process {pid}); wait for it to finish.",
+        fail=ReleaseError,
+    )
+
+
 class Release:
     """One run of grove release for one repo. g is the grove module (its helpers, its paths)."""
 
-    def __init__(self, g, a):
+    def __init__(self, g, a, load_state: bool = True):
         self.g, self.a = g, a
         self.repo, self.version_arg = self._repo_and_version()
         entry = g.find_repo(self.repo)
@@ -494,7 +503,7 @@ class Release:
         if not (self.base / ".git").exists():
             raise ReleaseError(f"{self.repo} has no base clone at {self.base}.")
         self.state_path = Path(g.STATE_DIR) / "release" / f"{self.repo}.json"
-        self.state = self._load_state()
+        self.state = self._load_state() if load_state else {}
         self.policy = normalize(entry.get("release"), self._default_branch(), self.base)
 
     # -- plumbing
@@ -1047,9 +1056,18 @@ class Release:
 
     # -- the whole
     def run(self) -> None:
+        dry = bool(getattr(self.a, "dry_run", False))
+        if dry:
+            self.state = self._load_state()
+            self._run_body(dry=True)
+            return
+        with release_lock(self.g, self.state_path, self.repo):
+            self.state = self._load_state()
+            self._run_body(dry=False)
+
+    def _run_body(self, dry: bool) -> None:
         g, a = self.g, self.a
         held = {int(x) for x in re.findall(r"\d+", getattr(a, "hold", None) or "")}
-        dry = getattr(a, "dry_run", False)
         if self.state.get("plan"):
             p = self.state["plan"]
             g.step(f"{'A' if dry else 'Resuming the'} {p['tag']} release of {self.repo}"
@@ -1183,7 +1201,7 @@ def main(g, a) -> int:
             for st in ([repo_status(g, name)] if name else all_status(g)):
                 print(format_status(st))
             return 0
-        Release(g, a).run()
+        Release(g, a, load_state=False).run()
     except (ReleaseError, g.Fail) as e:
         print(f"\033[31m{e}\033[0m" if sys.stderr.isatty() else str(e), file=sys.stderr)
         return 1

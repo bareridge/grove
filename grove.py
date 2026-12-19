@@ -7005,40 +7005,91 @@ def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "re
     return path
 
 
-def review_lock(slug: str, n: str):
-    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
-    released after; one left by a process that is gone is taken over."""
+def _pid_alive(pid: int) -> bool:
+    """Whether process pid is running (not gone, and not a zombie)."""
+    if pid <= 0:
+        return False
+    if psutil is not None:
+        if not psutil.pid_exists(pid):
+            return False
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.Error:
+            return True
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def pid_lock(path: Path, busy, fail=Fail):
+    """One process at a time at path: a lock file naming its process, written whole first then linked into place
+    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over; on exit, only
+    this holder's own lock is removed. busy(pid) formats the refusal message."""
     import contextlib
 
     @contextlib.contextmanager
     def held():
-        path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
         path.parent.mkdir(parents=True, exist_ok=True)
-        mine = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        mine = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
         mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
         try:
-            for _ in range(2):
+            mine_st = mine.stat()
+            mine_id = (mine_st.st_dev, mine_st.st_ino)
+            for _ in range(3):
                 try:
                     os.link(mine, path)  # atomic: it exists with its content, or another process holds it
                     break
                 except FileExistsError:
                     try:
+                        st = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    try:
                         pid = int(path.read_text(encoding="utf-8").strip() or 0)
+                    except FileNotFoundError:
+                        continue
                     except (OSError, ValueError):
                         pid = 0
-                    import psutil
-                    if pid and psutil.pid_exists(pid):
-                        raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
-                    path.unlink(missing_ok=True)  # its owner is gone
+                    if _pid_alive(pid):
+                        raise fail(busy(pid))
+                    # Its owner is gone: unlink only if the file is still the stale one we just inspected.
+                    try:
+                        cur = path.stat()
+                        if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+                            path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             else:
-                raise Fail(f"Cannot take the review lock {path}.")
+                raise fail(f"Cannot take the lock {path}.")
         finally:
             mine.unlink(missing_ok=True)
         try:
             yield
         finally:
-            path.unlink(missing_ok=True)
+            try:
+                cur = path.stat()
+                if (cur.st_dev, cur.st_ino) == mine_id:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return held()
+
+
+def review_lock(slug: str, n: str):
+    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
+    released after; one left by a process that is gone is taken over."""
+    path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
+    return pid_lock(path, lambda pid: f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
 
 
 def review_app_poster(gr, post: bool):
