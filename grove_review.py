@@ -574,6 +574,16 @@ def nothing_with_remark(t: str) -> bool:
     return bool(m) and m.end() < len(t)
 
 
+def nothing_remark(t: str) -> str:
+    """The remark after "nothing": "nothing (CI passed)" gives "CI passed"; only the bracket the lead opened is closed off."""
+    t = t.strip()
+    m = NOTHING_LEAD.match(t)
+    rest = t[m.end():].strip()
+    opened = m.group(0).strip()[-1:]
+    close = {"(": ")", "[": "]"}.get(opened)
+    return rest[:-1].strip() if close and rest.endswith(close) else rest
+
+
 ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
 ITEM_MARK = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+")
 NEW_HEADS = {"fix before merging": "blockers", "verified": "checked", "later": "followups", "since the last review": "earlier"}
@@ -625,7 +635,7 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
     if verdict == "MERGE":  # approving, with an item line that only says "nothing. <remark>": no item; the remark is kept
         remarks = [b for b in real if nothing_with_remark(b)]
         real = [b for b in real if b not in remarks]
-        sections["checked"] = [NOTHING_LEAD.sub("", r.strip(), count=1).rstrip(")]").strip() for r in remarks] + sections["checked"]
+        sections["checked"] = [nothing_remark(r) for r in remarks] + sections["checked"]
         unclear = [b for b in real if NOTHING_WORD.match(b.strip())]  # "None found, but ...": approve, or a real item? Not guessed: asked again
         if unclear:
             raise ValueError(f"an item under Fix before merging opens with 'nothing' and goes on ({unclear[0][:80]!r}): with nothing to fix, "

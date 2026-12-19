@@ -1522,7 +1522,10 @@ def test_an_approval_whose_item_opens_with_nothing_is_kept_only_when_plain():
     body = lambda v, item: f"Result: {v} at {sha}\nFix before merging:\n1. {item}\nVerified:\n- read it\nLater:\n- none\n"  # noqa: E731
     got = gr.parse_review(body("approve", "nothing (all CI jobs passed, including Windows)"))
     assert got["verdict"] == "MERGE" and got["blockers"] == [] and got["checked"][0] == "all CI jobs passed, including Windows"
-    assert gr.parse_review(body("approve", "nothing [CI green]"))["verdict"] == "MERGE"
+    assert gr.parse_review(body("approve", "nothing [CI green]"))["checked"][0] == "CI green"
+    for item, remark in (("nothing. checked foo()", "checked foo()"), ("nothing: see [the run](https://example.invalid/r)", "see [the run](https://example.invalid/r)"),
+                         ("nothing (see foo())", "see foo()")):
+        assert gr.parse_review(body("approve", item))["checked"][0] == remark, item  # only the bracket the lead opened is closed off
     for unclear in ("None found by reading the diff, but the ubuntu job failed", "nothing obvious, yet the test is missing"):
         with pytest.raises(ValueError) as e:  # neither approved nor turned into an item: the agent is asked to restate
             gr.parse_review(body("approve", unclear))
