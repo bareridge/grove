@@ -1386,12 +1386,17 @@ def test_concurrent_merge_is_refused_while_publishing_and_lock_releases_on_compl
             assert p1.poll() is None, f"first run exited early: {p1.communicate()}"
             assert time.time() < deadline, "first run never reached gh release create"
             time.sleep(0.05)
-        assert lock.exists() and lock.read_text(encoding="utf-8").strip() == str(p1.pid)
+        # The holder is the first run's grove process. On Windows a venv's python.exe is a launcher that starts
+        # the real interpreter as its child, so the lock's PID need not be p1.pid there.
+        holder = lock.read_text(encoding="utf-8").strip()
+        assert holder.isdigit() and holder != str(os.getpid())
+        if os.name != "nt":
+            assert holder == str(p1.pid)
         calls_before = len(sb.calls("gh"))
         r2 = sb.grove("release", "demo", "--merge", ok=False)
         assert r2.code == 1
-        assert "already in progress" in r2.err and str(p1.pid) in r2.err
-        assert lock.exists() and lock.read_text(encoding="utf-8").strip() == str(p1.pid)
+        assert "already in progress" in r2.err and holder in r2.err
+        assert lock.exists() and lock.read_text(encoding="utf-8").strip() == holder
         assert len(sb.calls("gh")) == calls_before
         go.write_text("go", encoding="utf-8")
         out1, err1 = p1.communicate(timeout=30)
