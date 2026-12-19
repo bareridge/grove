@@ -1203,6 +1203,38 @@ def test_a_light_review_reads_back_with_parse_review_and_last_bot_review():
     rc = gr.format_review({**parsed, "verdict": "REQUEST_CHANGES", "blockers": ["fix x.md:3"]}, "b" * 40, mode="light")
     assert gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}]) == {"sha": "b" * 40, "blockers": ["fix x.md:3"]}
     assert "unreadable" not in gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}])
+    assert gr.is_light_review(body) is True
+    assert gr.is_light_review(gr.format_review(parsed, "a" * 40, mode="full")) is False
+    assert gr.is_light_review(gr.format_review({**parsed, "checked": ["saw text: Review type: light review"]}, "a" * 40, mode="full")) is False
+
+
+def test_full_review_label_upgrades_an_earlier_app_light_review_on_the_same_head(tiers, pr, app):
+    sha = owner_pr(tiers)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+
+    first = tiers.grove("review", "demo", "12", "--post")
+    assert "Review type: light review" in first.out
+    assert (tiers.root / "light-brief.txt").exists() and not (tiers.root / "brief.txt").exists()
+    assert len(post_calls(app)) == 1 and "Review type: light review" in post_calls(app)[0][3]["body"]
+
+    # Without full-review, an earlier light review on the same commit still prevents a second review.
+    again = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in again.out and len(post_calls(app)) == 1
+
+    # Adding full-review upgrades the light review to a full review on the same head.
+    tiers.set_pr(12, title="Docs", headRefOid=sha, body="docs", baseRefName="edge", author={"login": OWNER},
+                 isCrossRepository=False, labels=[{"name": "full-review"}], files=[{"path": "README.md"}],
+                 additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    upgraded = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" not in upgraded.out
+    assert (tiers.root / "brief.txt").exists()
+    assert rows(tiers)[-1]["mode"] == "full"
+    assert len(post_calls(app)) == 2 and "Review type: light review" not in post_calls(app)[1][3]["body"]
+
+    # Once a full review exists on the head, later runs still never post a second full review.
+    third = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2
 
 
 def test_the_record_counts_completed_verdicts_once_per_head(tmp_path):

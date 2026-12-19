@@ -558,17 +558,23 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
                                     "number,title,url,headRefOid,baseRefName,isDraft,author,labels,statusCheckRollup"])
             # One row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not.
             # Adding full-review queues a skipped/already-seen head once (`<n>@<sha>:full`); removing it does not re-queue.
+            # Protect both `<n>@<sha>` and `<n>@<sha>:full` from trimming while the head remains open.
             rows = {}
-            live_keys: set[str] = set()
+            record_keys: set[str] = set()
+            protect_keys: set[str] = set()
             for p in found or []:
+                if p.get("number") is not None and p.get("headRefOid"):
+                    open_head = f"{p['number']}@{p['headRefOid']}"
+                    protect_keys.add(open_head)
+                    protect_keys.add(f"{open_head}:full")
                 if p.get("baseRefName") not in REVIEW_BASES or p.get("isDraft") or g.pr_checks(p)[2] != 0:
                     continue
                 head_key = f"{p['number']}@{p['headRefOid']}"
                 full = any((l.get("name") if isinstance(l, dict) else l) == "full-review" for l in (p.get("labels") or ()))
                 key = f"{head_key}:full" if full else head_key
-                live_keys.add(head_key)
+                record_keys.add(head_key)
                 if full:
-                    live_keys.add(key)
+                    record_keys.add(key)
                 why_text = (f"full-review requested for {p['headRefOid'][:8]} on PR #{p['number']}" if full
                             else f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
                 rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
@@ -588,15 +594,15 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
     seen = state["seen"].get(name)
     if kind == "pr-head":
         if seen is None:
-            state["seen"][name] = sorted(live_keys)
+            state["seen"][name] = sorted(record_keys)
             return []
         # A head stays seen: its checks rerunning (pending, then done) is not a new head. Oldest first, new ones last; past the
         # limit the oldest go, and never a key that is open now (it would be reviewed again).
-        order = [*seen, *sorted(k for k in live_keys if k not in seen)]
+        order = [*seen, *sorted(k for k in record_keys if k not in seen)]
         drop = len(order) - SEEN_KEEP
         keep = []
         for k in order:
-            if drop > 0 and k not in live_keys:
+            if drop > 0 and k not in protect_keys:
                 drop -= 1
                 continue
             keep.append(k)

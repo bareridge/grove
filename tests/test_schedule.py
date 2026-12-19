@@ -547,6 +547,44 @@ def test_pr_head_requeues_once_when_full_review_label_is_added(sb, gh_repo):
     assert f"full-review requested for {sha3[:8]} on PR #11" in out
 
 
+def test_pr_head_protects_full_review_marker_from_trimming_while_open(sb, gh_repo):
+    """After full-review is removed, `<num>@<sha>:full` stays protected from SEEN_KEEP trimming while the head is open."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [])
+    sb.grove("schedule", "tick")
+
+    sha1 = "a" * 40
+    answer(sb, "pr-list.json", [head_pr(1, sha1, labels=("full-review",))])
+    assert f"full-review requested for {sha1[:8]} on PR #1" in sb.grove("schedule", "tick").out
+
+    path = sb.home / ".grove" / "schedule" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert f"1@{sha1}" in state["seen"]["bot"] and f"1@{sha1}:full" in state["seen"]["bot"]
+
+    # Remove full-review while PR #1 stays open at sha1, and push both markers to the oldest end past SEEN_KEEP.
+    answer(sb, "pr-list.json", [head_pr(1, sha1)])
+    closed = [f"{n}@{'0' * 40}" for n in range(900, 900 + gs.SEEN_KEEP + 20)]
+    state["seen"]["bot"] = [f"1@{sha1}", f"1@{sha1}:full", *closed]
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    seen = json.loads(path.read_text(encoding="utf-8"))["seen"]["bot"]
+    assert len(seen) == gs.SEEN_KEEP and f"1@{sha1}" in seen and f"1@{sha1}:full" in seen
+
+    # Re-adding full-review on the same open head does not queue a duplicate full review.
+    answer(sb, "pr-list.json", [head_pr(1, sha1, labels=("full-review",))])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # Once PR #1 is no longer open, both markers can be trimmed away past SEEN_KEEP.
+    answer(sb, "pr-list.json", [])
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["seen"]["bot"] = [f"1@{sha1}", f"1@{sha1}:full", *closed]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    seen = json.loads(path.read_text(encoding="utf-8"))["seen"]["bot"]
+    assert len(seen) == gs.SEEN_KEEP and f"1@{sha1}" not in seen and f"1@{sha1}:full" not in seen
+
+
 def test_pr_head_needs_autoreview_in_the_policy(sb, gh_repo):
     sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])

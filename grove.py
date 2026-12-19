@@ -7218,21 +7218,24 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
+    pr_labels = [l["name"] for l in pr.get("labels") or []]
     if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
         try:
             mine = poster.reviews(where, n)
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
         mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
-        if any((r.get("commit_id") or "") == head for r in mine):
+        at_head = [r for r in mine if (r.get("commit_id") or "") == head]
+        light_upgrade = bool(at_head) and "full-review" in pr_labels and all(gr.is_light_review(r.get("body") or "") for r in at_head)
+        if at_head and not light_upgrade:
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
             # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
             rules = gr.load_rules(path)
             diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
             review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules, env=review_triage_env(gr, triage_key)), rules,
-                          [l["name"] for l in pr.get("labels") or []], bool(a.post))
+                          pr_labels, bool(a.post))
             return
-        theirs = gr.last_bot_review(mine)
+        theirs = gr.last_bot_review([r for r in mine if (r.get("commit_id") or "") != head] if light_upgrade else mine)
         if theirs:
             same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
             last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
@@ -7249,7 +7252,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     files, lines, special = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
     facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
              "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files, "special": special,
-             "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
+             "lines": lines, "labels": pr_labels}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)
     tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr, triage_key))
