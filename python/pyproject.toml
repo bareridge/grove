@@ -1,6 +1,6 @@
 [project]
 name = "grove-bridge-client"
-version = "1.2.2a0"
+version = "1.2.3a0"
 description = "A thin client for Grove Bridge: Bridge Protocol v1 over wss://<machine>/ws."
 readme = "README.md"
 license = "Apache-2.0"
