@@ -7005,6 +7005,30 @@ def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "re
     return path
 
 
+def _win_pid_alive(pid: int) -> bool:
+    """Windows process check without psutil, via kernel32 OpenProcess + GetExitCodeProcess."""
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    import ctypes  # noqa: PLC0415
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    handle = k32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: process exists
+    try:
+        code = ctypes.c_uint32()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
 def _pid_alive(pid: int) -> bool:
     """Whether process pid is running (not gone, and not a zombie)."""
     if pid <= 0:
@@ -7018,23 +7042,43 @@ def _pid_alive(pid: int) -> bool:
             return False
         except psutil.Error:
             return True
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-    return True
+    if os.name == "nt":
+        return _win_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(path: Path) -> int | None:
+    """The PID stored in a lock file, 0 if unreadable/corrupt, or None if the file disappeared."""
+    try:
+        return int(path.read_text(encoding="utf-8").strip() or 0)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return 0
+
+
+def _unlink_if_same(path: Path, expected_id: tuple[int, int]) -> None:
+    try:
+        cur = path.stat()
+        if (cur.st_dev, cur.st_ino) == expected_id:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def pid_lock(path: Path, busy, fail=Fail):
     """One process at a time at path: a lock file naming its process, written whole first then linked into place
-    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over; on exit, only
-    this holder's own lock is removed. busy(pid) formats the refusal message."""
+    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over under a
+    per-lock recovery guard so two recoverers cannot unlink each other's live lock; on exit, only this
+    holder's own lock is removed. busy(pid) formats the refusal message."""
     import contextlib
 
     @contextlib.contextmanager
@@ -7042,6 +7086,7 @@ def pid_lock(path: Path, busy, fail=Fail):
         path.parent.mkdir(parents=True, exist_ok=True)
         mine = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
         mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
+        recover = path.with_name(f"{path.name}.recover")
         try:
             mine_st = mine.stat()
             mine_id = (mine_st.st_dev, mine_st.st_ino)
@@ -7050,25 +7095,45 @@ def pid_lock(path: Path, busy, fail=Fail):
                     os.link(mine, path)  # atomic: it exists with its content, or another process holds it
                     break
                 except FileExistsError:
-                    try:
-                        st = path.stat()
-                    except FileNotFoundError:
+                    pid = _read_lock_pid(path)
+                    if pid is None:
                         continue
-                    try:
-                        pid = int(path.read_text(encoding="utf-8").strip() or 0)
-                    except FileNotFoundError:
-                        continue
-                    except (OSError, ValueError):
-                        pid = 0
                     if _pid_alive(pid):
                         raise fail(busy(pid))
-                    # Its owner is gone: unlink only if the file is still the stale one we just inspected.
+                    # Serialize stale-lock recovery so a concurrent recoverer cannot unlink a newly acquired live lock.
+                    got_recover = False
+                    for _ in range(2):
+                        try:
+                            os.link(mine, recover)
+                            got_recover = True
+                            break
+                        except FileExistsError:
+                            try:
+                                rec_st = recover.stat()
+                            except FileNotFoundError:
+                                continue
+                            rec_pid = _read_lock_pid(recover)
+                            if rec_pid is None:
+                                continue
+                            if _pid_alive(rec_pid):
+                                raise fail(busy(rec_pid))
+                            _unlink_if_same(recover, (rec_st.st_dev, rec_st.st_ino))
+                    if not got_recover:
+                        continue
                     try:
-                        cur = path.stat()
-                        if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+                        # Re-check path while holding the recovery guard before unlinking.
+                        pid = _read_lock_pid(path)
+                        if pid is not None:
+                            if _pid_alive(pid):
+                                raise fail(busy(pid))
                             path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                        try:
+                            os.link(mine, path)
+                            break
+                        except FileExistsError:
+                            continue  # a fast-path caller took path right after unlink; loop to inspect it
+                    finally:
+                        _unlink_if_same(recover, mine_id)
             else:
                 raise fail(f"Cannot take the lock {path}.")
         finally:
@@ -7076,12 +7141,7 @@ def pid_lock(path: Path, busy, fail=Fail):
         try:
             yield
         finally:
-            try:
-                cur = path.stat()
-                if (cur.st_dev, cur.st_ino) == mine_id:
-                    path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _unlink_if_same(path, mine_id)
     return held()
 
 

@@ -1484,3 +1484,150 @@ def test_release_lock_is_never_seen_empty_and_keeps_new_holders_lock(sb, monkeyp
         replacement.write_text("12345", encoding="utf-8")
         os.replace(replacement, lock_path)
     assert lock_path.exists() and lock_path.read_text(encoding="utf-8") == "12345"
+
+
+def test_concurrent_stale_lock_recovery_never_lets_two_releases_acquire_the_lock(sb, monkeypatch):
+    import threading
+    import grove as g
+
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    lock_path = state_path.with_suffix(".lock")
+    recover_path = lock_path.with_name("demo.lock.recover")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Part A: pause inside recovery right before path.unlink -> a second recoverer is refused without touching lock_path.
+    lock_path.write_text("999999999", encoding="utf-8")
+    real_unlink = Path.unlink
+    paused_unlink = []
+
+    def unlink_(self, *a, **k):
+        if self == lock_path and not paused_unlink:
+            paused_unlink.append(1)
+            assert lock_path.exists()
+            with pytest.raises(gr.ReleaseError, match="already in progress"):
+                with gr.release_lock(g, state_path, "demo"):
+                    pass
+            assert lock_path.exists()
+        return real_unlink(self, *a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", unlink_)
+        with gr.release_lock(g, state_path, "demo"):
+            assert not recover_path.exists()
+    assert paused_unlink == [1] and not lock_path.exists() and not recover_path.exists()
+
+    # Part B: pause before acquiring recover while Run B recovers and holds the live lock -> Run A refuses and keeps B's lock.
+    lock_path.write_text("999999999", encoding="utf-8")
+    real_link = g.os.link
+    b_holding = threading.Event()
+    b_release = threading.Event()
+    b_errors = []
+    paused_recover = []
+    thread_b = []
+
+    def run_b():
+        try:
+            with gr.release_lock(g, state_path, "demo"):
+                b_holding.set()
+                assert b_release.wait(timeout=10)
+        except BaseException as e:
+            b_errors.append(e)
+            b_holding.set()
+
+    def link_(src, dst, *a, **k):
+        if Path(dst) == recover_path and not paused_recover:
+            paused_recover.append(1)
+            t = threading.Thread(target=run_b, daemon=True)
+            thread_b.append(t)
+            t.start()
+            assert b_holding.wait(timeout=10)
+        return real_link(src, dst, *a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(g.os, "link", link_)
+        with pytest.raises(gr.ReleaseError, match="already in progress"):
+            with gr.release_lock(g, state_path, "demo"):
+                pass
+    assert paused_recover == [1]
+    assert lock_path.exists() and not recover_path.exists()
+    b_release.set()
+    thread_b[0].join(timeout=10)
+    assert not b_errors and not lock_path.exists() and not recover_path.exists()
+
+
+def test_stale_release_lock_recovers_without_psutil_including_windows(sb, monkeypatch):
+    import ctypes
+    import grove as g
+
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    lock_path = state_path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Part A: current OS without psutil.
+    with monkeypatch.context() as mp:
+        mp.setattr(g, "psutil", None)
+        lock_path.write_text("999999999", encoding="utf-8")
+        with gr.release_lock(g, state_path, "demo"):
+            assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+        assert not lock_path.exists()
+        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+        with pytest.raises(gr.ReleaseError, match="already in progress"):
+            with gr.release_lock(g, state_path, "demo"):
+                pass
+        lock_path.unlink(missing_ok=True)
+
+    # Part B: Windows _win_pid_alive without psutil.
+    last_err = [0]
+    closed = []
+
+    def open_process(access, inherit, pid):
+        last_err[0] = 0
+        if pid == 999999999:
+            last_err[0] = 87  # ERROR_INVALID_PARAMETER
+            return None
+        if pid == 4242:
+            return 101
+        if pid == 5000:
+            return 102
+        if pid == 6000:
+            last_err[0] = 5  # ERROR_ACCESS_DENIED
+            return None
+        last_err[0] = 87
+        return None
+
+    def get_exit_code_process(handle, code_ref):
+        code_ref._obj.value = 259 if handle == 102 else 1
+        return 1
+
+    def close_handle(handle):
+        closed.append(handle)
+        return 1
+
+    import types
+    fake_k32 = types.SimpleNamespace(  # plain functions, so grove can set argtypes/restype on them as on ctypes'
+        OpenProcess=open_process, GetExitCodeProcess=get_exit_code_process, CloseHandle=close_handle)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: fake_k32, raising=False)
+        mp.setattr(ctypes, "get_last_error", lambda: last_err[0], raising=False)
+        mp.setattr(g, "psutil", None)
+        mp.setattr(g.os, "name", "nt")
+        assert g._pid_alive(999999999) is False
+        assert g._pid_alive(4242) is False
+        assert g._pid_alive(5000) is True
+        assert g._pid_alive(6000) is True
+        assert g._pid_alive(0x1_0000_0000) is False
+        assert closed == [101, 102]
+
+        for dead_pid in ("999999999", "4242"):
+            lock_path.write_text(dead_pid, encoding="utf-8")
+            with gr.release_lock(g, state_path, "demo"):
+                assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+            assert not lock_path.exists()
+
+        for live_pid in ("5000", "6000"):
+            lock_path.write_text(live_pid, encoding="utf-8")
+            with pytest.raises(gr.ReleaseError, match="already in progress"):
+                with gr.release_lock(g, state_path, "demo"):
+                    pass
+            lock_path.unlink(missing_ok=True)
