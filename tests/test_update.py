@@ -608,3 +608,14 @@ def test_tui_hides_update_banner_when_up_to_date(sb, grove_mod, fakes, herdr_env
 
     drive(g, [go])
     assert "run grove update" not in seen["info"]
+
+
+def test_edge_ordering_is_by_version_then_counter(grove_mod):
+    import grove_update as gu
+
+    g = grove_mod
+    # The counter resets per A.B.C, so v1.3.0-edge.1 is newer than v1.2.3-edge.79.
+    tags = {"v1.2.3-edge.79": "a", "v1.3.0-edge.1": "b", "v1.3.0-edge.2": "c"}
+    assert gu.latest_for_channel(g, tags, "edge") == ("v1.3.0-edge.2", "c")
+    assert gu.is_newer(g, "edge", "v1.2.3-edge.79", "a", "v1.3.0-edge.1", "b")
+    assert not gu.is_newer(g, "edge", "v1.3.0-edge.1", "b", "v1.2.3-edge.79", "a")

@@ -9182,7 +9182,7 @@ def engine_release(path: Path = HERE) -> str:
     stable = [(tuple(int(x) for x in m.groups()), t) for t in tags if (m := STABLE_TAG_RE.match(t))]
     if stable:
         return max(stable)[1]
-    edge = [((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t)
+    edge = [(tuple(int(x) for x in m.groups()), t)
             for t in tags if (m := EDGE_TAG_RE.match(t))]
     if edge:
         return max(edge)[1]

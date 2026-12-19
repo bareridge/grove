@@ -2,8 +2,9 @@ name: Edge release
 
 # Every push to `edge` publishes a vX.Y.Z-edge.N pre-release once tests pass,
 # without committing a version bump back to git. The base X.Y.Z comes from
-# package.json (where `edge` keeps X.Y.Z-edge.0), and N continues from
-# the existing bridge-v1.2.0-edge.4 via run_number + 4. Stable releases are release.yml.
+# package.json (where `edge` keeps X.Y.Z-edge.0), and N is one more than the
+# highest existing vX.Y.Z-edge.* tag for that base (1 for a new X.Y.Z), so it
+# resets when X.Y.Z bumps. Stable releases are release.yml.
 on:
   push:
     branches: [edge]
@@ -34,7 +35,8 @@ jobs:
       - name: Compute edge version
         run: |
           base="$(jq -r .version package.json | sed 's/-edge\.[0-9]*$//')"
-          build=$(( ${{ github.run_number }} + 4 ))
+          last="$(git tag -l "v${base}-edge.*" | sed -n 's/.*-edge\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)"
+          build=$(( ${last:-0} + 1 ))
           version="${base}-edge.${build}"
           py_version="${base}a${build}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
