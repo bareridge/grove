@@ -344,9 +344,10 @@ def parse_timeout(text: str) -> int:
     return seconds
 
 
-def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROVE_DEFAULT, sock: Path | None = None, say=None) -> str:
+def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROVE_DEFAULT, sock: Path | None = None, say=None, phone_only: bool = False) -> str:
     """Asks a paired device for a yes before a risky step and waits: the approving device's id, or a SecretError
-    (denied: EXIT_DENIED, nobody answered: EXIT_EXPIRED). Nothing secret is sent or returned."""
+    (denied: EXIT_DENIED, nobody answered: EXIT_EXPIRED). Nothing secret is sent or returned. With phone_only, only
+    a paired phone may approve and no desktop passkey link is requested or shown."""
     what = " ".join((what or "").split())
     if not what:
         raise SecretError("Say what is to be approved: grove approve \"<what>\".")
@@ -357,9 +358,15 @@ def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROV
     if say:
         say(f"Asking for approval: {what}")
     msg = {"op": "approve", "what": what, "detail": detail or "", "reason": reason or "", "timeoutMs": timeout * 1000,
-           "pid": os.getpid(), "cwd": os.getcwd(), "link": True}
+           "pid": os.getpid(), "cwd": os.getcwd()}
+    if phone_only:
+        msg["phoneOnly"] = True
+    else:
+        msg["link"] = True
 
     def pending(note: dict) -> None:
+        if phone_only:
+            return
         url = note.get("url")
         if say and isinstance(url, str) and LINK_SHAPE.fullmatch(url):
             say(f"Or approve it on this desktop (with a passkey): {url}")

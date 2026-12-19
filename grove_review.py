@@ -739,6 +739,14 @@ def read_posted(body: str) -> dict:
     return {"blockers": items}
 
 
+def is_light_review(body: str) -> bool:
+    """Whether a posted review body is a light review (so adding `full-review` may upgrade it to a full review)."""
+    lines = [l.strip() for l in (body or "").splitlines() if l.strip()]
+    return (len(lines) >= 2
+            and bool(re.match(r"^\*\*grove review: (approved|changes requested)\*\*", lines[0]))
+            and bool(re.match(r"^Review type:\s*light review\b", lines[1])))
+
+
 def event_for(parsed: dict) -> str:
     """The GitHub review event: approve on MERGE, request changes otherwise."""
     return "APPROVE" if parsed["verdict"] == "MERGE" else "REQUEST_CHANGES"

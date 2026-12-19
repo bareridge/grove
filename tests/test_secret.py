@@ -674,6 +674,19 @@ def test_approve_prints_the_desktop_link_the_bridge_offers(sb, sockdir, bridge):
     assert r.code == 0 and url in r.err
 
 
+def test_approve_phone_only_requests_phone_and_hides_desktop_link(sockdir, bridge):
+    sys.path.insert(0, str(CHECKOUT))
+    import grove_secret
+    url = "https://box.example.ts.net/secret/" + "0123abcd-0123-4abc-8def-0123456789ab"
+    b = bridge(lambda q: [{"pending": True, "id": "x", "url": url}, {"ok": True, "approved": True, "device": "pixel"}])
+    said = []
+    dev = grove_secret.approve("release v1", "detail", "reason", sock=sockdir / "s.sock", say=said.append, phone_only=True)
+    assert dev == "pixel"
+    [q] = b.requests
+    assert q.get("phoneOnly") is True and "link" not in q
+    assert not any(url in line for line in said)
+
+
 @pytest.mark.parametrize("args", [["  "], ["x", "--timeout", "soon"], ["x", "--timeout", "5s"], ["x", "--timeout", "2h"]])
 def test_approve_bad_arguments_are_refused_before_asking(sb, sockdir, bridge, args):
     b = bridge(lambda q: [{"ok": True, "approved": True}])

@@ -91,7 +91,7 @@ def _same(a: Path, b: Path) -> bool:
     return os.path.normpath(str(a)) == os.path.normpath(str(b))
 
 
-def phone_approval(secret, what: str, detail: str, say) -> str:
+def phone_approval(secret, what: str, detail: str, say, phone_only: bool = False) -> str:
     """Asks the paired phone for its yes to this exact step. "approved"; "unpaired" when the bridge itself answered that
     no phone is paired; "no-bridge" when there is provably no bridge here: no socket is named, the environment gives the
     default place (XDG_RUNTIME_DIR, GM_SECRETS_DIR and HOME cannot move it away from where the bridge really is) and
@@ -100,7 +100,7 @@ def phone_approval(secret, what: str, detail: str, say) -> str:
     fall back to a terminal."""
     named = os.environ.get("GROVE_SECRETS_SOCKET") or os.environ.get("GM_SECRETS_SOCKET")
     try:
-        secret.approve(what, detail, "grove release --merge", 600, say=say)
+        secret.approve(what, detail, "grove release --merge", 600, say=say, phone_only=phone_only)
         return "approved"
     except secret.SecretError as e:
         if getattr(e, "unpaired", False):
@@ -783,7 +783,8 @@ class Release:
         paired phone's, naming exactly what is approved. With no phone behind it the yes typed at a terminal, unless the
         policy's release.approval is "phone"; that cannot tell a person from a script, and says so."""
         g = self.g
-        got = phone_approval(g.secret_module(), what, detail, lambda m: print(m, file=sys.stderr))
+        got = phone_approval(g.secret_module(), what, detail, lambda m: print(m, file=sys.stderr),
+                             phone_only=(self.policy["approval"] == "phone"))
         if got == "approved":
             return
         why = ("the bridge says no phone is paired to approve" if got == "unpaired"
