@@ -45,6 +45,7 @@ async function load() {
   if (!r.ok) return say("This request isn't waiting: it was answered, has lapsed, or never existed.", true);
   req = await r.json();
   if (req.kind === "approve") return loadApprove();
+  if (req.want === "file") $("value").required = false;
   $("title").textContent = `Provide ${req.label || req.name}`;
   fact("Name", req.name, true);
   fact("Reason", req.reason || "none given");
@@ -60,6 +61,7 @@ async function load() {
   $("facts").append(dt, dd);
   fact("", "Check that the fingerprint matches the one in the terminal before sending.");
   if (!req.credentials.length) return linked && req.untrusted.length ? offerTrust() : say("No passkey is registered yet. Register one first.", true);
+  $("value").required = req.want !== "file";
   $("form").hidden = false;
   tick = setInterval(left, 1000);
   left();
@@ -156,18 +158,28 @@ $("approve").addEventListener("click", async () => {
   }
 });
 
+$("file").addEventListener("change", () => ($("value").required = !$("file").files.length && req?.want !== "file"));
+
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const box = $("value");
+  const picked = $("file").files[0] ?? null;
   $("send").disabled = true;
   try {
     let sealed;
+    let file = null;
     try {
-      sealed = await seal(box.value, req.pubkey, req.id, req.nonce);
+      if (picked) {
+        // A file: read into memory only, sealed as its raw bytes; its name is sent beside the ciphertext, signed with it.
+        const bytes = new Uint8Array(await picked.arrayBuffer());
+        file = { kind: "file", filename: picked.name.split(/[\\/]/).pop() };
+        sealed = await seal(bytes, req.pubkey, req.id, req.nonce);
+      } else sealed = await seal(box.value, req.pubkey, req.id, req.nonce);
     } finally {
       box.value = ""; // the plain value leaves the page here
+      $("file").value = "";
     }
-    const { challenge } = await challengeFor(req, sealed);
+    const { challenge } = await challengeFor(req, sealed, file);
     say("Approve with your passkey...");
     const got = await navigator.credentials.get({
       publicKey: {
@@ -186,6 +198,7 @@ $("form").addEventListener("submit", async (e) => {
       body: JSON.stringify({
         credentialId: b64url(new Uint8Array(got.rawId)),
         ciphertext: sealed,
+        ...(file ?? {}),
         authenticatorData: b64url(new Uint8Array(a.authenticatorData)),
         clientDataJSON: b64url(new Uint8Array(a.clientDataJSON)),
         signature: b64url(new Uint8Array(a.signature)),

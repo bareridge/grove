@@ -92,8 +92,9 @@ export async function newEphemeral() {
 export const hashOfB64 = async (c) => (c === undefined ? "" : hex(await sha256(unb64(c))));
 
 /** What a device signs to unseal for one request (bridge/secrets/vault/seal.ts `vaultText`). */
-export async function vaultText(req, parts) {
-  return [VAULT_VERSION, req.id, req.op, req.name || "", req.nonce, String(req.expires), req.fingerprint, await hashOfB64(parts.key), await hashOfB64(parts.value), parts.recipient || ""].join("\n");
+export async function vaultText(req, parts, file) {
+  // A stored file adds its kind and name to what is signed (docs/bridge-protocol.md, "Files as secrets").
+  return [VAULT_VERSION, req.id, req.op, req.name || "", req.nonce, String(req.expires), req.fingerprint, await hashOfB64(parts.key), await hashOfB64(parts.value), parts.recipient || "", ...(file ? ["file", file.filename] : [])].join("\n");
 }
 
 /** What the passkey's assertion signs, as its challenge's source (bridge/secrets/vault/seal.ts `passkeyVaultText`). */
@@ -129,9 +130,10 @@ export async function beginAnswer(req) {
 }
 
 /** Step two, once the passkey has released the unseal key: the boxes sealed to the request's key, and the ephemeral key's signature over their hashes. */
-export async function finishAnswer(req, step, unsealKey, value) {
+export async function finishAnswer(req, step, unsealKey, value, file) {
   const parts = { key: await sealTo(enc.encode(unsealKey), req.vaultKey, req.id, req.nonce) };
-  if (value !== undefined) parts.value = await sealTo(enc.encode(value), req.vaultKey, req.id, req.nonce);
+  // A value is text, or (with `file`: { filename }) the bytes of a file of at most 64 KiB.
+  if (value !== undefined) parts.value = await sealTo(typeof value === "string" ? enc.encode(value) : value, req.vaultKey, req.id, req.nonce);
   if (step.back) parts.recipient = step.recipient;
-  return { ...parts, ephemeral: step.ephemeral.publicKey, ephemeralSignature: await step.ephemeral.sign(await vaultText(req, parts)) };
+  return { ...parts, ...(file ? { kind: "file", filename: file.filename } : {}), ephemeral: step.ephemeral.publicKey, ephemeralSignature: await step.ephemeral.sign(await vaultText(req, parts, file)) };
 }

@@ -113,7 +113,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
     let link: ReturnType<typeof linkMessages> | null = null;
     const onChange = (pending: PendingRequest[], added?: PendingRequest) => {
       link?.changed();
-      for (const c of watchers) c.send({ t: "secrets.pending", requests: pending });
+      for (const c of watchers) c.send({ t: "secrets.pending", requests: pending, files: true });
       if (added)
         cfg.notify?.({
           id: `secret:${added.id}`,
@@ -186,7 +186,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         },
         "secrets.watch": (conn, m) => {
           watchers.add(conn);
-          conn.send({ t: "secrets.pending", requests: broker.pending() });
+          conn.send({ t: "secrets.pending", requests: broker.pending(), files: true });
           conn.send({ t: "ok", id: m.id });
         },
         "secrets.unwatch": (conn, m) => {
