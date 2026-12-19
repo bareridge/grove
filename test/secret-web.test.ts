@@ -142,6 +142,23 @@ describe("routes", () => {
     expect(await again.json()).toEqual({ error: PASSKEY_REFUSED });
     expect(s.audit.filter((e) => e.event === "provided")).toHaveLength(1);
   });
+  test("a file the page sealed, with its name signed by the passkey, reaches the asker as bytes with its name", async () => {
+    const s = await setup();
+    const FILE = new Uint8Array([45, 45, 0, 1, 2, 255, 254, 10]);
+    const file = { kind: "file", filename: "app-key.pem" };
+    const ct = await seal(FILE, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct, file);
+    const post = (over = {}) => s.call("POST", `/secret/${s.req.id}/provide`, { ciphertext: ct, ...file, ...s.auth.assert(text, { counter: 1 }), ...over }, { origin: ORIGIN });
+    // The name is signed: a renamed or stripped file is refused (the page's one fixed message), and the request still waits.
+    expect((await post({ filename: "other.pem" })).status).toBe(400);
+    expect((await post({ kind: undefined, filename: undefined })).status).toBe(400);
+    expect((await post()).status).toBe(200);
+    const done = (await s.r.done) as any;
+    expect(done).toMatchObject({ ok: true, kind: "file", filename: "app-key.pem" });
+    expect(Buffer.from(s.a.open(s.req, done.ciphertext), "utf8").length).toBeGreaterThan(0);
+    await expect(seal(new Uint8Array(65537), s.req.pubkey!, s.req.id, s.req.nonce)).rejects.toThrow();
+    expect((await s.call("GET", `/secret/${s.req.id}/info`)).status).toBe(404); // answered
+  });
   test("nothing the page sends or the bridge answers or audits holds the plain value", async () => {
     const s = await setup();
     const ct = await seal(VALUE, s.req.pubkey!, s.req.id, s.req.nonce);

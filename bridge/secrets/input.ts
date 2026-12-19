@@ -16,8 +16,32 @@ import { createHash } from "node:crypto";
 export const INPUT_VERSION = "grove-input-v1";
 /** The longest value (bytes) that may be sealed. */
 export const MAX_VALUE = 4096;
+/** The longest file (bytes) that may be sealed as a value of `kind: "file"`. */
+export const MAX_FILE = 64 * 1024;
 const MIN_SEALED = 32 + 12 + 16;
 const MAX_SEALED = 32 + 12 + MAX_VALUE + 16;
+const MAX_SEALED_FILE = 32 + 12 + MAX_FILE + 16;
+/** The longest file name (bytes) a file value may carry. */
+export const MAX_FILENAME = 255;
+
+/** A file value's metadata, sent next to its ciphertext: `kind: "file"` and a base name, signed with the rest. */
+export interface FileMeta {
+  kind: "file";
+  filename: string;
+}
+
+/**
+ * The file metadata of a message: `null` for a text value (no `kind`), the metadata for a file, or a string saying
+ * why it can't be one. The name is a base name only (no path, no control characters, at most 255 bytes): it is
+ * shown, never used as a path. It is never put in a log, an audit line or an error.
+ */
+export function fileMeta(m: { kind?: unknown; filename?: unknown }): FileMeta | null | string {
+  if (m.kind === undefined && m.filename === undefined) return null;
+  if (m.kind !== "file") return 'kind is "file" or absent.';
+  const f = m.filename;
+  if (typeof f !== "string" || !f || Buffer.byteLength(f) > MAX_FILENAME || f === "." || f === ".." || /[\u0000-\u001f\u007f/\\]/.test(f)) return "A file's name is a base name: at most 255 bytes, no path.";
+  return { kind: "file", filename: f };
+}
 
 /** The environment variable a value is for: what a shell would accept as a name. */
 export const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -38,15 +62,17 @@ export function fingerprint(raw: Buffer): string {
 }
 
 /** The bytes of a sealed value if `b64` could be one (size and shape only; the bridge can't open it), else null. */
-export function sealedBytes(b64: unknown): Buffer | null {
-  if (typeof b64 !== "string" || b64.length > Math.ceil((MAX_SEALED * 4) / 3) + 4 || !B64.test(b64) || b64.length % 4 !== 0) return null;
+export function sealedBytes(b64: unknown, file = false): Buffer | null {
+  const max = file ? MAX_SEALED_FILE : MAX_SEALED;
+  if (typeof b64 !== "string" || b64.length > Math.ceil((max * 4) / 3) + 4 || !B64.test(b64) || b64.length % 4 !== 0) return null;
   const raw = Buffer.from(b64, "base64");
-  return raw.length >= MIN_SEALED && raw.length <= MAX_SEALED ? raw : null;
+  return raw.length >= MIN_SEALED && raw.length <= max ? raw : null;
 }
 
 /** What a device signs to provide a value: every field that makes it this request's, and a hash of the ciphertext. */
-export function inputText(a: { request: string; name: string; nonce: string; expires: number; fingerprint: string; ciphertextHash: string }): string {
-  return [INPUT_VERSION, a.request, a.name, a.nonce, String(a.expires), a.fingerprint, a.ciphertextHash].join("\n");
+export function inputText(a: { request: string; name: string; nonce: string; expires: number; fingerprint: string; ciphertextHash: string; file?: FileMeta | null }): string {
+  // A text value's text is exactly what it always was; a file adds its kind and name, so a relay can't turn one into the other.
+  return [INPUT_VERSION, a.request, a.name, a.nonce, String(a.expires), a.fingerprint, a.ciphertextHash, ...(a.file ? [a.file.kind, a.file.filename] : [])].join("\n");
 }
 
 export const hashOf = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
