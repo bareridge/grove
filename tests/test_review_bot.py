@@ -517,15 +517,31 @@ def test_an_earlier_blocker_not_marked_fixed_is_open_and_blocks():
     head = "Result: approve at abc1234\n"
     tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
     old = ["the flag is dropped", "the test is missing"]
-    # no section at all, or only some entries: both are open
+    # an item the reply does not mention is not silently a blocker: grove restates once
     for text in (head + tail, head + "Since the last review:\n- fixed: the flag is dropped\n" + tail):
-        p = gr.parse_review(text, expected=old)
-        assert p["verdict"] == "REQUEST_CHANGES" and "the test is missing (earlier item, not confirmed fixed)" in p["blockers"]
-        assert "open: the test is missing" in p["earlier"]
+        with pytest.raises(ValueError, match="earlier item"):
+            gr.parse_review(text, expected=old)
+    p = gr.parse_review(head + "Since the last review:\n- fixed: the flag is dropped\n- open: the test is missing\n" + tail, expected=old)
+    assert p["verdict"] == "REQUEST_CHANGES" and "the test is missing (earlier item, not confirmed fixed)" in p["blockers"]
+    assert "open: the test is missing" in p["earlier"]
     ok = gr.parse_review(head + "Since the last review:\n- fixed: The flag is dropped.\n- fixed: the test is missing\n" + tail, expected=old)
     assert ok["verdict"] == "MERGE" and ok["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
     assert gr.parse_review(head + "Since the last review:\n- open: the flag is dropped\n- fixed: the test is missing\n" + tail, expected=old)["verdict"] == "REQUEST_CHANGES"
     assert gr.parse_review(head + tail)["verdict"] == "MERGE"  # a first review has nothing to answer
+
+
+def test_earlier_items_are_answered_by_number():
+    head = "Result: approve at abc1234\n"
+    tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    old = ["the flag is dropped", "the test is missing"]
+    p = gr.parse_review(head + "Since the last review:\n- fixed: 1\n- fixed: 2 (now covered, see Verified)\n" + tail, expected=old)
+    assert p["verdict"] == "MERGE" and p["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
+    p = gr.parse_review(head + "Since the last review:\n- fixed: 1\n- open: 2 still no test\n" + tail, expected=old)
+    assert p["verdict"] == "REQUEST_CHANGES" and p["blockers"] == ["the test is missing (earlier item, not confirmed fixed)"]
+    with pytest.raises(ValueError):  # item 2 is not mentioned: restated, not a blocker
+        gr.parse_review(head + "Since the last review:\n- fixed: 1\n" + tail, expected=old)
+    assert "1. the flag is dropped" in gr.agent_brief({"number": 1, "title": "t", "headRefOid": "a"}, "r", "t", {"text": ""}, "c", "ci", old)
+    assert "2. the test is missing" in gr.restate_brief("r", "e", old)
 
 
 def test_a_bare_fixed_answer_confirms_no_earlier_item():
@@ -728,19 +744,18 @@ def test_a_re_review_covers_only_what_came_after_the_apps_last_review(sb, pr, ap
     sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
     sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
               files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
-    sb.grove("review", "demo", "12", "--post")  # the agent does not answer the earlier blocker: no approval
-    (first,) = post_calls(app)
-    assert first[3]["event"] == "REQUEST_CHANGES" and "open: the old flag" in first[3]["body"]
+    sb.grove("review", "demo", "12", "--post", ok=False)  # the agent does not answer the earlier blocker: restated once, still not answered, nothing posted
+    assert not post_calls(app)
     app.reviews.pop()
     answer = sb.root / "answer_agent.py"
     answer.write_text("import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                      "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- fixed: the old flag\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+                      "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- fixed: 1\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {answer} {sb.root / 'brief.txt'}"
     app.calls.clear()
     sb.grove("review", "demo", "12", "--post")
     brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
     assert f"{pr}..{new}" in brief
-    assert "- the old flag" in brief
+    assert "1. the old flag" in brief
     assert "Since the last review:\n- fixed:" in brief
     (call,) = post_calls(app)
     assert call[3]["commit_id"] == new and call[3]["event"] == "APPROVE" and "fixed: the old flag" in call[3]["body"]
