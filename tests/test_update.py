@@ -357,6 +357,10 @@ def test_update_refuses_withdrawn_and_local_only_tags(sb):
     assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.0"
 
 
+def _pending_files(sb) -> list[Path]:
+    return sorted((sb.home / ".grove").glob("engine-update-pending-*.json"))
+
+
 def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     pack, engine, work = _channel_world(sb, {"channel": "stable"})
     pyproject = (work / "pyproject.toml").read_text(encoding="utf-8")
@@ -374,7 +378,7 @@ def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     r_fail = _run_script(sb, engine / "grove.py", "update", ok=False)
     assert "Reinstall failed" in r_fail.stderr
     assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2"
-    assert (sb.home / ".grove" / "engine-update-pending.json").is_file()
+    assert len(_pending_files(sb)) == 1
 
     sb._stub("uv", UV_STUB)
     r_retry = _run_script(sb, engine / "grove.py", "update")
@@ -382,7 +386,7 @@ def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     assert "Reinstalled grove command." in r_retry.stdout
     assert "bump pyproject for 1.2.2" in r_retry.stdout
     assert len(sb.calls("uv")) == 2
-    assert not (sb.home / ".grove" / "engine-update-pending.json").exists()
+    assert _pending_files(sb) == []
 
     # Third run is clean and idempotent.
     r_done = _run_script(sb, engine / "grove.py", "update")
@@ -397,7 +401,8 @@ def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     r_setup_fail = _run_script(sb, engine / "grove.py", "update", ok=False)
     assert "grove setup install exited" in r_setup_fail.stderr
     assert len(sb.calls("uv")) == 3
-    pending = json.loads((sb.home / ".grove" / "engine-update-pending.json").read_text(encoding="utf-8"))
+    (pending_file,) = _pending_files(sb)
+    pending = json.loads(pending_file.read_text(encoding="utf-8"))
     assert pending["reinstall"] is False and pending["setup"] is True
 
     conv.write_text(conv_text, encoding="utf-8")
@@ -405,7 +410,7 @@ def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     assert "Already on" not in r_setup_retry.stdout
     assert len(sb.calls("uv")) == 3  # reinstall already finished; not re-run
     assert "bump 1.2.3" in r_setup_retry.stdout
-    assert not (sb.home / ".grove" / "engine-update-pending.json").exists()
+    assert _pending_files(sb) == []
 
     # 3. Repair textual dependency drift even when already on the target tag.
     g = _load_mod(sb, monkeypatch, engine / "grove.py", f"grove_upd_drift_{id(sb)}")
@@ -418,6 +423,85 @@ def test_update_retries_unfinished_reinstall_and_setup(sb, monkeypatch):
     import argparse
     assert upd.main(g, argparse.Namespace(to=None, check=False)) == 0
     assert len(sb.calls("uv")) == 4
+
+
+def test_rollback_after_failed_setup_reinstalls_older_dependencies(sb):
+    pack, engine, work = _channel_world(sb, {"channel": "stable"})
+    pyproject = (work / "pyproject.toml").read_text(encoding="utf-8")
+    _push_release(sb, work, "v1.2.2", {"pyproject.toml": pyproject + "\n# bump 1.2.2\n"}, "bump 1.2.2")
+
+    # Upgrade v1.2.0 -> v1.2.2: uv reinstall succeeds (installed_sha = v1.2.2), setup install fails.
+    conv = pack / "dev" / "conventions.md"
+    conv_text = conv.read_text(encoding="utf-8")
+    conv.unlink()
+    r_fail = _run_script(sb, engine / "grove.py", "update", ok=False)
+    assert "grove setup install exited" in r_fail.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2"
+    assert len(sb.calls("uv")) == 1
+    (pending_file,) = _pending_files(sb)
+    pending = json.loads(pending_file.read_text(encoding="utf-8"))
+    v122_sha = sb.git("rev-parse", "v1.2.2^{commit}", cwd=engine)
+    v120_sha = sb.git("rev-parse", "v1.2.0^{commit}", cwd=engine)
+    assert pending["from_sha"] == v120_sha and pending["installed_sha"] == v122_sha
+
+    # Roll back to v1.2.0: must compare against installed_sha (v1.2.2), NOT from_sha (v1.2.0), and reinstall.
+    conv.write_text(conv_text, encoding="utf-8")
+    r_back = _run_script(sb, engine / "grove.py", "update", "--to", "v1.2.0")
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.0"
+    assert len(sb.calls("uv")) == 2
+    assert "Reinstalled grove command." in r_back.stdout
+    assert "Rolled back v1.2.2 -> v1.2.0" in r_back.stdout
+    assert _pending_files(sb) == []
+
+
+def test_another_pack_update_preserves_first_packs_pending_work(sb):
+    pack_a, engine_a, work = _channel_world(sb, {"channel": "stable"})
+    pyproject = (work / "pyproject.toml").read_text(encoding="utf-8")
+    _push_release(sb, work, "v1.2.2", {"pyproject.toml": pyproject + "\n# bump 1.2.2\n"}, "bump 1.2.2")
+
+    # Build a second independent pack pointing at the same engine origin.
+    pack_b = sb.add_repo("team-pack-b", tracker=None, defaultChange="quick")
+    shutil.copytree(PACK, pack_b, dirs_exist_ok=True)
+    pj = json.loads((pack_b / "pack.json").read_text(encoding="utf-8"))
+    pj["repo"] = "team-pack-b"
+    pj["engine"] = {"channel": "stable"}
+    (pack_b / "pack.json").write_text(json.dumps(pj, indent=2), encoding="utf-8")
+    (pack_b / ".gitignore").write_text(".venv\n/config.json\n/repos.local.json\n/grove/\n", encoding="utf-8")
+    (pack_b / "repos.json").write_text(json.dumps({"repos": sb.repos}), encoding="utf-8")
+    sb.git("add", "-A", cwd=pack_b)
+    sb.git("commit", "-q", "-m", "pack b", cwd=pack_b)
+    sb.git("push", "-q", "origin", "main", cwd=pack_b)
+    engine_b = pack_b / "grove"
+    sb.git("clone", "-q", str(sb.origin / "engine.git"), str(engine_b), cwd=pack_b)
+    sb.git("checkout", "-q", "--detach", "v1.2.0", cwd=engine_b)
+
+    # pack-a fails reinstall after checking out v1.2.2.
+    failing_uv = (
+        "import pathlib, sys\n"
+        "with open(pathlib.Path(__file__).resolve().parent / 'uv-calls.log', 'a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "print('uv boom', file=sys.stderr)\n"
+        "sys.exit(1)\n"
+    )
+    sb._stub("uv", failing_uv)
+    r_a_fail = _run_script(sb, engine_a / "grove.py", "update", ok=False)
+    assert "Reinstall failed" in r_a_fail.stderr
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine_a) == "v1.2.2"
+    (pending_a,) = _pending_files(sb)
+
+    # pack-b updates cleanly: pack-a's pending file must stay intact.
+    sb._stub("uv", UV_STUB)
+    r_b = _run_script(sb, engine_b / "grove.py", "update")
+    assert "Checked out v1.2.2" in r_b.stdout
+    assert "Reinstalled grove command." in r_b.stdout
+    assert _pending_files(sb) == [pending_a]
+
+    # Retrying pack-a must still finish its reinstall and setup install.
+    r_a_retry = _run_script(sb, engine_a / "grove.py", "update")
+    assert "Already on" not in r_a_retry.stdout
+    assert "Reinstalled grove command." in r_a_retry.stdout
+    assert "bump 1.2.2" in r_a_retry.stdout
+    assert _pending_files(sb) == []
 
 
 def test_offline_check_throttled_by_cache(sb, monkeypatch):

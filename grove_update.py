@@ -8,6 +8,7 @@ grove setup install from the new release, and print what changed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -19,7 +20,7 @@ import time
 from pathlib import Path
 
 CACHE_NAME = "engine-update.json"
-PENDING_NAME = "engine-update-pending.json"
+PENDING_PREFIX = "engine-update-pending-"
 DEFAULT_MAX_AGE = 3600
 CHECK_TIMEOUT = 5
 FETCH_TIMEOUT = 60
@@ -223,12 +224,13 @@ def _write_cache(g, channel: str, origin: str, latest: str, latest_sha: str) -> 
     })
 
 
-def _pending_path(g) -> Path:
-    return Path(g.STATE_DIR) / PENDING_NAME
+def _pending_path(g, engine_dir: Path) -> Path:
+    key = hashlib.sha256(os.path.realpath(engine_dir).encode("utf-8")).hexdigest()[:12]
+    return Path(g.STATE_DIR) / f"{PENDING_PREFIX}{key}.json"
 
 
 def _read_pending(g, engine_dir: Path) -> dict | None:
-    path = _pending_path(g)
+    path = _pending_path(g, engine_dir)
     if not path.is_file():
         return None
     try:
@@ -244,12 +246,12 @@ def _read_pending(g, engine_dir: Path) -> dict | None:
     return data
 
 
-def _write_pending(g, data: dict) -> None:
-    _atomic_write_json(g, _pending_path(g), data)
+def _write_pending(g, engine_dir: Path, data: dict) -> None:
+    _atomic_write_json(g, _pending_path(g, engine_dir), data)
 
 
-def _clear_pending(g) -> None:
-    path = _pending_path(g)
+def _clear_pending(g, engine_dir: Path) -> None:
+    path = _pending_path(g, engine_dir)
     if path.exists() and g.state_newer(path):
         return
     try:
@@ -578,7 +580,7 @@ def main(g, a) -> int:
         need_setup = bool(pending_for_here and pending_for_here.get("setup")) or bool(reinstall_reasons)
         if not reinstall_reasons and not need_setup:
             if pending:
-                _clear_pending(g)
+                _clear_pending(g, engine_dir)
             if channel and remote_latest:
                 _write_cache(g, channel, origin, remote_latest[0], remote_latest[1])
             g.ok(f"Already on {target_tag}" + (f" (channel: {channel})" if channel and not to_arg else "") + ".")
@@ -587,14 +589,17 @@ def main(g, a) -> int:
         orig_rel = pending_for_here.get("from_rel", old_rel) if pending_for_here else old_rel
         pending_data = dict(pending_for_here) if pending_for_here else None
     else:
-        if pending and pending.get("to_sha") == old_sha and pending.get("from_sha"):
-            orig_sha = pending["from_sha"]
+        if pending and pending.get("to_sha") == old_sha:
+            installed_sha = pending.get("installed_sha") or (
+                pending["from_sha"] if pending.get("reinstall") and pending.get("from_sha") else old_sha
+            )
+            orig_sha = pending.get("from_sha") or old_sha
             orig_rel = pending.get("from_rel", old_rel)
-            reinstall_reasons = needs_reinstall(g, engine_dir, orig_sha, new_sha)
         else:
+            installed_sha = old_sha
             orig_sha = old_sha
             orig_rel = old_rel
-            reinstall_reasons = needs_reinstall(g, engine_dir, old_sha, new_sha)
+        reinstall_reasons = needs_reinstall(g, engine_dir, installed_sha, new_sha)
 
         g.step(f"Checking out {target_tag}")
         co_r = _git_run(["checkout", "--detach", f"refs/tags/{target_tag}"], cwd=engine_dir)
@@ -605,13 +610,14 @@ def main(g, a) -> int:
             "engine": real_engine,
             "from_sha": orig_sha,
             "from_rel": orig_rel,
+            "installed_sha": installed_sha,
             "to_sha": new_sha,
             "to_tag": target_tag,
             "reinstall": bool(reinstall_reasons),
             "reinstall_reasons": reinstall_reasons,
             "setup": True,
         }
-        _write_pending(g, pending_data)
+        _write_pending(g, engine_dir, pending_data)
         need_setup = True
         g.ok(f"Checked out {target_tag} ({old_rel or old_sha[:7]} -> {target_tag}).")
 
@@ -631,9 +637,10 @@ def main(g, a) -> int:
                 f"Reinstall failed: {msg}\nRun manually:\n  {_reinstall_display(engine_dir)}"
             )
         if pending_data is not None:
+            pending_data["installed_sha"] = new_sha
             pending_data["reinstall"] = False
             pending_data["reinstall_reasons"] = []
-            _write_pending(g, pending_data)
+            _write_pending(g, engine_dir, pending_data)
         g.ok("Reinstalled grove command.")
 
     if need_setup:
@@ -647,13 +654,15 @@ def main(g, a) -> int:
         if si_r.returncode != 0:
             raise g.Fail(f"grove setup install exited with {si_r.returncode}.")
 
-    _clear_pending(g)
+    _clear_pending(g, engine_dir)
     if channel and remote_latest:
         _write_cache(g, channel, origin, remote_latest[0], remote_latest[1])
 
     print()
     if orig_sha != new_sha:
         print(release_notes(g, engine_dir, orig_sha, new_sha, orig_rel, target_tag, channel))
+    elif old_sha != new_sha:
+        print(release_notes(g, engine_dir, old_sha, new_sha, old_rel, target_tag, channel))
     else:
         g.ok(f"Repaired grove install on {target_tag}.")
 
