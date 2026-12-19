@@ -7203,10 +7203,13 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
     where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
-    pr, why = gh_json(["pr", "view", n, "-R", where, "--json",
-                       "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"], cwd=base)
-    if pr is None:
-        raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    pr_fields = "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"
+    def read_pr() -> dict:
+        got, why = gh_json(["pr", "view", n, "-R", where, "--json", pr_fields], cwd=base)
+        if got is None:
+            raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+        return got
+    pr = read_pr()
     fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
     tiers = policy(find_repo(a.repo))["autoReviewTiers"]
     # With the tiers on, nothing is installed until the mode is full: a light review reads a diff, and an install runs the PR's scripts.
@@ -7215,6 +7218,11 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     head = git_out("rev-parse", "HEAD", cwd=path)
     if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
         raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
+    if head != pr.get("headRefOid"):  # a push landed between reading the PR and fetching its head: re-read so the brief and CI match the checkout
+        pr = read_pr()
+        if head != pr.get("headRefOid"):
+            raise Fail(f"PR #{n} moved while preparing the review (checkout {head[:8]}, PR head {str(pr.get('headRefOid') or '')[:8]}): nothing is reviewed.")
+        fork = bool(pr.get("isCrossRepository"))
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
