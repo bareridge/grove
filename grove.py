@@ -7244,8 +7244,8 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
             last = {}
     rng_from = last.get("sha", "")
-    # Keep the diff range separate from carried-forward findings: a light-to-full upgrade reviews the whole PR while still answering the light review's blockers.
-    expected = list(last.get("blockers", [])) if rng_from and (rng_from != head or light_upgrade) else []  # asked to be answered one by one
+    # Keep the diff range separate from carried-forward findings: same-head reruns (both App light-to-full upgrades and non-App reruns) review the whole PR while still answering earlier blockers.
+    expected = list(last.get("blockers", [])) if rng_from else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
