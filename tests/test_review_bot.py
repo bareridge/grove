@@ -969,12 +969,13 @@ def test_concurrent_stale_review_lock_recovery_refuses_second_recoverer(sb, grov
     def unlink_(self, *a, **k):
         if self == lock_path and not paused:
             paused.append(1)
-            with pytest.raises(grove_mod.Fail, match="already running"):
+            with pytest.raises(grove_mod.Fail, match="already running|taking it over"):
                 with grove_mod.review_lock("o/r", "5"):
                     pass
         return real_unlink(self, *a, **k)
 
     monkeypatch.setattr(Path, "unlink", unlink_)
+    monkeypatch.setattr(grove_mod, "PID_LOCK_GUARD_WAIT", 0.5)
     with grove_mod.review_lock("o/r", "5"):
         pass
     assert paused == [1] and list(lock_path.parent.iterdir()) == []

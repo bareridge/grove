@@ -1497,10 +1497,10 @@ def test_concurrent_stale_lock_recovery_never_lets_two_releases_acquire_the_lock
 
     state_path = sb.home / ".grove" / "release" / "demo.json"
     lock_path = state_path.with_suffix(".lock")
-    recover_path = lock_path.with_name("demo.lock.recover")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(g, "PID_LOCK_GUARD_WAIT", 0.5)
 
-    # Part A: pause inside recovery right before path.unlink -> a second recoverer is refused without touching lock_path.
+    # Part A: paused between finding the stale lock and removing it, a second arrival is refused and touches nothing.
     lock_path.write_text("999999999", encoding="utf-8")
     real_unlink = Path.unlink
     paused_unlink = []
@@ -1508,56 +1508,49 @@ def test_concurrent_stale_lock_recovery_never_lets_two_releases_acquire_the_lock
     def unlink_(self, *a, **k):
         if self == lock_path and not paused_unlink:
             paused_unlink.append(1)
-            assert lock_path.exists()
-            with pytest.raises(gr.ReleaseError, match="already in progress"):
+            with pytest.raises(gr.ReleaseError, match="already in progress|taking it over"):
                 with gr.release_lock(g, state_path, "demo"):
                     pass
-            assert lock_path.exists()
+            assert lock_path.read_text(encoding="utf-8") == "999999999"
         return real_unlink(self, *a, **k)
 
     with monkeypatch.context() as mp:
         mp.setattr(Path, "unlink", unlink_)
         with gr.release_lock(g, state_path, "demo"):
-            assert not recover_path.exists()
-    assert paused_unlink == [1] and not lock_path.exists() and not recover_path.exists()
+            assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert paused_unlink == [1] and sorted(p.name for p in lock_path.parent.iterdir()) == []
 
-    # Part B: pause before acquiring recover while Run B recovers and holds the live lock -> Run A refuses and keeps B's lock.
+    # Part B: a second recoverer in another thread, arriving while the first is mid-recovery, never holds the
+    # lock at the same time: it waits on the guard, then finds the first run's live lock and is refused.
     lock_path.write_text("999999999", encoding="utf-8")
-    real_link = g.os.link
-    b_holding = threading.Event()
-    b_release = threading.Event()
-    b_errors = []
-    paused_recover = []
-    thread_b = []
+    monkeypatch.setattr(g, "PID_LOCK_GUARD_WAIT", 5.0)
+    b_done = threading.Event()
+    b_result = []
+    started = []
 
     def run_b():
         try:
             with gr.release_lock(g, state_path, "demo"):
-                b_holding.set()
-                assert b_release.wait(timeout=10)
-        except BaseException as e:
-            b_errors.append(e)
-            b_holding.set()
+                b_result.append("acquired")
+        except gr.ReleaseError as e:
+            b_result.append(str(e))
+        b_done.set()
 
-    def link_(src, dst, *a, **k):
-        if Path(dst) == recover_path and not paused_recover:
-            paused_recover.append(1)
-            t = threading.Thread(target=run_b, daemon=True)
-            thread_b.append(t)
-            t.start()
-            assert b_holding.wait(timeout=10)
-        return real_link(src, dst, *a, **k)
+    def unlink_b(self, *a, **k):
+        if self == lock_path and not started:
+            started.append(threading.Thread(target=run_b, daemon=True))
+            started[0].start()
+            assert not b_done.wait(timeout=0.3)  # B is held at the guard while A is mid-recovery
+        return real_unlink(self, *a, **k)
 
     with monkeypatch.context() as mp:
-        mp.setattr(g.os, "link", link_)
-        with pytest.raises(gr.ReleaseError, match="already in progress"):
-            with gr.release_lock(g, state_path, "demo"):
-                pass
-    assert paused_recover == [1]
-    assert lock_path.exists() and not recover_path.exists()
-    b_release.set()
-    thread_b[0].join(timeout=10)
-    assert not b_errors and not lock_path.exists() and not recover_path.exists()
+        mp.setattr(Path, "unlink", unlink_b)
+        with gr.release_lock(g, state_path, "demo"):
+            assert b_done.wait(timeout=10)
+            assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+    started[0].join(timeout=10)
+    assert len(b_result) == 1 and "already in progress" in b_result[0]
+    assert not lock_path.exists()
 
 
 def test_stale_release_lock_recovers_without_psutil_including_windows(sb, monkeypatch):

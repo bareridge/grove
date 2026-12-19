@@ -7074,74 +7074,103 @@ def _unlink_if_same(path: Path, expected_id: tuple[int, int]) -> None:
         pass
 
 
+PID_LOCK_GUARD_WAIT = 2.0  # seconds a lock's taking or releasing waits for another one in progress
+
+
+def _pid_lock_guard(path: Path):
+    """The OS file lock every take-over and release of the locks in path's folder happens under, so a stale
+    lock is checked and removed in one step that no other run can come between. It lives beside that folder
+    and is never removed; the OS drops it when its holder exits, crashed or not. Yields whether it was got
+    within PID_LOCK_GUARD_WAIT seconds."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def held():
+        guard = path.parent.parent / f".{path.parent.name}.lockguard"
+        fd = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                import fcntl  # noqa: PLC0415
+
+                def take():
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def give():
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except ImportError:
+                import msvcrt  # noqa: PLC0415
+
+                def take():
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+                def give():
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            deadline = time.monotonic() + PID_LOCK_GUARD_WAIT
+            got = False
+            while True:
+                try:
+                    take()
+                    got = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+            try:
+                yield got
+            finally:
+                if got:
+                    give()
+        finally:
+            os.close(fd)
+    return held()
+
+
 def pid_lock(path: Path, busy, fail=Fail):
     """One process at a time at path: a lock file naming its process, written whole first then linked into place
-    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over under a
-    per-lock recovery guard so two recoverers cannot unlink each other's live lock; on exit, only this
-    holder's own lock is removed. busy(pid) formats the refusal message."""
+    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over; on exit, only
+    this holder's own lock is removed. Taking over and removing happen under _pid_lock_guard, so two runs that
+    find the same stale lock can never both take it, nor one remove the other's. busy(pid) formats the refusal."""
     import contextlib
+
+    def refuse(pid):
+        if pid and _pid_alive(pid):
+            return fail(busy(pid))
+        return fail(f"Cannot take the lock {path}: another run is taking it over right now. Try again.")
 
     @contextlib.contextmanager
     def held():
         path.parent.mkdir(parents=True, exist_ok=True)
         mine = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
         mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
-        recover = path.with_name(f"{path.name}.recover")
         try:
-            mine_st = mine.stat()
-            mine_id = (mine_st.st_dev, mine_st.st_ino)
-            for _ in range(3):
-                try:
-                    os.link(mine, path)  # atomic: it exists with its content, or another process holds it
-                    break
-                except FileExistsError:
-                    pid = _read_lock_pid(path)
-                    if pid is None:
-                        continue
-                    if _pid_alive(pid):
-                        raise fail(busy(pid))
-                    # Serialize stale-lock recovery so a concurrent recoverer cannot unlink a newly acquired live lock.
-                    got_recover = False
-                    for _ in range(2):
-                        try:
-                            os.link(mine, recover)
-                            got_recover = True
-                            break
-                        except FileExistsError:
-                            try:
-                                rec_st = recover.stat()
-                            except FileNotFoundError:
-                                continue
-                            rec_pid = _read_lock_pid(recover)
-                            if rec_pid is None:
-                                continue
-                            if _pid_alive(rec_pid):
-                                raise fail(busy(rec_pid))
-                            _unlink_if_same(recover, (rec_st.st_dev, rec_st.st_ino))
-                    if not got_recover:
-                        continue
+            mine_id = (lambda st: (st.st_dev, st.st_ino))(mine.stat())
+            with _pid_lock_guard(path) as got:
+                if not got:
+                    raise refuse(_read_lock_pid(path))
+                for _ in range(3):
                     try:
-                        # Re-check path while holding the recovery guard before unlinking.
+                        os.link(mine, path)  # atomic: it exists with its content, or another process holds it
+                        break
+                    except FileExistsError:
                         pid = _read_lock_pid(path)
-                        if pid is not None:
-                            if _pid_alive(pid):
-                                raise fail(busy(pid))
-                            path.unlink(missing_ok=True)
-                        try:
-                            os.link(mine, path)
-                            break
-                        except FileExistsError:
-                            continue  # a fast-path caller took path right after unlink; loop to inspect it
-                    finally:
-                        _unlink_if_same(recover, mine_id)
-            else:
-                raise fail(f"Cannot take the lock {path}.")
+                        if pid is None:
+                            continue
+                        if _pid_alive(pid):
+                            raise fail(busy(pid))
+                        # Its owner is gone, and under the guard nobody else can take or remove it meanwhile.
+                        path.unlink(missing_ok=True)
+                else:
+                    raise fail(f"Cannot take the lock {path}.")
         finally:
             mine.unlink(missing_ok=True)
         try:
             yield
         finally:
-            _unlink_if_same(path, mine_id)
+            with _pid_lock_guard(path):  # removed even if the guard is not got in time: it is this holder's own
+                _unlink_if_same(path, mine_id)
     return held()
 
 
