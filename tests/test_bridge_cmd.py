@@ -365,6 +365,13 @@ def test_invalid_groves_setting_is_refused(bad):
         gb.bridge_env({"groves": bad}, {})
 
 
+@pytest.mark.parametrize("bad", [[], "bad"])
+def test_invalid_groves_ignored_when_gm_groves_env_overrides(bad):
+    env = gb.bridge_env({"groves": bad}, {"GM_GROVES": '[{"id":"env"}]'})
+    assert env["GM_GROVES"] == '[{"id":"env"}]'
+    assert env["GM_MANAGED"] == "1"
+
+
 def test_status_displays_groves_when_configured_or_from_env(sb, old_bridge):
     groves = [{"id": "windows", "name": "Windows"}, {"id": "wsl", "name": "WSL", "wsl": True}]
     (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": old_bridge, "groves": groves}}), encoding="utf-8")
@@ -457,12 +464,27 @@ def _run_windows_setup(monkeypatch, config, isatty=True, answer="", wsl_result=N
     ("n", False),
 ])
 def test_setup_offers_wsl_grove_interactively(monkeypatch, answer, expect_groves):
+    monkeypatch.delenv("GM_GROVE", raising=False)
     wsl = {"id": "wsl", "name": "WSL", "wsl": True}
     section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer=answer, wsl_result=wsl)
     if expect_groves:
         assert section["groves"] == [{"id": "windows", "name": "Windows"}, wsl]
     else:
         assert "groves" not in section
+
+
+def test_setup_wsl_offer_preserves_gm_grove_command(monkeypatch):
+    wsl = {"id": "wsl", "name": "WSL", "wsl": True}
+    monkeypatch.setenv("GM_GROVE", r"C:\tools\grove.exe")
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer="y", wsl_result=wsl)
+    assert section["groves"] == [
+        {"id": "windows", "name": "Windows", "command": [r"C:\tools\grove.exe"]},
+        wsl,
+    ]
+
+    monkeypatch.delenv("GM_GROVE", raising=False)
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer="y", wsl_result=wsl)
+    assert "command" not in section["groves"][0]
 
 
 @pytest.mark.parametrize("isatty, answer", [(False, ""), (True, EOFError())])

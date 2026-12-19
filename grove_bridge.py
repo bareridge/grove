@@ -96,13 +96,15 @@ def bridge_env(section: dict, environ) -> dict:
         var = SETTINGS.get(key)
         if var is None:
             raise Problem(f'config.json: "bridge" has no setting "{key}" (it has {", ".join(SETTINGS)}).')
+        if var in env:
+            continue
         if key == "groves":
             value = _format_groves(value)
         elif isinstance(value, bool):
             value = "1" if value else "0"
         elif isinstance(value, list):
             value = ",".join(str(v) for v in value)
-        env.setdefault(var, str(value))
+        env[var] = str(value)
     env["GM_MANAGED"] = "1"
     return env
 
@@ -368,7 +370,10 @@ def setup(g, a) -> None:
     if "groves" not in section and kind() == "windows":
         wsl_grove = detect_wsl_grove()
         if wsl_grove is not None:
-            both = [{"id": "windows", "name": "Windows"}, wsl_grove]
+            win_grove: dict = {"id": "windows", "name": "Windows"}
+            if gm_grove := (os.environ.get("GM_GROVE") or "").strip():
+                win_grove["command"] = [gm_grove]
+            both = [win_grove, wsl_grove]
             try:  # Windows calls its null device a terminal: EOFError means non-interactive
                 answer = input("Found grove in WSL. Serve both Windows and WSL groves? [Y/n]: ") if sys.stdin.isatty() else None
             except EOFError:
