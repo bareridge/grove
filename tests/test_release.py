@@ -128,6 +128,36 @@ def test_the_policy_is_checked_and_defaults_are_filled_in(tmp_path):
     assert gr.version_from_tag(p, "rel-1.2.3") == "1.2.3" and gr.version_from_tag(p, "v1.2.3") is None
 
 
+def _sections(*specs):
+    prs = [gr.shape_pr({"number": i, "title": t, "labels": [{"name": l} for l in ls], "body": ""}) for i, (t, ls) in enumerate(specs, 1)]
+    return [gr.section_of(p) for p in prs]
+
+
+def test_triage_labels_group_the_notes():
+    assert _sections(("a", ["grove: feature"]), ("b", ["grove: bug"]), ("c", ["grove: docs"]), ("d", ["grove: other"])) == \
+        ["Features", "Fixes", "Docs", "Other changes"]
+
+
+def test_a_repos_own_labels_count_too():
+    assert _sections(("a", ["enhancement"]), ("b", ["bug"]), ("c", ["documentation"])) == ["Features", "Fixes", "Docs"]
+
+
+def test_a_label_wins_over_the_title():
+    assert _sections(("Fix a thing", ["grove: feature"]), ("docs: x", ["bug"])) == ["Features", "Fixes"]
+
+
+def test_without_a_label_the_title_decides():
+    assert _sections(("Fix a thing", []), ("fix: a thing", []), ("docs: more", []), ("README tweak", []),
+                     ("Fixture cleanup", []), ("Add a thing", []), ("Prefix handling", [])) == \
+        ["Fixes", "Fixes", "Docs", "Docs", "Other changes", "Other changes", "Other changes"]
+
+
+def test_notes_with_no_labels_at_all_keep_newest_first_under_other_changes():
+    prs = [gr.shape_pr({"number": n, "title": f"T{n}", "labels": [], "body": ""}) for n in (9, 5)]
+    notes = gr.release_notes(prs, "1.0.1", "v1.0.1")
+    assert "### Other changes" in notes and "### Features" not in notes and notes.index("(#9)") < notes.index("(#5)")
+
+
 def test_prs_are_found_in_merge_and_squash_subjects():
     subjects = ["Merge pull request #5 from o/x", "Fix a thing (#4)", "Merge pull request #5 again", "plain commit", "Add (#3)"]
     assert gr.pr_numbers(subjects) == [5, 4, 3]
