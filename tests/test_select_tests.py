@@ -76,7 +76,17 @@ def test_changed_test_runs_itself(tmp_path):
 
 
 def test_docs_only_needs_nothing_beyond_the_contract(tmp_path):
-    assert pick(tmp_path, {"README.md": "y\n"})["mode"] == "none"
+    assert pick(tmp_path, {"docs/x.md": "y\n"})["mode"] == "none"
+    assert pick(tmp_path / "b", {"README.md": "y\n"})["mode"] == "none"  # no test reads it
+
+
+def test_markdown_a_test_reads_runs_that_test(tmp_path):
+    BASE["tests/test_ref.py"] = "def test_r():\n    open('dev/CLAUDE.md')\n"
+    try:
+        r = pick(tmp_path, {"dev/CLAUDE.md": "new\n"})
+    finally:
+        BASE.pop("tests/test_ref.py")
+    assert r["mode"] == "subset" and r["files"] == ["tests/test_ref.py"]
 
 
 def test_infrastructure_is_full(tmp_path):

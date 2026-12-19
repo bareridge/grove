@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}  # the selector diffs against the base
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}  # the selector diffs against the base; strings, as a bare 0 is falsy here
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true

@@ -43,7 +43,7 @@ from grove_review import changed_lines, python_symbols  # noqa: E402  (the revie
 
 INFRA = ["tests/conftest.py", "pyproject.toml", "uv.lock", ".github/workflows/test.yml", ".github/scripts/select_tests.py",
          "constraints.txt", "tests/fake_board.py", "tests/pack/*", "tests/userspace.py"]
-IGNORED = ["*.md", "docs/*", "tests/contract/*"]  # docs pin nothing; the contract always runs
+IGNORED = ["docs/*", "tests/contract/*"]  # docs pin nothing; the contract always runs
 SKIP_DIRS = {".venv", "node_modules", ".git", "__pycache__"}
 TESTS = re.compile(r"^tests/test_[^/]*\.py$")
 
@@ -53,7 +53,10 @@ def matches(path: str, patterns: list[str]) -> bool:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    r = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        raise RuntimeError(f"git {' '.join(args[:2])}: {r.stderr.strip()}")
+    return r.stdout
 
 
 def refs(node: ast.AST) -> set[str]:
@@ -196,6 +199,14 @@ def test_matches(tests: dict[str, tuple[str, ast.Module | None]], names: set[str
     return found
 
 
+def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
+    out = {}
+    for p in sorted((root / "tests").glob("test_*.py")):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        out[p.relative_to(root).as_posix()] = (text, parse(text))
+    return out
+
+
 def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_request", base_branch: str = "edge",
            labels: tuple[str, ...] = ()) -> dict:
     """{"mode": full|subset|none, "files": [...], "why": [lines]}."""
@@ -216,6 +227,14 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     tests = None
     for rel in changed:
         if matches(rel, IGNORED):
+            continue
+        if rel.endswith(".md"):  # Markdown some test reads (README.md, dev/CLAUDE.md): the tests naming the file run
+            if tests is None:
+                tests = test_texts(root)
+            base = Path(rel).name
+            for t, (text, _) in tests.items():
+                if base in text:
+                    picked.setdefault(t, f"names {base} (changed)")
             continue
         if matches(rel, INFRA):
             return full(f"{rel} is shared test/build infrastructure")
@@ -238,10 +257,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             return full(f"{rel} is test support code")
         if sources is None:
             sources = repo_sources(root)
-            tests = {}
-            for p in sorted((root / "tests").glob("test_*.py")):
-                text = p.read_text(encoding="utf-8", errors="replace")
-                tests[p.relative_to(root).as_posix()] = (text, parse(text))
+            tests = tests or test_texts(root)
         if rel not in sources:
             return full(f"{rel} does not parse")
         if not lines_of.get(rel):
