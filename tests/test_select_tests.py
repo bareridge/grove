@@ -120,3 +120,33 @@ def test_cli_prints_and_writes_outputs(tmp_path):
                         "--event", "push", "--github-output", str(out)], cwd=CHECKOUT, capture_output=True, text=True)
     assert r.returncode == 0 and "test selection: full" in r.stdout
     assert out.read_text().splitlines() == ["mode=full", "files="]
+
+
+def test_shared_test_module_runs_its_importers(tmp_path):
+    base = dict(BASE)
+    base["tests/test_shared.py"] = "def helper():\n    return 1\n"
+    base["tests/test_user.py"] = "from test_shared import helper\n\n\ndef test_u():\n    assert helper()\n"
+    BASE.update(base)
+    try:
+        r = pick(tmp_path / "a", {"tests/test_shared.py": "def helper():\n    return 2\n"})
+        assert r["files"] == ["tests/test_shared.py", "tests/test_user.py"]
+        r = pick(tmp_path / "b", {"tests/test_shared.py": None})  # deleted: its consumers still run
+        assert r["mode"] == "subset" and r["files"] == ["tests/test_user.py"]
+    finally:
+        for k in ("tests/test_shared.py", "tests/test_user.py"):
+            BASE.pop(k)
+
+
+def test_deleted_function_still_selects_its_tests(tmp_path):
+    src = BASE["lib.py"].replace("def other():\n    return 1\n", "")
+    r = pick(tmp_path, {"lib.py": src.rstrip("\n") + "\n"})
+    assert r["mode"] == "subset"
+    # `other` is named by no test: nothing is lost, but the removed name is looked for
+    assert st.removed_names("+++ b/lib.py\n-def other():\n-    return 1\n-LIMIT = 3\n") == {"lib.py": {"other", "LIMIT"}}
+
+
+def test_deleted_function_named_by_a_test_selects_that_test(tmp_path):
+    root, changed, diff = repo(tmp_path, {"lib.py": BASE["lib.py"].replace("def other():\n    return 1\n", "")})
+    (root / "tests" / "test_named.py").write_text("def test_n():\n    other = 1  # about other\n")
+    r = st.select(root, changed, diff)
+    assert "tests/test_named.py" in r["files"]

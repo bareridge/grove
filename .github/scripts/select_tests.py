@@ -84,6 +84,21 @@ def parse(text: str) -> ast.Module | None:
         return None
 
 
+def removed_names(diff: str) -> dict[str, set[str]]:
+    """{path: names} of the functions, classes and top-level constants a diff removes or rewrites: gone from
+    the new side, so only the diff still has them."""
+    out: dict[str, set[str]] = {}
+    path = None
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif path and line.startswith("-") and not line.startswith("---"):
+            m = re.match(r"-\s*(?:async\s+)?(?:def|class)\s+(\w+)", line) or re.match(r"-([A-Za-z_]\w*)\s*(?::[^=]*)?=[^=]", line)
+            if m:
+                out.setdefault(path, set()).add(m.group(1))
+    return out
+
+
 class Unmappable(Exception):
     pass
 
@@ -195,6 +210,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     if "full-ci" in labels:
         return full("the full-ci label")
     lines_of = changed_lines(diff)
+    gone = removed_names(diff)
     picked: dict[str, str] = {}
     sources = None
     tests = None
@@ -206,13 +222,18 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         path = root / rel
         if not rel.endswith(".py"):
             return full(f"{rel} is not Python")
-        if not path.is_file():
-            if TESTS.match(rel):
-                continue  # a deleted test has nothing to run
-            return full(f"{rel} is gone, its dependents cannot be mapped")
-        if TESTS.match(rel):
-            picked[rel] = "changed itself"
+        if TESTS.match(rel):  # a test module others import (fixtures, helpers): its importers run too, gone or not
+            stem = Path(rel).stem
+            if path.is_file():
+                picked[rel] = "changed itself"
+            for t in sorted(root.joinpath("tests").glob("test_*.py")):
+                tr = t.relative_to(root).as_posix()
+                tt = parse(t.read_text(encoding="utf-8", errors="replace"))
+                if tr != rel and tt is not None and stem in imports(tt):
+                    picked.setdefault(tr, f"imports {stem} (changed)")
             continue
+        if not path.is_file():
+            return full(f"{rel} is gone, its dependents cannot be mapped")
         if rel.startswith("tests/"):
             return full(f"{rel} is test support code")
         if sources is None:
@@ -226,7 +247,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         if not lines_of.get(rel):
             return full(f"the diff has no readable changed lines for {rel}")
         try:
-            names = changed_names(rel, sources[rel][0], lines_of[rel])
+            names = changed_names(rel, sources[rel][0], lines_of[rel]) | gone.get(rel, set())
         except Unmappable as e:
             return full(str(e))
         all_names, modules = one_degree(rel, names, sources)
