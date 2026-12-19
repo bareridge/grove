@@ -20,7 +20,10 @@ typically; GROVE_DEV_ROOT overrides it):
                       check a change is clean and pushed, and print the command that continues it on another machine
   grove publish       <repo> <folder>         skip the PR: push a quick change or a no-code ticket to main, or its
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
+  grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
+  grove review-record [<repo>]            per repo: PRs triage would have skipped or light-reviewed, and the misses
+  grove review        <repo> <PR#> [--post]   review a PR in bot mode (autoReview repos): print the verdict; --post posts it as a comment
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
                       remove a worktree: a ticket's or quick change's after merge, or a review checkout.
                       <folder>: PROJ-XXXX[-Name], GH-12[-Name], quick-<Name> or review-PR<N>. In a
@@ -240,6 +243,24 @@ import time
 import unicodedata
 from pathlib import Path
 
+try:
+    import grove_fs
+except ImportError:  # an editable install made before grove_fs existed does not list it: load it from beside this file
+    import importlib.util as _ilu
+    _path = Path(__file__).with_name("grove_fs.py")
+    if _path.exists():
+        _spec = _ilu.spec_from_file_location("grove_fs", _path)
+        grove_fs = _ilu.module_from_spec(_spec)
+        sys.modules["grove_fs"] = grove_fs
+        _spec.loader.exec_module(grove_fs)
+    else:  # grove.py copied alone: plain reads and replaces, as before grove_fs
+        class grove_fs:  # noqa: N801 - stands in for the module
+            replace = staticmethod(os.replace)
+
+            @staticmethod
+            def read_text(path, encoding="utf-8"):
+                return Path(path).read_text(encoding=encoding)
+
 
 class _OnFirstUse:
     """A module imported the first time it is used: psutil (the holder checks)
@@ -391,11 +412,25 @@ def engine_home() -> Path:
 ENGINE_HOME = engine_home()
 
 
+def engine_submodule_pin() -> str | None:
+    """The commit SHA the pack pins ENGINE_DIR to as a git submodule, or None
+    when grove is not inside a pack or is a plain (untracked) checkout there."""
+    if not ENGINE_IN_PACK:
+        return None
+    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
+    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
+    return m.group(1) if m else None
+
+
 def holds_grove(base: Path) -> bool:
     """Whether pulling the base clone base updates the grove that runs: it is
     the engine's checkout, or the pack's that holds it as its grove/ submodule."""
     b = os.path.realpath(base)
-    return any(e == b or e.startswith(b.rstrip(os.sep) + os.sep) for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)})
+    sub = bool(engine_submodule_pin())
+    for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)}:
+        if e == b or (sub and e.startswith(b.rstrip(os.sep) + os.sep)):
+            return True
+    return False
 # <desk>: the folder for the user's sessions that are no repo change (its
 # desk/CLAUDE.md is a managed file), beside <dev>: C:\desk, ~/desk.
 DESK_ROOT = DEV_ROOT.parent / "desk"
@@ -441,6 +476,52 @@ def pack_jira() -> dict:
 
 
 JIRA = pack_jira()
+ENGINE_KEYS = ("channel", "tag", "url")
+ENGINE_CHANNELS = ("stable", "edge")
+STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+EDGE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-edge\.(\d+)$")
+RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+
+
+def pack_engine() -> dict:
+    """pack.json's "engine", {"channel", "tag", "url"}: channel or tag (not both)
+    chooses which release the pack follows; a malformed one is an error (PACK_ERRORS)."""
+    where = f'{PACK_DIR / PACK_JSON}: "engine"'
+    raw = PACK.get("engine")
+    if raw is None:
+        return {"channel": "", "tag": "", "url": ""}
+    if not isinstance(raw, dict) or set(raw) - set(ENGINE_KEYS):
+        PACK_ERRORS.append(f'{where} is an object with any of {", ".join(ENGINE_KEYS)}.')
+        return {"channel": "", "tag": "", "url": ""}
+    out = {"channel": "", "tag": "", "url": ""}
+    err_before = len(PACK_ERRORS)
+    for k in ENGINE_KEYS:
+        v = raw.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            PACK_ERRORS.append(f'{where}: "{k}" is a string, not {json.dumps(v)}.')
+            continue
+        out[k] = v.strip()
+    if isinstance(raw.get("channel"), str) and not out["channel"]:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(raw["channel"])}.')
+    elif out["channel"] and out["channel"] not in ENGINE_CHANNELS:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(out["channel"])}.')
+        out["channel"] = ""
+    if isinstance(raw.get("tag"), str) and not out["tag"]:
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(raw["tag"])}.')
+    elif out["tag"] and not RELEASE_TAG_RE.match(out["tag"]):
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(out["tag"])}.')
+        out["tag"] = ""
+    if out["channel"] and out["tag"]:
+        PACK_ERRORS.append(f'{where}: set "channel" or "tag", not both.')
+        out["tag"] = ""
+    elif not out["channel"] and not out["tag"] and len(PACK_ERRORS) == err_before:
+        PACK_ERRORS.append(f'{where}: set either "channel" ({", ".join(ENGINE_CHANNELS)}) or "tag" (like v1.2.1).')
+    return out
+
+
+PACK_ENGINE = pack_engine()
 # The Jira site: JIRA_SITE, else the pack's. Without one, grove never calls
 # Jira (jira_headers is None) and shows a ticket's key without a link.
 JIRA_SITE = os.environ.get("JIRA_SITE") or JIRA["site"]
@@ -449,7 +530,7 @@ STATUS = JIRA["statuses"]
 # The GitHub owner a new repo's URL defaults to (grove add-repo <name>); without one, add-repo asks for the URL.
 GITHUB_ORG = pack_str("githubOrg")
 # The holders --close-holders may stop: process names without .exe, any case.
-HOLDER_ALLOWLIST = ["claude", "agy", "opencode", "opencode.exe", "codex", "codex.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
+HOLDER_ALLOWLIST = ["claude", "agy", "bwrap", "opencode", "opencode.exe", "codex", "codex.exe", "node", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "conhost", "ssh"]
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-[0-9]+$")
 GH_PREFIX = "GH"  # a GitHub issue's key: GH-12, branch GH-12-ShortName
 SHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -461,7 +542,7 @@ NO_PACK = (f"grove found no pack: none is named, and no folder at or above {HERE
            f" <pack>/grove. A pack is a folder with a pack.json and a repos.json (README: Packs; the engine's"
            f" examples/pack is one to start from).")
 INSTALL_HINT = (f'Install the grove command with uv (https://docs.astral.sh/uv/): uv tool install --editable '
-                f'"{ENGINE_HOME}"  (README: Setting up a new machine).')
+                f'"{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"  (README: Setting up a new machine).')
 
 
 def jira_browse(key: str) -> str:
@@ -558,6 +639,13 @@ def git_out(*args: str, cwd: Path | str | None = None) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def git_bytes(*args: str, cwd: Path | str | None = None) -> bytes:
+    """Run git and return its raw stdout bytes (b"" on failure)."""
+    cmd = ["git"] + (["-C", str(cwd)] if cwd else []) + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return r.stdout if r.returncode == 0 else b""
+
+
 def git_ok(*args: str, cwd: Path | str | None = None) -> bool:
     cmd = ["git"] + ([f"-C", str(cwd)] if cwd else []) + list(args)
     return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -584,17 +672,17 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
-BOOL_KEYS = ("directPush", "protected", "autoReview")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "ticketsFolder", "agentMode", "commitRules")
+OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
 
 def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json.loads(grove_fs.read_text(path, "utf-8-sig"))
 
 
 # The state files grove writes under ~/.grove carry "format": N, the shape of that file. An
@@ -790,7 +878,7 @@ def pack_plugins() -> list[dict]:
     shape = '{"id", "name", "command": [program, args...], "contract": 1}'
     if not isinstance(plugins, list):
         raise Fail(f"{where} is a list of plugins, each {shape}, not {json.dumps(plugins)}.")
-    out, seen = [], set()
+    out, seen, claimed = [], set(), {}
     for i, p in enumerate(plugins):
         at = f"{where}[{i}]"
         if not isinstance(p, dict):
@@ -810,8 +898,62 @@ def pack_plugins() -> list[dict]:
         if isinstance(contract, bool) or not isinstance(contract, int) or contract < 1:
             raise Fail(f'{at}: "contract" is the grove plugin contract it speaks, a whole number '
                        f'({CONTRACTS["plugins"]} here), not {json.dumps(contract)}.')
-        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract})
+        cmds = p.get("commands", {})
+        if (not isinstance(cmds, dict) or not all(re.fullmatch(r"[a-z][a-z0-9-]*", c) and isinstance(h, str) and h.strip()
+                                                  for c, h in cmds.items())):
+            raise Fail(f'{at}: "commands" is the grove subcommands the plugin provides, each a lowercase name and its help '
+                       f'(such as {{"boot": "resume work after a reboot"}}), not {json.dumps(cmds)}.')
+        for c in cmds:
+            if c in claimed:
+                raise Fail(f'{at}: "commands" "{c}" is already provided by plugin "{claimed[c]}".')
+            claimed[c] = pid
+        steps = p.get("releaseSteps", {})
+        if (not isinstance(steps, dict) or not all(k in ("before-tag", "after-publish") and isinstance(h, str) and h.strip()
+                                                   for k, h in steps.items())):
+            raise Fail(f'{at}: "releaseSteps" is the grove release steps the plugin runs, "before-tag" and/or "after-publish", '
+                       f'each with its help, not {json.dumps(steps)}.')
+        out.append({"id": pid, "name": name.strip(), "command": list(command), "contract": contract,
+                    **({"commands": dict(cmds)} if cmds else {}), **({"releaseSteps": dict(steps)} if steps else {})})
     return out
+
+
+def plugin_command(name: str) -> dict | None:
+    """The pack's plugin that provides grove subcommand name, or None."""
+    try:
+        return next((p for p in pack_plugins() if name in p.get("commands", {})), None)
+    except Fail:
+        return None
+
+
+def run_plugin_command(plugin: dict, name: str, args: list[str]) -> int:
+    """grove <name> <args...> for a subcommand a plugin provides: runs
+    <command> grove-plugin run <name> <args...> with the terminal as it is,
+    GROVE_DEV (the dev folder), GROVE_PACK (the pack's folder) and GROVE_PLUGIN set, and returns its exit code."""
+    if plugin["contract"] != CONTRACTS["plugins"]:
+        raise Fail(f"grove {name}: plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+    if not shutil.which(plugin["command"][0]):
+        raise Fail(f"grove {name}: plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+    env = {**os.environ, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
+    try:
+        code = subprocess.call([*plugin["command"], "grove-plugin", "run", name, *args], env=env)
+    except OSError as e:
+        raise Fail(f"grove {name}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+    return 128 - code if code < 0 else code  # killed by a signal: the shell's 128 + signal
+
+
+def run_plugin_release_step(plugin: dict, phase: str, extra_env: dict) -> int:
+    """A release step a plugin declared ("releaseSteps"): <command> grove-plugin release <phase>, with the terminal as it is,
+    the GROVE_RELEASE_* values and GROVE_DEV, GROVE_PACK, GROVE_PLUGIN set. Returns its exit code (non-zero stops the release)."""
+    if plugin["contract"] != CONTRACTS["plugins"]:
+        raise Fail(f"plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+    if not shutil.which(plugin["command"][0]):
+        raise Fail(f"plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+    env = {**os.environ, **extra_env, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
+    try:
+        code = subprocess.call([*plugin["command"], "grove-plugin", "release", phase], env=env)
+    except OSError as e:
+        raise Fail(f"plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+    return 128 - code if code < 0 else code
 
 
 def plugins_feature() -> list[dict]:
@@ -1216,11 +1358,21 @@ def policy(entry: dict) -> dict:
         "directPush": bool(entry.get("directPush")),
         "protected": bool(entry.get("protected")),
         "autoReview": bool(entry.get("autoReview")),
+        # The review bot's watcher (grove schedule --on pr-head) posts its reviews only with this; without it, it records (shadow).
+        "autoReviewPost": bool(entry.get("autoReviewPost")),
+        # Off: every PR gets the full review (triage stays shadow-only). On: grove review acts on triage's skip / light / full decision.
+        "autoReviewTiers": bool(entry.get("autoReviewTiers")),
+        # The largest diff (lines added + removed) a light review may take.
+        "autoReviewLightLines": entry["autoReviewLightLines"] if isinstance(entry.get("autoReviewLightLines"), int) and not isinstance(entry.get("autoReviewLightLines"), bool) and entry["autoReviewLightLines"] > 0 else 80,
         "ticketsFolder": entry.get("ticketsFolder") or None,
         # The permission mode its agents start in (MODES); None: each agent's own default.
         "agentMode": entry.get("agentMode") if entry.get("agentMode") in MODES else None,
         # {"signoff": "required", "aiTrailers": "forbid"}, only the rules set; None: no commit rules.
         "commitRules": commit_rules(entry.get("commitRules")),
+        # A command run in the worktree before finish pushes anything; None: no check.
+        "preFinish": entry["preFinish"].strip() if isinstance(entry.get("preFinish"), str) and entry["preFinish"].strip() else None,
+        # grove release's section (grove_release.py): None until set; the defaults are detected when it runs.
+        "release": entry["release"] if isinstance(entry.get("release"), dict) and entry["release"] else None,
     }
 
 
@@ -3543,6 +3695,326 @@ def restart_refused(kind: str, where: str, repo: str, folder: str, mode: str) ->
                 f"and grove open {repo} {folder} --mode {mode}, which starts it in {mode}.")
 
 
+# --- AI subscription accounts -----------------------------------------------------
+# config.json's "accounts" runs some repos' agents on another subscription, at the
+# same time as the rest: {"accounts": {"org": {"agent": "agy", "isolate": "agy-state"},
+# "default": {}}, "accountFor": {"scopes": {"work": "org"}, "repos": {"<repo>": "org"}}}.
+# A repo's own entry wins over its scope's, as in "identities"; a repo with none uses
+# "default" (today's behaviour). Each agent is kept apart its own way (ISOLATIONS).
+# Without "accounts" nothing here does anything.
+
+ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login")
+# isolate: how the account's agent is kept apart from the others.
+#   claude-config: its own CLAUDE_CONFIG_DIR (sign-in, history, memory), linked to the shared rules
+#   agy-state:     Antigravity's state folder bound over ~/.gemini/antigravity-cli under bwrap, no D-Bus (Linux)
+#   env:           per-workspace environment from "env" (secrets broker names), no folder
+ISOLATIONS = {"claude-config": "claude", "agy-state": "agy", "env": None}
+# What a Claude Code account folder shares with ~/.claude: the rules are the same on every account.
+CLAUDE_SHARED = ("CLAUDE.md", "skills", "hooks", "commands", "agents", "settings.json")
+# The default way to sign in, by agent: its arguments (an account's "login" replaces them).
+LOGIN_ARGS = {"claude": ["auth", "login"], "agy": []}
+
+
+def accounts_config() -> dict:
+    """config.json's "accounts" and "accountFor", checked: {} when there is no
+    "accounts", else {"accounts": {name: {...}}, "scopes": {...}, "repos": {...}}."""
+    data = config_data()
+    raw = data.get("accounts")
+    if raw is None:
+        return {}
+    where = f'{CONFIG_PATH}: "accounts"'
+    if not isinstance(raw, dict):
+        raise Fail(f'{where} is an object of account name to its settings: {{"org": {{"agent": "agy", "isolate": "agy-state"}}, "default": {{}}}}.')
+    accounts: dict = {}
+    for name, v in raw.items():
+        if not isinstance(v, dict):
+            raise Fail(f'{where}, "{name}": an object, {{}} for the default sign-in.')
+        if bad := [k for k in v if k not in ACCOUNT_KEYS]:
+            raise Fail(f'{where}, "{name}": "{bad[0]}" is not a setting ({", ".join(ACCOUNT_KEYS)}).')
+        acct = dict(v)
+        if "agent" in acct:
+            acct["agent"] = check_agent(acct["agent"], f'{where}, "{name}": "agent"') if isinstance(acct["agent"], str) else \
+                check_agent("", f'{where}, "{name}": "agent"')
+        if "isolate" in acct and acct["isolate"] not in ISOLATIONS:
+            raise Fail(f'{where}, "{name}": "isolate" is one of {", ".join(ISOLATIONS)}, not {json.dumps(acct["isolate"])}.')
+        if "dir" in acct and (not isinstance(acct["dir"], str) or not Path(acct["dir"]).is_absolute()):
+            raise Fail(f'{where}, "{name}": "dir" is an absolute folder path.')
+        if "login" in acct and not (isinstance(acct["login"], list) and all(isinstance(x, str) for x in acct["login"])):
+            raise Fail(f'{where}, "{name}": "login" is a list of arguments for the agent\'s sign-in.')
+        env = acct.get("env")
+        if env is not None:
+            if not isinstance(env, dict) or not all(isinstance(s, dict) and isinstance(s.get("secret"), str) and s["secret"].strip()
+                                                    for s in env.values()):
+                raise Fail(f'{where}, "{name}": "env" maps a variable to {{"secret": "<name>"}}: the value comes from grove secret, never from config.json.')
+        if acct.get("isolate") == "env" and not env:
+            raise Fail(f'{where}, "{name}": "isolate": "env" needs an "env".')
+        if env and "isolate" in acct and acct["isolate"] != "env":
+            raise Fail(f'{where}, "{name}": "env" goes with "isolate": "env".')
+        accounts[name] = acct
+    wherefor = f'{CONFIG_PATH}: "accountFor"'
+    pick = data.get("accountFor") or {}
+    if not isinstance(pick, dict) or bad_keys(pick, ("scopes", "repos")):
+        raise Fail(f'{wherefor} is {{"scopes": {{"work": "org"}}, "repos": {{"<repo>": "org"}}}}.')
+    out = {"accounts": accounts, "scopes": {}, "repos": {}}
+    for part in ("scopes", "repos"):
+        m = pick.get(part) or {}
+        if not isinstance(m, dict):
+            raise Fail(f'{wherefor}, "{part}" is an object of {part[:-1]} to account name.')
+        for k, name in m.items():
+            if name not in accounts and name != "default":
+                raise Fail(f'{wherefor}, "{part}", "{k}": no account "{name}" in "accounts" ({", ".join(accounts) or "none"}).')
+            out[part][k.lower() if part == "repos" else k] = name
+    return out
+
+
+def bad_keys(d: dict, allowed: tuple) -> list:
+    return [k for k in d if k not in allowed]
+
+
+def account_for(entry: dict, cfg: dict | None = None) -> dict | None:
+    """The account a repo's agents run on: {"name", "from", **settings} (from:
+    "repo <name>", "scope <scope>" or "default"), the repo's own over its scope's,
+    else "default" (no isolation, today's behaviour). None when no "accounts" is configured."""
+    cfg = accounts_config() if cfg is None else cfg
+    if not cfg:
+        return None
+    name, why = None, "default"
+    if (n := cfg["repos"].get(entry["name"].lower())):
+        name, why = n, f"repo {entry['name']}"
+    elif (n := cfg["scopes"].get(policy(entry)["scope"])):
+        name, why = n, f"scope {policy(entry)['scope']}"
+    name = name or "default"
+    return {"name": name, "from": why, **cfg["accounts"].get(name, {})}
+
+
+def account_isolation(acct: dict) -> str | None:
+    """The isolation an account uses: its "isolate", else the one its agent needs, None for none."""
+    if acct.get("isolate"):
+        return acct["isolate"]
+    if acct.get("env"):
+        return "env"
+    if acct["name"] == "default":
+        return None
+    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent") or default_agent())
+
+
+def account_dir(acct: dict) -> Path:
+    return Path(acct["dir"]) if acct.get("dir") else STATE_DIR / "accounts" / acct["name"]
+
+
+def account_claude_dir(acct: dict) -> Path | None:
+    """The CLAUDE_CONFIG_DIR of an account that has one, else None."""
+    return account_dir(acct) / "claude" if account_isolation(acct) == "claude-config" else None
+
+
+def account_for_path(path: Path) -> dict | None:
+    """The account of the repo a worktree belongs to (<dev>/<repo>/<folder>), None without accounts or a listed repo."""
+    try:
+        if not accounts_config():
+            return None
+        entry = find_repo(Path(path).resolve().parent.name)
+    except (Fail, OSError):
+        return None
+    return account_for(entry) if entry else None
+
+
+def claude_account_dir(entry: dict | None) -> Path | None:
+    """The Claude Code folder of a repo's account, None for the launcher's own."""
+    acct = account_for(entry) if entry else None
+    return account_claude_dir(acct) if acct else None
+
+
+def claude_home_for(path: Path | None = None) -> Path:
+    """The Claude Code folder holding a worktree's sessions: its account's, else the launcher's (CLAUDE_CONFIG_DIR or ~/.claude)."""
+    acct = account_for_path(path) if path else None
+    return (acct and account_claude_dir(acct)) or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def claude_homes() -> list[Path]:
+    """Every Claude Code folder sessions may live in: the launcher's, then each account's."""
+    homes = [Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")]
+    try:
+        cfg = accounts_config()
+        for name, a in (cfg.get("accounts") or {}).items():
+            d = account_claude_dir({"name": name, **a})
+            if d and d not in homes:
+                homes.append(d)
+    except Fail:
+        return homes
+    return homes
+
+
+def link_shared_claude(acct: dict) -> list[str]:
+    """Link an account's Claude Code folder to the shared global rules, skills,
+    hooks and settings of ~/.claude, so every account follows the same ones. An
+    entry that already exists in the account folder is left as it is. Returns what was linked."""
+    home, shared = account_claude_dir(acct), Path.home() / ".claude"
+    home.mkdir(parents=True, exist_ok=True)
+    linked = []
+    for name in CLAUDE_SHARED:
+        src, dst = shared / name, home / name
+        if src.exists() and not (dst.exists() or dst.is_symlink()):
+            try:
+                dst.symlink_to(src, target_is_directory=src.is_dir())
+                linked.append(name)
+            except OSError as e:
+                warn(f"could not link {dst} to {src}: {e}")
+    return linked
+
+
+def agy_state(acct: dict) -> Path:
+    return account_dir(acct) / "antigravity-cli"
+
+
+def account_signed_in(acct: dict) -> tuple[bool, str]:
+    """(signed in, what to do when not) for an account, read from files only: never a token's value."""
+    iso = account_isolation(acct)
+    login = f"grove account login {acct['name']}"
+    if iso == "claude-config":
+        home = account_claude_dir(acct)
+        if (home / ".credentials.json").is_file():
+            return True, ""
+        try:
+            data = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("oauthAccount"):
+                return True, ""
+        except (OSError, ValueError):
+            pass
+        return False, f"it is not signed in: {login}"
+    if iso == "agy-state":
+        if (agy_state(acct) / "antigravity-oauth-token").is_file():
+            return True, ""
+        return False, f"it is not signed in: {login}"
+    if iso == "env":
+        return True, ""  # the secrets are fetched when the agent starts
+    return True, ""
+
+
+def isolation_refusal(acct: dict, kind: str) -> str | None:
+    """Why an account cannot start this agent kind, or None."""
+    iso = account_isolation(acct)
+    if iso is None:
+        return None
+    needs = ISOLATIONS[iso]
+    if needs and kind != needs:
+        return (f"it keeps {agent_name_of(needs)} apart ({iso}), not {agent_name_of(kind)}: "
+                f"start {agent_name_of(needs)}, or give the repo another account")
+    if iso == "agy-state":
+        if not sys.platform.startswith("linux"):
+            return "Antigravity's isolation needs bwrap, which is Linux only"
+        if not shutil.which("bwrap"):
+            return "Antigravity's isolation needs bwrap, which is not installed"
+    return None
+
+
+def bwrap_argv(acct: dict, real: list[str]) -> list[str]:
+    """The bwrap command that runs real (an Antigravity command) with the
+    account's state folder over ~/.gemini/antigravity-cli and no D-Bus session
+    bus, so its sign-in comes from the folder and never from the desktop keyring."""
+    home = Path.home()
+    argv = ["bwrap", "--dev-bind", "/", "/", "--bind", str(agy_state(acct)), str(home / ".gemini" / "antigravity-cli")]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.exists(os.path.join(runtime, "bus")):
+        argv += ["--ro-bind", "/dev/null", os.path.join(runtime, "bus")]
+    return [*argv, "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--chdir", os.getcwd(), "--", *real]
+
+
+def account_bin_dirs() -> list[Path]:
+    """Every account's folder of generated programs (<account>/bin), which a real program is never looked up in."""
+    try:
+        cfg = accounts_config()
+    except Fail:
+        return []
+    return [account_dir({"name": n, **a}) / "bin" for n, a in (cfg.get("accounts") or {}).items()]
+
+
+def real_program(name: str) -> str | None:
+    """The program name resolves to on PATH, leaving out every account's generated ones: a
+    shim of one account must never run another's."""
+    skip = {os.path.normcase(os.path.abspath(d)) for d in account_bin_dirs()}
+    path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.normcase(os.path.abspath(p)) not in skip)
+    return shutil.which(name, path=path)
+
+
+def write_shim(acct: dict, kind: str, prefix: list[str]) -> Path:
+    """Write <account>/bin/<kind>, a script that runs the real program with prefix (a
+    command, shell-quoted here) in front of it, and return its folder. Idempotent."""
+    import shlex
+    real = real_program(kind)
+    if not real:
+        raise Fail(f"Account {acct['name']}: {kind} is not installed (not on PATH).")
+    bindir = account_dir(acct) / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(["#!/bin/sh", f"# grove account {acct['name']}: written by grove, rewritten at every start.",
+                      f'exec {shlex.join(prefix)} -- {shlex.quote(real)} "$@"', ""])
+    shim = bindir / kind
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+    return bindir
+
+
+def agy_shim(acct: dict) -> Path:
+    """The shim folder that runs the real agy under bwrap in the account's isolation (herdr,
+    resume and /model switches all run "agy", so they run inside it)."""
+    state, gemini = agy_state(acct), Path.home() / ".gemini" / "antigravity-cli"
+    state.mkdir(parents=True, exist_ok=True)
+    gemini.mkdir(parents=True, exist_ok=True)  # the mount point
+    prefix = ["bwrap", "--dev-bind", "/", "/", "--bind", str(state), str(gemini)]
+    shim = account_dir(acct) / "bin" / "agy"
+    import shlex
+    real = real_program("agy")
+    if not real:
+        raise Fail(f"Account {acct['name']}: agy is not installed (not on PATH).")
+    text = "\n".join([
+        "#!/bin/sh", f"# grove account {acct['name']}: Antigravity with its own state folder and no desktop keyring.",
+        'if [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then',
+        f'  exec {shlex.join(prefix)} --ro-bind /dev/null "$XDG_RUNTIME_DIR/bus" --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"',
+        "fi",
+        f'exec {shlex.join(prefix)} --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.quote(real)} "$@"', ""])
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+    return shim.parent
+
+
+def env_shim(acct: dict, kind: str) -> Path:
+    """The shim folder whose program for kind asks the secrets broker for the account's variables as
+    it starts and runs the real one with them in its own environment only: a value never goes on a
+    command line (herdr's, a process listing) or into a message, and is not kept anywhere."""
+    if os.name == "nt":
+        raise Fail(f"Account {acct['name']}: an environment account needs a POSIX shell, which Windows has not.")
+    prefix = [sys.executable, str(Path(__file__).resolve()), "secret", "run"]
+    for var, src in acct["env"].items():
+        prefix += ["--env", f"{var}={src['secret']}"]
+    return write_shim(acct, kind, prefix)
+
+
+def account_env(entry: dict, kind: str) -> list[str]:
+    """The KEY=VALUE environment an agent of kind starts with on a repo's account:
+    [] without "accounts" or on "default". Raises Fail, naming why and what to do,
+    when the account cannot start the agent or is not signed in: never another
+    account's sign-in instead. Creates the account's folders and links."""
+    acct = account_for(entry)
+    if not acct or account_isolation(acct) is None:
+        return []
+    refusal = isolation_refusal(acct, kind)
+    if refusal:
+        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), but {refusal}.")
+    iso = account_isolation(acct)
+    if iso == "env":  # no value is read here: the shim asks for them as the agent starts
+        return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
+    if iso == "claude-config":
+        link_shared_claude(acct)
+    signed, todo = account_signed_in(acct)
+    if not signed:
+        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), and {todo}. No agent was started, and none uses another account.")
+    if iso == "claude-config":
+        return [f"CLAUDE_CONFIG_DIR={account_claude_dir(acct)}"]
+    return [f"PATH={agy_shim(acct)}{os.pathsep}{os.environ.get('PATH', '')}"]
+
+
 def restart_agent(path: Path, pane: dict, mode: str) -> None:
     """Quit the idle agent in pane (/exit) and start it again in the same pane
     in mode, continuing its session, on the model it ran. Never on Windows
@@ -3553,7 +4025,7 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     model, resume = None, ["--continue"]
     if kind == "claude":
         # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
-        sessions = tui_module("mode").Sessions()
+        sessions = tui_module("mode").Sessions(extra=claude_homes()[1:])
         resume = []
         if pane.get("session") and sessions.find(pane["session"]):
             resume = ["--resume", pane["session"]]
@@ -3622,10 +4094,14 @@ def recorded_agent(path: Path) -> str | None:
 
 def worktree_agent(path: Path, asked: str | None = None) -> str:
     """The agent kind to start in the worktree: --agent, else the one grove
-    started there before, else the default."""
+    started there before, else its repo's account's agent (config.json's
+    "accounts"), else the default."""
     if asked:
         return check_agent(asked, "--agent")
-    return recorded_agent(path) or default_agent()
+    if recorded := recorded_agent(path):
+        return recorded
+    acct = account_for_path(path)
+    return acct["agent"] if acct and acct.get("agent") else default_agent()
 
 
 def record_agent(path: Path, kind: str) -> None:
@@ -3648,16 +4124,17 @@ def _update_json(cfg: Path, change) -> bool:
     cfg.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg.with_name(cfg.name + ".grove-tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg)
+    grove_fs.replace(tmp, cfg)
     return True
 
 
-def trust_folder(path: Path, kind: str = "claude") -> None:
+def trust_folder(path: Path, kind: str = "claude", claude_dir: Path | None = None) -> None:
     """Pre-trust a worktree for the agent grove starts there, so it starts
     without the folder trust prompt: Claude Code's .claude.json
     (hasTrustDialogAccepted; in CLAUDE_CONFIG_DIR when it is set, else the home
     folder), Antigravity's settings.json (trustedWorkspaces), Codex's
-    config.toml (trust_level, codex_trust).
+    config.toml (trust_level, codex_trust). claude_dir: the Claude Code folder of the
+    worktree's account, instead of the launcher's.
     Best effort: a warning on failure, and a file that is unreadable is left alone."""
     def claude(data: dict) -> bool:
         entry = data.setdefault("projects", {}).setdefault(str(path), {})
@@ -3676,7 +4153,7 @@ def trust_folder(path: Path, kind: str = "claude") -> None:
         return True
 
     if kind == "claude":
-        cfg, change = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json", claude
+        cfg, change = (claude_dir or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())) / ".claude.json", claude
     elif kind == "agy":
         cfg, change = AGY_SETTINGS, agy
     elif kind == "codex":
@@ -3722,7 +4199,7 @@ def codex_trust(path: Path) -> None:
                 raise ValueError(f"it would not parse with the trust added ({e}), so grove leaves it alone")
         tmp = cfg.with_name(cfg.name + ".grove-tmp")
         tmp.write_text(new, encoding="utf-8")
-        os.replace(tmp, cfg)
+        grove_fs.replace(tmp, cfg)
         print(f"  trusted {path} for Codex")
     except (OSError, ValueError) as e:
         warn(f"could not pre-trust {path} for Codex ({cfg}): {e}")
@@ -3753,8 +4230,11 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             else:
                 note(f"  herdr workspace {existing[0]['workspace_id']} is already labelled \"{label}\"; left as it is.")
             return True
-        trust_folder(path, agent_kind)
+        entry = find_repo(repo) if accounts_config() else None  # no "accounts": the repo list is not read
+        account = account_env(entry, agent_kind) if entry else []  # refuses an account that is not signed in
+        trust_folder(path, agent_kind, claude_account_dir(entry))
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
+        agent_env = [*account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
                      *[x for kv in agent_env for x in ("--env", kv)])
         wid, pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
@@ -4386,15 +4866,16 @@ TURN_CAP = 2000         # characters of one message, at most
 SCREEN_LINES = 300      # lines of terminal read from an agent grove has no transcript reader for
 
 
-def claude_projects() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+def claude_projects(path: Path | None = None) -> Path:
+    """The projects folder of the Claude Code a worktree runs: its account's (config.json's "accounts"), else the launcher's."""
+    return claude_home_for(path) / "projects"
 
 
 def claude_transcript(path: Path, session: str | None) -> Path | None:
     """A Claude Code session's transcript: by herdr's session id when it has
     one, else the newest one of the worktree's own projects folder (Claude Code
     names it for the folder, every character that is not a letter or digit a -)."""
-    projects = claude_projects()
+    projects = claude_projects(path)
     if session and re.match(r"^[0-9a-fA-F-]{36}$", session):
         found = next((p for p in projects.glob(f"*/{session}.jsonl") if p.is_file()), None)
         if found:
@@ -4699,8 +5180,11 @@ def cmd_switch_agent(a) -> None:
     if anchor is None:
         raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}: grove close {repo} {path.name}, "
                    f"then grove switch-agent {repo} {path.name} {to_kind} opens one.")
+    entry = find_repo(repo) if accounts_config() else None
+    account = account_env(entry, to_kind) if entry else []  # refuses an account that is not signed in
     agent_args, agent_env = agent_command(to_kind, model, prompt)
-    trust_folder(path, to_kind)
+    agent_env = [*account, *agent_env]
+    trust_folder(path, to_kind, claude_account_dir(entry))
     try:
         # A new pane beside the old one first, so the workspace (and any other
         # pane in it, a server say) stays open while the old agent goes.
@@ -4788,6 +5272,8 @@ def cmd_open(a) -> None:
     if not herdr_bin():
         raise Fail("grove open works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
     if getattr(a, "machine", None):
+        if getattr(a, "prompt", None) is not None or getattr(a, "prompt_file", None) is not None:
+            raise Fail("grove open --prompt works on this machine only: run grove open there to deliver it.")
         if not a.repo or not a.target:
             raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
         label = herdr_machine_of(a.machine)
@@ -4809,9 +5295,63 @@ def cmd_open(a) -> None:
                    f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
+    prompt = open_prompt(a)
+    if prompt and open_prompt_to_running(repo, path, prompt, max(0, getattr(a, "wait", 0) or 0), focus=not getattr(a, "no_focus", False)):
+        return
     if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
-                      agent=asked_agent(a), mode=getattr(a, "mode", None)):
+                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt):
         raise Fail(f"herdr would not open a workspace for {path}.")
+
+
+def open_prompt(a) -> str | None:
+    """grove open's --prompt text, or --prompt-file's contents (- reads stdin); None without either."""
+    text, file = getattr(a, "prompt", None), getattr(a, "prompt_file", None)
+    if text is not None and file is not None:
+        raise Fail("grove open: give --prompt or --prompt-file, not both.")
+    if file is not None:
+        try:
+            text = sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8")
+        except OSError as e:
+            raise Fail(f"grove open --prompt-file {file}: {e}") from None
+    if text is not None and not text.strip():
+        raise Fail("grove open: the prompt is empty.")
+    return text.strip() if text is not None else None
+
+
+def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, focus: bool = False) -> bool:
+    """Type prompt into the idle agent of the worktree's open herdr workspace, as its next
+    message. False when no workspace is open there (herdr_open then starts the agent with
+    it as its first message); Fail while the agent is working or waiting on a prompt, or
+    when the workspace has no agent, nothing sent."""
+    scan = herdr_scan(repo, path)
+    if scan is None:
+        raise Fail(f"herdr could not say what runs in {path}.")
+    spaces, panes = scan
+    if not spaces:
+        return False
+    own = {w["workspace_id"] for w in spaces}  # its workspace's agents only, not another's that works in its folder
+    kinds = {k for k in (herdr_start_kind(k) for k in agent_specs()) if k}
+    agents = [p for p in panes if p["workspace_id"] in own and p.get("agent") in kinds]
+    if not agents:
+        raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
+                   f"then grove open {repo} {path.name} --prompt ... starts one with it.")
+    agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+    pane = agents[-1]  # the one that least needs you
+    deadline = time.time() + wait
+    while pane["status"] not in ("idle", "done"):
+        if time.time() >= deadline:
+            raise Fail(f"The {pane['agent']} in {pane['workspace'] or pane['pane_id']} is {pane['status']}: nothing was sent; "
+                       "try again when it is idle (grove open --wait <seconds> waits for it).")
+        time.sleep(1)
+        scan = herdr_scan(repo, path)
+        now = [p for p in (scan[1] if scan else []) if p["pane_id"] == pane["pane_id"]]
+        pane = now[0] if now else pane
+    herdr("pane", "send-text", pane["pane_id"], prompt)
+    herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    if focus:
+        herdr("workspace", "focus", pane["workspace_id"])
+    ok(f"Sent the prompt to the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}).")
+    return True
 
 
 def cmd_close(a) -> None:
@@ -6132,6 +6672,8 @@ def cmd_publish(a) -> None:
         git("rebase", "--abort", cwd=path)
         raise Fail(f"Rebase on origin/{target} hit conflicts and was aborted; nothing was pushed. Resolve with 'git rebase origin/{target}' in {path}.")
     count = git_count(f"origin/{target}..HEAD", path)
+    if count:
+        run_pre_finish(a.repo, path, bool(getattr(a, "skip_pre_finish", False)))
     if count and not getattr(a, "anyway", False) and (why := "\n".join(
             w for w in (identity_refusal(path, a.repo, [f"origin/{target}..HEAD"]),
                         commit_rules_refusal(path, a.repo, [f"origin/{target}..HEAD"], f"origin/{target}")) if w)):
@@ -6151,6 +6693,128 @@ def cmd_publish(a) -> None:
     ok(f"{pushed}. main is at {git_out('log', '--oneline', '-1', cwd=base)}. Clean up with grove remove (in it: removed once its tab closes) or grove remove {a.repo} {branch}.")
     if not quick:
         print("  No PR, so the ticket was not moved: move it as its state says (the /finish-ticket skill does).")
+
+
+# --- commands: pre-finish -------------------------------------------------------
+# A repo's "preFinish" policy is a command (style checks, a patch checker, the
+# project's own precheck) that must pass before anything is pushed. /finish-ticket
+# runs grove pre-finish before its push, grove publish runs it itself.
+
+def _file_digest(p: Path, _seen: frozenset[str] = frozenset()) -> tuple:
+    """Content fingerprint of one worktree path (never follows symlinks)."""
+    import hashlib
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return ("missing",)
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("link", os.readlink(p))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(st.st_mode):
+        if (p / ".git").exists():
+            return ("gitdir", stat.S_IMODE(st.st_mode), worktree_snapshot(p, _seen))
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
+    h = hashlib.sha256()
+    try:
+        with open(p, "rb") as f:
+            while chunk := f.read(65536):
+                h.update(chunk)
+    except OSError:
+        return ("unreadable", stat.S_IMODE(st.st_mode))
+    return ("file", stat.S_IMODE(st.st_mode), h.hexdigest())
+
+
+def worktree_snapshot(path: Path, _seen: frozenset[str] = frozenset()) -> tuple[bytes, dict[str, tuple]]:
+    """State of a worktree: git status --porcelain=v2 (HEAD, index hashes, modes,
+    untracked paths) plus content digests of every dirty or untracked path (and
+    nested snapshots of dirty submodules), so a second edit to an already-modified,
+    untracked, or submodule file is still detected."""
+    key = os.path.realpath(path)
+    if key in _seen:
+        return b"", {}
+    seen = _seen | {key}
+    raw = git_bytes("status", "--porcelain=v2", "--branch", "-uall", "-z", cwd=path)
+    if not raw:
+        return raw, {}
+    root: Path | None = None
+    digests: dict[str, tuple] = {}
+    records = iter(raw.split(b"\0"))
+    for rec in records:
+        if not rec or rec.startswith(b"#"):
+            continue
+        kind = rec[:1]
+        if kind == b"1":
+            parts = rec.split(b" ", 8)
+            rel_b = parts[8] if len(parts) > 8 else b""
+        elif kind == b"2":
+            parts = rec.split(b" ", 9)
+            rel_b = parts[9] if len(parts) > 9 else b""
+            next(records, None)  # skip <origPath>
+        elif kind == b"u":
+            parts = rec.split(b" ", 10)
+            rel_b = parts[10] if len(parts) > 10 else b""
+        elif kind == b"?":
+            rel_b = rec[2:]
+        else:
+            continue
+        if rel_b:
+            if root is None:
+                top = git_bytes("rev-parse", "--show-toplevel", cwd=path).rstrip(b"\r\n")
+                root = Path(os.fsdecode(top)) if top else path
+            rel = os.fsdecode(rel_b)
+            digests[rel] = _file_digest(root / rel, seen)
+    return raw, digests
+
+
+def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
+    """Run the repo's preFinish command in path. Returns "" when there is none or
+    it passed, else the line for the PR body (skipped). A failure raises Fail,
+    its output already shown, so nothing is pushed."""
+    entry = find_repo(repo)
+    command = policy(entry)["preFinish"] if entry else None
+    if not command:
+        return ""
+    if skip:
+        warn(f"preFinish skipped (--skip-pre-finish): {command}")
+        return f"preFinish check skipped (`{command}` was not run before this push)."
+    step(f"preFinish: {command}")
+    before = worktree_snapshot(path)
+    try:
+        # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
+        code = subprocess.run(command, shell=True, cwd=path).returncode
+    except OSError as e:
+        raise Fail(f"preFinish could not start ({command}): {e}. Nothing was pushed.") from None
+    if code == 127 or (os.name == "nt" and code == 9009):
+        raise Fail(f"preFinish command not found ({command}), exit {code}. Nothing was pushed. Fix the policy (grove policy {repo} --set preFinish=...), "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if code:
+        raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
+                   f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
+    if worktree_snapshot(path) != before:
+        raise Fail(f"preFinish changed the worktree ({command}): its edits are not in the commits, so they would stay behind. "
+                   f"Nothing was pushed. Review and commit them, then finish again.")
+    ok("preFinish passed")
+    return ""
+
+
+def cmd_pre_finish(a) -> None:
+    """grove pre-finish [path] [--skip-pre-finish]: the repo's preFinish check,
+    for /finish-ticket before it pushes. With --skip-pre-finish it runs nothing
+    and prints the line the PR body must carry."""
+    path = Path(a.path).resolve() if a.path else here_checkout()[1]
+    try:
+        repo = path.relative_to(os.path.realpath(DEV_ROOT)).parts[0]
+    except ValueError:
+        raise Fail(f"{path} is not under {DEV_ROOT} (<repo>/<folder>).") from None
+    line = run_pre_finish(repo, path, a.skip_pre_finish)
+    if line:
+        print(f"PR body line: {line}")
+    elif not (find_repo(repo) and policy(find_repo(repo))["preFinish"]):
+        print(f"  No preFinish check for {repo}: nothing to run.")
 
 
 # --- commands: review checkouts -----------------------------------------------
@@ -6234,15 +6898,16 @@ def cmd_new_review(a) -> None:
     pr, why = gh_pr(base, n, slug=where)
     if pr is None:
         raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    no_install = bool(getattr(a, "no_install", False))  # an outside fork's PR in bot mode: its code is read, never built or run
     if path.exists():
-        refresh_review(a.repo, base, path, n, pr, remote)
+        refresh_review(a.repo, base, path, n, pr, remote, no_install)
         return
     if pr["state"] != "OPEN":
         warn(f"PR #{n} is {pr['state'].lower()}; checking it out anyway.")
     assert_base_on_clean_main(base)
     setup = worktree_setup(a.repo)
     check_copies(base, setup)
-    steps = 6 if herdr_bin() else 5
+    steps = 6 if herdr_bin() and not getattr(a, "no_open", False) else 5  # no_open: grove review opens no workspace or agent
     step(f"1/{steps} git pull  ({base})")
     git("pull", "--ff-only", cwd=base, check=True)
     step(f"2/{steps} fetch PR #{n}'s head ({pr['headRefName']})")
@@ -6250,7 +6915,11 @@ def cmd_new_review(a) -> None:
     step(f"3/{steps} git worktree add --detach {path} {sha[:8]}   (no local branch)")
     git("worktree", "add", "--detach", str(path), sha, cwd=base, check=True)
     step(f"4/{steps} dependencies")
-    install_dependencies(a.repo, base, path, setup, review=True)
+    if no_install:
+        dim("  skipped: this PR is from an outside fork, so nothing of it is built or run here (a read-only review)." if not getattr(a, "defer_install", False)
+            else "  skipped for now: a tiered review installs only once it has chosen the full review.")
+    else:
+        install_dependencies(a.repo, base, path, setup, review=True)
     hint_ignored(a.repo, base, path)
     dim("  Data and caches stay in main; see the Data lives once rule.")
     opened = steps == 6 and herdr_open(a.repo, path, f"5/{steps}", model=getattr(a, "model", None), agent=asked_agent(a),
@@ -6259,7 +6928,7 @@ def cmd_new_review(a) -> None:
     review_ready_notes(a.repo, n, pr)
 
 
-def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin") -> None:
+def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: str = "origin", no_install: bool = False) -> None:
     """new-review for a checkout that exists: move it to the PR's current head,
     for a second look after the author pushed."""
     if not any(os.path.realpath(p) == os.path.realpath(path) for p, _ in open_worktrees(repo)):
@@ -6285,15 +6954,444 @@ def refresh_review(repo: str, base: Path, path: Path, n: str, pr: dict, remote: 
     init_submodules(path)  # a PR that moves a submodule's pin: the checkout shows the PR's
     deps = ["package-lock.json", *PYTHON_FILES]
     changed = git_out("diff", "--name-only", head, sha, "--", *deps, cwd=path).split()
-    if changed:
+    if changed and no_install:
+        dim(f"  {', '.join(changed)} changed: not installed (an outside fork's PR is never built or run here).")
+    elif changed:
         print(f"  {', '.join(changed)} changed:")
         setup = worktree_setup(repo)
         check_copies(base, setup)
         install_dependencies(repo, base, path, setup, review=True)
-    elif is_dir_link(path / ".venv"):
+    elif is_dir_link(path / ".venv") and not no_install:
         build_venv(base, path, True, worktree_setup(repo)["python"][0])  # a checkout from before worktrees had their own venv
     ok(f"{path} is at PR #{n}'s head.")
     review_ready_notes(repo, n, pr)
+
+
+# --- grove review: the PR reviewer (grove_review.py, GH-75) ---------------------------
+
+REVIEW_DIR = STATE_DIR / "review"
+
+
+def bot_review_file(slug: str, n: str) -> Path:
+    """One file per PR (so two reviews finishing together never overwrite each other's), named by the GitHub repo."""
+    return REVIEW_DIR / "last" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.json")
+
+
+def bot_review_last(slug: str, n: str) -> dict:
+    """What the last posted review of this PR covered: {"sha", "blockers"}."""
+    try:
+        return json.loads(bot_review_file(slug, n).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def bot_review_remember(slug: str, n: str, sha: str, blockers: list[str]) -> None:
+    path = bot_review_file(slug, n)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"sha": sha, "blockers": blockers}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "reply") -> Path:
+    """The agent's reply as it came, beside the review state, so a refused one can be read.
+    One file per run (a time and the process in the name): a repeated review never replaces an earlier reply."""
+    path = REVIEW_DIR / "raw" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}-{sha[:12]}-{time.time_ns()}-{os.getpid()}-{kind}.txt")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(reply, encoding="utf-8")
+    except OSError:
+        pass  # a reply that cannot be saved is still reviewed
+    return path
+
+
+def review_lock(slug: str, n: str):
+    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
+    released after; one left by a process that is gone is taken over."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def held():
+        path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mine = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
+        try:
+            for _ in range(2):
+                try:
+                    os.link(mine, path)  # atomic: it exists with its content, or another process holds it
+                    break
+                except FileExistsError:
+                    try:
+                        pid = int(path.read_text(encoding="utf-8").strip() or 0)
+                    except (OSError, ValueError):
+                        pid = 0
+                    import psutil
+                    if pid and psutil.pid_exists(pid):
+                        raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
+                    path.unlink(missing_ok=True)  # its owner is gone
+            else:
+                raise Fail(f"Cannot take the review lock {path}.")
+        finally:
+            mine.unlink(missing_ok=True)
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)
+    return held()
+
+
+def review_app_poster(gr, post: bool):
+    """The GitHub App poster when one is configured (config.json "reviewApp") and a post is asked for, else None.
+    Its key must already be in the environment (grove secret run), so a missing one is found before any work is done."""
+    app = gr.app_config(config_data())
+    if not (post and app):
+        os.environ.pop(gr.APP_KEY_ENV, None)  # a key given for nothing is not kept either
+        return None
+    pem = os.environ.pop(gr.APP_KEY_ENV, "")  # out of the environment now: the checkout's installs and the agent never inherit it
+    if not pem.strip():
+        pem = sibling_module("grove_secret").kept_value(gr.APP_KEY_ENV, say=lambda m: print(m, file=sys.stderr))  # kept here: no phone
+    if not pem.strip():
+        raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
+                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post (asks the phone once for this run)")
+    return gr.AppPoster(app, pem)
+
+
+def review_triage_env(gr, held: str = ""):
+    """The environment triage reads its key from: a copy with `held` (the key cmd_review took out of os.environ, from grove
+    secret run), or None (the process's own) when it still holds the key, else a copy with a kept key (grove secret keep)
+    for this one step. A key is never left in os.environ while the checkout installs the PR's dependencies."""
+    name = gr.ENV_PREFIX + "TRIAGE_KEY"
+    if held:
+        return {name: held}
+    if os.environ.get(name):
+        return None
+    say = lambda m: print(m + " This review runs on triage's defaults.", file=sys.stderr)  # noqa: E731
+    kept = sibling_module("grove_secret").kept_value(name, say=say)
+    return {name: kept} if kept else None
+
+
+def cmd_review(a) -> None:
+    """grove review <repo> <PR> [--post]: review a PR in bot mode and print the verdict (nothing is posted without --post)."""
+    gr = sibling_module("grove_review")
+    # Both keys leave os.environ now: the checkout's installs run a PR's scripts, which must not inherit them.
+    triage_key = os.environ.pop(gr.ENV_PREFIX + "TRIAGE_KEY", "")
+    poster = review_app_poster(gr, a.post)
+    entry = find_repo(a.repo)
+    if not (entry and policy(entry)["autoReview"]):
+        raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
+    where, _ = review_home(a.repo, ticket_base(a.repo), getattr(a, "pr_repo", None) or "")
+    with review_lock(where, pr_number(a.pr)):  # a dry run refreshes the same review-PR<N> checkout a posted review reads
+        return review_pr(a, gr, poster, triage_key)
+
+
+def skip_noted(slug: str, n: str, sha: str | None = None) -> str:
+    """The head a skip note was posted for (none: ""); with sha, remember it."""
+    path = REVIEW_DIR / "skipped" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.txt")
+    if sha is None:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sha, encoding="utf-8")
+    return sha
+
+
+def review_files(path: Path, rng: str) -> tuple[list[str], int, list[str]]:
+    """(paths, lines changed, special paths) of the whole PR, from the checkout; both sides of a rename are listed, a
+    binary file counts as huge. Special: a symlink (120000), a submodule (160000), an executable (100755) or a changed
+    file mode, whatever the file is called: never low risk."""
+    names = [x for x in git_out("diff", "--name-only", "--no-renames", rng, cwd=path).splitlines() if x]
+    lines = 0
+    for row in git_out("diff", "--numstat", "--no-renames", rng, cwd=path).splitlines():
+        a, _, rest = row.partition("\t")
+        b = rest.partition("\t")[0]
+        lines += 10**6 if a == "-" or b == "-" else int(a) + int(b)
+    special = []
+    for row in git_out("diff", "--raw", "--no-renames", rng, cwd=path).splitlines():
+        meta, _, name = row.partition("\t")
+        fields = meta.lstrip(":").split()
+        if len(fields) < 2 or not name:
+            continue
+        old, new = fields[0], fields[1]
+        if {old, new} & {"120000", "160000", "100755"} or (old != new and "000000" not in (old, new)):
+            special.append(name)
+    return names, lines, special
+
+
+def review_people() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(owners, agents) whose PRs may be light-reviewed: the gh user's login and config.json's "reviewOwners", and
+    "reviewAgents" (the owner's agents, which push to the repo's own branches). The repo's GitHub owner is not one:
+    in an organisation's repo it is the org's name, not a person. None known: nobody, so nothing is light."""
+    cfg = config_data() or {}
+    me, _ = gh_json(["api", "user"])
+    names = lambda key: tuple(x for x in cfg.get(key) or [] if isinstance(x, str) and x)  # noqa: E731
+    return tuple(dict.fromkeys([*(([me.get("login")] if isinstance(me, dict) and me.get("login") else [])), *names("reviewOwners")])), names("reviewAgents")
+
+
+def review_protected(entry: dict) -> tuple[str, ...]:
+    """The branches a PR into which always gets the full review: the repo's stable branch (its release section), else main."""
+    rel = policy(entry)["release"] or {}
+    return (rel.get("stable") or "main",)
+
+
+def cmd_review_record(a) -> None:
+    """grove review-record [<repo>]: per repo, how many PRs triage would have skipped or light-reviewed, and the misses."""
+    gr = sibling_module("grove_review")
+    path = REVIEW_DIR / "shadow.jsonl"
+    repos = sorted({r.get("repo") for r in gr.shadow_rows(path)})
+    repos = [r for r in repos if r and (not a.repo or r == a.repo)]
+    if not repos:
+        print(f"No review record yet{' for ' + a.repo if a.repo else ''} ({path}).")
+        return
+    rows = []
+    for r in repos:
+        rep = gr.shadow_report(path, r)
+        rows.append([r, str(rep["n"]), str(rep["would_skip"]), str(rep["would_light"]), str(len(rep["misses"]))])
+    table(["REPO", "REVIEWED", "WOULD SKIP", "WOULD LIGHT", "MISSES"], rows)
+    for r in repos:
+        for m in gr.shadow_report(path, r)["misses"]:
+            print(f"  miss: {r} #{m.get('pr')} at {str(m.get('sha'))[:8]}: triage would have been a {m['would']} ({m.get('why', '')}); the full review requested changes")
+        why = gr.record_warning(path, r)
+        if why:
+            warn(f"{r}: {why}.")
+        else:
+            ok(f"{r}: no misses over enough PRs.")
+
+
+def gh_label_api(gr):
+    """api(method, path, payload) through the gh login, for the label calls (raises GitHubError like the App's)."""
+    def api(method: str, path: str, payload: dict | None = None):
+        p = subprocess.run([gh_exe() or "gh", "api", "-X", method, path, "--input", "-"], input=json.dumps(payload or {}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        if p.returncode:
+            err = (p.stderr or "") + (p.stdout or "")
+            m = re.search(r"HTTP (\d{3})|\((\d{3})\)", err)
+            raise gr.GitHubError(int(next(g for g in m.groups() if g)) if m else 0, err.strip())
+        return json.loads(p.stdout) if (p.stdout or "").strip() else {}
+    return api
+
+
+def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, current: list[str], post: bool) -> None:
+    """Put triage's labels on the PR (a dry run only says what it would do). Never raises and never changes the review."""
+    plan = gr.label_plan(tri, rules, current)
+    if plan is None:
+        why = "triage did not run" if not tri.get("ok") else "turned off in the repo's review rules"
+        dim(f"  labels: unchanged ({why}).")
+        return
+    add, remove = plan
+    if not (add or remove):
+        dim("  labels: already as triage scores them.")
+        return
+    if not post:
+        dim("  dry run: would add " + (", ".join(add) or "no label") + "; remove " + (", ".join(remove) or "none") + ".")
+        return
+    api = poster.api if poster else gh_label_api(gr)
+    wanted = [l for l in gr.label_names(tri["scores"], rules)]
+    res = gr.sync_labels(api, where, n, wanted, current)
+    if res["error"]:
+        warn(f"Labels not fully applied: {res['error']} The review is not affected.")
+    if res["added"] or res["removed"]:
+        ok("Labels: added " + (", ".join(res["added"]) or "none") + "; removed " + (", ".join(res["removed"]) or "none") + ".")
+
+
+def review_pr(a, gr, poster, triage_key: str = "") -> None:
+    import shlex
+    import types
+    n = pr_number(a.pr)
+    base = ticket_base(a.repo)
+    path = review_path(a.repo, n)
+    where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
+    pr, why = gh_json(["pr", "view", n, "-R", where, "--json",
+                       "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"], cwd=base)
+    if pr is None:
+        raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
+    tiers = policy(find_repo(a.repo))["autoReviewTiers"]
+    # With the tiers on, nothing is installed until the mode is full: a light review reads a diff, and an install runs the PR's scripts.
+    cmd_new_review(types.SimpleNamespace(repo=a.repo, pr=n, pr_repo=getattr(a, "pr_repo", None), model=None, mode=None, agent=None, no_open=True,
+                                         no_install=fork or tiers, defer_install=tiers and not fork))
+    head = git_out("rev-parse", "HEAD", cwd=path)
+    if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
+        raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
+    git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
+    last = bot_review_last(where, n)
+    unknown_earlier = False
+    light_upgrade = False
+    pr_labels = [l["name"] for l in pr.get("labels") or []]
+    if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
+        try:
+            mine = poster.reviews(where, n)
+        except (gr.GitHubError, ValueError) as e:
+            raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
+        mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
+        at_head = [r for r in mine if (r.get("commit_id") or "") == head]
+        light_upgrade = bool(at_head) and "full-review" in pr_labels and all(gr.is_light_review(r.get("body") or "") for r in at_head)
+        if at_head and not light_upgrade:
+            ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
+            # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
+            rules = gr.load_rules(path)
+            diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules, env=review_triage_env(gr, triage_key)), rules,
+                          pr_labels, bool(a.post))
+            return
+        theirs = gr.last_bot_review(mine)
+        if theirs:
+            same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
+            last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
+            unknown_earlier = bool(theirs.get("unreadable")) and not same
+        else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
+            last = {}
+    rng_from = last.get("sha", "")
+    # Keep the diff range separate from carried-forward findings: same-head reruns (both App light-to-full upgrades and non-App reruns) review the whole PR while still answering earlier blockers.
+    expected = list(last.get("blockers", [])) if rng_from else []  # asked to be answered one by one
+    if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
+        rng_from = ""  # the same head again, or rebased: the whole PR
+    diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+    # The gates read the checkout, not gh's file list: that names only a rename's new path, and a pure rename is 0 lines.
+    # --no-renames lists both sides of a rename (a delete and an add), so each is judged on its own path.
+    files, lines, special = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
+    facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
+             "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files, "special": special,
+             "lines": lines, "labels": pr_labels}
+    facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
+    rules = gr.load_rules(path)
+    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr, triage_key))
+    pol = policy(find_repo(a.repo))
+    owners, agents = review_people()
+    protected = review_protected(find_repo(a.repo))
+    decision = gr.effort(facts, tri["scores"], owners=owners, agents=agents, max_lines=pol["autoReviewLightLines"], protected=protected)
+    triage_text = gr.triage_line(tri)
+    step(f"PR #{n} {pr['title']}  ({gr.review_range(rng_from, head)})")
+    print(f"  {triage_text}")
+    mode = "full"  # what is actually done; the decision is only what triage would do
+    if pol["autoReviewTiers"] and decision[0] != "full" and facts["base"] not in protected:  # the hard gate again: a PR into the stable branch is always full
+        if expected or unknown_earlier:  # earlier blockers must be answered one by one: only the full review does that
+            print(f"  tiers: would be a {decision[0]} review ({decision[1]}), but an earlier review has blockers to answer: the full review")
+        elif gr.sampled(head):
+            print(f"  tiers: would be a {decision[0]} review ({decision[1]}); this head is in the share that gets the full review anyway, to keep counting")
+        else:
+            mode = decision[0]
+    if mode == "full":
+        if not pol["autoReviewTiers"]:
+            print(f"  shadow: would be a {decision[0]} review ({decision[1]}); the full review runs regardless")
+    elif mode == "skip":
+        note_text = gr.skip_note(decision[1], head, triage_text if tri["ok"] else "")
+        print(f"  skip: {decision[1]}")
+        print(note_text)
+        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, None, tri["scores"], mode="skip")
+        if not a.post:
+            dim("  dry run: nothing was posted (--post posts the note as a comment).")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
+            return
+        if skip_noted(where, n) == head:
+            ok(f"PR #{n} already has its skip note for {head[:8]}: not posted again.")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)  # a rerun retries the labels only
+            return
+        if poster:
+            try:
+                poster.comment(where, n, note_text)
+            except (gr.GitHubError, ValueError) as e:
+                raise Fail(f"The App could not post the note: {e}. It is printed above.")
+        else:
+            import tempfile
+            REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", suffix=".md", dir=REVIEW_DIR, delete=False, encoding="utf-8") as f:
+                f.write(note_text)
+                tmp = Path(f.name)
+            try:
+                p = subprocess.run([gh_exe() or "gh", "pr", "comment", n, "-R", where, "--body-file", str(tmp)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            finally:
+                tmp.unlink(missing_ok=True)
+            if p.returncode:
+                raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
+        skip_noted(where, n, head)
+        ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
+        return
+    else:
+        print(f"  light review: {decision[1]}")
+    ctx = gr.build_context(path, diff)
+    def related_base(name: str):
+        base_of = repo_root(name) / "main"
+        return base_of if find_repo(name) and (base_of / ".git").exists() else None
+    if tiers and not fork and mode == "full":  # the full review is what installs the checkout's dependencies, as a review always did
+        setup = worktree_setup(a.repo)
+        check_copies(base, setup)
+        install_dependencies(a.repo, base, path, setup, review=True)
+    if mode == "light":
+        brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
+    else:
+        brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
+                               expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
+                               related=gr.related_repos(rules, related_base))
+    # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
+    # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
+    # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
+    agent_text = (os.environ.get("GROVE_REVIEW_FORK_AGENT") or "claude -p --tools Read,Grep,Glob") if fork else (os.environ.get("GROVE_REVIEW_AGENT") or "claude -p")
+    if mode == "light":  # a cheaper model that can only read, whatever the full review's agent is
+        agent_text = os.environ.get("GROVE_REVIEW_LIGHT_AGENT") or "claude -p --model claude-haiku-5-5 --tools Read,Grep,Glob"
+    agent = [t.strip("\"'") if os.name == "nt" else t for t in shlex.split(agent_text, posix=os.name != "nt")]
+    if fork:
+        step("outside fork: a read-only review (nothing of the PR is installed, built or run here)")
+    verdict = None
+
+    def ask(prompt: str, kind: str):
+        r = subprocess.run(agent, cwd=path, input=prompt, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace")
+        raw = bot_review_save_raw(where, n, head, r.stdout or "", kind)  # saved before anything else, also from a failed agent
+        if r.returncode:
+            raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]} Its output is saved in {raw}.")
+        return r.stdout, raw
+    try:
+        reply, raw = ask(brief, "reply")
+        try:
+            parsed = gr.parse_review(reply, head, expected, unknown_earlier)
+        except gr.StaleReview as e:  # a review of another commit is not restated: that would relabel it
+            raise Fail(f"The agent's reply is not a review of this commit ({e}); nothing is posted. Saved in {raw}.")
+        except ValueError as e:
+            warn(f"The agent's reply is not in the review format ({e}); asking it once to restate it. The reply is saved in {raw}.")
+            reply2, raw2 = ask(gr.restate_brief(reply, str(e), expected), "restated")
+            try:
+                parsed = gr.parse_review(reply2, head, expected, unknown_earlier)
+            except ValueError as e2:
+                print(reply2 or reply)
+                raise Fail(f"The agent's reply is still not a review ({e2}); nothing is posted. What came back is printed above and saved in {raw} and {raw2}.")
+        verdict = parsed["verdict"]
+    finally:
+        gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"], mode=mode)  # one row per review
+    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", mode=mode, fixed=parsed.get("earlier"))
+    print(body)
+    if not a.post:
+        dim("  dry run: nothing was posted (--post posts it as a review comment).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
+        return
+    if poster:
+        try:
+            posted = poster.post(where, n, head, parsed, body, [f["path"] for f in pr.get("files") or []])
+        except (gr.GitHubError, ValueError) as e:
+            raise Fail(f"The App could not post the review: {e}. The review is printed above.")
+        bot_review_remember(where, n, head, parsed["blockers"])
+        ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
+        return
+    import tempfile
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", dir=REVIEW_DIR, delete=False, encoding="utf-8") as f:
+        f.write(body)
+        tmp = Path(f.name)
+    try:
+        p = subprocess.run([gh_exe() or "gh", "pr", "review", n, "-R", where, "--comment", "--body-file", str(tmp)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    finally:
+        tmp.unlink(missing_ok=True)
+    if p.returncode:
+        raise Fail(f"gh could not post the review: {(p.stderr or '').strip()[-300:]}")
+    bot_review_remember(where, n, head, parsed["blockers"])
+    ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
+    review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
 
 
 def review_branches(repo: str, base: Path, n: str, shas: set[str], path: Path) -> list[str]:
@@ -7476,7 +8574,13 @@ def cmd_board(a) -> None:
         label = tree_label(r, p, branch) + (" (removal pending)" if pending_job(r, p) else "")
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
-    table(["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"], rows)
+    head = ["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"]
+    if acfg := accounts_config():  # accounts configured: the account each repo's agent runs on, a column only then
+        head.insert(4, "ACCOUNT")
+        for row in rows:
+            entry = find_repo(row[0])
+            row.insert(4, account_for(entry, acfg)["name"] if entry else "-")
+    table(head, rows)
     show_devices()
     if panes is None:
         dim(f"No workspace or agent state ({no_herdr}).")
@@ -7513,6 +8617,8 @@ def board_json(repo: str | None, local: bool) -> None:
         except Exception:  # no psutil: the board without its load, and nothing more said (as before "load" existed)
             load = None
         doc = {"grove": grove_info(herdr=(doc["herdr"]["read"], doc["herdr"]["why"])), **doc, "load": load}
+        if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
+            doc["accounts"] = {r["name"]: account_for(r, acfg)["name"] for r in load_repos()}
         if devs := device_rows(not local):  # only where a device was added: the document is as it was otherwise
             doc["devices"] = devs
         text = json.dumps(doc, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))  # a Path: its text
@@ -7615,7 +8721,7 @@ def machine_load(lenient: bool = False, panes=_UNREAD) -> dict:
 
 def queue_read() -> dict:
     try:
-        data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(grove_fs.read_text(QUEUE_FILE))
         if state_newer(QUEUE_FILE, data):
             return {"next": 1, "items": []}
         if isinstance(data, dict) and isinstance(data.get("items"), list):
@@ -7631,7 +8737,7 @@ def queue_write(q: dict) -> None:
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = QUEUE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(stamped(q), indent=2), encoding="utf-8")
-    os.replace(tmp, QUEUE_FILE)
+    grove_fs.replace(tmp, QUEUE_FILE)
 
 
 def queue_argv(a) -> list[str]:
@@ -7912,7 +9018,7 @@ def gate_start(a, kind: str) -> bool:
 # The JSON documents grove speaks and their versions. A new field is no new
 # version; a field that goes or changes its meaning is.
 # plugins: the grove plugin contract a pack.json "plugins" entry declares and
-# grove info publishes (features.plugins); grove itself never runs a plugin.
+# grove info publishes (features.plugins); grove runs a plugin only for a subcommand it provides.
 CONTRACTS = {"board": 1, "epic": 1, "info": 1, "handoff": 1, "plugins": 1}
 ENVIRONMENTS = {"windows": "Windows", "wsl": "WSL", "linux": "Linux", "macos": "macOS"}
 
@@ -8059,14 +9165,51 @@ def agents_feature() -> dict:
     return out
 
 
+def engine_release(path: Path = HERE) -> str:
+    """The release tag path is on, or nearest tag and distance (local git only,
+    no network). Returns "" when path is not a git checkout or has no release tags."""
+    if not (path / ".git").exists():
+        return ""
+    tags = [t.strip() for t in git_out("tag", "--points-at", "HEAD", cwd=path).splitlines() if t.strip()]
+    stable = [(tuple(int(x) for x in m.groups()), t) for t in tags if (m := STABLE_TAG_RE.match(t))]
+    if stable:
+        return max(stable)[1]
+    edge = [((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t)
+            for t in tags if (m := EDGE_TAG_RE.match(t))]
+    if edge:
+        return max(edge)[1]
+    return git_out("describe", "--tags", "--match", "v[0-9]*.[0-9]*.[0-9]*", "--abbrev=7", "HEAD", cwd=path)
+
+
+def engine_info() -> dict:
+    """How this pack gets the engine and which release it is on (local only)."""
+    channel = PACK_ENGINE["channel"] or None
+    tag = PACK_ENGINE["tag"] or None
+    sub = bool(engine_submodule_pin())
+    mode = "channel" if channel else "tag" if tag else "submodule" if sub else "local"
+    return {"mode": mode, "channel": channel, "tag": tag, "release": engine_release() or None, "path": str(ENGINE_HOME)}
+
+
+def check_engine_update(max_age: float = 0, write_cache: bool = False) -> dict | None:
+    """Check whether a newer engine release (or held tag mismatch) applies.
+    Returns None immediately when pack.json sets neither channel nor tag."""
+    if not (PACK_ENGINE["channel"] or PACK_ENGINE["tag"]):
+        return None
+    return sibling_module("grove_update").check_update(grove_module(), max_age=max_age, write_cache=write_cache)
+
+
 def grove_info(herdr: tuple[bool, str] | None = None) -> dict:
     """Who this grove is: grove info --json, and the "grove" object at the top
     of board --json and epic --json."""
     pack, pack_path = grove_pack()
-    return {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
+    doc = {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
             "dev_root": str(DEV_ROOT), "pack": pack, "pack_path": str(pack_path), "grove_version": grove_version(),
+            "engine": engine_info(),
             "contracts": dict(CONTRACTS), "jira": jira_details(), "features": grove_features(herdr),
             "commands": grove_commands()}
+    if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
+        doc["accounts"] = {r["name"]: account_for(r, acfg)["name"] for r in load_repos()}
+    return doc
 
 
 def grove_commands() -> list[str]:
@@ -8081,6 +9224,70 @@ def grove_commands() -> list[str]:
         opts = sorted({o for x in sp._actions for o in x.option_strings if o.startswith("--") and o != "--help"})
         out.append(" ".join([name, *opts]))
     return out
+
+
+def engine_drift() -> list[str]:
+    """Why the engine that runs is not the one its pack pins or holds: [] when
+    it is, or when grove is not run from a pack (a plain clone pins nothing).
+    The install is editable, so a pull or checkout inside the pack's grove/
+    moves the engine while the pin stays where it was."""
+    pinned = engine_submodule_pin()
+    if pinned:
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        if not running:
+            return []
+        out = []
+        if running != pinned:
+            out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        if PACK_ENGINE["channel"] or PACK_ENGINE["tag"]:
+            out.append(f"engine: {ENGINE_DIR} is still a git submodule while pack.json sets \"engine\" (see README: Moving from a submodule)")
+        return out
+    held = PACK_ENGINE["tag"]
+    if held and (ENGINE_DIR / ".git").exists():
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        want = git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{held}^{{commit}}", cwd=ENGINE_DIR)
+        out = []
+        if running and running != want:
+            cur = engine_release(ENGINE_DIR) or running[:7]
+            out.append(f"engine: {cur}, but the pack holds at {held} (run grove update)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        return out
+    if PACK_ENGINE["channel"] and (ENGINE_DIR / ".git").exists():
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            return [f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)"]
+    return []
+
+
+CONSTRAINTS_FILE = HERE / "constraints.txt"  # exported from uv.lock; the install pins its dependencies to it
+
+
+def pinned_version(name: str) -> str:
+    """The version constraints.txt pins name to ("" when there is no such file or line)."""
+    try:
+        text = CONSTRAINTS_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(rf"(?mi)^{re.escape(name)}==([^\s;]+)", text)
+    return m.group(1) if m else ""
+
+
+def dependency_drift(name: str = "textual") -> tuple[str, str, str]:
+    """(installed, pinned, warning) for one dependency: the warning is "" when
+    they agree or either is unknown."""
+    try:
+        from importlib import metadata
+        have = metadata.version(name)
+    except Exception:
+        have = ""
+    want = pinned_version(name)
+    warning = ""
+    if have and want and have != want:
+        warning = (f"{name} {have} is installed, but constraints.txt pins {want}: reinstall with"
+                   f' uv tool install --editable --reinstall "{ENGINE_HOME}" --constraints "{ENGINE_HOME / "constraints.txt"}"')
+    return have, want, warning
 
 
 def cmd_info(a) -> None:
@@ -8107,13 +9314,26 @@ def cmd_info(a) -> None:
     f = info["features"]
     rows = [["name", info["name"]], ["environment", info["environment"]], ["host", info["host"]],
             ["dev root", info["dev_root"]], ["pack", f"{info['pack']} ({info['pack_path']})"],
-            ["grove", info["grove_version"] or "?"],
-            ["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
-            ["trackers", ", ".join(f["trackers"]) or "-"]]
+            ["grove", info["grove_version"] or "?"]]
+    eng = info["engine"]
+    rel = eng["release"] or "untagged"
+    if eng["channel"]:
+        rows.append(["engine", f"{rel} (channel: {eng['channel']})"])
+    elif eng["tag"]:
+        rows.append(["engine", f"{rel} (held at {eng['tag']})"])
+    elif eng["mode"] == "submodule":
+        rows.append(["engine", f"{rel} (submodule)"])
+    elif eng["release"]:
+        rows.append(["engine", eng["release"]])
+    rows += [["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
+             ["trackers", ", ".join(f["trackers"]) or "-"]]
     for k in ("epics", "herdr", "tasks", "serve", "handoff"):
         x = f[k]
         detail = ", ".join(x["repos"]) if k in ("tasks", "serve") else ""
         rows.append([k, ("yes" + (f": {detail}" if detail else "")) if x["available"] else f"no: {x['why']}"])
+    if acfg := accounts_config():  # only where accounts are configured
+        rows.append(["accounts", "; ".join(f"{n}: {', '.join(r['name'] for r in load_repos() if account_for(r, acfg)['name'] == n) or '-'}"
+                                          for n in acfg["accounts"])])
     ag = f["agents"]
     rows.append(["agents", ", ".join(f"{a['kind']}" + (" (default)" if a["kind"] == ag["default"] else "")
                                      + ("" if a["installed"] else " (not installed)") for a in ag["kinds"])
@@ -8126,9 +9346,14 @@ def cmd_info(a) -> None:
                                           for p in f["plugins"]) or "-"])
     except Fail as e:
         rows.append(["plugins", f"no: {e}"])
+    have, want, dep_warning = dependency_drift("textual")
+    if have or want:
+        rows.append(["textual", f"{have or '?'} (pinned {want or 'none'})"])
     width = max(len(k) for k, _ in rows)
     for k, v in rows:
         print(f"{k:<{width}}  {v}")
+    for why in [*engine_drift(), *([dep_warning] if dep_warning else [])]:
+        warn(why)
 
 # --- triage ----------------------------------------------------------------------
 # grove triage [<text>]: when grove misbehaves, an agent finds out why. grove
@@ -8283,6 +9508,8 @@ def policy_problems() -> list[str]:
                                    + ", ".join(f'{n}: {"|".join(vs)}' for n, vs in COMMIT_RULE_VALUES.items()) + "): ignored.")
         if "ticketsFolder" in e and e["ticketsFolder"] is not None and not isinstance(e["ticketsFolder"], str):
             out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
+        if "preFinish" in e and e["preFinish"] is not None and not isinstance(e["preFinish"], str):
+            out.append(f'{at}: "preFinish" is a command (a string) or null, not {json.dumps(e["preFinish"])}: grove reads it as no check.')
 
     for path in (REPOS_PATH, REPOS_LOCAL_PATH):
         items = entries(path)
@@ -9895,7 +11122,7 @@ def show_modes(repo: str | None = None, target: str | None = None) -> None:
     if panes is None:
         dim(f"No agent state ({why}).")
         return
-    sessions = tui_module("mode").Sessions()
+    sessions = tui_module("mode").Sessions(extra=claude_homes()[1:])
     rows = []
     for r, p, _ in trees:
         for m in tree_modes(r, p, spaces, panes, sessions):
@@ -9924,7 +11151,7 @@ def show_models() -> None:
         dim(f"No agent state ({why}).")
         return
     tui = tui_module("model")
-    sessions = tui.Sessions()
+    sessions = tui.Sessions(extra=claude_homes()[1:])
     rows = []
     for r, p, _ in trees:
         own = [w for w in spaces or [] if w.get("label") == herdr_label(r, p.name)]
@@ -9960,7 +11187,7 @@ def table(headers: list[str], rows: list[list[str]], indent: str = "") -> None:
 
 
 POLICY_VALUES = {"scope": ("work", "personal"), "defaultChange": ("ticket", "quick"), "directPush": ("true", "false"),
-                 "protected": ("true", "false"), "autoReview": ("true", "false"), "agentMode": (*MODES, "none")}
+                 "protected": ("true", "false"), "autoReview": ("true", "false"), "autoReviewPost": ("true", "false"), "autoReviewTiers": ("true", "false"), "agentMode": (*MODES, "none")}
 
 
 TICKETS_FOLDER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
@@ -9986,7 +11213,18 @@ def policy_fields(sets: list[str]) -> dict:
         k, sep, v = s.partition("=")
         if not sep or k not in POLICY_KEYS:
             raise Fail(f"--set {s}: give key=value, the key one of {', '.join(POLICY_KEYS)}.")
-        if k in ("tracker", "ticketsFolder", "commitRules"):
+        if k == "autoReviewLightLines":
+            if not v.strip().isdigit() or int(v) < 1:
+                raise Fail(f"--set {s}: autoReviewLightLines is a whole number of lines, 1 or more.")
+            out[k] = int(v)
+        elif k == "preFinish":
+            out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
+        elif k == "release":
+            try:
+                out[k] = sibling_module("grove_release").parse_policy_value(v)
+            except ValueError as e:
+                raise Fail(f"--set {s}: {e}.") from None
+        elif k in ("tracker", "ticketsFolder", "commitRules"):
             try:
                 out[k] = (parse_tracker(v) if k == "tracker" else parse_tickets_folder(v) if k == "ticketsFolder"
                           else parse_commit_rules(v))
@@ -10078,6 +11316,10 @@ def change_policy(a) -> None:
             raise Fail(f"{name} would have no tracker, so defaultChange ticket cannot apply.")
         if after["tracker"] == "none" and "tracker" in fields:
             fields["defaultChange"] = "quick"
+    if fields.get("autoReviewTiers"):
+        why = sibling_module("grove_review").record_warning(REVIEW_DIR / "shadow.jsonl", name)
+        if why:
+            warn(f"autoReviewTiers on for {name}, but {why}. Skipping and light review act on triage's decision: see grove review-record {name}.")
     if (a.share or a.reset) and home:
         raise Fail(f"{name} is your own repo: its policy is its entry in {home}, edited in place with --set. "
                    f"To share it with everyone: grove add-repo {name} --share.")
@@ -10138,19 +11380,29 @@ def cmd_policy(a) -> None:
             raise Fail(f"{a.repo} is in neither {REPOS_LOCAL_PATH} nor {REPOS_PATH}. grove add-repo {a.repo} adds it.")
     rows = [policy(r) for r in repos]
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
+    pres = any(p["preFinish"] for p in rows)
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
-    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else [])]
+    posts = any(p["autoReviewPost"] for p in rows)  # likewise
+    tiers = any(p["autoReviewTiers"] for p in rows)  # likewise
+    head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), *(["TIERS"] if tiers else []), "TICKETSFOLDER",
+            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
-             str(p["protected"]).lower(), str(p["autoReview"]).lower(), p["ticketsFolder"] or "-",
-             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else [])] for p in rows]
+             str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []),
+             *([f"{str(p['autoReviewTiers']).lower()}/{p['autoReviewLightLines']}"] if tiers else []), p["ticketsFolder"] or "-",
+             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
             i = idents[p["repo"]]
             row.append(f"{i['email']} ({i['from']})" if i else "-")
+    acfg = accounts_config()
+    if acfg:  # accounts configured: the account each repo's agents run on, and where it comes from
+        head.append("ACCOUNT")
+        for p, row, r in zip(rows, body, repos):
+            ac = account_for(r, acfg)
+            row.append(f"{ac['name']} ({ac['from']})")
     table(head, body)
     over = [r for r in repos if r.get("_overrides")]
     if over:
@@ -10170,6 +11422,60 @@ def cmd_policy(a) -> None:
         show_jira()
     print()
     show_worktree_setup(repos)
+
+
+def account_rows() -> list[list[str]]:
+    """[account, agent, isolation, signed in, repos] per account in config.json."""
+    cfg = accounts_config()
+    repos = load_repos()
+    rows = []
+    for name, a in cfg["accounts"].items():
+        acct = {"name": name, **a}
+        iso = account_isolation(acct)
+        signed = "-" if iso is None else "yes" if account_signed_in(acct)[0] else "no"
+        mine = [r["name"] for r in repos if (account_for(r, cfg) or {}).get("name") == name]
+        rows.append([name, a.get("agent") or default_agent(), iso or "none", signed, ", ".join(mine) or "-"])
+    return rows
+
+
+def cmd_account(a) -> None:
+    """grove account [login <account>]: the accounts in config.json, which repos use each and
+    whether each is signed in; login signs one in, inside its own isolation."""
+    cfg = accounts_config()
+    if not cfg:
+        raise Fail(f'{CONFIG_PATH} has no "accounts": every agent grove starts uses the one account its agent CLI is signed in to.')
+    if not a.action or a.action == "list":
+        table(["ACCOUNT", "AGENT", "ISOLATION", "SIGNED IN", "REPOS"], account_rows())
+        return
+    if not a.name:
+        raise Fail("grove account login <account>: which account to sign in.")
+    if a.name not in cfg["accounts"] and a.name != "default":
+        raise Fail(f"No account \"{a.name}\" in {CONFIG_PATH} ({', '.join(cfg['accounts']) or 'none'}).")
+    acct = {"name": a.name, **cfg["accounts"].get(a.name, {})}
+    iso = account_isolation(acct)
+    kind = acct.get("agent") or ISOLATIONS.get(iso) or default_agent()
+    if iso is None or iso == "env":
+        raise Fail(f"Account {a.name} has no sign-in of its own to run: " + ("its environment comes from grove secret." if iso == "env"
+                   else f"it uses the one {agent_name_of(kind)} is signed in to."))
+    refusal = isolation_refusal(acct, kind)
+    if refusal:
+        raise Fail(f"Account {a.name}: {refusal}.")
+    login = acct.get("login", LOGIN_ARGS.get(kind, []))
+    if iso == "claude-config":
+        link_shared_claude(acct)
+        if not shutil.which("claude"):
+            raise Fail("claude is not installed (not on PATH).")
+        argv, env = ["claude", *login], {**os.environ, "CLAUDE_CONFIG_DIR": str(account_claude_dir(acct))}
+    else:
+        agy_shim(acct)  # makes the state folder and the mount point
+        argv = bwrap_argv(acct, [real_program("agy") or "agy", *login])
+        env = dict(os.environ)
+    step(f"sign in account {a.name}: {agent_name_of(kind)} in its own " + ("config folder" if iso == "claude-config" else "isolation"))
+    code = subprocess.run(argv, env=env).returncode
+    if code:
+        raise Fail(f"The sign-in for account {a.name} exited {code}.")
+    signed, todo = account_signed_in(acct)
+    (ok if signed else warn)(f"Account {a.name}: " + ("signed in." if signed else f"still not signed in ({todo})."))
 
 
 def show_jira() -> None:
@@ -10617,7 +11923,8 @@ def capture_refusal(folder: Path) -> str:
     never edited, and neither is the engine inside a pack (its grove/
     submodule): engine changes are PRs to the engine's repo."""
     if folder == ENGINE_DIR and ENGINE_IN_PACK:
-        return (f"capture writes the managed files into the engine, here {folder}, the pack's submodule, which is"
+        kind = "submodule" if engine_submodule_pin() else "engine checkout"
+        return (f"capture writes the managed files into the engine, here {folder}, the pack's {kind}, which is"
                 f" never edited: engine changes are PRs to the engine's repo. Run it from a worktree of that repo"
                 f" under {DEV_ROOT}, with GROVE_PACK naming this pack: uv run grove setup capture there.")
     base = checkout_base(folder)
@@ -10809,6 +12116,25 @@ def setup_status() -> None:
             note("  install writes them: grove's skills and CLAUDE.md for agy.")
     print()
     explain_submodules()
+    drift = [*engine_drift(), *([dependency_drift("textual")[2]] if dependency_drift("textual")[2] else [])]
+    if PACK_ENGINE["channel"] or PACK_ENGINE["tag"] or drift:
+        step("Engine")
+        if PACK_ENGINE["channel"]:
+            summary = sibling_module("grove_update").status_summary(grove_module())
+            ch = summary["channel"]
+            rel = summary["current"] or "untagged"
+            if summary["newer"]:
+                print(f"  {rel} (channel: {ch})")
+                note(f"  Newer {ch} release available: {summary['latest']} (run grove update)")
+            elif summary["error"]:
+                dim(f"  {rel} (channel: {ch}; could not check for newer releases)")
+            else:
+                print(f"  {rel} (channel: {ch}, up to date)")
+        elif PACK_ENGINE["tag"]:
+            print(f"  {engine_release() or 'untagged'} (held at {PACK_ENGINE['tag']} in pack.json)")
+        for why in drift:
+            warn(f"  {why}")
+        print()
     step("Global git config")
     table(["STATE", "KEY", "WANTED", "CURRENT"], git_config_rows(), "  ")
     print()
@@ -11629,13 +12955,35 @@ def cmd_notify(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_approve(a) -> None:
+    """grove approve: a yes from a paired device before a risky step (grove_secret.py). Exit 0 approved, 20 denied, 21 expired."""
+    code = secret_module().main_approve(a)
+    if code:
+        sys.exit(code)
+
+
 def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "forget": grove_secret.main_forget, "keep": grove_secret.main_keep,
+            "kept": grove_secret.main_kept, "drop": grove_secret.main_drop, "backup": grove_secret.main_backup,
             "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
             "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
+    if code:
+        raise SystemExit(code)
+
+
+def cmd_update(a) -> None:
+    """grove update [--to <tag>] [--check]: update the engine to the newest release on the pack's channel or its held tag (grove_update.py)."""
+    code = sibling_module("grove_update").main(grove_module(), a)
+    if code:
+        raise SystemExit(code)
+
+
+def cmd_release(a) -> None:
+    """grove release [<repo>] [<version>|patch|minor|major] [--dry-run]: plan a release and open its release PR (grove_release.py)."""
+    code = sibling_module("grove_release").main(grove_module(), a)
     if code:
         raise SystemExit(code)
 
@@ -11968,14 +13316,23 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
         if name == "remove-ticket":
             sp.add_argument("--no-jira", action="store_true", help=jira_help)
+    skip_pre_help = "do not run the repo's preFinish check (only when the user says so); it is recorded in the PR body"
     anyway_help = "push although a commit is not by the repo's identity (only when the user says so)"
     sp = add("publish", cmd_publish, "push a quick change or a no-code ticket straight to main (or its recorded base), no PR: directPush repos only")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("folder", help="quick-<Name>, or a no-code ticket's PROJ-XXXX[-Name] / GH-12[-Name]")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
     sp = add("publish-quick", cmd_publish_quick, "the same as publish, for a quick change by its ShortName")
     sp.add_argument("repo", help=repo_help); sp.add_argument("shortname", help="the quick change's ShortName")
     sp.add_argument("--anyway", action="store_true", help=anyway_help)
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp = add("pre-finish", cmd_pre_finish, "run the repo's preFinish check (policy) in a worktree before pushing; non-zero when it fails")
+    sp.add_argument("path", nargs="?", help="the worktree (default: the current folder's checkout)")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp = add("account", cmd_account, "the AI subscription accounts in config.json (\"accounts\"), which repos use each and whether each is signed in; login <account> signs one in")
+    sp.add_argument("action", nargs="?", choices=["list", "login"], help="list (the default), or login")
+    sp.add_argument("name", nargs="?", help="the account to sign in")
     sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\"), or that breaks its policy commitRules (sign-off, no AI trailers)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")
@@ -11986,6 +13343,13 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
+    sp = add("review-record", cmd_review_record, "per repo: PRs triage would have skipped or light-reviewed, and how many the full review requested changes on")
+    sp.add_argument("repo", nargs="?", help="only this repo (default: every repo in the record)")
+    sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")
+    sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number: 401, #401 or PR401")
+    sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
+    sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs'")
+    sp.add_argument("--expect-head", metavar="<sha>", help="review only if the PR is at this commit (the schedule watcher passes the head its run was queued for)")
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")
     sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
@@ -12065,6 +13429,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
+    sp.add_argument("--prompt", metavar="<text>", help="a message for its agent: its first one when it starts, else typed into the idle agent already there")
+    sp.add_argument("--prompt-file", metavar="<file>", help="--prompt from a file (- for stdin), for a plugin delivering a resume prompt")
+    sp.add_argument("--wait", type=int, metavar="<seconds>", default=0, help="with a prompt: wait up to this long for a busy agent to be idle, instead of refusing")
     sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
     sp.add_argument("repo", help="the repo: its name here, or <owner>/<name>")
@@ -12114,7 +13481,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode or commitRules in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules, preFinish (a command, or none) or release (a JSON section, or none) in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")
@@ -12133,8 +13500,13 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="what was made as one JSON document on stdout, for a program such as the bridge")
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
+    sp = add("approve", cmd_approve, "ask a paired phone (or desktop passkey) for a yes before a risky step; exits 0 approved, 20 denied, 21 expired")
+    sp.add_argument("what", metavar="what", help="what is to be approved, one line (the card's title)")
+    sp.add_argument("--detail", metavar="<text>", help="more for the card: the board, the command, what could go wrong")
+    sp.add_argument("--reason", metavar="<text>", help="why now")
+    sp.add_argument("--timeout", default="10m", metavar="<time>", help="how long to wait for an answer: 90s, 10m, 1h (default 10m, 10s to 1h)")
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|keep|kept|drop|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -12154,11 +13526,31 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
     ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
     ssp.add_argument("id", metavar="ID")
+    ssp = ssub.add_parser("keep", allow_abbrev=False, help="keep a review key on this machine, encrypted at rest (systemd-creds); one phone approval now, none per review")
+    ssp.add_argument("name", metavar="GROVE_REVIEW_APP_KEY|GROVE_REVIEW_TRIAGE_KEY")
+    ssp.add_argument("--for", dest="reason_for", metavar="review", help="what it is kept for (review, the only one)")
+    ssub.add_parser("kept", allow_abbrev=False, help="the names kept on this machine and when (never a value)")
+    ssp = ssub.add_parser("drop", allow_abbrev=False, help="delete a kept secret")
+    ssp.add_argument("name", metavar="NAME")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
     ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
     ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
+    sp = add("update", cmd_update, "update the engine to the newest release on the pack's channel (or its held tag), reinstall if needed, run setup install and print release notes")
+    sp.add_argument("--to", metavar="<tag>", help="check out a specific release tag (e.g. v1.2.0 to go back)")
+    sp.add_argument("--check", action="store_true", help="check whether a newer release is out without changing anything")
+    sp = add("release", cmd_release, "cut a release of a repo from its release policy (detected defaults): plan, prepare, the release PR with notes and a test list; +0.0.1 unless asked")
+    sp.add_argument("repo", nargs="?", help=repo_help + "; without it, the repo whose folder this is run in")
+    sp.add_argument("version", nargs="?", help="patch (the default), minor, major, or an exact X.Y.Z")
+    sp.add_argument("--dry-run", action="store_true", help="print the plan (last tag, PRs since, next version) and stop; changes nothing")
+    sp.add_argument("--hold", help="PR numbers held out of the test list's blocking boxes (comma separated), behind a flag that ships off")
+    sp.add_argument("--restart", action="store_true", help="forget a release in progress and plan again")
+    sp.add_argument("--status", action="store_true", help="show each repo's unreleased PRs and a release in progress with its next step; read-only, no network")
+    sp.add_argument("--skip-pre-finish", action="store_true", help=skip_pre_help)
+    sp.add_argument("--merge", action="store_true", help="after the release PR: ask, merge it, tag the merge commit and publish (the release workflow, or a GitHub release); resumable")
+    sp.add_argument("--admin", action="store_true", help="with --merge: merge past a required review (never otherwise)")
+    sp.add_argument("--allow-untested", action="store_true", help="with --merge: merge although a box in the test list is unticked")
     sp = add("notify", cmd_notify, "tell the user on their phone (a push through the grove bridge): a task finished, you need their input, a result; never blocks")
     sp.add_argument("title", nargs="?", help="the notification's title (one line, up to 120 characters)")
     sp.add_argument("body", nargs="?", help="more text (up to 1000 characters)")
@@ -12172,10 +13564,10 @@ def parser() -> argparse.ArgumentParser:
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
     sp.add_argument("name", nargs="?", help="the schedule (add, run, pause, resume, remove, runs), or the run's number (approve, deny)")
     sp.add_argument("--cron", metavar="'m h dom mon dow'", help="add: fire on this cron line (local time)")
-    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label>, pr-checks-failed or console")
+    sp.add_argument("--on", metavar="<event>", help="add: review-requested, issue-labeled:<label>, pr-checks-failed, pr-head (the review bot: new PR heads into main or edge, once CI is done) or console")
     sp.add_argument("--repo", metavar="<repo>", help="add: the repo it works in (review-requested: any here); run: the repo of the event")
-    sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|nudge", help="add: one step to do")
-    sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, nudge, wait-pr, ask=<question>); repeatable")
+    sp.add_argument("--action", dest="action_kind", metavar="quick|ticket|review|review-bot|nudge", help="add: one step to do")
+    sp.add_argument("--step", action="append", metavar="do[=text]", help="add: a step of a recipe (quick, ticket, review, review-bot, nudge, wait-pr, ask=<question>); repeatable")
     sp.add_argument("--prompt", metavar="<text>", help="add: the text of the first step (the task its agent is told)")
     sp.add_argument("--ticket", metavar="<key>", help="add: the ticket a ticket step starts; run: the key of the event")
     sp.add_argument("--number", metavar="<n>", help="run: the PR or issue number of the event")
@@ -12216,6 +13608,13 @@ def parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("_reap", allow_abbrev=False)
     sp.set_defaults(fn=cmd_reap)
     sp.add_argument("job")
+    try:  # a plugin's subcommands are listed with grove's own, except one named like a grove command (that runs grove's)
+        own = set(sub.choices)
+        listed = [f"  {c:<12}{h}  [{pl['id']}]" for pl in pack_plugins() for c, h in pl.get("commands", {}).items() if c not in own]
+        if listed:
+            p.epilog = "\n".join(["plugin commands (grove plugins in the README):", *listed])
+    except Fail:
+        pass
     return p
 
 
@@ -12224,6 +13623,15 @@ def main(argv: list[str] | None = None) -> int:
     p = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     RAW_ARGV[:] = raw
+    if raw and not raw[0].startswith("-"):
+        builtin = {n for act in p._actions if isinstance(act, argparse._SubParsersAction) for n in act.choices}
+        plugin = plugin_command(raw[0]) if raw[0] not in builtin else None
+        if plugin:
+            try:
+                return run_plugin_command(plugin, raw[0], raw[1:])
+            except Fail as e:
+                print(_c("31", str(e)), file=sys.stderr)
+                return 1
     if raw == ["--version"]:
         print(f"grove {grove_build_version()}")
         return 0

@@ -20,6 +20,8 @@ new-ticket --base --no-code --no-jira
 new-ticket --epic
 notify
 policy
+pre-finish
+pre-finish --skip-pre-finish
 publish
 publish-quick
 remove

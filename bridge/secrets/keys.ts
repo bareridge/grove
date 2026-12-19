@@ -19,6 +19,8 @@ export interface Device {
   credentialId?: string;
   alg?: number;
   counter?: number;
+  /** Passkey only: a paired phone approved this passkey to use the vault from its browser (a copy of the unseal key wrapped with its PRF output lives there). Absent: not enabled. */
+  vault?: true;
 }
 
 // The DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw key follows it.
@@ -148,7 +150,17 @@ export class DeviceKeys {
 
   /** The registered passkeys, as a client may list them (no key material). */
   passkeyList() {
-    return this.list.filter((d) => d.kind === "passkey").map((d) => ({ id: d.id, name: d.name, created: d.created }));
+    return this.list.filter((d) => d.kind === "passkey").map((d) => ({ id: d.id, name: d.name, created: d.created, ...(d.vault ? { vault: true as const } : {}) }));
+  }
+
+  /** Turns "uses the vault from its browser" on or off for a passkey; false when there is no such passkey. */
+  async setVault(id: unknown, on: boolean): Promise<boolean> {
+    const d = this.get(id);
+    if (!d || d.kind !== "passkey") return false;
+    if (on) d.vault = true;
+    else delete d.vault;
+    await this.save();
+    return true;
   }
 
   /** Removes a passkey by its device id; true when there was one. A phone is never removed by this. */

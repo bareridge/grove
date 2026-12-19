@@ -57,8 +57,11 @@ prints the link (https://<bridge>/secret/<id>): a page where the value is sealed
 passkey, whichever answers first (the phone's card or the page) winning. grove never sees a value but the one it opens.
 
     grove secret pair-browser            a one-time code, and the page, to register a passkey in a browser
-    grove secret passkeys                the registered passkeys (id and name)
+    grove secret passkeys                the registered passkeys (id and name; `vault` if it may use the vault)
     grove secret unpair-browser ID       remove one
+    grove secret keep NAME [--for review]  keep a review key on this machine, encrypted (systemd-creds): one phone approval now, none per review
+    grove secret kept                    the kept names and when (never a value)
+    grove secret drop NAME               delete a kept one
 
 Not protected against: a process of the same user on this machine, which can read the
 running command's environment.
@@ -75,6 +78,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -92,9 +96,10 @@ REF_RE = re.compile(r"^op://[^/\s]{1,100}/[^/\s]{1,100}(/[^/\s]{1,100}){1,2}$") 
 class SecretError(Exception):
     """Why a secret was not given. Its text is safe to print: it never holds a value."""
 
-    def __init__(self, message: str, code: int = EXIT_FAIL):
+    def __init__(self, message: str, code: int = EXIT_FAIL, unpaired: bool = False):
         super().__init__(message)
         self.code = code
+        self.unpaired = unpaired  # the bridge answered, in its own words, that no phone is paired to approve
 
 
 def socket_path() -> Path:
@@ -109,9 +114,14 @@ def socket_path() -> Path:
     return Path(env.get("GM_SECRETS_DIR") or Path(home) / ".config" / "grove-bridge" / "secrets") / "secrets.sock"
 
 
+NOT_PAIRED = "No phone is paired to approve on this bridge."  # broker.ts, for an approve request
+
+
 def refusal(error: str, what: str) -> SecretError:
     """The broker's refusal as an exit: its sentences (broker.ts) say denied, lapsed or off."""
     low = error.lower()
+    if error.strip() == NOT_PAIRED:
+        return SecretError(f"The bridge refused: {error[:300]}", EXIT_FAIL, unpaired=True)
     if low.startswith("denied"):
         return SecretError(f"Denied: the request for {what} was not approved.", EXIT_DENIED)
     if "in time" in low:
@@ -318,6 +328,66 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
     return unseal(blob, private, pub, request, nonce)
 
 
+TIMEOUT_RE = re.compile(r"^(\d+)\s*(s|m|h)?$", re.I)
+APPROVE_WHAT_MAX, APPROVE_DETAIL_MAX = 120, 600  # what the card holds: longer is refused, never cut
+APPROVE_DEFAULT, APPROVE_MIN, APPROVE_MAX = 600, 10, 3600  # seconds: the bridge clamps to the same range
+
+
+def parse_timeout(text: str) -> int:
+    """`90`, `90s`, `10m` or `1h` as seconds, within what the bridge allows (10 s to 1 h)."""
+    m = TIMEOUT_RE.match((text or "").strip())
+    if not m:
+        raise SecretError(f"Not a timeout: {text!r}. Use 90s, 10m or 1h.")
+    seconds = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[(m.group(2) or "s").lower()]
+    if not APPROVE_MIN <= seconds <= APPROVE_MAX:
+        raise SecretError(f"The timeout is {APPROVE_MIN} seconds to 1 hour, got {text!r}.")
+    return seconds
+
+
+def approve(what: str, detail: str = "", reason: str = "", timeout: int = APPROVE_DEFAULT, sock: Path | None = None, say=None, phone_only: bool = False) -> str:
+    """Asks a paired device for a yes before a risky step and waits: the approving device's id, or a SecretError
+    (denied: EXIT_DENIED, nobody answered: EXIT_EXPIRED). Nothing secret is sent or returned. With phone_only, only
+    a paired phone may approve and no desktop passkey link is requested or shown."""
+    what = " ".join((what or "").split())
+    if not what:
+        raise SecretError("Say what is to be approved: grove approve \"<what>\".")
+    if len(what) > APPROVE_WHAT_MAX:
+        raise SecretError(f"What is to be approved is at most {APPROVE_WHAT_MAX} characters, got {len(what)}: shorten it and put the rest in --detail.")
+    if len(detail or "") > APPROVE_DETAIL_MAX:
+        raise SecretError(f"--detail is at most {APPROVE_DETAIL_MAX} characters, got {len(detail)}.")
+    if say:
+        say(f"Asking for approval: {what}")
+    msg = {"op": "approve", "what": what, "detail": detail or "", "reason": reason or "", "timeoutMs": timeout * 1000,
+           "pid": os.getpid(), "cwd": os.getcwd()}
+    if phone_only:
+        msg["phoneOnly"] = True
+    else:
+        msg["link"] = True
+
+    def pending(note: dict) -> None:
+        if phone_only:
+            return
+        url = note.get("url")
+        if say and isinstance(url, str) and LINK_SHAPE.fullmatch(url):
+            say(f"Or approve it on this desktop (with a passkey): {url}")
+
+    reply = _exchange(msg, what, sock, timeout + 20.0, say, pending)
+    if reply.get("approved") is not True:
+        raise SecretError("The bridge's answer was not an approval; going ahead is not allowed.")
+    return str(reply.get("device") or "")
+
+
+def main_approve(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        device = approve(a.what, a.detail or "", a.reason or "", parse_timeout(a.timeout), say=say)
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    print(f"Approved{f' by {device}' if device else ''}: {' '.join(a.what.split())}")
+    return 0
+
+
 def vault_read(name: str, reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
     """A remembered secret: the bridge asks the phone to unseal the vault for this one read. Its value, or a SecretError."""
     reply = _exchange({"op": "vault-read", "name": name, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd()}, name, sock, wait, say)
@@ -408,6 +478,150 @@ def main_run(a) -> int:
         return e.code
 
 
+# --- kept secrets (GH-121): the review bot's keys, encrypted at rest on the machine that runs reviews ---
+# systemd-creds --user, bound to this machine's credential host key and the user: a copied disk or backup
+# cannot open them. Not protected against a process of the same user here, which can ask systemd-creds
+# the same way (as with `run`, which can read the running command's environment). Only the names below.
+
+KEPT_NAMES = ("GROVE_REVIEW_APP_KEY", "GROVE_REVIEW_TRIAGE_KEY")
+CRED_MIN_SYSTEMD = 256
+CRED_SETUP = "sudo systemd-creds setup"
+
+
+def creds_dir() -> Path:
+    home = os.environ.get("HOME") or str(Path.home())
+    return Path(home) / ".config" / "grove" / "credentials"
+
+
+def host_key_path() -> Path:
+    return Path(os.environ.get("GROVE_CRED_HOST_KEY") or "/var/lib/systemd/credential.secret")
+
+
+def kept_path(name: str) -> Path:
+    return creds_dir() / f"{name}.cred"
+
+
+def check_kept_name(name: str) -> str:
+    if name not in KEPT_NAMES:
+        raise SecretError(f"{name!r} cannot be kept: only {', '.join(KEPT_NAMES)} can. Other secrets are asked on the phone each time.")
+    return name
+
+
+def _on_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def creds_ready() -> str:
+    """The systemd-creds program's path, or raise saying exactly what is missing. Nothing is stored on a refusal."""
+    if not _on_linux():
+        raise SecretError("Keeping a secret needs systemd on Linux: here, reviews keep asking the phone.")
+    prog = shutil.which("systemd-creds")
+    if not prog:
+        raise SecretError("systemd-creds is not installed (systemd 256 or later): reviews keep asking the phone.")
+    try:
+        out = subprocess.run([prog, "--version"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise SecretError("systemd-creds could not be run: reviews keep asking the phone.") from None
+    m = re.search(r"systemd\s+(\d+)", out)
+    if not m or int(m.group(1)) < CRED_MIN_SYSTEMD:
+        raise SecretError(f"Keeping a secret needs systemd {CRED_MIN_SYSTEMD} or later (found {m.group(1) if m else 'none'}).")
+    if not host_key_path().exists():
+        raise SecretError(f"This machine has no credential host key ({host_key_path()}). Run once: {CRED_SETUP}\nNothing was stored.")
+    return prog
+
+
+def keep(name: str, reason: str = "", sock: Path | None = None, say=None) -> Path:
+    """Asks for NAME once (the usual phone approval), then stores it encrypted. The value is never printed."""
+    check_kept_name(name)
+    prog = creds_ready()  # before asking the phone: a machine that cannot keep it should not ask
+    value = obtain(name, ("ask", name), reason or "kept on this machine for the review bot", sock, say)
+    d = creds_dir()
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    final = kept_path(name)
+    work = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=d))  # its own, inside the 0700 folder: two keeps never share a temp file
+    try:
+        tmp = work / "new.cred"
+        r = subprocess.run([prog, "--user", "encrypt", f"--name={name}", "-", str(tmp)], input=value.encode(), capture_output=True, timeout=60)
+        if r.returncode != 0 or not tmp.exists():
+            raise SecretError("systemd-creds could not encrypt it; nothing was stored.")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, final)
+    except (OSError, subprocess.SubprocessError):
+        raise SecretError("systemd-creds could not encrypt it; nothing was stored.") from None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return final
+
+
+def kept_value(name: str, say=None) -> str:
+    """The kept secret decrypted to a pipe (never a file), or "" when none is kept or it cannot be opened (then the caller asks the phone)."""
+    if name not in KEPT_NAMES or not kept_path(name).is_file():
+        return ""
+    prog = shutil.which("systemd-creds")
+    if not prog:
+        return ""
+    try:
+        r = subprocess.run([prog, "--user", "decrypt", f"--name={name}", str(kept_path(name)), "-"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is None or r.returncode != 0:
+        if say:
+            say(f"The kept {name} could not be opened on this machine. To replace it: grove secret drop {name}, then grove secret keep {name}.")
+        return ""
+    return r.stdout.decode("utf-8", "replace")
+
+
+def kept_list() -> list[tuple[str, float]]:
+    out = []
+    for n in KEPT_NAMES:
+        try:
+            out.append((n, kept_path(n).stat().st_mtime))
+        except OSError:
+            pass
+    return out
+
+
+def drop(name: str) -> bool:
+    check_kept_name(name)
+    p = kept_path(name)
+    if not p.is_file():
+        return False
+    p.unlink()
+    return True
+
+
+def main_keep(a) -> int:
+    say = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    try:
+        if a.reason_for not in (None, "review"):
+            raise SecretError("--for takes review.")
+        keep(a.name, say=say)
+        print(f"Kept {a.name} on this machine, encrypted (grove review uses it without asking the phone).")
+        return 0
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+
+
+def main_kept(a) -> int:
+    rows = kept_list()
+    if not rows:
+        print("No secret is kept on this machine.")
+    for n, t in rows:
+        print(f"{n}  kept {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}")
+    return 0
+
+
+def main_drop(a) -> int:
+    try:
+        print(f"Dropped {a.name}." if drop(a.name) else f"{a.name} was not kept.")
+        return 0
+    except SecretError as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+
+
 def main_get(a) -> int:
     say = lambda m: print(m, file=sys.stderr)  # noqa: E731
     try:
@@ -445,7 +659,8 @@ def pair_browser(sock: Path | None = None) -> tuple[str, str]:
     return code, url if isinstance(url, str) and url.startswith("https://") else ""
 
 
-LINK_SHAPE = re.compile(r"https://[A-Za-z0-9.:_-]+/secret/[0-9a-f-]{36}")
+# A request on this bridge, or (with GM_SECRETS_LINKS) a linked peer's, answered on this bridge's own page.
+LINK_SHAPE = re.compile(r"https://[A-Za-z0-9.:_-]+/secret/(?:link/[0-9a-f]{8}/)?[0-9a-f-]{36}")
 
 
 def pending_requests(sock: Path | None = None) -> list[dict]:
@@ -458,7 +673,12 @@ def pending_requests(sock: Path | None = None) -> list[dict]:
     out = []
     for q in r.get("requests") if isinstance(r.get("requests"), list) else []:
         if isinstance(q, dict) and isinstance(q.get("url"), str) and LINK_SHAPE.fullmatch(q["url"]) and isinstance(q.get("name"), str):
-            out.append({k: q.get(k) for k in ("id", "name", "label", "worktree", "agent", "expires", "url")})
+            row = {k: q.get(k) for k in ("id", "name", "label", "worktree", "agent", "expires", "url")}
+            if q.get("linked") is True:
+                # A linked peer's request: the page is on this bridge, the request is on that machine.
+                row["linked"] = True
+                row["machine"] = q.get("machine") if isinstance(q.get("machine"), str) else ""
+            out.append(row)
     return out
 
 
@@ -483,7 +703,9 @@ def main_passkeys(a) -> int:
     keys = r.get("passkeys") if isinstance(r.get("passkeys"), list) else []
     for k in keys:
         if isinstance(k, dict):
-            print(f"{k.get('id')}\t{k.get('name') or ''}")
+            # `vault` only for a passkey a phone enabled to use the vault from its browser; the line is as it was for every other.
+            # `origin` only for a passkey of a linked bridge that this bridge's phone approved.
+            print(f"{k.get('id')}\t{k.get('name') or ''}" + ("\tvault" if k.get("vault") is True else "") + (f"\tlinked {k['origin']}" if isinstance(k.get("origin"), str) else ""))
     if not keys:
         print("No passkey is registered: grove secret pair-browser.", file=sys.stderr)
     return 0

@@ -5,9 +5,10 @@
 // notification, or keep one longer than it takes to hand it over. Only the reference (a
 // path like op://Grove/item/field), never what it holds, appears anywhere but the reply
 // to the requester.
+import { createHash } from "node:crypto";
 import { fingerprint, hashOf, inputText, NAME, rawRequesterKey, sealedBytes } from "./input";
 import { approvalText, verifySignature, type DeviceKeys } from "./keys";
-import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "./passkey";
+import { challengeOf, PASSKEY_REFUSED, verifyAssertion, type PasskeyRecord } from "./passkey";
 
 export type Scope = "once" | "worktree";
 
@@ -15,7 +16,7 @@ export type Scope = "once" | "worktree";
 export interface PendingRequest {
   id: string;
   /** What is asked for: absent (a bridge before secure input) or `read` for a 1Password reference, `input` for a value the phone's user types. */
-  kind?: "read" | "input" | "vault";
+  kind?: "read" | "input" | "vault" | "approve" | "pair";
   /** The 1Password reference (`""` for an input or vault request). */
   ref: string;
   /** Input: the environment variable's name, and what to call it on the phone. Vault: the secret's name (`grove/<name>`), when the operation has one. */
@@ -25,9 +26,16 @@ export interface PendingRequest {
   pubkey?: string;
   /** Input: the asker's key's fingerprint. Vault: the fingerprint of `vaultKey`. */
   fingerprint?: string;
-  /** Vault only: what is asked (`setup`, `store`, `read`, `list`, `forget`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
+  /** Vault only: what is asked (`setup`, `store`, `read`, `reveal`, `list`, `forget`, or a browser's `enroll`) and the bridge's one-time X25519 key (base64) the phone seals the unseal key to. */
   op?: string;
   vaultKey?: string;
+  /** Vault `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to, and the card's detail (browser and passkey name; the phone derives the match code from `recipient` itself). */
+  recipient?: string;
+  /** Approve only: what is to be approved (one line) and the asker's detail text. `ref` is `approveRef(what, detail)`, which the phone signs like any ref and may check against both. */
+  what?: string;
+  detail?: string;
+  /** Approve only: true when only a paired phone may approve (desktop passkey approval is refused). */
+  phoneOnly?: true;
   reason: string;
   /** What the phone must sign back, with the id and ref. */
   nonce: string;
@@ -45,7 +53,7 @@ export interface PendingRequest {
  * What the asker is told: the value (1Password), the ciphertext only the asker can open
  * (input), or why not.
  */
-export type Outcome = { ok: true; value: string } | { ok: true; ciphertext: string; fingerprint: string; device: string; request: string; nonce: string } | { ok: false; error: string };
+export type Outcome = { ok: true; value: string } | { ok: true; approved: true; device: string; request: string } | { ok: true; ciphertext: string; fingerprint: string; device: string; request: string; nonce: string } | { ok: false; error: string };
 
 /** One line of the audit trail. It never has a value. */
 export interface AuditEntry {
@@ -55,6 +63,10 @@ export interface AuditEntry {
   ref?: string;
   /** Input and vault requests: which variable or secret was asked for (never its value). */
   name?: string;
+  /** Approval requests: what was to be approved (the asker's words, cut), never anything secret. */
+  what?: string;
+  /** Approval requests: the detail the card showed; with `ref` (the signed hash of what and detail) it ties a decision to exactly what the person saw. */
+  detail?: string;
   /** Vault requests: what was done (`setup`, `store`, `read`, `list`, `forget`). */
   op?: string;
   worktree?: string;
@@ -66,12 +78,46 @@ export interface AuditEntry {
   note?: string;
 }
 
+/** A passkey a check can use: its stored key and counter, the one origin its assertion must be for, and where its counter is kept. */
+export interface PasskeyFound {
+  id: string;
+  key: PasskeyRecord;
+  origin: string;
+  setCounter: (counter: number) => Promise<void>;
+  /** The audit note: `passkey`, or `linked passkey`. */
+  note: string;
+}
+
 export interface Asker {
   ref: string;
   reason: string;
   worktree: string;
   agent: string;
   command: string;
+}
+
+/** What the card says when a linked bridge asks to have a passkey trusted. */
+export const LINK_TRUST_WHAT = "trust a passkey from a linked bridge";
+export const APPROVE_WHAT_MAX = 120;
+export const APPROVE_DETAIL_MAX = 600;
+
+/** An agent's request for a person's yes before a risky step. */
+export interface ApproveAsker {
+  what: string;
+  detail: string;
+  reason: string;
+  /** How long it waits (ms): clamped to 10 s .. 1 h, default 10 minutes. */
+  timeoutMs?: number;
+  /** True when only a paired phone may approve (desktop passkeys cannot answer or approve it). */
+  phoneOnly?: boolean;
+  worktree: string;
+  agent: string;
+  command: string;
+}
+
+/** The `ref` an approval request carries and a device signs: binds the signature to what the card shows. */
+export function approveRef(what: string, detail: string): string {
+  return "approve:" + createHash("sha256").update(`${what}\n${detail}`).digest("hex");
 }
 
 /** An agent's request for a value the phone's user types. */
@@ -106,6 +152,8 @@ export interface BrokerOptions {
   op?: () => boolean;
   /** An input request waits this long (default 5 minutes). */
   inputTtlMs?: number;
+  /** An approval request waits this long unless its asker says otherwise (default 10 minutes). */
+  approveTtlMs?: number;
 }
 
 interface Waiting {
@@ -117,18 +165,23 @@ interface Waiting {
 
 const REF = /^op:\/\/([^/\s]{1,100})\/([^/\s]{1,100})(\/[^/\s]{1,100}){1,2}$/;
 
+/** The refusal for a deny whose signature doesn't check out: the request is untouched and still waiting. */
+export const DENY_UNSIGNED = "That deny's signature is missing or doesn't fit this request, so the request is still waiting. Deny it again from the card.";
+
 export class Broker {
   private waiting = new Map<string, Waiting>();
   /** `ref\0worktree` to when the approval for it runs out. Holds no value: a grant lets a fresh read through. */
   private grants = new Map<string, number>();
   private ttl: number;
   private inputTtl: number;
+  private approveTtl: number;
   private grantMs: number;
   private now: () => number;
 
   constructor(private o: BrokerOptions) {
     this.ttl = o.ttlMs ?? 120000;
     this.inputTtl = o.inputTtlMs ?? 300000;
+    this.approveTtl = o.approveTtlMs ?? 600000;
     this.grantMs = o.grantMs ?? 30 * 60000;
     this.now = o.now ?? Date.now;
   }
@@ -185,13 +238,32 @@ export class Broker {
     );
   }
 
-  private none(error: string, a: { ref?: unknown; name?: string; worktree: string; agent: string; command: string; reason: string }) {
-    this.o.audit({ at: this.now(), event: "refused", ref: typeof a.ref === "string" && a.ref ? a.ref : undefined, name: typeof a.name === "string" ? a.name.slice(0, 64) : undefined, worktree: a.worktree, agent: a.agent, command: a.command, reason: a.reason, note: error });
+  /**
+   * An agent asks for a yes before a risky step. Resolves `{ok:true, approved:true}` once a registered
+   * device signs an approval (`decide`, or a desktop passkey), or an error: denied, expired, refused or cancelled.
+   */
+  approve(a: ApproveAsker): { id: string; done: Promise<Outcome>; cancel: () => void } {
+    const clean = (v: unknown) => (typeof v === "string" ? v.replace(/[\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f]/g, " ").trim() : "");
+    const what = clean(a.what).replace(/\s+/g, " ");
+    const detail = clean(a.detail);
+    const none = (error: string) => this.none(error, { ...a, what: what.slice(0, 120), ref: "" });
+    if (this.o.enabled && !this.o.enabled()) return none("Secrets are switched off on this bridge.");
+    if (!what) return none("Say what is to be approved.");
+    // Never cut: an approval covers exactly what the card shows.
+    if (what.length > APPROVE_WHAT_MAX) return none(`What is to be approved is at most ${APPROVE_WHAT_MAX} characters; this is ${what.length}. Shorten it and put the rest in the detail.`);
+    if (detail.length > APPROVE_DETAIL_MAX) return none(`The detail is at most ${APPROVE_DETAIL_MAX} characters; this is ${detail.length}.`);
+    if (!(a.phoneOnly ? this.o.keys.phones.length : this.o.keys.list.length)) return none("No phone is paired to approve on this bridge.");
+    const ms = typeof a.timeoutMs === "number" && Number.isFinite(a.timeoutMs) ? Math.min(3600000, Math.max(10000, a.timeoutMs)) : this.approveTtl;
+    return this.enqueue({ kind: "approve", ref: approveRef(what, detail), what, detail, ...(a.phoneOnly ? { phoneOnly: true as const } : {}), reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command }, ms);
+  }
+
+  private none(error: string, a: { ref?: unknown; name?: string; what?: string; worktree: string; agent: string; command: string; reason: string }) {
+    this.o.audit({ at: this.now(), event: "refused", ref: typeof a.ref === "string" && a.ref ? a.ref : undefined, name: typeof a.name === "string" ? a.name.slice(0, 64) : undefined, what: a.what, worktree: a.worktree, agent: a.agent, command: a.command, reason: a.reason, note: error });
     return { id: "", done: Promise.resolve<Outcome>({ ok: false, error }), cancel() {} };
   }
 
   /** Opens a pending request for the phones to answer. */
-  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "op" | "vaultKey" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
+  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "what" | "detail" | "phoneOnly" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
     const id = crypto.randomUUID();
     const req: PendingRequest = {
       id,
@@ -208,11 +280,11 @@ export class Broker {
     const timer = setTimeout(() => {
       if (!this.waiting.has(id)) return;
       this.drop(id);
-      this.o.audit({ at: this.now(), event: "expired", request: id, ref: req.ref || undefined, name: req.name, worktree: req.worktree });
+      this.o.audit({ at: this.now(), event: "expired", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, worktree: req.worktree });
       settle({ ok: false, error: "Nobody approved it in time." });
     }, ttl);
     this.waiting.set(id, { req, worktree: b.worktree, settle, timer });
-    this.o.audit({ at: this.now(), event: "requested", request: id, ref: req.ref || undefined, name: req.name, op: req.op, worktree: req.worktree, agent: req.agent, command: req.command, reason: req.reason });
+    this.o.audit({ at: this.now(), event: "requested", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, op: req.op, worktree: req.worktree, agent: req.agent, command: req.command, reason: req.reason });
     this.o.onChange(this.pending(), tell ? req : undefined);
     return {
       id,
@@ -221,7 +293,7 @@ export class Broker {
         const w = this.waiting.get(id);
         if (!w) return;
         this.drop(id);
-        this.o.audit({ at: this.now(), event: "cancelled", request: id, ref: req.ref || undefined, name: req.name, worktree: req.worktree });
+        this.o.audit({ at: this.now(), event: "cancelled", request: id, ref: req.ref || undefined, name: req.name, what: req.what, detail: req.detail, worktree: req.worktree });
         w.settle({ ok: false, error: "The request was cancelled." });
       },
     };
@@ -265,15 +337,24 @@ export class Broker {
     const scope: Scope = m.scope === "worktree" ? "worktree" : m.scope === "once" || m.scope === undefined ? "once" : ("bad" as Scope);
     if ((scope as string) === "bad") return refuse("The scope is once or worktree.", w, device.id);
     const text = approvalText({ request: w.req.id, ref: w.req.ref, nonce: w.req.nonce, expires: w.req.expires, decision: m.decision, scope });
-    if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
+    if (!verifySignature(device, text, m.signature)) {
+      // A deny still has to be signed (an unsigned one settles nothing), but the note says what a person can do.
+      return refuse(m.decision === "deny" ? DENY_UNSIGNED : "The signature doesn't match this request.", w, device.id);
+    }
     if (m.decision === "approve" && w.req.kind === "input") return refuse("That request wants a typed value: answer it with secrets.provide.", w, device.id);
     if (m.decision === "approve" && w.req.kind === "vault") return refuse("That request unseals the vault: answer it with vault.unseal.", w, device.id);
+    if (m.decision === "approve" && (w.req.kind === "approve" || w.req.kind === "pair") && scope !== "once") return refuse("An approval is for this request only: the scope is once.", w, device.id);
     if (m.decision === "approve" && scope === "worktree" && !w.worktree) return refuse("This request has no worktree to scope an approval to.", w, device.id);
 
     this.drop(w.req.id);
     if (m.decision === "deny") {
-      this.o.audit({ at: this.now(), event: "denied", request: w.req.id, ref: w.req.ref || undefined, name: w.req.name, worktree: w.worktree, device: device.id });
+      this.o.audit({ at: this.now(), event: "denied", request: w.req.id, ref: w.req.ref || undefined, name: w.req.name, what: w.req.what, detail: w.req.detail, worktree: w.worktree, device: device.id });
       w.settle({ ok: false, error: "Denied." });
+      return null;
+    }
+    if (w.req.kind === "approve" || w.req.kind === "pair") {
+      this.o.audit({ at: this.now(), event: "approved", request: w.req.id, ref: w.req.ref, what: w.req.what, detail: w.req.detail, worktree: w.worktree, agent: w.req.agent, command: w.req.command, device: device.id, scope });
+      w.settle({ ok: true, approved: true, device: device.id, request: w.req.id });
       return null;
     }
     this.o.audit({ at: this.now(), event: "approved", request: w.req.id, ref: w.req.ref, worktree: w.worktree, device: device.id, scope });
@@ -321,6 +402,28 @@ export class Broker {
     m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
     origin: string,
   ): Promise<string | null> {
+    return this.providePasskeyFor(m, (id) => {
+      const device = this.o.keys.passkeyByCredential(id);
+      return device && { id: device.id, key: { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 }, origin, setCounter: (c) => this.o.keys.setCounter(device.id, c), note: "passkey" };
+    });
+  }
+
+  /**
+   * The same check for a passkey that was registered through a linked bridge (bridge/secrets/link.ts) and
+   * approved on a paired phone here. `find` gives only passkeys this bridge approved, each with the origin
+   * it was approved for: the assertion must be for that origin, never one the message names.
+   */
+  async provideLinked(
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    find: (credentialId: unknown) => PasskeyFound | undefined,
+  ): Promise<string | null> {
+    return this.providePasskeyFor(m, find);
+  }
+
+  private async providePasskeyFor(
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    find: (credentialId: unknown) => PasskeyFound | undefined,
+  ): Promise<string | null> {
     const refuse = (why: string, w?: Waiting, device?: string) => {
       this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, name: w?.req.name, device, note: `passkey: ${why}` });
       return PASSKEY_REFUSED;
@@ -329,22 +432,67 @@ export class Broker {
     if (!w) return refuse("that request isn't waiting");
     if (w.req.kind !== "input") return refuse("that request isn't a typed input", w);
     if (w.req.expires <= this.now()) return refuse("that request has lapsed", w);
-    const device = this.o.keys.passkeyByCredential(m.credentialId);
+    const device = find(m.credentialId);
     if (!device) return refuse("that passkey isn't registered", w);
     const bytes = sealedBytes(m.ciphertext);
     if (!bytes) return refuse("the ciphertext isn't a sealed value", w, device.id);
     const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes) });
-    const v = verifyAssertion(
-      { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 },
-      { origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
-    );
+    const v = verifyAssertion(device.key, { origin: device.origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
     if (!v.ok) return refuse(v.why, w, device.id);
 
     this.drop(w.req.id);
     // The counter moves in memory before anything awaits, so a replay of this assertion is refused at once.
-    const saved = this.o.keys.setCounter(device.id, v.counter);
-    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: "passkey" });
+    const saved = device.setCounter(v.counter);
+    this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: device.note });
     w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce });
+    await saved.catch(() => {});
+    return null;
+  }
+
+  /** The waiting typed-input requests, with what a linked bridge's page needs and nothing else (no value exists yet). */
+  waitingInputs(): PendingRequest[] {
+    return [...this.waiting.values()].filter((w) => w.req.kind === "input" && w.req.expires > this.now()).map((w) => w.req);
+  }
+
+  /** A waiting approval request, as the desktop page shows it (null once answered, lapsed, unknown, or phone-only). */
+  waitingApprove(id: unknown): PendingRequest | null {
+    const w = typeof id === "string" ? this.waiting.get(id) : undefined;
+    return w && w.req.kind === "approve" && !w.req.phoneOnly && w.req.expires > this.now() ? w.req : null;
+  }
+
+  /** The text a device signs to approve this request (a passkey signs its SHA-256 as the WebAuthn challenge). */
+  approveText(r: PendingRequest): string {
+    return approvalText({ request: r.id, ref: r.ref, nonce: r.nonce, expires: r.expires, decision: "approve", scope: "once" });
+  }
+
+  /**
+   * A desktop browser approves, with a passkey whose assertion's challenge is the SHA-256 of this
+   * request's approval text (checked as `providePasskey` checks). Fixed message on any failure.
+   */
+  async approvePasskey(
+    m: { request?: unknown; credentialId?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    origin: string,
+  ): Promise<string | null> {
+    const refuse = (why: string, w?: Waiting, device?: string) => {
+      this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, what: w?.req.what, device, note: `passkey: ${why}` });
+      return PASSKEY_REFUSED;
+    };
+    const raw = typeof m.request === "string" ? this.waiting.get(m.request) : undefined;
+    if (raw && raw.req.kind === "approve" && raw.req.phoneOnly) return refuse("that request requires a phone", raw);
+    const r = this.waitingApprove(m.request);
+    const w = r ? this.waiting.get(r.id) : undefined;
+    if (!r || !w) return refuse("that request isn't a waiting approval");
+    const device = this.o.keys.passkeyByCredential(m.credentialId);
+    if (!device) return refuse("that passkey isn't registered", w);
+    const v = verifyAssertion(
+      { credentialId: device.credentialId!, publicKey: device.publicKey, alg: device.alg!, counter: device.counter ?? 0 },
+      { origin, challenge: challengeOf(this.approveText(r)), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
+    );
+    if (!v.ok) return refuse(v.why, w, device.id);
+    this.drop(r.id);
+    const saved = this.o.keys.setCounter(device.id, v.counter);
+    this.o.audit({ at: this.now(), event: "approved", request: r.id, ref: r.ref, what: r.what, detail: r.detail, worktree: w.worktree, agent: r.agent, command: r.command, device: device.id, scope: "once", note: "passkey" });
+    w.settle({ ok: true, approved: true, device: device.id, request: r.id });
     await saved.catch(() => {});
     return null;
   }
@@ -354,10 +502,41 @@ export class Broker {
    * (checked by the vault part, which holds the one-time key) or a signed denial answers.
    * `tell: false` for a request the phone itself made: no push for what it just did.
    */
-  openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
+  openVault(b: { op: string; name?: string; vaultKey: string; fingerprint: string; detail?: string; recipient?: string; reason: string; worktree: string; agent: string; command: string }, ttl: number, tell: boolean) {
     if (this.o.enabled && !this.o.enabled()) return this.none("Secrets are switched off on this bridge.", { ...b, ref: "" });
     if (!this.o.keys.phones.length) return this.none("No phone is paired to approve secrets on this bridge.", { ...b, ref: "" });
     return this.enqueue({ kind: "vault", ref: "", ...b }, ttl, tell);
+  }
+
+  /**
+   * A desktop browser asks for its passkey registration to be approved from a paired phone
+   * (the page at /secret/pair). The phone's signed approval is the same as a valid pairing code.
+   * `browser` and `name` are the page's own claims; `match` is a short code the page shows too, so a person approves only the card that carries the code on their own page. None is a secret. With no phone paired the
+   * answer is an immediate refusal, and the page keeps the code path.
+   */
+  pairRequest(a: { browser: string; name: string; match: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
+    const none = { worktree: "", agent: "", command: "", reason: "" };
+    const what = "register a browser passkey";
+    if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
+    if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
+    const detail = `Browser: ${a.browser.slice(0, 60) || "unknown"}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}\nMatch code: ${a.match.slice(0, 20)}`;
+    const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
+    return { ...r, expires: this.waiting.get(r.id)!.req.expires };
+  }
+
+  /**
+   * A linked bridge asks this bridge to trust a passkey registered there (bridge/secrets/link.ts). Only a
+   * paired phone's signed approval counts, as for a browser's registration. `origin`, `name` and the passkey's
+   * `match` code are the asking bridge's claims, shown on the card so the person approves what they just did.
+   */
+  linkTrustRequest(a: { origin: string; name: string; match: string; ttlMs?: number }): { id: string; expires: number; done: Promise<Outcome>; cancel: () => void } {
+    const none = { worktree: "", agent: "", command: "", reason: "" };
+    const what = LINK_TRUST_WHAT;
+    if (this.o.enabled && !this.o.enabled()) return { ...this.none("Secrets are switched off on this bridge.", { ...none, what }), expires: 0 };
+    if (!this.o.keys.phones.length) return { ...this.none("No phone is paired to approve on this bridge.", { ...none, what }), expires: 0 };
+    const detail = `Linked bridge: ${a.origin.slice(0, 100)}\nPasskey name: ${a.name.slice(0, 60) || "Passkey"}\nMatch code: ${a.match.slice(0, 20)}`;
+    const r = this.enqueue({ kind: "pair", ref: approveRef(what, detail), what, detail, ...none }, a.ttlMs ?? this.inputTtl);
+    return { ...r, expires: this.waiting.get(r.id)!.req.expires };
   }
 
   /** A waiting request, as the vault part checks it (null once answered, lapsed or unknown). */

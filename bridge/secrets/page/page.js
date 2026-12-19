@@ -4,7 +4,11 @@
 import { b64url, challengeFor, seal, unb64 } from "./seal.js";
 
 const $ = (id) => document.getElementById(id);
-const id = location.pathname.split("/").filter(Boolean)[1];
+const parts = location.pathname.split("/").filter(Boolean);
+// /secret/<id>, or /secret/link/<peer>/<id> for a request of a linked bridge (the page is the same; the peer checks the answer).
+const linked = parts[1] === "link";
+const id = linked ? parts[3] : parts[1];
+const base = linked ? `/secret/link/${encodeURIComponent(parts[2])}/${encodeURIComponent(parts[3])}` : `/secret/${encodeURIComponent(parts[1])}`;
 const say = (text, bad) => {
   $("status").textContent = text;
   $("status").className = bad ? "bad" : "";
@@ -34,18 +38,20 @@ const left = () => {
 async function load() {
   let r;
   try {
-    r = await fetch(`/secret/${encodeURIComponent(id)}/info`, { cache: "no-store" });
+    r = await fetch(`${base}/info`, { cache: "no-store" });
   } catch {
     return say("The bridge couldn't be reached.", true);
   }
   if (!r.ok) return say("This request isn't waiting: it was answered, has lapsed, or never existed.", true);
   req = await r.json();
+  if (req.kind === "approve") return loadApprove();
   $("title").textContent = `Provide ${req.label || req.name}`;
   fact("Name", req.name, true);
   fact("Reason", req.reason || "none given");
   fact("Worktree", req.worktree || "unknown");
   fact("Agent", req.agent || "unknown");
   fact("Machine", req.machine);
+  if (linked) fact("Linked bridge", req.peer);
   fact("Key fingerprint", req.fingerprint, true);
   const dt = document.createElement("dt");
   dt.textContent = "Time left";
@@ -53,11 +59,102 @@ async function load() {
   dd.id = "left";
   $("facts").append(dt, dd);
   fact("", "Check that the fingerprint matches the one in the terminal before sending.");
-  if (!req.credentials.length) return say("No passkey is registered yet. Register one first.", true);
+  if (!req.credentials.length) return linked && req.untrusted.length ? offerTrust() : say("No passkey is registered yet. Register one first.", true);
   $("form").hidden = false;
   tick = setInterval(left, 1000);
   left();
 }
+
+// A linked bridge trusts only passkeys its own phone approved: ask for one, and show the code the card there carries.
+function offerTrust() {
+  say("The other bridge doesn't trust a passkey of this one yet. Ask its phone to trust one.");
+  $("trust").hidden = false;
+  for (const p of req.untrusted) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = `Trust "${p.name}" there`;
+    b.addEventListener("click", () => askTrust(p.credentialId, b));
+    $("trust").append(b);
+  }
+}
+async function askTrust(credentialId, button) {
+  button.disabled = true;
+  const once = async () => {
+    const r = await fetch(`/secret/link/${encodeURIComponent(parts[2])}/trust`, { method: "POST", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify({ credentialId }) });
+    if (!r.ok) throw new Error("refused");
+    return r.json();
+  };
+  try {
+    for (let i = 0; i < 90; i++) {
+      const a = await once();
+      if (a.state === "trusted") return location.reload();
+      if (a.state !== "waiting") throw new Error(a.state);
+      say(a.match ? `Approve on the other bridge's phone only the card that shows ${a.match}.` : "Waiting for the other bridge's phone. Its card shows a code that doesn't match this passkey: don't approve it.");
+      await new Promise((ok) => setTimeout(ok, 2000));
+    }
+    throw new Error("lapsed");
+  } catch {
+    say("The other bridge's phone didn't trust it. Nothing changed.", true);
+    button.disabled = false;
+  }
+}
+
+// An approval request (grove approve): the same facts, no value to type; a passkey says yes.
+function loadApprove() {
+  $("title").textContent = `Approve: ${req.what}`;
+  if (req.detail) fact("Detail", req.detail);
+  fact("Reason", req.reason || "none given");
+  fact("Worktree", req.worktree || "unknown");
+  fact("Agent", req.agent || "unknown");
+  fact("Machine", req.machine);
+  const dt = document.createElement("dt");
+  dt.textContent = "Time left";
+  const dd = document.createElement("dd");
+  dd.id = "left";
+  $("facts").append(dt, dd);
+  if (!req.credentials.length) return say("No passkey is registered yet. Register one first.", true);
+  $("approve").hidden = false;
+  tick = setInterval(() => {
+    left();
+    if (Date.now() >= req.expires) $("approve").hidden = true;
+  }, 1000);
+  left();
+}
+
+$("approve").addEventListener("click", async () => {
+  $("approve").disabled = true;
+  try {
+    say("Approve with your passkey...");
+    const got = await navigator.credentials.get({
+      publicKey: {
+        challenge: unb64(req.challenge),
+        rpId: location.hostname,
+        allowCredentials: req.credentials.map((c) => ({ type: "public-key", id: unb64(c) })),
+        userVerification: "required",
+        timeout: 60000,
+      },
+    });
+    const a = got.response;
+    const res = await fetch(`/secret/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        credentialId: b64url(new Uint8Array(got.rawId)),
+        authenticatorData: b64url(new Uint8Array(a.authenticatorData)),
+        clientDataJSON: b64url(new Uint8Array(a.clientDataJSON)),
+        signature: b64url(new Uint8Array(a.signature)),
+      }),
+    });
+    if (!res.ok) throw new Error("refused");
+    clearInterval(tick);
+    $("approve").hidden = true;
+    say("Approved. The agent can go ahead.");
+  } catch {
+    say("That didn't go through. Nothing was approved.", true);
+    $("approve").disabled = false;
+  }
+});
 
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -82,7 +179,7 @@ $("form").addEventListener("submit", async (e) => {
       },
     });
     const a = got.response;
-    const res = await fetch(`/secret/${encodeURIComponent(id)}/provide`, {
+    const res = await fetch(`${base}/provide`, {
       method: "POST",
       cache: "no-store",
       headers: { "content-type": "application/json" },

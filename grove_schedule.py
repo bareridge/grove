@@ -3,6 +3,8 @@
 A schedule is a trigger and what to do when it fires:
 
     trigger   (none: by hand, grove schedule run)
+              --on pr-head                     a PR into main or edge of --repo (an autoReview repo) has a head not reviewed
+                                               yet and its CI has finished (failed jobs then land in the review's Fix before merging)
               --cron '0 2 * * *'               a 5-field cron line (local time)
               --on review-requested            a PR asks the gh user's review (any repo cloned here, or --repo)
               --on issue-labeled:<label>       an open issue of --repo gets the label
@@ -16,6 +18,8 @@ A step is `do` or `do=text`:
     quick[=prompt]    new-quick <repo> with the prompt (the task its agent is told)
     ticket[=prompt]   new-ticket <repo> <GH-n> (an issue-labeled run's issue, or --ticket KEY)
     review            new-review <repo> <pr> (the PR that fired it, or the one wait-pr found)
+    review-bot        grove review <repo> <pr>: the bot's review of the PR's head. Shadow (printed, recorded, nothing posted)
+                      until the repo's policy has autoReviewPost; then posted. Used with --on pr-head
     nudge[=message]   a reminder comment on the PR (grove nudge)
     wait-pr           wait until the change the run started has a PR
     ask=question      wait for the user's answer: grove schedule approve|deny <run>
@@ -51,10 +55,22 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    import grove_fs
+except ImportError:  # an editable install made before grove_fs existed does not list it: load it from beside this file
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("grove_fs", Path(__file__).with_name("grove_fs.py"))
+    grove_fs = _ilu.module_from_spec(_spec)
+    sys.modules["grove_fs"] = grove_fs
+    _spec.loader.exec_module(grove_fs)
+
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
-START_STEPS = ("quick", "ticket", "review", "nudge")
+START_STEPS = ("quick", "ticket", "review", "nudge", "review-bot")
 STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
-ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed", "console")
+ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed", "pr-head", "console")
+SEEN_KEEP = 500                                                    # heads the pr-head watcher remembers, at most
+REVIEW_WAIT_LIMIT = 86400                                          # a review-bot step that cannot see its PR that long fails
+REVIEW_BASES = ("main", "edge")                                    # the branches whose PRs the review bot watches
 FINAL = ("done", "failed", "declined")
 KEEP_RUNS = 200
 POLL = float(os.environ.get("GROVE_SCHEDULE_POLL") or 30.0)         # seconds between the watcher's looks
@@ -91,7 +107,7 @@ def local_path(g) -> Path:
 
 def _read(path: Path, default):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(grove_fs.read_text(path))
     except FileNotFoundError:
         return default
     except (OSError, ValueError) as e:
@@ -102,7 +118,7 @@ def _write(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    grove_fs.replace(tmp, path)
 
 
 def read_defs(path: Path) -> list[dict]:
@@ -151,6 +167,8 @@ def validate(s, where: str) -> None:
             bad(f'a step is {{"do": one of {", ".join(STEP_KINDS)}}}, not {st!r}')
         if st["do"] == "ask" and not st.get("text"):
             bad("an ask step needs its question: ask=<question>")
+    if any(st["do"] == "review-bot" for st in steps) and not s.get("repo"):
+        bad("a review-bot step needs a repo")
     if any(st["do"] in ("quick", "ticket", "nudge") for st in steps) and not s.get("repo") and not (s.get("on") or "").startswith("review-requested"):
         bad("a step that starts work needs a repo")
 
@@ -334,7 +352,7 @@ def last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def step_argv(run: dict, st: dict) -> list[str]:
+def step_argv(run: dict, st: dict, g=None) -> list[str]:
     ctx, do = run["ctx"], st["do"]
     text = fill(st.get("text") or "", ctx)
     repo = st.get("repo") or ctx.get("repo")
@@ -355,7 +373,39 @@ def step_argv(run: dict, st: dict) -> list[str]:
         raise ScheduleError(f"a {do} step needs a PR: a review-requested run has it, or wait-pr finds the run's own")
     if do == "review":
         return ["new-review", repo, str(number)]
+    if do == "review-bot":
+        entry = g.find_repo(repo)
+        post = bool(entry and g.policy(entry).get("autoReviewPost"))  # read when it runs: turning posting on takes effect at once
+        return ["review", repo, str(number), *(["--post"] if post else []), *(["--expect-head", ctx["sha"]] if ctx.get("sha") else [])]
     return ["nudge", repo, str(number), "--message", text or "Friendly reminder: this PR is waiting for a review."]
+
+
+def bot_head(g, ctx: dict) -> tuple[str, str]:
+    """Before a queued review starts: ("ok" | "stale" | "wait", why). The head the run was queued for must still be the PR's
+    head (a push since gets its own run) and its CI finished (a rerun, or a lookup that failed, waits)."""
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
+    if not slug:
+        return "wait", "waiting: the PR's repo is not known on GitHub here"
+    pr, why = g.gh_json(["pr", "view", str(ctx["number"]), "-R", slug, "--json", "headRefOid,state,statusCheckRollup"])
+    if not isinstance(pr, dict):
+        return "wait", f"waiting: cannot read PR #{ctx['number']} ({why})"
+    if pr.get("state") not in (None, "OPEN"):
+        return "stale", f"PR #{ctx['number']} is {str(pr['state']).lower()}"
+    if pr.get("headRefOid") and pr["headRefOid"] != ctx["sha"]:
+        return "stale", f"PR #{ctx['number']} has a newer head ({pr['headRefOid'][:8]}): it is reviewed on its own run, after its CI"
+    if g.pr_checks(pr)[2]:
+        return "wait", f"waiting for CI on {ctx['sha'][:8]}"
+    return "ok", ""
+
+
+def verdict_line(out: str) -> str:
+    """The review's "grove review: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
+    for l in out.splitlines():
+        l = re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
+        if l.startswith("**grove review:"):
+            return l.replace("**", "")[:120]
+    return ""
 
 
 def advance(g, run: dict, now: float) -> bool:
@@ -376,8 +426,25 @@ def advance(g, run: dict, now: float) -> bool:
                     if run.get("note") != f"waiting for room: {why}":
                         run["note"], changed = f"waiting for room: {why}", True
                     return changed
+            if do == "review-bot" and run["ctx"].get("sha"):
+                verdict, why = bot_head(g, run["ctx"])
+                if verdict == "stale":  # pushed since: that head fires its own run once its CI is done
+                    st.update(status="skipped", result=why)
+                    run.pop("note", None)
+                    changed = True
+                    continue
+                if verdict == "wait":
+                    if "at" not in st:
+                        st["at"] = int(now)
+                    if now - st["at"] > REVIEW_WAIT_LIMIT:
+                        st.update(status="failed", result=f"{why} for a day")
+                        run.update(status="failed", result=f"{do}: {st['result']}")
+                        return True
+                    fresh = run.get("note") != why
+                    st["status"], run["note"] = "waiting", why
+                    return changed or fresh
             try:
-                argv = step_argv(run, st)
+                argv = step_argv(run, st, g)
             except ScheduleError as e:
                 st.update(status="failed", result=str(e))
                 run.update(status="failed", result=f"{do}: {e}")
@@ -386,7 +453,9 @@ def advance(g, run: dict, now: float) -> bool:
             persist(g, run)
             code, out = cli(g, argv)
             queued = "queued as #" in out
-            st.update(status="done" if code == 0 else "failed", result=("queued: " if queued else "") + last_line(out)[:300])
+            seen = verdict_line(out) if do == "review-bot" and code == 0 else ""
+            st.update(status="done" if code == 0 else "failed",
+                      result=("queued: " if queued else "") + (seen + "; " if seen else "") + last_line(out)[:300])
             run.pop("note", None)
             if code:
                 run.update(status="failed", result=f"{do}: {st['result']}")
@@ -428,7 +497,8 @@ def persist(g, run: dict) -> None:
 
 
 def find_pr(g, ctx: dict) -> dict | None:
-    slug = g.repo_slug(ctx.get("repo") or "")
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
     if not slug:
         return None
     args = ["pr", "list", "-R", slug, "--state", "all", "--limit", "5", "--json", "number,url,state"]
@@ -469,7 +539,7 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = {u: ({"repo": cloned[p["repo"].lower()], "number": p["number"], "title": p["title"], "url": u,
                       "author": p["author"]}, f"review of {p['repo']}#{p['number']} requested") for u, p in cur.items()}
     else:
-        slug = g.repo_slug(s["repo"])
+        slug = g.repo_slug(s["repo"]) if kind == "issue-labeled" else g.pr_slug(s["repo"])
         if not slug:
             state["errors"][name] = f"{s['repo']} is not a GitHub repo known here"
             return []
@@ -479,6 +549,37 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
             rows = {str(i["number"]): ({"repo": s["repo"], "number": i["number"], "title": i["title"], "url": i["url"],
                                         "label": arg, "key": f"GH-{i['number']}"}, f"issue #{i['number']} labeled {arg}")
                     for i in found or []}
+        elif kind == "pr-head":
+            entry = g.find_repo(s["repo"])
+            if not (entry and g.policy(entry)["autoReview"]):
+                state["errors"][name] = f"{s['repo']} has no autoReview in its policy (grove policy {s['repo']} --set autoReview=true)"
+                return []
+            found, why = g.gh_json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json",
+                                    "number,title,url,headRefOid,baseRefName,isDraft,author,labels,statusCheckRollup"])
+            # One row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not.
+            # Adding full-review queues a skipped/already-seen head once (`<n>@<sha>:full`); removing it does not re-queue.
+            # Protect both `<n>@<sha>` and `<n>@<sha>:full` from trimming while the head remains open.
+            rows = {}
+            record_keys: set[str] = set()
+            protect_keys: set[str] = set()
+            for p in found or []:
+                if p.get("number") is not None and p.get("headRefOid"):
+                    open_head = f"{p['number']}@{p['headRefOid']}"
+                    protect_keys.add(open_head)
+                    protect_keys.add(f"{open_head}:full")
+                if p.get("baseRefName") not in REVIEW_BASES or p.get("isDraft") or g.pr_checks(p)[2] != 0:
+                    continue
+                head_key = f"{p['number']}@{p['headRefOid']}"
+                full = any((l.get("name") if isinstance(l, dict) else l) == "full-review" for l in (p.get("labels") or ()))
+                key = f"{head_key}:full" if full else head_key
+                record_keys.add(head_key)
+                if full:
+                    record_keys.add(key)
+                why_text = (f"full-review requested for {p['headRefOid'][:8]} on PR #{p['number']}" if full
+                            else f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
+                rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
+                              "url": p["url"], "sha": p["headRefOid"],
+                              "author": (p.get("author") or {}).get("login", "")}, why_text)
         else:
             found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
                                     "number,title,url,headRefOid,statusCheckRollup"])
@@ -491,6 +592,22 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = rows
     state["errors"].pop(name, None)
     seen = state["seen"].get(name)
+    if kind == "pr-head":
+        if seen is None:
+            state["seen"][name] = sorted(record_keys)
+            return []
+        # A head stays seen: its checks rerunning (pending, then done) is not a new head. Oldest first, new ones last; past the
+        # limit the oldest go, and never a key that is open now (it would be reviewed again).
+        order = [*seen, *sorted(k for k in record_keys if k not in seen)]
+        drop = len(order) - SEEN_KEEP
+        keep = []
+        for k in order:
+            if drop > 0 and k not in protect_keys:
+                drop -= 1
+                continue
+            keep.append(k)
+        state["seen"][name] = keep
+        return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]
     state["seen"][name] = sorted(items)
     if seen is None:
         return []

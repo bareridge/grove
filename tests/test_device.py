@@ -2,6 +2,7 @@
 nothing is shown and nothing changes; the lease lapses with its holder's process or its time."""
 from __future__ import annotations
 
+from pathlib import Path
 import json
 import subprocess
 import sys
@@ -158,10 +159,13 @@ def test_a_reader_never_sees_half_a_lease(g_mod, holder):
         while not stop.is_set():
             f = gd.lease_file(g_mod, "bench")
             if f.exists():
-                seen.append(f.read_text(encoding="utf-8"))
+                try:
+                    seen.append(gd.grove_fs.read_text(f))  # the same retry the real readers have
+                except FileNotFoundError:
+                    pass
     t = threading.Thread(target=look)
     t.start()
-    for i in range(200):
+    for i in range(500):  # many rounds: on Windows the race is a matter of timing
         gd.try_take(g_mod, "bench", 600 + i, holder.pid, "/tree")
     stop.set()
     t.join()
@@ -181,8 +185,9 @@ def test_remove_refuses_a_held_device(sb, holder):
 
 def test_concurrent_adds_all_land(sb):
     ps = [subprocess.Popen([sys.executable, str(sb.tool / "grove.py"), "device", "add", f"d{i}"], env=sb.env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(6)]
-    assert [p.wait(60) for p in ps] == [0] * 6
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for i in range(6)]
+    outs = [p.communicate(timeout=120)[1] for p in ps]  # a failure then says why it failed
+    assert [p.returncode for p in ps] == [0] * 6, outs
     assert len(sb.grove("device", "list").out.strip().splitlines()) == 6
 
 
@@ -207,3 +212,102 @@ def test_a_timed_out_status_command_leaves_no_child(tmp_path, monkeypatch):
     pid = int(pidfile.read_text())
     time.sleep(0.5)
     assert not gd.alive(pid)
+
+
+def test_a_sharing_violation_is_retried_then_reported(tmp_path, monkeypatch):
+    import grove_fs
+    calls = []
+
+    def flaky(a, b):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(13, "sharing violation")
+    monkeypatch.setattr(grove_fs.os, "replace", flaky)
+    monkeypatch.setattr(grove_fs, "WAIT", 0)
+    grove_fs.replace("a", "b")
+    assert len(calls) == 3
+
+    def always(a, b):
+        raise PermissionError(13, "sharing violation")
+    monkeypatch.setattr(grove_fs.os, "replace", always)
+    with pytest.raises(PermissionError):
+        grove_fs.replace("a", "b")
+
+
+def test_a_denied_read_is_retried_then_reported(tmp_path, monkeypatch):
+    import grove_fs
+    f = tmp_path / "x.lease"
+    f.write_text("{}", encoding="utf-8")
+    real, calls = Path.read_text, []
+
+    def flaky(self, *a, **k):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(13, "sharing violation")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(grove_fs, "WAIT", 0)
+    assert grove_fs.read_text(f) == "{}"
+    assert len(calls) == 3
+
+    def always(self, *a, **k):
+        raise PermissionError(13, "sharing violation")
+    monkeypatch.setattr(Path, "read_text", always)
+    with pytest.raises(PermissionError):
+        grove_fs.read_text(f)
+
+
+def test_read_lease_survives_a_denied_read(g_mod, holder, monkeypatch):
+    gd.try_take(g_mod, "bench", 600, holder.pid, "/tree")
+    real, calls = Path.read_text, []
+
+    def flaky(self, *a, **k):
+        if self.suffix == ".lease":
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(13, "sharing violation")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", flaky)
+    assert gd.read_lease(g_mod, "bench")["pid"] == holder.pid
+    assert len(calls) == 3
+
+
+def _lock_mkdir_fails(monkeypatch, tmp_path, failures):
+    """The lock's mkdir raises PermissionError `failures` times (None: always), then works; the clock and sleep are fake."""
+    real, calls, now = Path.mkdir, [], [1000.0]
+
+    def mkdir(self, *a, **k):
+        if self.name.endswith(".lock"):
+            calls.append(1)
+            if failures is None or len(calls) <= failures:
+                raise PermissionError(13, "Access is denied")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(gd.time, "time", lambda: now[0])
+    monkeypatch.setattr(gd.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return calls
+
+
+def test_windows_refusing_the_lock_for_a_moment_is_waited_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", True)
+    calls = _lock_mkdir_fails(monkeypatch, tmp_path, 3)
+    with gd.locked(tmp_path / "devices.json"):
+        pass
+    assert len(calls) == 4
+
+
+def test_windows_refusing_the_lock_for_good_reports_the_permission_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", True)
+    _lock_mkdir_fails(monkeypatch, tmp_path, None)
+    with pytest.raises(PermissionError):
+        with gd.locked(tmp_path / "devices.json", wait=1.0):
+            pass
+
+
+def test_a_permission_error_off_windows_surfaces_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "WINDOWS", False)
+    calls = _lock_mkdir_fails(monkeypatch, tmp_path, None)
+    with pytest.raises(PermissionError):
+        with gd.locked(tmp_path / "devices.json"):
+            pass
+    assert len(calls) == 1

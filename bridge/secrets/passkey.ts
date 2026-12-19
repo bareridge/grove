@@ -165,3 +165,10 @@ export function checkRegistration(
   if (!(parts.flags & FLAG_AT)) return no("no credential in the authenticator data");
   return { ok: true, passkey: { credentialId: b64url(id), publicKey: Buffer.from(fromB64url(a.publicKey, 512)!).toString("base64"), alg: a.alg as number, counter: parts.counter } };
 }
+
+export const ENROLL_VERSION = "grove-vault-enroll-v1";
+
+/** What a passkey's assertion signs to ask for the vault in its browser: the passkey, the bridge's one-time challenge and the page's one-time X25519 key (base64). */
+export function enrollText(a: { credentialId: string; challenge: string; recipient: string }): string {
+  return [ENROLL_VERSION, a.credentialId, a.challenge, a.recipient].join("\n");
+}

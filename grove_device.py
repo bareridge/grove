@@ -31,6 +31,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+try:
+    import grove_fs
+except ImportError:  # an editable install made before grove_fs existed does not list it: load it from beside this file
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("grove_fs", Path(__file__).with_name("grove_fs.py"))
+    grove_fs = _ilu.module_from_spec(_spec)
+    sys.modules["grove_fs"] = grove_fs
+    _spec.loader.exec_module(grove_fs)
+
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 DEVICES_FILE = "devices.local.json"
 DEFAULT_FOR = 30 * 60      # seconds a lease lasts when --for is not given
@@ -47,6 +56,8 @@ class DeviceError(Exception):
 
 
 # --- where things live ----------------------------------------------------------
+WINDOWS = sys.platform == "win32"
+
 
 def devices_path(g) -> Path:
     named = os.environ.get("GROVE_DEVICES", "").strip()
@@ -60,7 +71,7 @@ def lease_dir(g) -> Path:
 def read_devices(path: Path) -> list[dict]:
     """The devices listed: a missing or unreadable file is no devices, never an error."""
     try:
-        items = json.loads(path.read_text(encoding="utf-8")).get("devices", [])
+        items = json.loads(grove_fs.read_text(path)).get("devices", [])
     except (OSError, ValueError, AttributeError):
         return []
     return [d for d in items if isinstance(d, dict) and isinstance(d.get("name"), str) and NAME_RE.match(d["name"])]
@@ -71,14 +82,7 @@ def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
-    for i in range(50):  # Windows refuses to replace a file a reader has open: it is a moment
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if i == 49:
-                raise
-            time.sleep(0.01)
+    grove_fs.replace(tmp, path)  # Windows refuses to replace a file a reader has open: it is a moment
 
 
 def write_devices(path: Path, devices: list[dict]) -> None:
@@ -86,26 +90,34 @@ def write_devices(path: Path, devices: list[dict]) -> None:
 
 
 @contextmanager
-def locked(path: Path, wait: float = 10.0, stale: float = 30.0):
+def locked(path: Path, wait: float = 60.0, stale: float = 30.0):
     """One at a time across processes: a directory made beside path (mkdir is atomic).
     A lock older than `stale` seconds is its owner's crash and is broken."""
     lock = path.with_name(path.name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     end = time.time() + wait
     while True:
+        refused = None
         try:
             lock.mkdir()
             break
         except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > stale:
-                    lock.rmdir()
-                    continue
-            except OSError:
-                pass
-            if time.time() > end:
-                raise DeviceError(f"{lock} is held by another grove device; remove it if none is running.")
-            time.sleep(0.02)
+            pass
+        except PermissionError as e:
+            if not WINDOWS:  # a real permission problem (a read-only folder): nothing to wait for
+                raise
+            refused = e  # Windows refuses mkdir for a moment while another process removes the lock
+        try:
+            if time.time() - lock.stat().st_mtime > stale:
+                lock.rmdir()
+                continue
+        except OSError:
+            pass
+        if time.time() > end:
+            if refused is not None:  # still refused at the deadline: say why, not "held by another"
+                raise refused
+            raise DeviceError(f"{lock} is held by another grove device; remove it if none is running.")
+        time.sleep(0.02)
     try:
         yield
     finally:
@@ -219,14 +231,7 @@ def read_lease(g, name: str, now: float | None = None) -> dict | None:
     process is gone is no lease (the next taker replaces it). Only looks, never deletes."""
     now = now if now is not None else time.time()
     try:
-        for i in range(50):  # a replace in progress on Windows briefly denies a read
-            try:
-                text = lease_file(g, name).read_text(encoding="utf-8")
-                break
-            except PermissionError:
-                if i == 49:
-                    raise
-                time.sleep(0.01)
+        text = grove_fs.read_text(lease_file(g, name))  # a replace in progress on Windows briefly denies a read
         lease = json.loads(text)
         if float(lease["until"]) > now and alive(int(lease["pid"]), lease.get("started")):
             return lease

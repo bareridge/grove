@@ -55,8 +55,9 @@ WINDOWS = os.name == "nt"
 # Never passed on to grove, git, gh or uv: whatever points them at real
 # accounts, real config or another environment.
 DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "JIRA_EMAIL", "JIRA_API_TOKEN",
-        "JIRA_SITE", "VIRTUAL_ENV", "OneDrive", "OneDriveCommercial", "XDG_CONFIG_HOME")
-DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "UV_")  # GROVE_REAP_* is set again below
+        "JIRA_SITE", "VIRTUAL_ENV", "OneDrive", "OneDriveCommercial", "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")  # else ~/.cache etc. are the real ones, not the sandbox HOME's
+DROP_PREFIXES = ("GIT_", "GROVE_", "HERDR_", "UV_", "GM_")  # GROVE_REAP_* is set again below; GM_* would point at the real bridge
 
 GH_STUB = r'''
 import json, pathlib, sys
@@ -71,6 +72,23 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
         sys.exit(0)
     print(f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", file=sys.stderr)
     sys.exit(1)
+if args[:2] == ["pr", "review"] and "--body-file" in args:
+    (here / "posted.md").write_text(pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"), encoding="utf-8")
+    sys.exit(0)
+if args[:2] == ["api", "-X"] and "/labels" in args[3]:  # the review bot's label calls: a label is new until it is created
+    if args[2] == "GET" and "/issues/" not in args[3]:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print("{}")
+    sys.exit(0)
+if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
+    print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
+    sys.exit(0)
+if args[:2] == ["pr", "comment"] and "--body-file" in args:
+    body = pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+    if body.startswith("No review at"):
+        (here / "commented.md").write_text(body, encoding="utf-8")
+        sys.exit(0)
 lists = {"search prs": "search.json", "issue list": "issues.json", "pr list": "pr-list.json"}
 key = " ".join(args[:2])
 if key in lists and (here / lists[key]).exists():
@@ -103,6 +121,9 @@ class Run:
         return f"exit {self.code}\n--- stdout\n{self.out}\n--- stderr\n{self.err}"
 
 
+# git may write and remove a *.lock (maintenance.lock) in a repo while it is copied: never part of a template.
+NO_LOCKS = shutil.ignore_patterns("*.lock")
+
 class Sandbox:
     def __init__(self, root: Path):
         self.root = root
@@ -111,13 +132,18 @@ class Sandbox:
             d.mkdir()
         self.gitconfig = root / "gitconfig"
         self.gitconfig.write_text("[user]\n\tname = grove tests\n\temail = tests@example.invalid\n"
-                                  "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+                                  "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n"
+                                  "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n", encoding="utf-8")
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
         shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
         shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
+        shutil.copy2(CHECKOUT / "grove_review.py", self.tool / "grove_review.py")
+        shutil.copy2(CHECKOUT / "grove_fs.py", self.tool / "grove_fs.py")
+        shutil.copy2(CHECKOUT / "grove_release.py", self.tool / "grove_release.py")
+        shutil.copy2(CHECKOUT / "grove_update.py", self.tool / "grove_update.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,
@@ -146,6 +172,12 @@ class Sandbox:
             # Never this machine's own Jira token from the Windows user environment.
             "GROVE_USER_ENV": "0",
         })
+        if not WINDOWS:
+            # The bridge's sockets default to $XDG_RUNTIME_DIR/grove-bridge/: this machine's own would reach
+            # its real bridge, and a secret or approval request would go to the owner's phone.
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
         self.env = env
 
     def _stub(self, name: str, script: str) -> None:
@@ -225,9 +257,9 @@ class Sandbox:
             self.git("push", "-q", "-u", "origin", "main", cwd=seed)
             keep_template("repo", [name, files, clone, policy], {"origin.git": bare, "seed": seed})
         else:
-            shutil.copytree(tpl / "origin.git", bare)
+            shutil.copytree(tpl / "origin.git", bare, ignore=NO_LOCKS)
             seed.parent.mkdir(exist_ok=True)
-            shutil.copytree(tpl / "seed", seed)
+            shutil.copytree(tpl / "seed", seed, ignore=NO_LOCKS)
             self.git("remote", "set-url", "origin", str(bare), cwd=seed)
         self.repos.append({"name": name, "url": str(bare), "scope": "work", "tracker": {"type": "jira", "project": "PROJ"},
                            "defaultChange": "ticket", "directPush": False, **policy})
@@ -256,12 +288,12 @@ class Sandbox:
         for src in (tpl / "dev").iterdir():
             if (self.dev / src.name).exists():
                 rmtree(self.dev / src.name)
-            shutil.copytree(src, self.dev / src.name)
+            shutil.copytree(src, self.dev / src.name, ignore=NO_LOCKS)
         for src in (tpl / "origin").iterdir():
             if (self.origin / src.name).exists():
                 rmtree(self.origin / src.name)
-            shutil.copytree(src, self.origin / src.name)
-        shutil.copytree(tpl / "home", self.home, dirs_exist_ok=True)
+            shutil.copytree(src, self.origin / src.name, ignore=NO_LOCKS)
+        shutil.copytree(tpl / "home", self.home, dirs_exist_ok=True, ignore=NO_LOCKS)
         if (tpl / "bin" / "prs.json").exists():
             prs = json.loads((self.bin / "prs.json").read_text(encoding="utf-8")) if (self.bin / "prs.json").exists() else {}
             prs.update(json.loads((tpl / "bin" / "prs.json").read_text(encoding="utf-8")))

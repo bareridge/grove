@@ -238,7 +238,7 @@ class Board:
         self.mine_lock = threading.Lock()
         self.hdr = g.jira_headers()
         self.when: dict[str, float] = {}
-        self.sessions = Sessions()
+        self.sessions = Sessions(extra=g.claude_homes()[1:])
         self.models: dict[tuple[str, Path], list[dict]] = {}
         self.default_model: str | None = None  # config.json's "model": what every claude grove starts gets
         self.running: dict[str, list[dict]] = {}
@@ -252,6 +252,7 @@ class Board:
         self.open_prs: dict[str, list[dict]] = {}  # Jira key -> anyone's open PRs naming it (open_ticket_prs)
         self.open_why = ""
         self.slug_of: dict[str, str] = {}    # repo here -> <owner>/<name>, lower case
+        self.engine_update: dict | None = None
 
     def read_trees(self) -> None:
         g = self.g
@@ -326,10 +327,13 @@ class Board:
             status = pool.submit(g.ticket_statuses, keys, self.hdr)
             asked = pool.submit(g.review_requests)
             mine = pool.submit(self.read_mine)
+            upd = pool.submit(self.read_engine_update) if self.record else None
             listed = list(pool.map(lambda r: g.repo_prs(r, branches[r]), repos))
             status = status.result()
             self.reviews, self.reviews_why = asked.result()
             mine.result()
+            if upd is not None:
+                upd.result()
         # My PRs' tickets: a branch with a worktree here is looked up already; any other, now.
         here = self.slugs()
         self.mine_keys = {p["url"]: k for p in self.mine
@@ -369,6 +373,18 @@ class Board:
         if not why:
             self.mine = prs
             self.mine_changes += changes
+
+    def read_engine_update(self) -> None:
+        """Check for a newer engine release on the pack's channel (cached 1h)."""
+        if not self.record:
+            return
+        eng = getattr(self.g, "PACK_ENGINE", None) or {}
+        if not (eng.get("channel") or eng.get("tag")):
+            return
+        try:
+            self.engine_update = self.g.check_engine_update(max_age=3600, write_cache=True)
+        except Exception:  # noqa: BLE001 - an update check must never break the board
+            self.engine_update = None
 
     # --- merged, and the ticket not moved yet ---
 
@@ -977,8 +993,9 @@ class Sessions:
     sent. Read again only when the file changes. None, never a guess, whenever
     any of it is missing: no id, no file, no reply in its last TAIL bytes."""
 
-    def __init__(self, home: Path | None = None):
+    def __init__(self, home: Path | None = None, extra: list[Path] | None = None):
         self.home = home
+        self.extra = list(extra or [])  # more Claude Code folders to look in: config.json's accounts'
         self.paths: dict[str, Path] = {}
         self.seen: dict[str, tuple[tuple, dict | None]] = {}
         self.modes: dict[str, tuple[tuple, str | None, float]] = {}
@@ -987,8 +1004,8 @@ class Sessions:
         path = self.paths.get(session)
         if path and path.is_file():
             return path
-        home = self.home or claude_home()
-        path = next((p for p in (home / "projects").glob(f"*/{session}.jsonl") if p.is_file()), None)
+        homes = [self.home or claude_home(), *self.extra]
+        path = next((p for h in homes for p in (h / "projects").glob(f"*/{session}.jsonl") if p.is_file()), None)
         if path:
             self.paths[session] = path
         return path
@@ -1890,6 +1907,14 @@ class BoardScreen(Screen):
         if t.undecided or b.unmoved or any(r["state"] in FINISHED and not r.get("peer") for r in rows):
             text.append("  (X wraps up)", style=GRAY)
         text.append("\n")
+        if b.engine_update:
+            u = b.engine_update
+            if u.get("mode") == "tag":
+                text.append(f"update  pack holds grove at {u['latest']} (now {u['current']}) · run grove update\n",
+                            style=f"bold {YELLOW}")
+            else:
+                text.append(f"update  grove {u['latest']} ({u['channel']}) is out (now {u['current']}) · run grove update\n",
+                            style=f"bold {YELLOW}")
         if t.links:
             text.append("machines  ", style=GRAY)
             text.append(f"{here_name()} (here)", style="bold" if t.machine == "" else GRAY)
@@ -2390,8 +2415,66 @@ p           pull every base clone that is behind (on main and clean only)
 f           fetch every base clone, to see what is behind
 i           install the managed files and git config (grove setup install)
 Enter       its worktrees, on the board
+R           releases: each repo's unreleased PRs and a release in progress with its next step (read-only)
 b or Esc    back to the board
 q           quit"""
+
+
+def repos_help(classic: bool) -> str:
+    """REPOS_HELP; the classic screen binds no R, so its line for it is left out."""
+    return "\n".join(l for l in REPOS_HELP.splitlines() if not (classic and l.startswith("R "))) if classic else REPOS_HELP
+
+
+class Releases(ModalScreen):
+    """R on the repos screen: each repo's PRs merged since its last release tag and a release in progress with its next step,
+    from grove release's saved state (read-only: it runs nothing; Esc goes back)."""
+    BINDINGS = [Binding("escape", "back", "back")]
+
+    def __init__(self, rows: list[dict]):
+        super().__init__()
+        self.rows = rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog full"):
+            yield Static(Text("Releases", style=f"bold {BLUE}"), classes="title")
+            yield DataTable(id="releases", cursor_type="row", zebra_stripes=False)
+            yield Static("", id="release-prs")
+            yield Static(Text("↑↓ move · Esc back · grove release <repo> cuts one", style=GRAY), classes="keys")
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        for label in ("REPO", "LAST RELEASE", "UNRELEASED", "IN PROGRESS", "NEXT STEP"):
+            table.add_column(label)
+        for r in self.rows:
+            ip = r["in_progress"]
+            table.add_row(r["repo"], r["last_tag"] or "none", "could not read" if r.get("why") else str(len(r["unreleased"])), ip["tag"] if ip else "", ip["next"] if ip else "",
+                          key=r["repo"])
+        if not self.rows:
+            self.query_one("#release-prs", Static).update("No repo with a base clone here.")
+        table.focus()
+        self.show_prs()
+
+    def show_prs(self) -> None:
+        table = self.query_one(DataTable)
+        if not self.rows or table.cursor_row is None:
+            return
+        r = self.rows[min(table.cursor_row, len(self.rows) - 1)]
+        if r.get("why"):
+            self.query_one("#release-prs", Static).update(Text(f"{r['repo']}: could not read its unreleased PRs: {r['why']}"))
+            return
+        text = Text(f"{r['repo']}: " + ("nothing unreleased" if not r["unreleased"] else f"{len(r['unreleased'])} PR(s) since {r['last_tag'] or 'the start'}"))
+        for x in r["unreleased"][:12]:
+            text.append(f"\n  #{x['number']} {x['title']}")
+        if len(r["unreleased"]) > 12:
+            text.append(f"\n  … and {len(r['unreleased']) - 12} more")
+        self.query_one("#release-prs", Static).update(text)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        event.stop()
+        self.show_prs()
+
+    def action_back(self) -> None:
+        self.dismiss(None)
 
 
 class ReposScreen(Screen):
@@ -2414,9 +2497,13 @@ class ReposScreen(Screen):
         Binding("f", "fetch", "fetch", show=False),
         Binding("i", "install", "install", show=False),
         Binding("E", "app.epics", "epics", show=False),
+        Binding("R", "releases", "releases", show=False),
         Binding("l", "app.toggle_log", "log", show=False),
         Binding("r", "reload", "reload", show=False),
     ]
+
+    def action_releases(self) -> None:
+        self.app.show_releases()
 
     def __init__(self):
         super().__init__()
@@ -2572,7 +2659,7 @@ class ReposScreen(Screen):
         self.app.pop_screen()
 
     def action_help(self) -> None:
-        self.app.notify(("" if self.classic else keys_help(type(self))) + REPOS_HELP, title="grove tui · repos", timeout=20)
+        self.app.notify(("" if self.classic else keys_help(type(self))) + repos_help(self.classic), title="grove tui · repos", timeout=20)
 
     def action_open(self) -> None:
         r = self.current()
@@ -4033,6 +4120,17 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
         (the worktree's first brief stays as it was), typed in once it is idle."""
         repo, folder, pr = row["repo"], row["path"].name, change["pr"]
         self.deliver(repo, folder, review_brief(repo, pr, change, mode, reopened), [], name=f"{repo}-{folder}-PR{pr['number']}-review")
+
+    @work(exclusive=True, group="action")
+    async def show_releases(self) -> None:
+        """R on the repos screen: grove release --status for every repo (local clones and saved state, no network); nothing runs."""
+        g = self.g
+        try:
+            rows = await asyncio.to_thread(lambda: g.sibling_module("grove_release").all_status(g))
+        except Exception as e:  # a broken release policy must not take the board down
+            self.notify(f"Releases not read: {e}", severity="warning")
+            return
+        await self.ask(Releases(rows))
 
     @work(exclusive=True, group="action")
     async def show_mine(self) -> None:

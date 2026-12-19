@@ -3064,6 +3064,18 @@
           "$ref": "#/$defs/to.secrets.passkey.remove"
         },
         {
+          "$ref": "#/$defs/to.secrets.link.provide"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.link.untrust"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.link.trust"
+        },
+        {
+          "$ref": "#/$defs/to.secrets.link.watch"
+        },
+        {
           "$ref": "#/$defs/to.secrets.decide"
         },
         {
@@ -3204,6 +3216,12 @@
           "$ref": "#/$defs/from.secrets.passkeys"
         },
         {
+          "$ref": "#/$defs/from.secrets.link.trust"
+        },
+        {
+          "$ref": "#/$defs/from.secrets.link.pending"
+        },
+        {
           "$ref": "#/$defs/from.vault.status"
         },
         {
@@ -3263,7 +3281,9 @@
           "enum": [
             "read",
             "input",
-            "vault"
+            "vault",
+            "approve",
+            "pair"
           ]
         },
         "ref": {
@@ -3307,6 +3327,18 @@
         },
         "vaultKey": {
           "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "phoneOnly": {
+          "const": true
+        },
+        "recipient": {
+          "type": "string"
         }
       },
       "required": [
@@ -3320,7 +3352,7 @@
         "agent",
         "command"
       ],
-      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value."
+      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`, and `phoneOnly: true` means only a paired phone may approve (desktop passkeys are refused). (kind vault, op enroll) a desktop browser asks to keep a copy of the unseal key behind one of its passkeys: `recipient` is the browser's one-time X25519 public key, `detail` names the browser and the passkey, and a phone derives the match code itself from `recipient` (docs/bridge-protocol.md) and answers with `vault.unseal` carrying the key sealed to `recipient`. (kind pair) a browser asks to register a passkey: `what` is `register a browser passkey`, `detail` names the browser and the passkey, and the answer is the same signed `secrets.decide`."
     },
     "to.secrets.register": {
       "type": "object",
@@ -4640,7 +4672,7 @@
         "device",
         "signature"
       ],
-      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup or a reveal, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both."
+      "description": "secrets extension, with the vault on. A phone's signed unseal for one request: the unseal key (and, to remember a secret, the value) sealed to the request's one-time key; for a setup or a reveal, the phone's one-time public key instead. For a store, input carries the waiting typed-input request and its sealed value, and the one signature covers both. For an enroll (a desktop browser's request, see `recipient` of the pending request), `key` is the unseal key sealed to that request's `recipient`, which the bridge can't open, and `recipient` repeats it."
     },
     "from.vault.status": {
       "type": "object",
@@ -4703,7 +4735,8 @@
             "read",
             "reveal",
             "list",
-            "forget"
+            "forget",
+            "enroll"
           ]
         },
         "ok": {
@@ -4960,6 +4993,12 @@
               },
               "created": {
                 "type": "number"
+              },
+              "vault": {
+                "const": true
+              },
+              "origin": {
+                "type": "string"
               }
             },
             "required": [
@@ -4974,7 +5013,7 @@
         "t",
         "passkeys"
       ],
-      "description": "secrets extension. The registered passkeys: id, name and when registered (ms), never key material."
+      "description": "secrets extension. The registered passkeys: id, name and when registered (ms), and `vault: true` for one a phone enabled to use the vault from its browser; never key material."
     },
     "to.task.run": {
       "type": "object",
@@ -5108,6 +5147,231 @@
         "ok"
       ],
       "description": "A task run ended, or was refused: `ok` is true when the task exited 0 and made every output."
+    },
+    "to.secrets.link.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.watch"
+        },
+        "id": {},
+        "origin": {
+          "type": "string",
+          "description": "The linked bridge's own origin (https://host[:port]), which the receiving bridge must list in GM_SECRETS_TRUST."
+        }
+      },
+      "required": [
+        "t",
+        "origin"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: a linked bridge asks to be told this bridge's waiting typed-input requests (secrets.link.pending). Answered by ok, or error (This bridge doesn't trust that link.)."
+    },
+    "to.secrets.link.trust": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.trust"
+        },
+        "id": {},
+        "origin": {
+          "type": "string",
+          "description": "The linked bridge's own origin (https://host[:port]), which the receiving bridge must list in GM_SECRETS_TRUST."
+        },
+        "credentialId": {
+          "type": "string"
+        },
+        "publicKey": {
+          "type": "string",
+          "description": "SPKI DER, base64"
+        },
+        "alg": {
+          "enum": [
+            -7,
+            -8
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "origin",
+        "credentialId",
+        "publicKey",
+        "alg"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: asks this bridge's paired phone to trust a passkey registered at the linked bridge. Answered by secrets.link.trust; asking again polls."
+    },
+    "to.secrets.link.untrust": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.untrust"
+        },
+        "id": {},
+        "origin": {
+          "type": "string",
+          "description": "The linked bridge's own origin (https://host[:port]), which the receiving bridge must list in GM_SECRETS_TRUST."
+        },
+        "credentialId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "origin",
+        "credentialId"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: the linked bridge dropped a passkey; stop trusting it. Answered by ok."
+    },
+    "to.secrets.link.provide": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.provide"
+        },
+        "id": {},
+        "origin": {
+          "type": "string",
+          "description": "The linked bridge's own origin (https://host[:port]), which the receiving bridge must list in GM_SECRETS_TRUST."
+        },
+        "request": {
+          "type": "string"
+        },
+        "credentialId": {
+          "type": "string"
+        },
+        "ciphertext": {
+          "type": "string"
+        },
+        "authenticatorData": {
+          "type": "string"
+        },
+        "clientDataJSON": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "origin",
+        "request",
+        "credentialId",
+        "ciphertext",
+        "authenticatorData",
+        "clientDataJSON",
+        "signature"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: the sealed value and the passkey's assertion for a typed-input request, forwarded as the browser made them. Checked by this bridge itself. Answered by ok, or error (The passkey wasn't accepted.)."
+    },
+    "from.secrets.link.pending": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.pending"
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "worktree": {
+                "type": "string"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "machine": {
+                "type": "string"
+              },
+              "pubkey": {
+                "type": "string"
+              },
+              "fingerprint": {
+                "type": "string"
+              },
+              "nonce": {
+                "type": "string"
+              },
+              "expires": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "label",
+              "reason",
+              "worktree",
+              "agent",
+              "machine",
+              "pubkey",
+              "fingerprint",
+              "nonce",
+              "expires"
+            ]
+          }
+        },
+        "credentials": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "requests",
+        "credentials"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: to a connection that sent secrets.link.watch: the waiting typed-input requests (no value), and the credential ids this bridge's phone approved for its origin."
+    },
+    "from.secrets.link.trust": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "secrets.link.trust"
+        },
+        "id": {},
+        "state": {
+          "enum": [
+            "waiting",
+            "trusted",
+            "denied",
+            "expired"
+          ]
+        },
+        "match": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "number"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "state",
+        "match"
+      ],
+      "description": "secrets extension, only with GM_SECRETS_TRUST: the state of a passkey's trust ask."
     }
   }
 }

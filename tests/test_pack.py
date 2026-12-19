@@ -423,7 +423,7 @@ def test_dev_claude_md_takes_the_packs_conventions():
 def engine_copy(dst: Path) -> Path:
     """This checkout's engine files (grove.py, the managed files) copied to dst."""
     dst.mkdir(parents=True, exist_ok=True)
-    for f in ("grove.py", "pyproject.toml"):
+    for f in ("grove.py", "grove_update.py", "grove_fs.py", "pyproject.toml", ".gitignore"):
         shutil.copy2(CHECKOUT / f, dst / f)
     for d in ("dev", "desk", "claude"):
         shutil.copytree(CHECKOUT / d, dst / d)
@@ -556,6 +556,92 @@ def test_setup_status_flags_a_submodule_off_its_pin(sb):
     assert states() == "dirty" and "move the change there" in run(sb, engine / "grove.py", "setup", "status").stdout
     sb.git("commit", "-q", "-am", "edited in the pack's submodule", cwd=engine)
     assert states() == "moved, unpushed"
+
+
+def test_info_and_setup_status_warn_when_the_engine_drifts_from_the_pin(sb):
+    """The running engine is not the commit the pack records, or its folder has
+    edits: grove info and setup status warn, and say what to do. On the pin,
+    nothing is said."""
+    pack, engine = submodule_world(sb)
+    script = engine / "grove.py"
+    for cmd in (("info",), ("setup", "status")):
+        r = run(sb, script, *cmd)
+        assert "but the pack pins" not in r.stdout + r.stderr and "uncommitted changes" not in r.stdout + r.stderr
+    pinned = sb.git("rev-parse", "HEAD", cwd=engine)
+    (engine / "NOTES.txt").write_text("x\n", encoding="utf-8")
+    sb.git("add", "NOTES.txt", cwd=engine)
+    sb.git("commit", "-q", "-m", "moves the engine off the pin", cwd=engine)
+    moved = sb.git("rev-parse", "HEAD", cwd=engine)
+    for cmd in (("info",), ("setup", "status")):
+        r = run(sb, script, *cmd)
+        out = r.stdout + r.stderr
+        assert f"engine: {moved[:7]}, but the pack pins {pinned[:7]}" in out and "check out the pinned commit" in out
+    (engine / "grove.py").write_text((engine / "grove.py").read_text(encoding="utf-8") + "\n# an edit\n", encoding="utf-8")
+    assert "uncommitted changes" in run(sb, script, "info").stderr + run(sb, script, "info").stdout
+
+
+def test_no_drift_warning_outside_a_pack(sb, repo):
+    """Run from a plain checkout (the layout before the split), nothing is pinned, so nothing is said."""
+    out = sb.grove("info")
+    assert "but the pack pins" not in out.out + out.err
+
+
+def test_constraints_txt_matches_the_lock():
+    """constraints.txt is what uv.lock exports (uv export --no-hashes --no-dev --no-emit-project);
+    the install steps use it, so a change to the lock needs it regenerated."""
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("uv is not installed")
+    r = subprocess.run([uv, "export", "--frozen", "--no-hashes", "--no-dev", "--no-emit-project", "-q"], cwd=CHECKOUT,
+                       capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    def body(text: str) -> str:  # the header names the command line it was made with
+        return "\n".join(x for x in text.replace("\r\n", "\n").splitlines() if not x.startswith("#    uv export"))
+
+    have = (CHECKOUT / "constraints.txt").read_text(encoding="utf-8")
+    assert body(have) == body(r.stdout), \
+        "constraints.txt is out of date: uv export --no-hashes --no-dev --no-emit-project -o constraints.txt"
+
+
+def test_the_dependency_pin_warning(sb, repo, monkeypatch):
+    """dependency_drift: quiet when the installed version is the pinned one or
+    either is unknown; otherwise the versions and the reinstall command with
+    the constraints file. grove info shows both versions."""
+    import importlib.metadata
+    import importlib.util
+    for k in list(os.environ):
+        if k not in sb.env:
+            monkeypatch.delenv(k)
+    for k, v in sb.env.items():
+        monkeypatch.setenv(k, v)
+    spec = importlib.util.spec_from_file_location(f"grove_pin_{id(sb)}", sb.tool / "grove.py")
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    pins = sb.root / "constraints.txt"
+    monkeypatch.setattr(g, "CONSTRAINTS_FILE", pins)
+    installed = {"v": "8.2.8"}
+
+    def fake_version(name):
+        if installed["v"] is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed["v"]
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    assert g.dependency_drift() == ("8.2.8", "", "")  # no constraints file: nothing to compare
+    pins.write_text("# header\ncolorama==0.4.6\ntextual==8.2.8\n    # via grove\n", encoding="utf-8")
+    assert g.dependency_drift() == ("8.2.8", "8.2.8", "")
+    installed["v"] = "9.0.0"
+    have, want, warning = g.dependency_drift()
+    assert (have, want) == ("9.0.0", "8.2.8")
+    assert "textual 9.0.0 is installed, but constraints.txt pins 8.2.8" in warning
+    assert "--reinstall" in warning and "--constraints" in warning
+    installed["v"] = None  # not installed: nothing to say
+    assert g.dependency_drift() == ("", "8.2.8", "")
+
+
+def test_the_install_steps_use_the_constraints():
+    readme = (CHECKOUT / "README.md").read_text(encoding="utf-8")
+    assert "--constraints" in readme and "constraints.txt" in readme
 
 
 def test_the_example_pack_is_valid(sb):

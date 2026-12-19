@@ -84,3 +84,16 @@ def test_grove_info_without_plugins_says_so(sb, repo):
     out = sb.grove("info").out
     assert any(x.split() == ["plugins", "-"] for x in out.splitlines())
     assert json.loads(sb.grove("info", "--json").out)["features"]["plugins"] == []
+
+
+def test_release_steps_are_checked_and_published(sb, repo):
+    import json as _json
+    pack = _json.loads((sb.tool / "pack.json").read_text(encoding="utf-8"))
+    pack["plugins"] = [{"id": "steps", "name": "Steps", "command": ["grove-steps"], "contract": 1,
+                        "releaseSteps": {"before-tag": "check", "after-publish": "tell"}}]
+    (sb.tool / "pack.json").write_text(_json.dumps(pack), encoding="utf-8")
+    row = _json.loads(sb.grove("info", "--json").out)["features"]["plugins"][0]
+    assert row["releaseSteps"] == {"before-tag": "check", "after-publish": "tell"}
+    pack["plugins"][0]["releaseSteps"] = {"during": "no"}
+    (sb.tool / "pack.json").write_text(_json.dumps(pack), encoding="utf-8")
+    assert _json.loads(sb.grove("info", "--json").out)["features"]["plugins"] == []

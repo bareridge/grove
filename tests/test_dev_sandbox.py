@@ -16,6 +16,10 @@ from conftest import CHECKOUT
 @pytest.fixture
 def engine(sb) -> Path:
     """A checkout of the engine: its .py files and examples/pack, and no pack.json above it."""
+    return make_engine(sb)
+
+
+def make_engine(sb) -> Path:
     eng = sb.root / "engine"
     eng.mkdir()
     for f in CHECKOUT.glob("grove*.py"):
@@ -132,3 +136,36 @@ def test_a_kept_sandbox_is_private_and_a_planted_one_is_refused(sb, engine):
         if root.is_symlink():
             root.unlink()
         shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="XDG folders are POSIX")
+def test_this_machines_xdg_folders_never_reach_the_sandbox(tmp_path, monkeypatch):
+    # A machine with XDG_CACHE_HOME set (CI has none) sent a kept sandbox to the real ~/.cache.
+    from conftest import Sandbox
+    decoy = tmp_path / "decoy"
+    for k in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+        (decoy / k).mkdir(parents=True)
+        monkeypatch.setenv(k, str(decoy / k))
+    (tmp_path / "sb").mkdir()
+    sb = Sandbox((tmp_path / "sb").resolve())
+    assert not any(k in sb.env for k in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"))
+    engine = make_engine(sb)
+    root = root_of(run(sb, engine, "dev-sandbox", "--keep", "--", "info").stdout)
+    try:
+        assert str(root).startswith(str(sb.home))
+        assert all(list(d.iterdir()) == [] for d in decoy.iterdir())
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="XDG_RUNTIME_DIR is POSIX")
+def test_the_real_bridge_is_never_reachable_from_the_sandbox(tmp_path, monkeypatch):
+    # The bridge's secrets and notify sockets default to $XDG_RUNTIME_DIR/grove-bridge/; GM_* name them too.
+    from conftest import Sandbox
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "real-run"))
+    monkeypatch.setenv("GM_SECRETS_SOCKET", str(tmp_path / "real-run" / "secrets.sock"))
+    monkeypatch.setenv("GM_NOTIFY_SOCKET", str(tmp_path / "real-run" / "notify.sock"))
+    (tmp_path / "sb").mkdir()
+    sb = Sandbox((tmp_path / "sb").resolve())
+    assert not any(k.startswith("GM_") for k in sb.env)
+    assert Path(sb.env["XDG_RUNTIME_DIR"]).is_relative_to(sb.root) and Path(sb.env["XDG_RUNTIME_DIR"]).is_dir()
