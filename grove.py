@@ -579,6 +579,13 @@ def git_out(*args: str, cwd: Path | str | None = None) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def git_bytes(*args: str, cwd: Path | str | None = None) -> bytes:
+    """Run git and return its raw stdout bytes (b"" on failure)."""
+    cmd = ["git"] + (["-C", str(cwd)] if cwd else []) + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return r.stdout if r.returncode == 0 else b""
+
+
 def git_ok(*args: str, cwd: Path | str | None = None) -> bool:
     cmd = ["git"] + ([f"-C", str(cwd)] if cwd else []) + list(args)
     return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -6633,7 +6640,7 @@ def cmd_publish(a) -> None:
 # project's own precheck) that must pass before anything is pushed. /finish-ticket
 # runs grove pre-finish before its push, grove publish runs it itself.
 
-def _file_digest(p: Path) -> tuple:
+def _file_digest(p: Path, _seen: frozenset[str] = frozenset()) -> tuple:
     """Content fingerprint of one worktree path (never follows symlinks)."""
     import hashlib
     try:
@@ -6646,6 +6653,8 @@ def _file_digest(p: Path) -> tuple:
         except OSError:
             return ("link", None)
     if stat.S_ISDIR(st.st_mode):
+        if (p / ".git").exists():
+            return ("gitdir", stat.S_IMODE(st.st_mode), worktree_snapshot(p, _seen))
         return ("dir", stat.S_IMODE(st.st_mode))
     if not stat.S_ISREG(st.st_mode):
         return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
@@ -6659,38 +6668,45 @@ def _file_digest(p: Path) -> tuple:
     return ("file", stat.S_IMODE(st.st_mode), h.hexdigest())
 
 
-def worktree_snapshot(path: Path) -> tuple[str, dict[str, tuple]]:
+def worktree_snapshot(path: Path, _seen: frozenset[str] = frozenset()) -> tuple[bytes, dict[str, tuple]]:
     """State of a worktree: git status --porcelain=v2 (HEAD, index hashes, modes,
-    untracked paths) plus content digests of every dirty or untracked path, so a
-    second edit to an already-modified or untracked file is still detected."""
-    raw = git_out("status", "--porcelain=v2", "--branch", "-uall", "-z", cwd=path)
+    untracked paths) plus content digests of every dirty or untracked path (and
+    nested snapshots of dirty submodules), so a second edit to an already-modified,
+    untracked, or submodule file is still detected."""
+    key = os.path.realpath(path)
+    if key in _seen:
+        return b"", {}
+    seen = _seen | {key}
+    raw = git_bytes("status", "--porcelain=v2", "--branch", "-uall", "-z", cwd=path)
     if not raw:
         return raw, {}
     root: Path | None = None
     digests: dict[str, tuple] = {}
-    records = iter(raw.split("\0"))
+    records = iter(raw.split(b"\0"))
     for rec in records:
-        if not rec or rec.startswith("#"):
+        if not rec or rec.startswith(b"#"):
             continue
-        kind = rec[0]
-        if kind == "1":
-            parts = rec.split(" ", 8)
-            rel = parts[8] if len(parts) > 8 else ""
-        elif kind == "2":
-            parts = rec.split(" ", 9)
-            rel = parts[9] if len(parts) > 9 else ""
+        kind = rec[:1]
+        if kind == b"1":
+            parts = rec.split(b" ", 8)
+            rel_b = parts[8] if len(parts) > 8 else b""
+        elif kind == b"2":
+            parts = rec.split(b" ", 9)
+            rel_b = parts[9] if len(parts) > 9 else b""
             next(records, None)  # skip <origPath>
-        elif kind == "u":
-            parts = rec.split(" ", 10)
-            rel = parts[10] if len(parts) > 10 else ""
-        elif kind == "?":
-            rel = rec[2:]
+        elif kind == b"u":
+            parts = rec.split(b" ", 10)
+            rel_b = parts[10] if len(parts) > 10 else b""
+        elif kind == b"?":
+            rel_b = rec[2:]
         else:
             continue
-        if rel:
+        if rel_b:
             if root is None:
-                root = Path(git_out("rev-parse", "--show-toplevel", cwd=path) or path)
-            digests[rel] = _file_digest(root / rel)
+                top = git_bytes("rev-parse", "--show-toplevel", cwd=path).rstrip(b"\r\n")
+                root = Path(os.fsdecode(top)) if top else path
+            rel = os.fsdecode(rel_b)
+            digests[rel] = _file_digest(root / rel, seen)
     return raw, digests
 
 
