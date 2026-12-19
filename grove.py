@@ -7218,6 +7218,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
+    light_upgrade = False
     pr_labels = [l["name"] for l in pr.get("labels") or []]
     if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
         try:
@@ -7235,7 +7236,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules, env=review_triage_env(gr, triage_key)), rules,
                           pr_labels, bool(a.post))
             return
-        theirs = gr.last_bot_review([r for r in mine if (r.get("commit_id") or "") != head] if light_upgrade else mine)
+        theirs = gr.last_bot_review(mine)
         if theirs:
             same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
             last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
@@ -7243,7 +7244,8 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
             last = {}
     rng_from = last.get("sha", "")
-    expected = list(last.get("blockers", [])) if rng_from and rng_from != head else []  # asked to be answered one by one
+    # Keep the diff range separate from carried-forward findings: a light-to-full upgrade reviews the whole PR while still answering the light review's blockers.
+    expected = list(last.get("blockers", [])) if rng_from and (rng_from != head or light_upgrade) else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
@@ -7323,7 +7325,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
     else:
         brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                               last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
+                               expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
                                related=gr.related_repos(rules, related_base))
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.

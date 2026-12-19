@@ -1237,6 +1237,67 @@ def test_full_review_label_upgrades_an_earlier_app_light_review_on_the_same_head
     assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2
 
 
+def test_light_to_full_upgrade_carries_earlier_light_review_blockers_forward(tiers, pr, app):
+    sha = owner_pr(tiers)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+
+    light_changes = tiers.root / "light_changes.py"
+    light_changes.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. README.md:1 has a broken link\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    tiers.env["GROVE_REVIEW_LIGHT_AGENT"] = f"{sys.executable} {light_changes} {tiers.root / 'light-brief.txt'}"
+
+    first = tiers.grove("review", "demo", "12", "--post")
+    assert "REQUEST_CHANGES" in first.out
+    assert len(post_calls(app)) == 1
+    assert post_calls(app)[0][3]["event"] == "REQUEST_CHANGES"
+    assert "Review type: light review" in post_calls(app)[0][3]["body"]
+
+    # Adding full-review upgrades the light review on the same head; the full review must answer its blockers.
+    tiers.set_pr(12, title="Docs", headRefOid=sha, body="docs", baseRefName="edge", author={"login": OWNER},
+                 isCrossRepository=False, labels=[{"name": "full-review"}], files=[{"path": "README.md"}],
+                 additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    # Record the first brief (before the restate retry overwrites brief.txt).
+    unans_agent = tiers.root / "unans_agent.py"
+    unans_agent.write_text(
+        "import pathlib, re, sys\nbrief = sys.stdin.read()\np = pathlib.Path(sys.argv[1])\n"
+        "if not p.exists(): p.write_text(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief)\n"
+        "tag = sha.group(1)[:12] if sha else re.search(r'approve at ([0-9a-f]{12})', brief).group(1)\n"
+        "print('Result: approve at ' + tag + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    first_brief = tiers.root / "first-brief.txt"
+    tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {unans_agent} {first_brief}"
+    unanswered = tiers.grove("review", "demo", "12", "--post", ok=False)
+    assert len(post_calls(app)) == 1 and unanswered.code != 0
+    assert "does not answer earlier item(s) 1" in unanswered.text
+    brief = first_brief.read_text(encoding="utf-8")
+    assert "Earlier items to say are fixed or not:\n1. README.md:1 has a broken link" in brief
+    assert f"{sha[:12]}..{sha[:12]}" not in brief
+
+    # Once the full review answers the blocker as still open, it posts REQUEST_CHANGES instead of approving.
+    answering = tiers.root / "answering_agent.py"
+    answering.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- open: 1 still broken\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {answering} {tiers.root / 'brief.txt'}"
+    upgraded = tiers.grove("review", "demo", "12", "--post")
+    assert "REQUEST_CHANGES" in upgraded.out
+    assert len(post_calls(app)) == 2
+    body = post_calls(app)[1][3]["body"]
+    assert post_calls(app)[1][3]["event"] == "REQUEST_CHANGES"
+    assert "Review type: light review" not in body
+    assert "**Since the last review**" in body and "README.md:1 has a broken link" in body
+
+
 def test_the_record_counts_completed_verdicts_once_per_head(tmp_path):
     p = tmp_path / "shadow.jsonl"
     for _ in range(gr.MIN_RECORD):  # twenty failed attempts and twenty repeats of one clean head
