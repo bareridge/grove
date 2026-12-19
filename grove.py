@@ -7017,6 +7017,42 @@ def cmd_review_record(a) -> None:
             ok(f"{r}: no misses over enough PRs.")
 
 
+def gh_label_api(gr):
+    """api(method, path, payload) through the gh login, for the label calls (raises GitHubError like the App's)."""
+    def api(method: str, path: str, payload: dict | None = None):
+        p = subprocess.run([gh_exe() or "gh", "api", "-X", method, path, "--input", "-"], input=json.dumps(payload or {}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        if p.returncode:
+            err = (p.stderr or "") + (p.stdout or "")
+            m = re.search(r"HTTP (\d{3})|\((\d{3})\)", err)
+            raise gr.GitHubError(int(next(g for g in m.groups() if g)) if m else 0, err.strip())
+        return json.loads(p.stdout) if (p.stdout or "").strip() else {}
+    return api
+
+
+def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, current: list[str], post: bool) -> None:
+    """Put triage's labels on the PR (a dry run only says what it would do). Never raises and never changes the review."""
+    plan = gr.label_plan(tri, rules, current)
+    if plan is None:
+        why = "triage did not run" if not tri.get("ok") else "turned off in the repo's review rules"
+        dim(f"  labels: unchanged ({why}).")
+        return
+    add, remove = plan
+    if not (add or remove):
+        dim("  labels: already as triage scores them.")
+        return
+    if not post:
+        dim("  dry run: would add " + (", ".join(add) or "no label") + "; remove " + (", ".join(remove) or "none") + ".")
+        return
+    api = poster.api if poster else gh_label_api(gr)
+    wanted = [l for l in gr.label_names(tri["scores"], rules)]
+    res = gr.sync_labels(api, where, n, wanted, current)
+    if res["error"]:
+        warn(f"Labels not fully applied: {res['error']} The review is not affected.")
+    if res["added"] or res["removed"]:
+        ok("Labels: added " + (", ".join(res["added"]) or "none") + "; removed " + (", ".join(res["removed"]) or "none") + ".")
+
+
 def review_pr(a, gr, poster) -> None:
     import shlex
     import types
@@ -7044,14 +7080,22 @@ def review_pr(a, gr, poster) -> None:
             mine = poster.reviews(where, n)
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
+        mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
         if any((r.get("commit_id") or "") == head for r in mine):
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
+            # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
+            rules = gr.load_rules(path)
+            diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules), rules,
+                          [l["name"] for l in pr.get("labels") or []], bool(a.post))
             return
         theirs = gr.last_bot_review(mine)
         if theirs:
             same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
             last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
             unknown_earlier = bool(theirs.get("unreadable")) and not same
+        else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
+            last = {}
     rng_from = last.get("sha", "")
     expected = list(last.get("blockers", [])) if rng_from and rng_from != head else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
@@ -7091,9 +7135,11 @@ def review_pr(a, gr, poster) -> None:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, None, tri["scores"], mode="skip")
         if not a.post:
             dim("  dry run: nothing was posted (--post posts the note as a comment).")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
             return
         if skip_noted(where, n) == head:
             ok(f"PR #{n} already has its skip note for {head[:8]}: not posted again.")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)  # a rerun retries the labels only
             return
         if poster:
             try:
@@ -7115,6 +7161,7 @@ def review_pr(a, gr, poster) -> None:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
         skip_noted(where, n, head)
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     else:
         print(f"  light review: {decision[1]}")
@@ -7171,6 +7218,7 @@ def review_pr(a, gr, poster) -> None:
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
         return
     if poster:
         try:
@@ -7179,6 +7227,7 @@ def review_pr(a, gr, poster) -> None:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
         bot_review_remember(where, n, head, parsed["blockers"])
         ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     import tempfile
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
@@ -7194,6 +7243,7 @@ def review_pr(a, gr, poster) -> None:
         raise Fail(f"gh could not post the review: {(p.stderr or '').strip()[-300:]}")
     bot_review_remember(where, n, head, parsed["blockers"])
     ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
+    review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
 
 
 def review_branches(repo: str, base: Path, n: str, shas: set[str], path: Path) -> list[str]:

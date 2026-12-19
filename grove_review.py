@@ -67,11 +67,13 @@ def inside(root: Path, p: Path) -> bool:
 def load_rules(root: Path) -> dict:
     """{"questions": {key: text}, "related": [{"repo", "ref"}], "text": the file}. The file is
     markdown; a `## Questions` section of `- key: question` lines adds to (or replaces) the
-    defaults, a `## Related repos` section of `- repo` or `- repo: ref` lines names the repos the
+    defaults, a `## Labels` section (`- post: off` turns label posting off; `- key: name` maps a
+    label word to another name), a `## Related repos` section of `- repo` or `- repo: ref` lines names the repos the
     PR is built on (which the agent may read, read-only), and the whole file is the project's
     rules for the agent. No file: the defaults and no rules."""
     questions = dict(DEFAULT_QUESTIONS)
-    empty = {"questions": questions, "related": [], "text": ""}
+    settings: dict = {"post": True, "names": {}}
+    empty = {"questions": questions, "related": [], "text": "", "labels": settings}
     try:
         if not inside(Path(root), Path(root) / RULES_FILE):
             return empty
@@ -90,7 +92,12 @@ def load_rules(root: Path) -> dict:
         r = re.match(r"^\s*[-*]\s+([A-Za-z0-9][A-Za-z0-9._-]{0,60})(?:\s*[:@]\s*([A-Za-z0-9][A-Za-z0-9._/-]{0,60}))?\s*$", line)
         if section in ("related", "related repos") and r:
             related.append({"repo": r.group(1), "ref": r.group(2) or ""})
-    return {"questions": questions, "related": related, "text": text}
+        if section == "labels" and m:
+            if m.group(1).lower() == "post":
+                settings["post"] = m.group(2).strip().lower() not in ("off", "false", "no", "0")
+            else:
+                settings["names"][m.group(1)] = m.group(2).strip()[:50]  # a label name is 50 characters at most
+    return {"questions": questions, "related": related, "text": text, "labels": settings}
 
 
 def related_repos(rules: dict, resolve) -> list[dict]:
@@ -162,6 +169,81 @@ def labels(scores: dict) -> list[str]:
     """The labels the scores become: kind and area words that are a yes, plus the flags."""
     return sorted(k for k in scores if yes(scores, k) and k not in ("tested",)) + (
         [] if yes(scores, "tested") or not scores else ["no-test-line"])
+
+
+# --- labels on the PR -----------------------------------------------------------------
+
+LABEL_PREFIX = "grove: "  # every label grove manages starts with this; a label without it is never removed by a re-score
+LABEL_COLOR = "5319e7"
+LABEL_RENAMES = {"userspace": "userspace-risk", "risky": "risk"}  # the default words for two of the scores
+
+
+def label_names(scores: dict, rules: dict | None = None) -> list[str]:
+    """The label names the scores become: `grove: <word>`, or the name the repo's `## Labels` section maps the word to."""
+    names = ((rules or {}).get("labels") or {}).get("names") or {}
+    return [names.get(w) or LABEL_PREFIX + LABEL_RENAMES.get(w, w) for w in labels(scores)]
+
+
+def label_path(repo: str, n: str, name: str = "") -> str:
+    from urllib.parse import quote
+    return f"/repos/{repo}/issues/{n}/labels" + (f"/{quote(name, safe='')}" if name else "")
+
+
+def label_error(e: "GitHubError") -> str:
+    if e.status in (401, 403):
+        return (f"GitHub refused ({e.status}): the poster cannot change labels. A GitHub App needs Pull requests: read and write "
+                f"(or Issues: read and write); a gh login needs write access to the repo.")
+    return str(e)
+
+
+def sync_labels(api, repo: str, n: str, wanted: list[str], current: list[str]) -> dict:
+    """Bring grove's labels on the PR to `wanted`. `api(method, path, payload=None)` talks to GitHub as whoever posts
+    and raises GitHubError. Adds what is wanted and missing (creating a label that does not exist yet), and removes the
+    labels that carry grove's prefix and are no longer wanted; any other label is left alone. Never raises:
+    {"added", "removed", "error"} (error is "" when all went through)."""
+    from urllib.parse import quote
+    out = {"added": [], "removed": [], "error": ""}
+    try:
+        pending = []  # named only once GitHub has accepted the request that adds them
+        for name in wanted:
+            if name in current:
+                continue
+            try:
+                api("GET", f"/repos/{repo}/labels/{quote(name, safe='')}")
+            except GitHubError as e:
+                if e.status != 404:
+                    raise
+                try:
+                    api("POST", f"/repos/{repo}/labels", {"name": name, "color": LABEL_COLOR,
+                                                          "description": "Put on by grove's review bot from its triage"})
+                except GitHubError as e2:
+                    if e2.status != 422:  # 422: made meanwhile
+                        raise
+            pending.append(name)
+        if pending:
+            api("POST", label_path(repo, n), {"labels": pending})
+            out["added"] = pending
+        for name in current:
+            if name.startswith(LABEL_PREFIX) and name not in wanted:
+                try:
+                    api("DELETE", label_path(repo, n, name))
+                except GitHubError as e:
+                    if e.status != 404:
+                        raise
+                out["removed"].append(name)
+    except GitHubError as e:
+        out["error"] = label_error(e)
+    except Exception as e:  # noqa: BLE001 - labelling never stops or changes the review
+        out["error"] = f"{type(e).__name__}: {e}"[:200]
+    return out
+
+
+def label_plan(tri: dict, rules: dict, current: list[str]) -> tuple[list[str], list[str]] | None:
+    """(to add, to remove), or None when no label is touched: triage did not run, or the rules turn label posting off."""
+    if not tri.get("ok") or not (rules.get("labels") or {}).get("post", True):
+        return None
+    wanted = label_names(tri["scores"], rules)
+    return [w for w in wanted if w not in current], [c for c in current if c.startswith(LABEL_PREFIX) and c not in wanted]
 
 
 def triage_line(t: dict) -> str:
@@ -771,6 +853,10 @@ class AppPoster:
         if not self._login:
             self._login = (self.call("GET", f"{self.cfg['apiUrl']}/app", self.jwt()).get("slug") or "") + "[bot]"
         return self._login
+
+    def api(self, method: str, path: str, payload: dict | None = None):
+        """Any repo call as the App (label changes): path starts at /repos/."""
+        return self.call(method, self.cfg["apiUrl"] + path, self.token(), payload)
 
     def reviews(self, repo: str, n: str) -> list[dict]:
         """The bot's own reviews of the PR, oldest first (a review of someone else is not ours)."""
