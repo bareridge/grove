@@ -558,7 +558,8 @@ class StaleReview(ValueError):
     """The reply is a review of another commit than the one reviewed: never retried or relabeled."""
 
 
-NOTHING_LEAD = re.compile(r"(?i)^(?:nothing|none)\s*[.:,;\u2013\u2014-]\s*")  # "nothing. All CI jobs passed.": no item, with a remark after it
+NOTHING_LEAD = re.compile(r"(?i)^(?:nothing|none)\s*[.:,;(\[\u2013\u2014-]\s*")  # "nothing. All CI passed." / "nothing (CI passed)": no item, with a remark
+NOTHING_WORD = re.compile(r"(?i)^(?:nothing|none)\b")  # an item that opens with the word, whatever follows
 
 
 def is_nothing(t: str) -> bool:
@@ -571,6 +572,16 @@ def nothing_with_remark(t: str) -> bool:
     t = t.strip()
     m = NOTHING_LEAD.match(t)
     return bool(m) and m.end() < len(t)
+
+
+def nothing_remark(t: str) -> str:
+    """The remark after "nothing": "nothing (CI passed)" gives "CI passed"; only the bracket the lead opened is closed off."""
+    t = t.strip()
+    m = NOTHING_LEAD.match(t)
+    rest = t[m.end():].strip()
+    opened = m.group(0).strip()[-1:]
+    close = {"(": ")", "[": "]"}.get(opened)
+    return rest[:-1].strip() if close and rest.endswith(close) else rest
 
 
 ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
@@ -624,7 +635,11 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
     if verdict == "MERGE":  # approving, with an item line that only says "nothing. <remark>": no item; the remark is kept
         remarks = [b for b in real if nothing_with_remark(b)]
         real = [b for b in real if b not in remarks]
-        sections["checked"] = [NOTHING_LEAD.sub("", r.strip(), count=1) for r in remarks] + sections["checked"]
+        sections["checked"] = [nothing_remark(r) for r in remarks] + sections["checked"]
+        unclear = [b for b in real if NOTHING_WORD.match(b.strip())]  # "None found, but ...": approve, or a real item? Not guessed: asked again
+        if unclear:
+            raise ValueError(f"an item under Fix before merging opens with 'nothing' and goes on ({unclear[0][:80]!r}): with nothing to fix, "
+                             "write the one line '1. nothing' and put any remark under Verified; with something to fix, say what it is")
     answers = [e for e in sections.get("earlier", []) if not is_nothing(e)]
     earlier = answers
     if expected:
