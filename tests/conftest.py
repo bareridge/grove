@@ -75,6 +75,12 @@ if args[:2] == ["pr", "view"] and len(args) > 2:
 if args[:2] == ["pr", "review"] and "--body-file" in args:
     (here / "posted.md").write_text(pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"), encoding="utf-8")
     sys.exit(0)
+if args[:2] == ["api", "-X"] and "/labels" in args[3]:  # the review bot's label calls: a label is new until it is created
+    if args[2] == "GET" and "/issues/" not in args[3]:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print("{}")
+    sys.exit(0)
 if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
     print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
     sys.exit(0)
@@ -137,6 +143,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_review.py", self.tool / "grove_review.py")
         shutil.copy2(CHECKOUT / "grove_fs.py", self.tool / "grove_fs.py")
         shutil.copy2(CHECKOUT / "grove_release.py", self.tool / "grove_release.py")
+        shutil.copy2(CHECKOUT / "grove_update.py", self.tool / "grove_update.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,

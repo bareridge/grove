@@ -412,11 +412,25 @@ def engine_home() -> Path:
 ENGINE_HOME = engine_home()
 
 
+def engine_submodule_pin() -> str | None:
+    """The commit SHA the pack pins ENGINE_DIR to as a git submodule, or None
+    when grove is not inside a pack or is a plain (untracked) checkout there."""
+    if not ENGINE_IN_PACK:
+        return None
+    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
+    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
+    return m.group(1) if m else None
+
+
 def holds_grove(base: Path) -> bool:
     """Whether pulling the base clone base updates the grove that runs: it is
     the engine's checkout, or the pack's that holds it as its grove/ submodule."""
     b = os.path.realpath(base)
-    return any(e == b or e.startswith(b.rstrip(os.sep) + os.sep) for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)})
+    sub = bool(engine_submodule_pin())
+    for e in {os.path.realpath(ENGINE_HOME), os.path.realpath(HERE)}:
+        if e == b or (sub and e.startswith(b.rstrip(os.sep) + os.sep)):
+            return True
+    return False
 # <desk>: the folder for the user's sessions that are no repo change (its
 # desk/CLAUDE.md is a managed file), beside <dev>: C:\desk, ~/desk.
 DESK_ROOT = DEV_ROOT.parent / "desk"
@@ -462,6 +476,52 @@ def pack_jira() -> dict:
 
 
 JIRA = pack_jira()
+ENGINE_KEYS = ("channel", "tag", "url")
+ENGINE_CHANNELS = ("stable", "edge")
+STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+EDGE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-edge\.(\d+)$")
+RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+
+
+def pack_engine() -> dict:
+    """pack.json's "engine", {"channel", "tag", "url"}: channel or tag (not both)
+    chooses which release the pack follows; a malformed one is an error (PACK_ERRORS)."""
+    where = f'{PACK_DIR / PACK_JSON}: "engine"'
+    raw = PACK.get("engine")
+    if raw is None:
+        return {"channel": "", "tag": "", "url": ""}
+    if not isinstance(raw, dict) or set(raw) - set(ENGINE_KEYS):
+        PACK_ERRORS.append(f'{where} is an object with any of {", ".join(ENGINE_KEYS)}.')
+        return {"channel": "", "tag": "", "url": ""}
+    out = {"channel": "", "tag": "", "url": ""}
+    err_before = len(PACK_ERRORS)
+    for k in ENGINE_KEYS:
+        v = raw.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            PACK_ERRORS.append(f'{where}: "{k}" is a string, not {json.dumps(v)}.')
+            continue
+        out[k] = v.strip()
+    if isinstance(raw.get("channel"), str) and not out["channel"]:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(raw["channel"])}.')
+    elif out["channel"] and out["channel"] not in ENGINE_CHANNELS:
+        PACK_ERRORS.append(f'{where}: "channel" is one of {", ".join(ENGINE_CHANNELS)}, not {json.dumps(out["channel"])}.')
+        out["channel"] = ""
+    if isinstance(raw.get("tag"), str) and not out["tag"]:
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(raw["tag"])}.')
+    elif out["tag"] and not RELEASE_TAG_RE.match(out["tag"]):
+        PACK_ERRORS.append(f'{where}: "tag" is a release tag like v1.2.1, not {json.dumps(out["tag"])}.')
+        out["tag"] = ""
+    if out["channel"] and out["tag"]:
+        PACK_ERRORS.append(f'{where}: set "channel" or "tag", not both.')
+        out["tag"] = ""
+    elif not out["channel"] and not out["tag"] and len(PACK_ERRORS) == err_before:
+        PACK_ERRORS.append(f'{where}: set either "channel" ({", ".join(ENGINE_CHANNELS)}) or "tag" (like v1.2.1).')
+    return out
+
+
+PACK_ENGINE = pack_engine()
 # The Jira site: JIRA_SITE, else the pack's. Without one, grove never calls
 # Jira (jira_headers is None) and shows a ticket's key without a link.
 JIRA_SITE = os.environ.get("JIRA_SITE") or JIRA["site"]
@@ -577,6 +637,13 @@ def git_out(*args: str, cwd: Path | str | None = None) -> str:
     cmd = ["git"] + ([f"-C", str(cwd)] if cwd else []) + list(args)
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def git_bytes(*args: str, cwd: Path | str | None = None) -> bytes:
+    """Run git and return its raw stdout bytes (b"" on failure)."""
+    cmd = ["git"] + (["-C", str(cwd)] if cwd else []) + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return r.stdout if r.returncode == 0 else b""
 
 
 def git_ok(*args: str, cwd: Path | str | None = None) -> bool:
@@ -3726,7 +3793,9 @@ def account_isolation(acct: dict) -> str | None:
         return acct["isolate"]
     if acct.get("env"):
         return "env"
-    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent")) if acct["name"] != "default" else None
+    if acct["name"] == "default":
+        return None
+    return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent") or default_agent())
 
 
 def account_dir(acct: dict) -> Path:
@@ -3766,12 +3835,12 @@ def claude_homes() -> list[Path]:
     homes = [Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")]
     try:
         cfg = accounts_config()
+        for name, a in (cfg.get("accounts") or {}).items():
+            d = account_claude_dir({"name": name, **a})
+            if d and d not in homes:
+                homes.append(d)
     except Fail:
         return homes
-    for name, a in (cfg.get("accounts") or {}).items():
-        d = account_claude_dir({"name": name, **a})
-        if d and d not in homes:
-            homes.append(d)
     return homes
 
 
@@ -6631,6 +6700,76 @@ def cmd_publish(a) -> None:
 # project's own precheck) that must pass before anything is pushed. /finish-ticket
 # runs grove pre-finish before its push, grove publish runs it itself.
 
+def _file_digest(p: Path, _seen: frozenset[str] = frozenset()) -> tuple:
+    """Content fingerprint of one worktree path (never follows symlinks)."""
+    import hashlib
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return ("missing",)
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("link", os.readlink(p))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(st.st_mode):
+        if (p / ".git").exists():
+            return ("gitdir", stat.S_IMODE(st.st_mode), worktree_snapshot(p, _seen))
+        return ("dir", stat.S_IMODE(st.st_mode))
+    if not stat.S_ISREG(st.st_mode):
+        return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
+    h = hashlib.sha256()
+    try:
+        with open(p, "rb") as f:
+            while chunk := f.read(65536):
+                h.update(chunk)
+    except OSError:
+        return ("unreadable", stat.S_IMODE(st.st_mode))
+    return ("file", stat.S_IMODE(st.st_mode), h.hexdigest())
+
+
+def worktree_snapshot(path: Path, _seen: frozenset[str] = frozenset()) -> tuple[bytes, dict[str, tuple]]:
+    """State of a worktree: git status --porcelain=v2 (HEAD, index hashes, modes,
+    untracked paths) plus content digests of every dirty or untracked path (and
+    nested snapshots of dirty submodules), so a second edit to an already-modified,
+    untracked, or submodule file is still detected."""
+    key = os.path.realpath(path)
+    if key in _seen:
+        return b"", {}
+    seen = _seen | {key}
+    raw = git_bytes("status", "--porcelain=v2", "--branch", "-uall", "-z", cwd=path)
+    if not raw:
+        return raw, {}
+    root: Path | None = None
+    digests: dict[str, tuple] = {}
+    records = iter(raw.split(b"\0"))
+    for rec in records:
+        if not rec or rec.startswith(b"#"):
+            continue
+        kind = rec[:1]
+        if kind == b"1":
+            parts = rec.split(b" ", 8)
+            rel_b = parts[8] if len(parts) > 8 else b""
+        elif kind == b"2":
+            parts = rec.split(b" ", 9)
+            rel_b = parts[9] if len(parts) > 9 else b""
+            next(records, None)  # skip <origPath>
+        elif kind == b"u":
+            parts = rec.split(b" ", 10)
+            rel_b = parts[10] if len(parts) > 10 else b""
+        elif kind == b"?":
+            rel_b = rec[2:]
+        else:
+            continue
+        if rel_b:
+            if root is None:
+                top = git_bytes("rev-parse", "--show-toplevel", cwd=path).rstrip(b"\r\n")
+                root = Path(os.fsdecode(top)) if top else path
+            rel = os.fsdecode(rel_b)
+            digests[rel] = _file_digest(root / rel, seen)
+    return raw, digests
+
+
 def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     """Run the repo's preFinish command in path. Returns "" when there is none or
     it passed, else the line for the PR body (skipped). A failure raises Fail,
@@ -6643,7 +6782,7 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
         warn(f"preFinish skipped (--skip-pre-finish): {command}")
         return f"preFinish check skipped (`{command}` was not run before this push)."
     step(f"preFinish: {command}")
-    before = git_out("status", "--porcelain", cwd=path)
+    before = worktree_snapshot(path)
     try:
         # shell=True: sh -c, or cmd /c with the quoting cmd expects when the command starts with a quote
         code = subprocess.run(command, shell=True, cwd=path).returncode
@@ -6655,7 +6794,7 @@ def run_pre_finish(repo: str, path: Path, skip: bool = False) -> str:
     if code:
         raise Fail(f"preFinish failed (exit {code}): {command}. Nothing was pushed. Fix what it reports and commit, "
                    f"or pass --skip-pre-finish (recorded in the PR body) when the user says so.")
-    if git_out("status", "--porcelain", cwd=path) != before:
+    if worktree_snapshot(path) != before:
         raise Fail(f"preFinish changed the worktree ({command}): its edits are not in the commits, so they would stay behind. "
                    f"Nothing was pushed. Review and commit them, then finish again.")
     ok("preFinish passed")
@@ -6911,23 +7050,39 @@ def review_app_poster(gr, post: bool):
         return None
     pem = os.environ.pop(gr.APP_KEY_ENV, "")  # out of the environment now: the checkout's installs and the agent never inherit it
     if not pem.strip():
+        pem = sibling_module("grove_secret").kept_value(gr.APP_KEY_ENV, say=lambda m: print(m, file=sys.stderr))  # kept here: no phone
+    if not pem.strip():
         raise Fail(f"A GitHub App is configured for reviews (config.json \"reviewApp\"), but its private key is not in the environment. "
-                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post")
+                   f"Run: grove secret run --env {gr.APP_KEY_ENV} -- grove review <repo> <PR> --post (asks the phone once for this run)")
     return gr.AppPoster(app, pem)
+
+
+def review_triage_env(gr, held: str = ""):
+    """The environment triage reads its key from: a copy with `held` (the key cmd_review took out of os.environ, from grove
+    secret run), or None (the process's own) when it still holds the key, else a copy with a kept key (grove secret keep)
+    for this one step. A key is never left in os.environ while the checkout installs the PR's dependencies."""
+    name = gr.ENV_PREFIX + "TRIAGE_KEY"
+    if held:
+        return {name: held}
+    if os.environ.get(name):
+        return None
+    say = lambda m: print(m + " This review runs on triage's defaults.", file=sys.stderr)  # noqa: E731
+    kept = sibling_module("grove_secret").kept_value(name, say=say)
+    return {name: kept} if kept else None
 
 
 def cmd_review(a) -> None:
     """grove review <repo> <PR> [--post]: review a PR in bot mode and print the verdict (nothing is posted without --post)."""
     gr = sibling_module("grove_review")
+    # Both keys leave os.environ now: the checkout's installs run a PR's scripts, which must not inherit them.
+    triage_key = os.environ.pop(gr.ENV_PREFIX + "TRIAGE_KEY", "")
     poster = review_app_poster(gr, a.post)
     entry = find_repo(a.repo)
     if not (entry and policy(entry)["autoReview"]):
         raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
-    if not a.post:
-        return review_pr(a, gr, poster)
     where, _ = review_home(a.repo, ticket_base(a.repo), getattr(a, "pr_repo", None) or "")
-    with review_lock(where, pr_number(a.pr)):
-        return review_pr(a, gr, poster)
+    with review_lock(where, pr_number(a.pr)):  # a dry run refreshes the same review-PR<N> checkout a posted review reads
+        return review_pr(a, gr, poster, triage_key)
 
 
 def skip_noted(slug: str, n: str, sha: str | None = None) -> str:
@@ -7005,7 +7160,43 @@ def cmd_review_record(a) -> None:
             ok(f"{r}: no misses over enough PRs.")
 
 
-def review_pr(a, gr, poster) -> None:
+def gh_label_api(gr):
+    """api(method, path, payload) through the gh login, for the label calls (raises GitHubError like the App's)."""
+    def api(method: str, path: str, payload: dict | None = None):
+        p = subprocess.run([gh_exe() or "gh", "api", "-X", method, path, "--input", "-"], input=json.dumps(payload or {}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        if p.returncode:
+            err = (p.stderr or "") + (p.stdout or "")
+            m = re.search(r"HTTP (\d{3})|\((\d{3})\)", err)
+            raise gr.GitHubError(int(next(g for g in m.groups() if g)) if m else 0, err.strip())
+        return json.loads(p.stdout) if (p.stdout or "").strip() else {}
+    return api
+
+
+def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, current: list[str], post: bool) -> None:
+    """Put triage's labels on the PR (a dry run only says what it would do). Never raises and never changes the review."""
+    plan = gr.label_plan(tri, rules, current)
+    if plan is None:
+        why = "triage did not run" if not tri.get("ok") else "turned off in the repo's review rules"
+        dim(f"  labels: unchanged ({why}).")
+        return
+    add, remove = plan
+    if not (add or remove):
+        dim("  labels: already as triage scores them.")
+        return
+    if not post:
+        dim("  dry run: would add " + (", ".join(add) or "no label") + "; remove " + (", ".join(remove) or "none") + ".")
+        return
+    api = poster.api if poster else gh_label_api(gr)
+    wanted = [l for l in gr.label_names(tri["scores"], rules)]
+    res = gr.sync_labels(api, where, n, wanted, current)
+    if res["error"]:
+        warn(f"Labels not fully applied: {res['error']} The review is not affected.")
+    if res["added"] or res["removed"]:
+        ok("Labels: added " + (", ".join(res["added"]) or "none") + "; removed " + (", ".join(res["removed"]) or "none") + ".")
+
+
+def review_pr(a, gr, poster, triage_key: str = "") -> None:
     import shlex
     import types
     n = pr_number(a.pr)
@@ -7027,21 +7218,34 @@ def review_pr(a, gr, poster) -> None:
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
+    light_upgrade = False
+    pr_labels = [l["name"] for l in pr.get("labels") or []]
     if poster:  # the App's own earlier reviews on GitHub are what a re-review builds on
         try:
             mine = poster.reviews(where, n)
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
-        if any((r.get("commit_id") or "") == head for r in mine):
+        mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
+        at_head = [r for r in mine if (r.get("commit_id") or "") == head]
+        light_upgrade = bool(at_head) and "full-review" in pr_labels and all(gr.is_light_review(r.get("body") or "") for r in at_head)
+        if at_head and not light_upgrade:
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
+            # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
+            rules = gr.load_rules(path)
+            diff = git_out("diff", "--unified=3", f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
+            review_labels(gr, poster, where, n, gr.triage("pull request", pr["title"], pr.get("body") or "", diff, rules, env=review_triage_env(gr, triage_key)), rules,
+                          pr_labels, bool(a.post))
             return
         theirs = gr.last_bot_review(mine)
         if theirs:
             same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
             last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
             unknown_earlier = bool(theirs.get("unreadable")) and not same
+        else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
+            last = {}
     rng_from = last.get("sha", "")
-    expected = list(last.get("blockers", [])) if rng_from and rng_from != head else []  # asked to be answered one by one
+    # Keep the diff range separate from carried-forward findings: same-head reruns (both App light-to-full upgrades and non-App reruns) review the whole PR while still answering earlier blockers.
+    expected = list(last.get("blockers", [])) if rng_from else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
         rng_from = ""  # the same head again, or rebased: the whole PR
     diff = git_out("diff", "--unified=3", f"{rng_from}..{head}" if rng_from else f"{remote}/{pr['baseRefName']}...{head}", cwd=path)
@@ -7050,10 +7254,10 @@ def review_pr(a, gr, poster) -> None:
     files, lines, special = review_files(path, f"{remote}/{pr['baseRefName']}...{head}")
     facts = {"base": pr["baseRefName"], "author": (pr.get("author") or {}).get("login", ""), "fork": bool(pr.get("isCrossRepository")),
              "draft": bool(pr.get("isDraft")), "body": pr.get("body") or "", "files": files, "special": special,
-             "lines": lines, "labels": [l["name"] for l in pr.get("labels") or []]}
+             "lines": lines, "labels": pr_labels}
     facts["ci"], ci_text = gr.ci_summary(pr.get("statusCheckRollup"))
     rules = gr.load_rules(path)
-    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules)
+    tri = gr.triage("pull request", pr["title"], facts["body"], diff, rules, env=review_triage_env(gr, triage_key))
     pol = policy(find_repo(a.repo))
     owners, agents = review_people()
     protected = review_protected(find_repo(a.repo))
@@ -7079,9 +7283,11 @@ def review_pr(a, gr, poster) -> None:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, None, tri["scores"], mode="skip")
         if not a.post:
             dim("  dry run: nothing was posted (--post posts the note as a comment).")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
             return
         if skip_noted(where, n) == head:
             ok(f"PR #{n} already has its skip note for {head[:8]}: not posted again.")
+            review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)  # a rerun retries the labels only
             return
         if poster:
             try:
@@ -7103,6 +7309,7 @@ def review_pr(a, gr, poster) -> None:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
         skip_noted(where, n, head)
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     else:
         print(f"  light review: {decision[1]}")
@@ -7118,7 +7325,7 @@ def review_pr(a, gr, poster) -> None:
         brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
     else:
         brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                               last.get("blockers", []), userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
+                               expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
                                related=gr.related_repos(rules, related_base))
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
@@ -7146,7 +7353,7 @@ def review_pr(a, gr, poster) -> None:
             raise Fail(f"The agent's reply is not a review of this commit ({e}); nothing is posted. Saved in {raw}.")
         except ValueError as e:
             warn(f"The agent's reply is not in the review format ({e}); asking it once to restate it. The reply is saved in {raw}.")
-            reply2, raw2 = ask(gr.restate_brief(reply, str(e)), "restated")
+            reply2, raw2 = ask(gr.restate_brief(reply, str(e), expected), "restated")
             try:
                 parsed = gr.parse_review(reply2, head, expected, unknown_earlier)
             except ValueError as e2:
@@ -7159,14 +7366,16 @@ def review_pr(a, gr, poster) -> None:
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], False)
         return
     if poster:
         try:
             posted = poster.post(where, n, head, parsed, body, [f["path"] for f in pr.get("files") or []])
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
-        bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+        bot_review_remember(where, n, head, parsed["blockers"])
         ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
+        review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     import tempfile
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
@@ -7180,8 +7389,9 @@ def review_pr(a, gr, poster) -> None:
         tmp.unlink(missing_ok=True)
     if p.returncode:
         raise Fail(f"gh could not post the review: {(p.stderr or '').strip()[-300:]}")
-    bot_review_remember(where, n, head, [b for b in parsed["blockers"] if b.lower().strip(".") != "none"])
+    bot_review_remember(where, n, head, parsed["blockers"])
     ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
+    review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
 
 
 def review_branches(repo: str, base: Path, n: str, shas: set[str], path: Path) -> list[str]:
@@ -8955,12 +9165,46 @@ def agents_feature() -> dict:
     return out
 
 
+def engine_release(path: Path = HERE) -> str:
+    """The release tag path is on, or nearest tag and distance (local git only,
+    no network). Returns "" when path is not a git checkout or has no release tags."""
+    if not (path / ".git").exists():
+        return ""
+    tags = [t.strip() for t in git_out("tag", "--points-at", "HEAD", cwd=path).splitlines() if t.strip()]
+    stable = [(tuple(int(x) for x in m.groups()), t) for t in tags if (m := STABLE_TAG_RE.match(t))]
+    if stable:
+        return max(stable)[1]
+    edge = [((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t)
+            for t in tags if (m := EDGE_TAG_RE.match(t))]
+    if edge:
+        return max(edge)[1]
+    return git_out("describe", "--tags", "--match", "v[0-9]*.[0-9]*.[0-9]*", "--abbrev=7", "HEAD", cwd=path)
+
+
+def engine_info() -> dict:
+    """How this pack gets the engine and which release it is on (local only)."""
+    channel = PACK_ENGINE["channel"] or None
+    tag = PACK_ENGINE["tag"] or None
+    sub = bool(engine_submodule_pin())
+    mode = "channel" if channel else "tag" if tag else "submodule" if sub else "local"
+    return {"mode": mode, "channel": channel, "tag": tag, "release": engine_release() or None, "path": str(ENGINE_HOME)}
+
+
+def check_engine_update(max_age: float = 0, write_cache: bool = False) -> dict | None:
+    """Check whether a newer engine release (or held tag mismatch) applies.
+    Returns None immediately when pack.json sets neither channel nor tag."""
+    if not (PACK_ENGINE["channel"] or PACK_ENGINE["tag"]):
+        return None
+    return sibling_module("grove_update").check_update(grove_module(), max_age=max_age, write_cache=write_cache)
+
+
 def grove_info(herdr: tuple[bool, str] | None = None) -> dict:
     """Who this grove is: grove info --json, and the "grove" object at the top
     of board --json and epic --json."""
     pack, pack_path = grove_pack()
     doc = {"version": CONTRACTS["info"], "name": grove_name(), "environment": grove_environment(), "host": grove_host(),
             "dev_root": str(DEV_ROOT), "pack": pack, "pack_path": str(pack_path), "grove_version": grove_version(),
+            "engine": engine_info(),
             "contracts": dict(CONTRACTS), "jira": jira_details(), "features": grove_features(herdr),
             "commands": grove_commands()}
     if acfg := accounts_config():  # only where accounts are configured: the document is as it was otherwise
@@ -8983,23 +9227,38 @@ def grove_commands() -> list[str]:
 
 
 def engine_drift() -> list[str]:
-    """Why the engine that runs is not the one its pack pins: [] when it is, or
-    when grove is not run from a pack (a plain clone pins nothing). The install
-    is editable, so a pull or checkout inside the pack's grove/ moves the
-    engine while the pin stays where it was."""
-    if not ENGINE_IN_PACK:
-        return []
-    rel = ENGINE_DIR.relative_to(PACK_DIR).as_posix()
-    m = re.match(r"^160000 commit ([0-9a-f]+)\t", git_out("ls-tree", "HEAD", rel, cwd=PACK_DIR))
-    running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
-    if not m or not running:
-        return []
-    pinned, out = m.group(1), []
-    if running != pinned:
-        out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
-    if git_out("status", "--porcelain", cwd=ENGINE_DIR):
-        out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
-    return out
+    """Why the engine that runs is not the one its pack pins or holds: [] when
+    it is, or when grove is not run from a pack (a plain clone pins nothing).
+    The install is editable, so a pull or checkout inside the pack's grove/
+    moves the engine while the pin stays where it was."""
+    pinned = engine_submodule_pin()
+    if pinned:
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        if not running:
+            return []
+        out = []
+        if running != pinned:
+            out.append(f"engine: {running[:7]}, but the pack pins {pinned[:7]} (move the pin, or check out the pinned commit)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        if PACK_ENGINE["channel"] or PACK_ENGINE["tag"]:
+            out.append(f"engine: {ENGINE_DIR} is still a git submodule while pack.json sets \"engine\" (see README: Moving from a submodule)")
+        return out
+    held = PACK_ENGINE["tag"]
+    if held and (ENGINE_DIR / ".git").exists():
+        running = git_out("rev-parse", "HEAD", cwd=ENGINE_DIR)
+        want = git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{held}^{{commit}}", cwd=ENGINE_DIR)
+        out = []
+        if running and running != want:
+            cur = engine_release(ENGINE_DIR) or running[:7]
+            out.append(f"engine: {cur}, but the pack holds at {held} (run grove update)")
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            out.append(f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)")
+        return out
+    if PACK_ENGINE["channel"] and (ENGINE_DIR / ".git").exists():
+        if git_out("status", "--porcelain", cwd=ENGINE_DIR):
+            return [f"engine: uncommitted changes in {ENGINE_DIR} (engine changes are PRs, from a worktree of the engine)"]
+    return []
 
 
 CONSTRAINTS_FILE = HERE / "constraints.txt"  # exported from uv.lock; the install pins its dependencies to it
@@ -9055,9 +9314,19 @@ def cmd_info(a) -> None:
     f = info["features"]
     rows = [["name", info["name"]], ["environment", info["environment"]], ["host", info["host"]],
             ["dev root", info["dev_root"]], ["pack", f"{info['pack']} ({info['pack_path']})"],
-            ["grove", info["grove_version"] or "?"],
-            ["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
-            ["trackers", ", ".join(f["trackers"]) or "-"]]
+            ["grove", info["grove_version"] or "?"]]
+    eng = info["engine"]
+    rel = eng["release"] or "untagged"
+    if eng["channel"]:
+        rows.append(["engine", f"{rel} (channel: {eng['channel']})"])
+    elif eng["tag"]:
+        rows.append(["engine", f"{rel} (held at {eng['tag']})"])
+    elif eng["mode"] == "submodule":
+        rows.append(["engine", f"{rel} (submodule)"])
+    elif eng["release"]:
+        rows.append(["engine", eng["release"]])
+    rows += [["contracts", ", ".join(f"{k} {v}" for k, v in info["contracts"].items())],
+             ["trackers", ", ".join(f["trackers"]) or "-"]]
     for k in ("epics", "herdr", "tasks", "serve", "handoff"):
         x = f[k]
         detail = ", ".join(x["repos"]) if k in ("tasks", "serve") else ""
@@ -11654,7 +11923,8 @@ def capture_refusal(folder: Path) -> str:
     never edited, and neither is the engine inside a pack (its grove/
     submodule): engine changes are PRs to the engine's repo."""
     if folder == ENGINE_DIR and ENGINE_IN_PACK:
-        return (f"capture writes the managed files into the engine, here {folder}, the pack's submodule, which is"
+        kind = "submodule" if engine_submodule_pin() else "engine checkout"
+        return (f"capture writes the managed files into the engine, here {folder}, the pack's {kind}, which is"
                 f" never edited: engine changes are PRs to the engine's repo. Run it from a worktree of that repo"
                 f" under {DEV_ROOT}, with GROVE_PACK naming this pack: uv run grove setup capture there.")
     base = checkout_base(folder)
@@ -11847,8 +12117,21 @@ def setup_status() -> None:
     print()
     explain_submodules()
     drift = [*engine_drift(), *([dependency_drift("textual")[2]] if dependency_drift("textual")[2] else [])]
-    if drift:
+    if PACK_ENGINE["channel"] or PACK_ENGINE["tag"] or drift:
         step("Engine")
+        if PACK_ENGINE["channel"]:
+            summary = sibling_module("grove_update").status_summary(grove_module())
+            ch = summary["channel"]
+            rel = summary["current"] or "untagged"
+            if summary["newer"]:
+                print(f"  {rel} (channel: {ch})")
+                note(f"  Newer {ch} release available: {summary['latest']} (run grove update)")
+            elif summary["error"]:
+                dim(f"  {rel} (channel: {ch}; could not check for newer releases)")
+            else:
+                print(f"  {rel} (channel: {ch}, up to date)")
+        elif PACK_ENGINE["tag"]:
+            print(f"  {engine_release() or 'untagged'} (held at {PACK_ENGINE['tag']} in pack.json)")
         for why in drift:
             warn(f"  {why}")
         print()
@@ -12683,9 +12966,17 @@ def cmd_secret(a) -> None:
     """grove secret run / get: a secret typed on the phone, or a 1Password one, through the bridge (grove_secret.py)."""
     grove_secret = secret_module()
     code = {"run": grove_secret.main_run, "get": grove_secret.main_get, "list": grove_secret.main_list,
-            "forget": grove_secret.main_forget, "backup": grove_secret.main_backup,
+            "forget": grove_secret.main_forget, "keep": grove_secret.main_keep,
+            "kept": grove_secret.main_kept, "drop": grove_secret.main_drop, "backup": grove_secret.main_backup,
             "pair-browser": grove_secret.main_pair_browser, "passkeys": grove_secret.main_passkeys,
             "unpair-browser": grove_secret.main_unpair_browser}[a.action](a)
+    if code:
+        raise SystemExit(code)
+
+
+def cmd_update(a) -> None:
+    """grove update [--to <tag>] [--check]: update the engine to the newest release on the pack's channel or its held tag (grove_update.py)."""
+    code = sibling_module("grove_update").main(grove_module(), a)
     if code:
         raise SystemExit(code)
 
@@ -13215,7 +13506,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--reason", metavar="<text>", help="why now")
     sp.add_argument("--timeout", default="10m", metavar="<time>", help="how long to wait for an answer: 90s, 10m, 1h (default 10m, 10s to 1h)")
     sp = add("secret", cmd_secret, "an agent's way to a secret the user types on their phone, end to end encrypted to the asking process; never printed")
-    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|backup|pair-browser|passkeys|unpair-browser", required=True)
+    ssub = sp.add_subparsers(dest="action", metavar="run|get|list|forget|keep|kept|drop|backup|pair-browser|passkeys|unpair-browser", required=True)
     reason_help = "what it is for, shown on the phone with the request"
     ssp = ssub.add_parser("run", allow_abbrev=False, help="run a command with secrets in its environment only")
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
@@ -13237,11 +13528,20 @@ def parser() -> argparse.ArgumentParser:
     ssub.add_parser("passkeys", allow_abbrev=False, help="the passkeys registered with the bridge (id and name)")
     ssp = ssub.add_parser("unpair-browser", allow_abbrev=False, help="remove a registered passkey")
     ssp.add_argument("id", metavar="ID")
+    ssp = ssub.add_parser("keep", allow_abbrev=False, help="keep a review key on this machine, encrypted at rest (systemd-creds); one phone approval now, none per review")
+    ssp.add_argument("name", metavar="GROVE_REVIEW_APP_KEY|GROVE_REVIEW_TRIAGE_KEY")
+    ssp.add_argument("--for", dest="reason_for", metavar="review", help="what it is kept for (review, the only one)")
+    ssub.add_parser("kept", allow_abbrev=False, help="the names kept on this machine and when (never a value)")
+    ssp = ssub.add_parser("drop", allow_abbrev=False, help="delete a kept secret")
+    ssp.add_argument("name", metavar="NAME")
     ssp = ssub.add_parser("backup", allow_abbrev=False, help="back the vault's key up to 1Password through the desktop op")
     ssp.add_argument("--to-1password", action="store_true", help="required: the only place it goes")
     ssp.add_argument("--vault", default="Private", metavar="<name>", help="the 1Password vault (default Private)")
     ssp.add_argument("--title", default="Grove vault backup key", metavar="<text>", help="the item's title")
     ssp.add_argument("--allow-vault-host", action="store_true", help="allow it on the machine that holds the vault (normally the key belongs elsewhere)")
+    sp = add("update", cmd_update, "update the engine to the newest release on the pack's channel (or its held tag), reinstall if needed, run setup install and print release notes")
+    sp.add_argument("--to", metavar="<tag>", help="check out a specific release tag (e.g. v1.2.0 to go back)")
+    sp.add_argument("--check", action="store_true", help="check whether a newer release is out without changing anything")
     sp = add("release", cmd_release, "cut a release of a repo from its release policy (detected defaults): plan, prepare, the release PR with notes and a test list; +0.0.1 unless asked")
     sp.add_argument("repo", nargs="?", help=repo_help + "; without it, the repo whose folder this is run in")
     sp.add_argument("version", nargs="?", help="patch (the default), minor, major, or an exact X.Y.Z")

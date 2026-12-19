@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 
 import pytest
 
@@ -183,18 +184,23 @@ def test_changed_lines():
 
 
 def test_parse_and_format_review():
-    text = "chatter\nVerdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- ran the tests\nFollow-ups:\n- rename x\n"
+    text = "chatter\nResult: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- ran the tests\nLater:\n- rename x\n"
     p = gr.parse_review(text)
     assert p["verdict"] == "MERGE" and p["checked"] == ["ran the tests"] and p["followups"] == ["rename x"]
     out = gr.format_review(p, "a" * 40, "Triage: x 0.10")
-    assert out.startswith("Verdict: MERGE at aaaaaaaaaaaa\n") and "Blockers:\n- none" in out and "Follow-ups:\n- rename x" in out
+    assert out.startswith("**grove review: approved** \u00b7 `aaaaaaaaaaaa`\n") and "Fix before merging" not in out  # nothing to fix: no such section
+    assert "**Verified**\n- ran the tests" in out and "**Worth doing later**\n- rename x" in out
+    fix = gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. a.py:3 wrong\n2. second\nVerified:\n- x\nLater:\n- none\n")
+    out = gr.format_review(fix, "b" * 40)
+    assert out.startswith("**grove review: changes requested** \u00b7 `bbbbbbbbbbbb`\n") and "**Fix before merging**\n1. a.py:3 wrong\n2. second\n" in out
+    assert "Worth doing later" not in out
     # a MERGE with a blocker listed cannot approve
-    bad = gr.parse_review("Verdict: MERGE at abc1234\nBlockers:\n- grove.py:5 breaks the flag\nChecked:\n- x\nFollow-ups:\n- none\n")
+    bad = gr.parse_review("Result: approve at abc1234\nFix before merging:\n1. grove.py:5 breaks the flag\nVerified:\n- x\nLater:\n- none\n")
     assert bad["verdict"] == "REQUEST_CHANGES" and gr.event_for(bad) == "REQUEST_CHANGES"
-    ok = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    ok = "Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
     assert gr.parse_review(ok, "abc1234ffff")["verdict"] == "MERGE"
-    for junk in ("approved!", "Verdict: LGTM\n", "Verdict: MERGE\nBlockers:\n- none\n",  # no sha, no sections
-                 ok.replace("MERGE at", "REQUEST_CHANGES at"),                            # no blocker for the change
+    for junk in ("approved!", "Result: LGTM\n", "approved\nFix before merging:\n1. nothing\n",  # no sha, no sections
+                 ok.replace("approve at", "changes at"),                            # no blocker for the change
                  ):
         with pytest.raises(ValueError):
             gr.parse_review(junk)
@@ -204,13 +210,13 @@ def test_parse_and_format_review():
 
 def test_a_line_that_is_not_a_bullet_is_folded_not_refused():
     # the real reply from grove-aurora #2: a followup line that is not a bullet
-    text = ("Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- ran the tests\n  with more detail\n"
-            "Follow-ups:\n- rename x\nRead beyond the set: none (grove's source was out of reach)\n")
+    text = ("Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- ran the tests\n  with more detail\n"
+            "Later:\n- rename x\nRead beyond the set: none (grove's source was out of reach)\n")
     p = gr.parse_review(text)
     assert p["verdict"] == "MERGE" and p["checked"] == ["ran the tests with more detail"]
     assert p["followups"] == ["rename x Read beyond the set: none (grove's source was out of reach)"]
     # no bullet above: the line is a bullet; a plain blocker still blocks
-    q = gr.parse_review("Verdict: MERGE at abc1234\nBlockers:\nbreaks the flag\nChecked:\n- x\nFollow-ups:\n- none\n")
+    q = gr.parse_review("Result: approve at abc1234\nFix before merging:\nbreaks the flag\nVerified:\n- x\nLater:\n- none\n")
     assert q["blockers"] == ["breaks the flag"] and q["verdict"] == "REQUEST_CHANGES"
 
 
@@ -254,7 +260,7 @@ AGENT = """import re, sys
 brief = sys.stdin.read()
 open(sys.argv[1], "w").write(brief)
 sha = re.search(r"head ([0-9a-f]{40})", brief).group(1)
-print("Verdict: MERGE at " + sha[:12] + "\\nBlockers:\\n- none\\nChecked:\\n- read the diff\\nFollow-ups:\\n- none")
+print("Result: approve at " + sha[:12] + "\\nFix before merging:\\n1. nothing\\nVerified:\\n- read the diff\\nLater:\\n- none")
 """
 
 
@@ -284,7 +290,7 @@ def test_review_dry_run_prints_the_verdict_and_posts_nothing(sb, pr):
     sb.repos[0]["autoReview"] = True
     sb.save_repos()
     r = sb.grove("review", "demo", "12")
-    assert "Verdict: MERGE at " + pr[:12] in r.out and "dry run" in r.out
+    assert "**grove review: approved** \u00b7 `" + pr[:12] + "`" in r.out and "dry run" in r.out
     assert "Triage: not run (no triage key)" in r.out and "shadow: would be a full review" in r.out
     assert not (sb.bin / "posted.md").exists()
     brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
@@ -299,13 +305,86 @@ def test_review_post_comments_and_the_next_one_builds_on_it(sb, pr):
     sb.save_repos()
     r = sb.grove("review", "demo", "12", "--post")
     assert "Posted as a comment" in r.out
-    assert "Verdict: MERGE at " + pr[:12] in (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert "**grove review: approved** \u00b7 `" + pr[:12] + "`" in (sb.bin / "posted.md").read_text(encoding="utf-8")
     assert "--comment" in (sb.bin / "gh-calls.log").read_text(encoding="utf-8") and "--approve" not in (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
     (last,) = (sb.home / ".grove" / "review" / "last").glob("*#12.json")
     assert json.loads(last.read_text(encoding="utf-8"))["sha"] == pr
     again = sb.grove("review", "demo", "12")
     assert f"{pr}..{pr}" not in again.out and "the whole PR" in again.out  # same head: the whole PR again, with its diff
     assert "def f():" in (sb.root / "brief.txt").read_text(encoding="utf-8")
+
+
+def test_non_app_same_head_rerun_keeps_earlier_blockers(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    blocker = "feature.py:1 f returns 1 instead of 2"
+
+    # First run posts changes requested with a blocker and saves it in last/*#12.json.
+    changes_agent = sb.root / "changes_agent.py"
+    changes_agent.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        f"print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. {blocker}\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {changes_agent}"
+    first = sb.grove("review", "demo", "12", "--post")
+    assert "Posted as a comment" in first.out
+    first_posted = (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert "**grove review: changes requested** \u00b7 `" + pr[:12] + "`" in first_posted
+    assert blocker in first_posted
+    (last,) = (sb.home / ".grove" / "review" / "last").glob("*#12.json")
+    assert json.loads(last.read_text(encoding="utf-8")) == {"sha": pr, "blockers": [blocker]}
+    calls_after_first = (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert calls_after_first.count("--comment") == 1
+    assert "--approve" not in calls_after_first
+
+    # Same-head rerun where the agent approves without answering the earlier blocker is refused.
+    unans_agent = sb.root / "unans_agent.py"
+    unans_agent.write_text(
+        "import pathlib, re, sys\nbrief = sys.stdin.read()\np = pathlib.Path(sys.argv[1])\n"
+        "if not p.exists(): p.write_text(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief)\n"
+        "tag = sha.group(1)[:12] if sha else re.search(r'approve at ([0-9a-f]{12})', brief).group(1)\n"
+        "print('Result: approve at ' + tag + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    first_brief = sb.root / "first-brief.txt"
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {unans_agent} {first_brief}"
+    unanswered = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert unanswered.code != 0
+    assert "does not answer earlier item(s) 1" in unanswered.text
+    assert f"{pr}..{pr}" not in unanswered.out and f"{pr[:12]}..{pr[:12]}" not in unanswered.out
+    assert "the whole PR" in unanswered.out
+    brief = first_brief.read_text(encoding="utf-8")
+    assert f"{pr}..{pr}" not in brief and f"{pr[:12]}..{pr[:12]}" not in brief
+    assert "def f():" in brief
+    assert f"Earlier items to say are fixed or not:\n1. {blocker}" in brief
+    assert json.loads(last.read_text(encoding="utf-8")) == {"sha": pr, "blockers": [blocker]}
+    assert (sb.bin / "gh-calls.log").read_text(encoding="utf-8").count("--comment") == 1
+
+    # Same-head rerun that answers the blocker as still open keeps it and posts changes requested as a comment.
+    open_agent = sb.root / "open_agent.py"
+    open_agent.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- open: 1 still returns 1\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {open_agent}"
+    rerun = sb.grove("review", "demo", "12", "--post")
+    assert "Posted as a comment" in rerun.out
+    posted = (sb.bin / "posted.md").read_text(encoding="utf-8")
+    assert "**grove review: changes requested** \u00b7 `" + pr[:12] + "`" in posted
+    assert "**Since the last review**" in posted and blocker in posted
+    assert json.loads(last.read_text(encoding="utf-8")) == {
+        "sha": pr,
+        "blockers": [f"{blocker} (earlier item, not confirmed fixed)"],
+    }
+    calls_after_rerun = (sb.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert calls_after_rerun.count("--comment") == 2 and "--approve" not in calls_after_rerun
+    rows = [json.loads(l) for l in (sb.home / ".grove" / "review" / "shadow.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["verdict"] == "REQUEST_CHANGES"
 
 
 def test_a_reply_that_is_not_a_review_posts_nothing(sb, pr):
@@ -324,11 +403,11 @@ def test_an_unparseable_reply_is_asked_again_once_and_the_raw_reply_is_saved(sb,
     agent = sb.root / "twice_agent.py"
     agent.write_text("import sys, os\nsys.stdin.read()\nf = sys.argv[1]\nn = int(open(f).read()) if os.path.exists(f) else 0\nopen(f, 'w').write(str(n + 1))\n"
                      "if n == 0:\n    print('Looks fine to me, no format here')\nelse:\n"
-                     "    print('Verdict: MERGE at " + pr[:12] + "\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+                     "    print('Result: approve at " + pr[:12] + "\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     counter = sb.root / "calls.txt"
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent} {counter}"
     r = sb.grove("review", "demo", "12")
-    assert "Verdict: MERGE at " + pr[:12] in r.out and counter.read_text() == "2"
+    assert "**grove review: approved** \u00b7 `" + pr[:12] + "`" in r.out and counter.read_text() == "2"
     raw = sorted((sb.home / ".grove" / "review" / "raw").glob("*"))
     assert [x.name.rsplit("-", 1)[1] for x in sorted(raw, key=lambda x: x.name.endswith("restated.txt"))] == ["reply.txt", "restated.txt"]
     assert "no format here" in raw[0].read_text(encoding="utf-8")
@@ -338,7 +417,7 @@ def test_a_reply_for_another_commit_is_not_restated(sb, pr):
     sb.repos[0]["autoReview"] = True
     sb.save_repos()
     stale = sb.root / "stale_agent.py"
-    stale.write_text("import sys\nsys.stdin.read()\nprint('Verdict: MERGE at 1234567\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+    stale.write_text("import sys\nsys.stdin.read()\nprint('Result: approve at 1234567\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {stale}"
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
@@ -473,6 +552,23 @@ def test_app_jwt_is_rs256_signed_by_the_key():
     assert "not a key" not in str(e.value)
 
 
+def test_app_jwt_takes_the_key_in_openssh_form_too():
+    """1Password hands out a stored .pem as an OpenSSH key: the same key, so the same signature check passes."""
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding
+    k, _ = make_key()
+    ssh = k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()).decode()
+    assert "OPENSSH PRIVATE KEY" in ssh.splitlines()[0]
+    h, c, s = gr.app_jwt("123", ssh, now=1000).split(".")
+    pad = lambda x: x + "=" * (-len(x) % 4)  # noqa: E731
+    k.public_key().verify(base64.urlsafe_b64decode(pad(s)), f"{h}.{c}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    other = ed25519.Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()).decode()
+    with pytest.raises(ValueError) as e:  # an SSH key that is not RSA can't sign an App JWT: refused plainly
+        gr.app_jwt("1", other)
+    assert "not an RSA key" in str(e.value) and other.splitlines()[1] not in str(e.value)
+
+
 def test_app_config_needs_both_ids_and_inline_comments_only_for_pr_files():
     assert gr.app_config({}) is None and gr.app_config({"reviewApp": {"appId": 1}}) is None
     assert gr.app_config({"reviewApp": {"appId": 1, "installationId": 2}}) == {"appId": "1", "installationId": "2", "apiUrl": gr.API_URL}
@@ -481,41 +577,72 @@ def test_app_config_needs_both_ids_and_inline_comments_only_for_pr_files():
 
 
 def test_earlier_blockers_are_said_and_an_open_one_blocks():
-    t = ("Verdict: MERGE at abc1234\nEarlier blockers:\n- fixed: the flag\n- open: the test\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n")
+    t = ("Result: approve at abc1234\nSince the last review:\n- fixed: the flag\n- open: the test\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n")
     p = gr.parse_review(t)
     assert p["verdict"] == "REQUEST_CHANGES" and p["blockers"] == ["the test (still open)"]
     out = gr.format_review(p, "a" * 40, fixed=p["earlier"])
-    assert "Earlier blockers:\n- fixed: the flag\n- open: the test" in out
+    assert "**Since the last review**\n- fixed: the flag\n- still open: the test" in out
     back = gr.last_bot_review([{"commit_id": "c" * 40, "body": out}])
     assert back == {"sha": "c" * 40, "blockers": ["the test (still open)"]}
 
 
 def test_an_earlier_blocker_not_marked_fixed_is_open_and_blocks():
-    head = "Verdict: MERGE at abc1234\n"
-    tail = "Blockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    head = "Result: approve at abc1234\n"
+    tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
     old = ["the flag is dropped", "the test is missing"]
-    # no section at all, or only some entries: both are open
-    for text in (head + tail, head + "Earlier blockers:\n- fixed: the flag is dropped\n" + tail):
-        p = gr.parse_review(text, expected=old)
-        assert p["verdict"] == "REQUEST_CHANGES" and "the test is missing (earlier blocker, not confirmed fixed)" in p["blockers"]
-        assert "open: the test is missing" in p["earlier"]
-    ok = gr.parse_review(head + "Earlier blockers:\n- fixed: The flag is dropped.\n- fixed: the test is missing\n" + tail, expected=old)
+    # an item the reply does not mention is not silently a blocker: grove restates once
+    for text in (head + tail, head + "Since the last review:\n- fixed: the flag is dropped\n" + tail):
+        with pytest.raises(ValueError, match="earlier item"):
+            gr.parse_review(text, expected=old)
+    p = gr.parse_review(head + "Since the last review:\n- fixed: the flag is dropped\n- open: the test is missing\n" + tail, expected=old)
+    assert p["verdict"] == "REQUEST_CHANGES" and "the test is missing (earlier item, not confirmed fixed)" in p["blockers"]
+    assert "open: the test is missing" in p["earlier"]
+    ok = gr.parse_review(head + "Since the last review:\n- fixed: The flag is dropped.\n- fixed: the test is missing\n" + tail, expected=old)
     assert ok["verdict"] == "MERGE" and ok["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
-    assert gr.parse_review(head + "Earlier blockers:\n- open: the flag is dropped\n- fixed: the test is missing\n" + tail, expected=old)["verdict"] == "REQUEST_CHANGES"
+    assert gr.parse_review(head + "Since the last review:\n- open: the flag is dropped\n- fixed: the test is missing\n" + tail, expected=old)["verdict"] == "REQUEST_CHANGES"
     assert gr.parse_review(head + tail)["verdict"] == "MERGE"  # a first review has nothing to answer
 
 
+def test_earlier_items_are_answered_by_number():
+    head = "Result: approve at abc1234\n"
+    tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    old = ["the flag is dropped", "the test is missing"]
+    p = gr.parse_review(head + "Since the last review:\n- fixed: 1\n- fixed: 2 (now covered, see Verified)\n" + tail, expected=old)
+    assert p["verdict"] == "MERGE" and p["earlier"] == ["fixed: the flag is dropped", "fixed: the test is missing"]
+    p = gr.parse_review(head + "Since the last review:\n- fixed: 1\n- open: 2 still no test\n" + tail, expected=old)
+    assert p["verdict"] == "REQUEST_CHANGES" and p["blockers"] == ["the test is missing (earlier item, not confirmed fixed)"]
+    for a in ("fixed: 1.", "fixed: 1,", "fixed: 1)", "fixed: 1: done", "fixed: #1."):
+        p = gr.parse_review(head + f"Since the last review:\n- {a}\n- fixed: 2\n" + tail, expected=old)
+        assert p["verdict"] == "MERGE", a
+    with pytest.raises(ValueError):  # "1.2" is a version, not item 1: item 1 is unanswered
+        gr.parse_review(head + "Since the last review:\n- fixed: 1.2 upgraded\n- fixed: 2\n" + tail, expected=old)
+    with pytest.raises(ValueError):  # item 2 is not mentioned: restated, not a blocker
+        gr.parse_review(head + "Since the last review:\n- fixed: 1\n" + tail, expected=old)
+    assert "1. the flag is dropped" in gr.agent_brief({"number": 1, "title": "t", "headRefOid": "a"}, "r", "t", {"text": ""}, "c", "ci", old)
+    assert "2. the test is missing" in gr.restate_brief("r", "e", old)
+
+
+def test_a_bare_fixed_answer_confirms_no_earlier_item():
+    head = "Result: approve at abc1234\n"
+    tail = "Fix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    old = ["the flag is dropped"]
+    for bare in ("- fixed:\n", "- fixed: \n", "- fixed: .\n"):
+        p = gr.parse_review(head + "Since the last review:\n" + bare + tail, expected=old)
+        assert p["verdict"] == "REQUEST_CHANGES" and "open: the flag is dropped" in p["earlier"]
+        assert "the flag is dropped (earlier item, not confirmed fixed)" in p["blockers"]
+
+
 def test_an_unreadable_earlier_review_cannot_be_approved_over_and_is_said():
-    tail = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    tail = "Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
     assert gr.last_bot_review([{"commit_id": "c" * 40, "body": "a hand-written review"}]) == {"sha": "c" * 40, "blockers": [], "unreadable": True}
     p = gr.parse_review(tail, unknown_earlier=True)
     assert p["verdict"] == "REQUEST_CHANGES" and "could not be read back" in p["blockers"][0]
 
 
 def test_a_posted_review_without_followups_reads_back():
-    p = gr.parse_review("Verdict: REQUEST_CHANGES at abc1234\nBlockers:\n- the flag\nChecked:\n- x\nFollow-ups:\n")
+    p = gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. the flag\nVerified:\n- x\nLater:\n")
     body = gr.format_review(p, "a" * 40)
-    assert "Follow-ups:\n- none" in body
+    assert "Worth doing later" not in body
     assert gr.last_bot_review([{"commit_id": "c" * 40, "body": body}]) == {"sha": "c" * 40, "blockers": ["the flag"]}
 
 
@@ -531,6 +658,7 @@ class FakeGitHub:
         import http.server
         import threading
         self.calls, self.reviews, self.pub, self.refuse_comments = [], [], pubkey, False
+        self.repo_labels, self.pr_labels, self.labels_status = {}, [], 200
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -545,7 +673,7 @@ class FakeGitHub:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = handle_any  # noqa: N815
+            do_GET = do_POST = do_DELETE = handle_any  # noqa: N815
 
             def log_message(self, *a):
                 pass
@@ -562,6 +690,29 @@ class FakeGitHub:
             return 201, {"token": "inst-token"}
         if auth != "Bearer inst-token":
             return 401, {}
+        if "/labels" in path:
+            if self.labels_status != 200:
+                return self.labels_status, {"message": "Resource not accessible by integration"}
+            from urllib.parse import unquote
+            if method == "GET" and "/issues/" not in path:
+                name = unquote(path.rsplit("/", 1)[1])
+                return (200, self.repo_labels[name]) if name in self.repo_labels else (404, {})
+            if method == "POST" and path.endswith("/labels") and "/issues/" not in path:
+                if body["name"] in self.repo_labels:
+                    return 422, {}
+                self.repo_labels[body["name"]] = body
+                return 201, body
+            if method == "POST":  # issue labels
+                self.pr_labels += [l for l in body["labels"] if l not in self.pr_labels]
+                return 200, [{"name": l} for l in self.pr_labels]
+            if method == "DELETE":
+                name = unquote(path.rsplit("/", 1)[1])
+                if name not in self.pr_labels:
+                    return 404, {}
+                self.pr_labels.remove(name)
+                return 200, []
+        if method == "POST" and path.endswith("/comments"):
+            return 201, {"id": 1}
         if method == "GET" and _re.search(r"/pulls/\d+/reviews", path):
             return 200, self.reviews
         if method == "POST" and path.endswith("/reviews"):
@@ -595,17 +746,50 @@ def test_app_posts_one_review_as_the_app_and_never_a_second_for_the_commit(sb, p
     assert "Posted as the App" in r.out and "APPROVE" in r.out
     (call,) = post_calls(app)
     assert call[2] == "Bearer inst-token" and call[3]["event"] == "APPROVE" and call[3]["commit_id"] == pr
-    assert "Verdict: MERGE at " + pr[:12] in call[3]["body"] and "comments" not in call[3]
+    assert "**grove review: approved** \u00b7 `" + pr[:12] + "`" in call[3]["body"] and "comments" not in call[3]
     assert "--comment" not in (sb.bin / "gh-calls.log").read_text(encoding="utf-8").replace("pr view", "")  # no plain comment
     again = sb.grove("review", "demo", "12", "--post")
     assert "never two reviews for one commit" in again.out and len(post_calls(app)) == 1
+
+
+def test_a_dismissed_review_of_the_commit_makes_way_for_a_new_one(sb, pr, app):
+    """Someone dismissed the App's review (a wrong one): the same commit is reviewed again, as a first review."""
+    sb.grove("review", "demo", "12", "--post")
+    app.reviews[0]["state"] = "DISMISSED"
+    again = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" not in again.out and len(post_calls(app)) == 2
+    assert "Since the last review" not in post_calls(app)[1][3]["body"]  # nothing is carried over from the withdrawn one
+    third = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2  # the new one is live: no third
+
+
+def test_a_dismissed_reviews_items_never_reach_the_next_review(sb, pr, app):
+    """The App asks for changes and grove saves its items; someone dismisses that review; a new commit's review
+    starts afresh: the whole PR, no earlier items in the brief (neither GitHub's copy nor grove's own record)."""
+    changes = sb.root / "changes_agent.py"
+    changes.write_text("import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                       "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. the withdrawn flag\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {changes} {sb.root / 'brief.txt'}"
+    sb.grove("review", "demo", "12", "--post")
+    assert post_calls(app)[0][3]["event"] == "REQUEST_CHANGES" and list((sb.home / ".grove" / "review").glob("last/*"))  # grove saved its items
+    app.reviews[0]["state"] = "DISMISSED"
+    author = sb.root / "author"
+    new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {sb.root / 'agent.py'} {sb.root / 'brief.txt'}"
+    sb.grove("review", "demo", "12", "--post")
+    brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
+    assert "the withdrawn flag" not in brief and "Earlier items to say" not in brief and f"{pr}..{new}" not in brief
+    assert post_calls(app)[1][3]["event"] == "APPROVE"
 
 
 def test_the_agent_never_sees_the_key_and_a_missing_key_fails_before_the_work(sb, pr, app):
     spy = sb.root / "spy_agent.py"
     spy.write_text("import os, re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(repr(sorted(k for k in os.environ if k.startswith('GROVE_REVIEW_'))))\n"
                    "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                   "print('Verdict: MERGE at ' + sha[:12] + '\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+                   "print('Result: approve at ' + sha[:12] + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     seen = sb.root / "env.txt"
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {spy} {seen}"
     sb.grove("review", "demo", "12", "--post")
@@ -619,7 +803,7 @@ def test_the_agent_never_sees_the_key_and_a_missing_key_fails_before_the_work(sb
 def test_a_blocker_is_an_inline_comment_and_a_refused_line_drops_only_the_comment(sb, pr, app):
     agent = sb.root / "block_agent.py"
     agent.write_text("import re, sys\nbrief = sys.stdin.read()\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                     "print('Verdict: REQUEST_CHANGES at ' + sha[:12] + '\\nBlockers:\\n- feature.py:2 returns the wrong value\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+                     "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. feature.py:2 returns the wrong value\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent}"
     app.refuse_comments = True
     sb.grove("review", "demo", "12", "--post")
@@ -631,27 +815,26 @@ def test_a_blocker_is_an_inline_comment_and_a_refused_line_drops_only_the_commen
 
 def test_a_re_review_covers_only_what_came_after_the_apps_last_review(sb, pr, app):
     app.reviews.append({"id": 1, "user": {"login": "grove-bot[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": pr,
-                        "body": "Verdict: REQUEST_CHANGES at " + pr[:12] + "\n\nBlockers:\n- the old flag\n\nChecked:\n- x\n\nFollow-ups:\n- none\n"})
+                        "body": "**grove review: changes requested** \u00b7 `" + pr[:12] + "`\n\n**Fix before merging**\n1. the old flag\n\n**Verified**\n- x\n"})
     app.reviews.append({"id": 2, "user": {"login": "someone"}, "state": "APPROVED", "commit_id": "f" * 40, "body": "lgtm"})  # not the bot's
     author = sb.root / "author"
     new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
     sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
     sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
               files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
-    sb.grove("review", "demo", "12", "--post")  # the agent does not answer the earlier blocker: no approval
-    (first,) = post_calls(app)
-    assert first[3]["event"] == "REQUEST_CHANGES" and "open: the old flag" in first[3]["body"]
+    sb.grove("review", "demo", "12", "--post", ok=False)  # the agent does not answer the earlier blocker: restated once, still not answered, nothing posted
+    assert not post_calls(app)
     app.reviews.pop()
     answer = sb.root / "answer_agent.py"
     answer.write_text("import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                      "print('Verdict: MERGE at ' + sha[:12] + '\\nEarlier blockers:\\n- fixed: the old flag\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+                      "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- fixed: 1\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {answer} {sb.root / 'brief.txt'}"
     app.calls.clear()
     sb.grove("review", "demo", "12", "--post")
     brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
     assert f"{pr}..{new}" in brief
-    assert "- the old flag" in brief
-    assert "Earlier blockers:\n- fixed:" in brief
+    assert "1. the old flag" in brief
+    assert "Since the last review:\n- fixed:" in brief
     (call,) = post_calls(app)
     assert call[3]["commit_id"] == new and call[3]["event"] == "APPROVE" and "fixed: the old flag" in call[3]["body"]
 
@@ -680,6 +863,36 @@ def test_the_key_is_not_in_the_environment_of_the_checkouts_installs(sb, pr, app
     sb.grove("review", "demo", "12", "--post")
     assert seen.read_text(encoding="utf-8") == "False"  # npm ran, without the key
     assert len(post_calls(app)) == 1  # and the poster still had it
+
+
+def test_the_triage_key_is_not_in_the_environment_of_the_checkouts_installs(sb, pr):
+    """A non-fork PR's install scripts run in the review checkout: the triage key (from grove secret run) must not be there either."""
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    seen = sb.root / "npm-env.txt"
+    sb._stub("npm", "import os, pathlib\npathlib.Path(%r).write_text(repr(any(k.startswith('GROVE_REVIEW_') and k.endswith('_KEY') for k in os.environ)))\n" % str(seen))
+    author = sb.root / "author"
+    new = sb.commit(author, {"package.json": '{"name": "x", "version": "1.0.0"}\n'})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "package.json"}], additions=1, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = "http://127.0.0.1:1/unreachable"
+    sb.grove("review", "demo", "12")
+    assert seen.read_text(encoding="utf-8") == "False"  # npm ran, without any review key
+
+
+def test_a_dry_run_takes_the_review_lock_too(sb, pr, grove_mod, monkeypatch):
+    """Both runs refresh the same review-PR<N> checkout, so a dry run must not move it under a posted review."""
+    g = grove_mod
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    monkeypatch.setattr(g, "REVIEW_DIR", sb.home / ".grove" / "review")
+    held = []
+    monkeypatch.setattr(g, "review_pr", lambda *a, **k: held.append(list((g.REVIEW_DIR / "locks").glob("*#12.lock"))))
+    g.cmd_review(types.SimpleNamespace(repo="demo", pr="12", post=False))
+    assert len(held) == 1 and len(held[0]) == 1
+    assert not list((g.REVIEW_DIR / "locks").glob("*#12.lock"))  # released afterwards
 
 
 def test_a_lock_is_never_seen_empty(sb, grove_mod, monkeypatch):
@@ -725,7 +938,7 @@ def test_a_second_review_of_one_pr_at_once_is_refused(sb, pr, app):
     peek = sb.root / "peek_agent.py"  # while a review runs, its lock exists: this agent notes its name
     peek.write_text("import os, re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[2], 'w').write(os.listdir(sys.argv[1])[0])\n"
                     "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                    "print('Verdict: MERGE at ' + sha[:12] + '\\nBlockers:\\n- none\\nChecked:\\n- x\\nFollow-ups:\\n- none')\n", encoding="utf-8")
+                    "print('Result: approve at ' + sha[:12] + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
     name = sb.root / "lockname.txt"
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {peek} {locks} {name}"
     sb.grove("review", "demo", "12", "--post")
@@ -756,7 +969,7 @@ def test_a_fork_pr_is_read_only_nothing_is_installed_or_run(sb, pr):
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {loud}"  # the agent that may run commands: never used on a fork
     sb.env["GROVE_REVIEW_FORK_AGENT"] = f"{sys.executable} {sb.root / 'agent.py'} {sb.root / 'brief.txt'}"
     r = sb.grove("review", "demo", "12")
-    assert "Verdict: MERGE" in r.out and "outside fork: a read-only review" in r.out
+    assert "approved" in r.out and "outside fork: a read-only review" in r.out
     assert not marker.exists()
     assert "skipped: this PR is from an outside fork" in r.out
     assert "from an outside fork: its code is untrusted" in (sb.root / "brief.txt").read_text(encoding="utf-8")
@@ -776,7 +989,7 @@ def test_the_watcher_reviews_a_new_head_in_shadow_and_never_twice(sb, pr):
     (sb.bin / "pr-list.json").write_text(json.dumps([row]), encoding="utf-8")
     assert "new head" in sb.grove("schedule", "tick").out
     run = json.loads(sb.grove("schedule", "runs", "--json").out)["runs"][0]
-    assert run["status"] == "done" and run["steps"][0]["result"].startswith("Verdict: MERGE")
+    assert run["status"] == "done" and run["steps"][0]["result"].startswith("grove review: approved")
     assert not (sb.bin / "posted.md").exists()  # shadow: nothing posted
     assert not list((sb.home / ".grove" / "review").glob("last/*"))
     assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")  # the same head: not again
@@ -908,7 +1121,7 @@ def test_tiers_are_off_by_default_and_nothing_changes(tiers, pr):
     tiers.set_pr(12, title="Add f", headRefOid=pr, body="x", baseRefName="edge", author={"login": "someone"}, isCrossRepository=False,
                  labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[])
     r = tiers.grove("review", "demo", "12")
-    assert "shadow: would be a" in r.out and "Verdict: MERGE" in r.out  # the full review ran regardless
+    assert "shadow: would be a" in r.out and "approved" in r.out  # the full review ran regardless
     assert (tiers.root / "brief.txt").exists()
     assert rows(tiers)[0]["mode"] == "full" and rows(tiers)[0]["would"] == "skip"
 
@@ -1058,13 +1271,104 @@ def test_doc_and_data_files_are_still_low_risk(path):
 def test_a_light_review_reads_back_with_parse_review_and_last_bot_review():
     parsed = {"verdict": "MERGE", "blockers": ["none"], "checked": ["read the diff"], "followups": ["none"]}
     body = gr.format_review(parsed, "a" * 40, "Triage: docs 0.95", mode="light")
-    assert "Review type: light review" in body and body.splitlines()[0] == "Verdict: MERGE at " + "a" * 12
-    back = gr.parse_review(body, "a" * 40)
-    assert back["verdict"] == "MERGE" and back["blockers"] == ["none"]
+    assert "Review type: light review" in body and body.splitlines()[0] == "**grove review: approved** \u00b7 `" + "a" * 12 + "`"
     assert gr.last_bot_review([{"commit_id": "a" * 40, "body": body}]) == {"sha": "a" * 40, "blockers": []}
     rc = gr.format_review({**parsed, "verdict": "REQUEST_CHANGES", "blockers": ["fix x.md:3"]}, "b" * 40, mode="light")
     assert gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}]) == {"sha": "b" * 40, "blockers": ["fix x.md:3"]}
     assert "unreadable" not in gr.last_bot_review([{"commit_id": "b" * 40, "body": rc}])
+    assert gr.is_light_review(body) is True
+    assert gr.is_light_review(gr.format_review(parsed, "a" * 40, mode="full")) is False
+    assert gr.is_light_review(gr.format_review({**parsed, "checked": ["saw text: Review type: light review"]}, "a" * 40, mode="full")) is False
+
+
+def test_full_review_label_upgrades_an_earlier_app_light_review_on_the_same_head(tiers, pr, app):
+    sha = owner_pr(tiers)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+
+    first = tiers.grove("review", "demo", "12", "--post")
+    assert "Review type: light review" in first.out
+    assert (tiers.root / "light-brief.txt").exists() and not (tiers.root / "brief.txt").exists()
+    assert len(post_calls(app)) == 1 and "Review type: light review" in post_calls(app)[0][3]["body"]
+
+    # Without full-review, an earlier light review on the same commit still prevents a second review.
+    again = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in again.out and len(post_calls(app)) == 1
+
+    # Adding full-review upgrades the light review to a full review on the same head.
+    tiers.set_pr(12, title="Docs", headRefOid=sha, body="docs", baseRefName="edge", author={"login": OWNER},
+                 isCrossRepository=False, labels=[{"name": "full-review"}], files=[{"path": "README.md"}],
+                 additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    upgraded = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" not in upgraded.out
+    assert (tiers.root / "brief.txt").exists()
+    assert rows(tiers)[-1]["mode"] == "full"
+    assert len(post_calls(app)) == 2 and "Review type: light review" not in post_calls(app)[1][3]["body"]
+
+    # Once a full review exists on the head, later runs still never post a second full review.
+    third = tiers.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2
+
+
+def test_light_to_full_upgrade_carries_earlier_light_review_blockers_forward(tiers, pr, app):
+    sha = owner_pr(tiers)
+    tiers.model["scores"] = {"docs": 0.95}
+    tier_on(tiers)
+
+    light_changes = tiers.root / "light_changes.py"
+    light_changes.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. README.md:1 has a broken link\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    tiers.env["GROVE_REVIEW_LIGHT_AGENT"] = f"{sys.executable} {light_changes} {tiers.root / 'light-brief.txt'}"
+
+    first = tiers.grove("review", "demo", "12", "--post")
+    assert "REQUEST_CHANGES" in first.out
+    assert len(post_calls(app)) == 1
+    assert post_calls(app)[0][3]["event"] == "REQUEST_CHANGES"
+    assert "Review type: light review" in post_calls(app)[0][3]["body"]
+
+    # Adding full-review upgrades the light review on the same head; the full review must answer its blockers.
+    tiers.set_pr(12, title="Docs", headRefOid=sha, body="docs", baseRefName="edge", author={"login": OWNER},
+                 isCrossRepository=False, labels=[{"name": "full-review"}], files=[{"path": "README.md"}],
+                 additions=3, deletions=1, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    # Record the first brief (before the restate retry overwrites brief.txt).
+    unans_agent = tiers.root / "unans_agent.py"
+    unans_agent.write_text(
+        "import pathlib, re, sys\nbrief = sys.stdin.read()\np = pathlib.Path(sys.argv[1])\n"
+        "if not p.exists(): p.write_text(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief)\n"
+        "tag = sha.group(1)[:12] if sha else re.search(r'approve at ([0-9a-f]{12})', brief).group(1)\n"
+        "print('Result: approve at ' + tag + '\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    first_brief = tiers.root / "first-brief.txt"
+    tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {unans_agent} {first_brief}"
+    unanswered = tiers.grove("review", "demo", "12", "--post", ok=False)
+    assert len(post_calls(app)) == 1 and unanswered.code != 0
+    assert "does not answer earlier item(s) 1" in unanswered.text
+    brief = first_brief.read_text(encoding="utf-8")
+    assert "Earlier items to say are fixed or not:\n1. README.md:1 has a broken link" in brief
+    assert f"{sha[:12]}..{sha[:12]}" not in brief
+
+    # Once the full review answers the blocker as still open, it posts REQUEST_CHANGES instead of approving.
+    answering = tiers.root / "answering_agent.py"
+    answering.write_text(
+        "import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\n"
+        "sha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+        "print('Result: approve at ' + sha[:12] + '\\nSince the last review:\\n- open: 1 still broken\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n",
+        encoding="utf-8",
+    )
+    tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {answering} {tiers.root / 'brief.txt'}"
+    upgraded = tiers.grove("review", "demo", "12", "--post")
+    assert "REQUEST_CHANGES" in upgraded.out
+    assert len(post_calls(app)) == 2
+    body = post_calls(app)[1][3]["body"]
+    assert post_calls(app)[1][3]["event"] == "REQUEST_CHANGES"
+    assert "Review type: light review" not in body
+    assert "**Since the last review**" in body and "README.md:1 has a broken link" in body
 
 
 def test_the_record_counts_completed_verdicts_once_per_head(tmp_path):
@@ -1098,7 +1402,7 @@ def test_a_head_with_earlier_blockers_goes_to_the_full_review(tiers, pr):
     owner_pr(tiers)
     tiers.model["scores"] = {"docs": 0.95}
     blocking = tiers.root / "blocking.py"
-    blocking.write_text(AGENT.replace('Verdict: MERGE at', 'Verdict: REQUEST_CHANGES at').replace('Blockers:\\n- none', 'Blockers:\\n- README.md:1 is wrong'), encoding="utf-8")
+    blocking.write_text(AGENT.replace('Result: approve at', 'Result: changes at').replace('Fix before merging:\\n1. nothing', 'Fix before merging:\\n1. README.md:1 is wrong'), encoding="utf-8")
     tiers.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {blocking} {tiers.root / 'first.txt'}"
     tiers.env["GROVE_REVIEW_SAMPLE_PERCENT"] = "100"  # the first look is the full review
     tier_on(tiers)
@@ -1269,3 +1573,203 @@ def test_a_row_with_no_pr_or_sha_is_skipped_by_the_record_and_the_command(tiers,
     assert rep["n"] == 1 and [m["pr"] for m in rep["misses"]] == [5]
     r = tiers.grove("review-record")
     assert "miss: demo #5" in r.out and "Traceback" not in r.text
+
+
+def test_only_the_new_reply_and_posted_formats_are_read():
+    old = "Verdict: MERGE at abc1234\nBlockers:\n- none\nChecked:\n- x\nFollow-ups:\n- none\n"
+    with pytest.raises(ValueError):
+        gr.parse_review(old)
+    sha = "f1463cbff48a" + "0" * 28
+    assert gr.last_bot_review([{"commit_id": sha, "body": f"Verdict: REQUEST_CHANGES at {sha[:12]}\n\nBlockers:\n- the flag\n"}]) == {"sha": sha, "blockers": [], "unreadable": True}
+    new = gr.format_review(gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. the flag\n2. x.py:2 wrong\nVerified:\n- x\nLater:\n- soon\n"), sha)
+    assert gr.last_bot_review([{"commit_id": sha, "body": new}]) == {"sha": sha, "blockers": ["the flag", "x.py:2 wrong"]}
+    approved = gr.format_review(gr.parse_review("Result: approve at abc1234\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"), sha)
+    assert gr.last_bot_review([{"commit_id": sha, "body": approved}]) == {"sha": sha, "blockers": []}
+
+
+def test_a_dismissed_review_is_skipped_by_last_bot_review():
+    old_sha, new_sha = "a" * 40, "b" * 40
+    good = gr.format_review(gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. the flag\nVerified:\n- x\nLater:\n- none\n"), old_sha)
+    dismissed = {"commit_id": new_sha, "body": "Verdict: REQUEST_CHANGES at bbbbbbbbbbbb\n\nBlockers:\n- x\n", "state": "DISMISSED"}
+    assert gr.last_bot_review([{"commit_id": old_sha, "body": good, "state": "CHANGES_REQUESTED"}, dismissed]) == {"sha": old_sha, "blockers": ["the flag"]}
+    assert gr.last_bot_review([dismissed]) == {}
+    # not dismissed and not readable: still unreadable, the bot cannot approve over it
+    live = {**dismissed, "state": "CHANGES_REQUESTED"}
+    assert gr.last_bot_review([live]) == {"sha": new_sha, "blockers": [], "unreadable": True}
+
+
+def test_a_posted_change_request_keeps_a_none_led_line_as_an_earlier_item():
+    """A posted body does not say what the agent concluded, so "None. But CI has not finished." under a change
+    request may be a real concern: read back, it stays an earlier item that needs a fixed: answer."""
+    sha = "f1463cbff48a" + "0" * 28
+    for line in ("None. All nine CI jobs passed.", "None. But CI has not finished."):
+        new = f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Fix before merging**\n1. {line}\n\n**Verified**\n- x\n"
+        assert gr.last_bot_review([{"commit_id": sha, "body": new, "state": "CHANGES_REQUESTED"}]) == {"sha": sha, "blockers": [line]}
+
+
+
+def test_format_slips_fold_into_the_item_above_in_the_new_words():
+    p = gr.parse_review("Result: changes at abc1234\nFix before merging:\n1. a.py:3 wrong\n   and why\nVerified:\n- x\nLater:\nsoon\n")
+    assert p["blockers"] == ["a.py:3 wrong and why"] and p["followups"] == ["soon"]
+
+
+def test_the_agent_briefs_ask_for_the_new_words():
+    assert "Result: approve|changes at" in gr.restate_brief("r", "e") and "Fix before merging:" in gr.restate_brief("r", "e")
+
+
+def test_a_changes_requested_body_with_no_fix_items_is_unreadable_not_clear():
+    sha = "f1463cbff48a" + "0" * 28
+    for body in (f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Verified**\n- x\n",
+                 f"**grove review: changes requested** \u00b7 `{sha[:12]}`\n\n**Fix before merging**\n"):
+        with pytest.raises(ValueError):
+            gr.read_posted(body)
+        assert gr.last_bot_review([{"commit_id": sha, "body": body}]) == {"sha": sha, "blockers": [], "unreadable": True}
+    ok = f"**grove review: approved** \u00b7 `{sha[:12]}`\n\n**Verified**\n- x\n"
+    assert gr.last_bot_review([{"commit_id": sha, "body": ok}]) == {"sha": sha, "blockers": []}
+
+
+# --- GH-119: triage's labels on the PR (a fake GitHub only) ----------------------------------
+
+def app_with_triage(sb, pr, app, scores, labels=()):
+    sb.env["GROVE_REVIEW_TRIAGE_KEY"] = FAKE_KEY
+    srv, url, _ = fake_decisions_server(lambda: (200, {"answers": {k: {"noul": v} for k, v in scores.items()}}))
+    sb.env["GROVE_REVIEW_TRIAGE_URL"] = url
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[{"name": l} for l in labels], files=[{"path": "feature.py"}], additions=2, deletions=0,
+              statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    app.pr_labels = list(labels)
+    return srv
+
+
+def test_label_names_use_the_prefix_and_the_rules_can_rename_them(tmp_path):
+    scores = {"docs": 0.9, "userspace": 0.8, "tested": 0.1, "bug": 0.2}
+    assert sorted(gr.label_names(scores)) == ["grove: docs", "grove: no-test-line", "grove: userspace-risk"]
+    (tmp_path / ".grove").mkdir()
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- docs: documentation\n", encoding="utf-8")
+    assert "documentation" in gr.label_names(scores, gr.load_rules(tmp_path))
+    (tmp_path / ".grove" / "review.md").write_text("## Labels\n- post: off\n", encoding="utf-8")
+    assert gr.label_plan({"ok": True, "scores": scores}, gr.load_rules(tmp_path), []) is None
+    assert gr.label_plan({"ok": False, "scores": {}}, gr.load_rules(tmp_path / "none"), []) is None
+
+
+def test_labels_are_added_created_once_and_follow_a_re_score(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9}, labels=["full-review", "mine", "grove: bug"])
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Labels: added grove: docs; removed grove: bug" in r.out
+    assert sorted(app.pr_labels) == ["full-review", "grove: docs", "mine"]  # not a label without the prefix was touched
+    creates = [c for c in app.calls if c[0] == "POST" and c[1].endswith("/labels") and "/issues/" not in c[1]]
+    assert [c[3]["name"] for c in creates] == ["grove: docs"] and creates[0][3]["color"] and creates[0][3]["description"]
+    assert len(post_calls(app)) == 1
+
+
+def test_a_dry_run_applies_no_label(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    try:
+        r = sb.grove("review", "demo", "12")
+    finally:
+        srv.shutdown()
+    assert "would add grove: docs" in r.out and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_no_triage_key_leaves_the_labels_alone(sb, pr, app):
+    sb.env.pop("GROVE_REVIEW_TRIAGE_KEY", None)
+    app.pr_labels = ["grove: bug"]
+    sb.grove("review", "demo", "12", "--post")
+    assert app.pr_labels == ["grove: bug"] and not [c for c in app.calls if "/labels" in c[1]]
+
+
+def test_a_refused_label_call_is_reported_and_the_review_is_still_posted(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9})
+    app.labels_status = 403
+    try:
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "Posted as the App" in r.out and len(post_calls(app)) == 1
+    assert "Labels not fully applied" in r.text and "Pull requests: read and write" in r.text
+
+
+def test_without_an_app_the_labels_go_through_gh(tiers, pr):
+    tiers.model["scores"] = {"docs": 0.9, "tested": 0.9}
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "Labels: added grove: docs" in r.out
+    calls = (tiers.bin / "gh-calls.log").read_text(encoding="utf-8")
+    assert "api -X GET /repos/" in calls and "api -X POST /repos/" in calls and "/issues/12/labels" in calls
+
+
+
+def test_a_failed_add_is_not_reported_as_added():
+    calls = []
+
+    def api(method, path, payload=None):
+        calls.append((method, path))
+        if method == "GET":
+            raise gr.GitHubError(404, "")
+        if method == "POST" and path.endswith("/issues/12/labels"):
+            raise gr.GitHubError(500, "boom")
+        return {}
+    got = gr.sync_labels(api, "o/r", "12", ["grove: docs"], ["grove: bug"])
+    assert got["added"] == [] and got["error"] and got["removed"] == []  # the removal is not reached after the failed add
+
+
+def test_a_rerun_at_the_same_commit_retries_the_labels_without_a_second_review(sb, pr, app):
+    srv = app_with_triage(sb, pr, app, {"docs": 0.9, "tested": 0.9})
+    app.labels_status = 403
+    try:
+        sb.grove("review", "demo", "12", "--post")
+        assert app.pr_labels == [] and len(post_calls(app)) == 1
+        app.labels_status = 200
+        r = sb.grove("review", "demo", "12", "--post")
+    finally:
+        srv.shutdown()
+    assert "never two reviews for one commit" in r.out and "Labels: added grove: docs" in r.out
+    assert app.pr_labels == ["grove: docs"] and len(post_calls(app)) == 1
+
+
+def test_a_rerun_after_a_skip_note_retries_the_labels_without_a_second_note(tiers, pr, app):
+    tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    tiers.model["scores"] = {"docs": 0.9}
+    app.labels_status = 403
+    notes = lambda: [c for c in app.calls if c[0] == "POST" and c[1].endswith("/comments")]  # noqa: E731
+    tiers.grove("review", "demo", "12", "--post")
+    assert len(notes()) == 1 and app.pr_labels == []
+    app.labels_status = 200
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "not posted again" in r.out and len(notes()) == 1 and sorted(app.pr_labels) == ["grove: docs", "grove: no-test-line"]
+
+
+def test_an_approval_whose_item_opens_with_nothing_is_kept_only_when_plain():
+    """The second real post (#114): "1. nothing (all CI jobs passed ...)" under approve became a change request."""
+    sha = "f1463cbff48a"
+    body = lambda v, item: f"Result: {v} at {sha}\nFix before merging:\n1. {item}\nVerified:\n- read it\nLater:\n- none\n"  # noqa: E731
+    got = gr.parse_review(body("approve", "nothing (all CI jobs passed, including Windows)"))
+    assert got["verdict"] == "MERGE" and got["blockers"] == [] and got["checked"][0] == "all CI jobs passed, including Windows"
+    assert gr.parse_review(body("approve", "nothing [CI green]"))["checked"][0] == "CI green"
+    for item, remark in (("nothing. checked foo()", "checked foo()"), ("nothing: see [the run](https://example.invalid/r)", "see [the run](https://example.invalid/r)"),
+                         ("nothing (see foo())", "see foo()")):
+        assert gr.parse_review(body("approve", item))["checked"][0] == remark, item  # only the bracket the lead opened is closed off
+    for unclear in ("None found by reading the diff, but the ubuntu job failed", "nothing obvious, yet the test is missing"):
+        with pytest.raises(ValueError) as e:  # neither approved nor turned into an item: the agent is asked to restate
+            gr.parse_review(body("approve", unclear))
+        assert "1. nothing" in str(e.value)
+    got = gr.parse_review(body("changes", "None found, but CI has not finished"))  # asking for changes: the words stay an item
+    assert got["verdict"] == "REQUEST_CHANGES" and got["blockers"] == ["None found, but CI has not finished"]
+    assert gr.parse_review(body("approve", "Nonexistent path read in foo.py:3"))["verdict"] == "REQUEST_CHANGES"  # not the word
+
+
+def test_an_unclear_nothing_is_restated_and_never_posted_as_a_change_request(sb, pr, app):
+    agent = sb.root / "unclear_agent.py"
+    agent.write_text("import re, sys, pathlib\nbrief = sys.stdin.read()\nn = pathlib.Path(sys.argv[1])\nfirst = not n.exists()\nn.write_text(brief)\n"
+                     "sha = re.search(r'([0-9a-f]{12})', brief.split('head ')[1] if 'head ' in brief else brief).group(1)\n"
+                     "item = 'nothing obvious, but I am unsure' if first else 'nothing'\n"
+                     "print('Result: approve at ' + sha + '\\nFix before merging:\\n1. ' + item + '\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent} {sb.root / 'seen.txt'}"
+    r = sb.grove("review", "demo", "12", "--post")
+    assert "asking it once to restate it" in r.err + r.out
+    (call,) = post_calls(app)
+    assert call[3]["event"] == "APPROVE" and "nothing obvious" not in call[3]["body"]

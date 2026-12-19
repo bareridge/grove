@@ -188,7 +188,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     };
 
     /** A browser's ask to use the vault: the box the phone sealed to the browser's key, once it has, until the page fetches it. */
-    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number; keepUntil: number }>();
+    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number; keepUntil: number; cancel?: () => void }>();
     /** How long an approved box waits for the page to fetch it and confirm (a lost response or a reload shouldn't cost a phone approval). */
     const KEEP_BOX_MS = 5 * 60_000;
 
@@ -210,7 +210,8 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           // The box is sealed to the browser's key: the bridge can't open it. It holds the box, and enables the passkey only when
           // the page confirms it has its wrapped copy (`enrollConfirm`), so an approval whose answer never arrived enables nothing.
           const e = enrolls.get(req.id);
-          if (e) {
+          // Only one still waiting: an enrollment that was switched off (denied) meanwhile is never revived by a late approval.
+          if (e && e.state === "waiting") {
             e.cipher = m.key as string;
             e.state = "ready";
             e.keepUntil = Date.now() + KEEP_BOX_MS;
@@ -299,7 +300,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
         if ("error" in r) return { error: await errorOf(r) };
         const expires = broker.waitingVault(r.id)?.expires ?? 0;
         const claim = randomBytes(32).toString("base64url");
-        const e = { device: a.device, claim, state: "waiting" as "waiting" | "ready" | "denied" | "expired" | "done", cipher: undefined as string | undefined, expires, keepUntil: 0 };
+        const e = { device: a.device, claim, state: "waiting" as "waiting" | "ready" | "denied" | "expired" | "done", cipher: undefined as string | undefined, expires, keepUntil: 0, cancel: r.cancel };
         enrolls.set(r.id, e);
         void r.done.then((out) => {
           if (e.state === "waiting") e.state = out.ok ? "ready" : /in time/.test(out.error) ? "expired" : "denied";
@@ -334,6 +335,14 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
       off: async (credentialId) => {
         const d = broker.keys.passkeyByCredential(credentialId);
         if (!d?.vault) return false;
+        // An enrollment still waiting (or ready, unconfirmed) would turn it back on at its confirm: switching off cancels them,
+        // before the first await, so no confirm can slip in while the switch-off is being saved.
+        for (const e of enrolls.values()) {
+          if (e.device !== d.id || (e.state !== "waiting" && e.state !== "ready")) continue;
+          e.state = "denied";
+          e.cipher = undefined;
+          e.cancel?.(); // and the phone's card for it goes away
+        }
         await broker.keys.setVault(d.id, false);
         broker.record({ event: "unpaired", device: d.id, note: "passkey's vault copy switched off" });
         return true;

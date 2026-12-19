@@ -3334,6 +3334,9 @@
         "detail": {
           "type": "string"
         },
+        "phoneOnly": {
+          "const": true
+        },
         "recipient": {
           "type": "string"
         },
@@ -3354,7 +3357,7 @@
         "agent",
         "command"
       ],
-      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, and `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`. (kind vault, op enroll) a desktop browser asks to keep a copy of the unseal key behind one of its passkeys: `recipient` is the browser's one-time X25519 public key, `detail` names the browser and the passkey, and a phone derives the match code itself from `recipient` (docs/bridge-protocol.md) and answers with `vault.unseal` carrying the key sealed to `recipient`. (kind pair) a browser asks to register a passkey: `what` is `register a browser passkey`, `detail` names the browser and the passkey, and the answer is the same signed `secrets.decide`."
+      "description": "secrets extension. A request waiting for a phone's answer: a signed approval to read a 1Password reference, (kind input) a value to type, sealed to the asker's key, or (kind vault) an unseal of the vault for one operation, with the key to seal to. It never holds a value. (kind approve) a yes before a risky step: `what` and `detail` are what the card shows, `ref` is `approve:` and the hex SHA-256 of `what`, a newline and `detail`, and `phoneOnly: true` means only a paired phone may approve (desktop passkeys are refused). (kind vault, op enroll) a desktop browser asks to keep a copy of the unseal key behind one of its passkeys: `recipient` is the browser's one-time X25519 public key, `detail` names the browser and the passkey, and a phone derives the match code itself from `recipient` (docs/bridge-protocol.md) and answers with `vault.unseal` carrying the key sealed to `recipient`. (kind pair) a browser asks to register a passkey: `what` is `register a browser passkey`, `detail` names the browser and the passkey, and the answer is the same signed `secrets.decide`."
     },
     "to.secrets.register": {
       "type": "object",

@@ -7,7 +7,7 @@
 //   <- {"ok":true,"ciphertext":"<base64>","fingerprint":"A1B2-C3D4-E5F6-0789","device":"pixel","request":"<id>","nonce":"<nonce>"}  (only the asker can open it; a file adds "kind":"file","filename":"<base name">; an ask may add "want":"file")
 //   An ask with "link":true is first answered with one line {"pending":true,"id":"<request id>","url":"https://<bridge>/secret/<id>"} (the url only
 //   when the bridge knows its address), then the answer above; a client that doesn't send it sees one line, as before.
-//   -> {"op":"approve","what":"boot a test kernel","detail":"...","reason":"why","timeoutMs":600000,"pid":1234,"cwd":"/path"}
+//   -> {"op":"approve","what":"boot a test kernel","detail":"...","reason":"why","timeoutMs":600000,"phoneOnly":true,"pid":1234,"cwd":"/path"}  ("phoneOnly" optional: only a paired phone may approve; no desktop link is offered)
 //   <- {"ok":true,"approved":true,"device":"pixel","request":"<id>"}  or  {"ok":false,"error":"..."}  (a yes from a paired device, nothing else; no value)
 //   -> {"op":"pair"}   <- {"ok":true,"code":"12345678","expires":<ms>}   (a code for a phone's secrets.register)
 //   -> {"op":"passkeys"}   <- {"ok":true,"passkeys":[{"id","name","created"}]}      -> {"op":"passkey-remove","id":"<passkey id>"}   <- {"ok":true}
@@ -97,9 +97,10 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     if (extra) return await extra(m, { worktree: where.worktree, agent: where.agent, command: peer.command, reason: "" }, cancelOn);
     if (m.op === "approve") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
-      const r = o.broker.approve({ what: text(m.what, 4000), detail: text(m.detail, 4000), reason: text(m.reason, 300), timeoutMs: typeof m.timeoutMs === "number" ? m.timeoutMs : undefined, worktree: where.worktree, agent: where.agent, command: peer.command });
+      const phoneOnly = m.phoneOnly === true;
+      const r = o.broker.approve({ what: text(m.what, 4000), detail: text(m.detail, 4000), reason: text(m.reason, 300), timeoutMs: typeof m.timeoutMs === "number" ? m.timeoutMs : undefined, ...(phoneOnly ? { phoneOnly: true } : {}), worktree: where.worktree, agent: where.agent, command: peer.command });
       cancelOn(r.cancel);
-      if (m.link === true && r.id) {
+      if (m.link === true && !phoneOnly && r.id) {
         const base = await o.baseUrl?.().catch(() => null);
         notify({ pending: true, id: r.id, ...(base ? { url: `${base}/secret/${r.id}` } : {}) });
       }

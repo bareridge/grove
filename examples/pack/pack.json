@@ -1,5 +1,6 @@
 {
   "repo": "my-pack",
+  "engine": {"channel": "stable"},
   "jira": {
     "site": "jira.example.com",
     "cloudId": "",

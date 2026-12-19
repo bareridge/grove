@@ -36,6 +36,8 @@ export interface PendingRequest {
   /** Approve only: what is to be approved (one line) and the asker's detail text. `ref` is `approveRef(what, detail)`, which the phone signs like any ref and may check against both. */
   what?: string;
   detail?: string;
+  /** Approve only: true when only a paired phone may approve (desktop passkey approval is refused). */
+  phoneOnly?: true;
   reason: string;
   /** What the phone must sign back, with the id and ref. */
   nonce: string;
@@ -108,6 +110,8 @@ export interface ApproveAsker {
   reason: string;
   /** How long it waits (ms): clamped to 10 s .. 1 h, default 10 minutes. */
   timeoutMs?: number;
+  /** True when only a paired phone may approve (desktop passkeys cannot answer or approve it). */
+  phoneOnly?: boolean;
   worktree: string;
   agent: string;
   command: string;
@@ -252,9 +256,9 @@ export class Broker {
     // Never cut: an approval covers exactly what the card shows.
     if (what.length > APPROVE_WHAT_MAX) return none(`What is to be approved is at most ${APPROVE_WHAT_MAX} characters; this is ${what.length}. Shorten it and put the rest in the detail.`);
     if (detail.length > APPROVE_DETAIL_MAX) return none(`The detail is at most ${APPROVE_DETAIL_MAX} characters; this is ${detail.length}.`);
-    if (!this.o.keys.list.length) return none("No phone is paired to approve on this bridge.");
+    if (!(a.phoneOnly ? this.o.keys.phones.length : this.o.keys.list.length)) return none("No phone is paired to approve on this bridge.");
     const ms = typeof a.timeoutMs === "number" && Number.isFinite(a.timeoutMs) ? Math.min(3600000, Math.max(10000, a.timeoutMs)) : this.approveTtl;
-    return this.enqueue({ kind: "approve", ref: approveRef(what, detail), what, detail, reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command }, ms);
+    return this.enqueue({ kind: "approve", ref: approveRef(what, detail), what, detail, ...(a.phoneOnly ? { phoneOnly: true as const } : {}), reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command }, ms);
   }
 
   private none(error: string, a: { ref?: unknown; name?: string; what?: string; worktree: string; agent: string; command: string; reason: string }) {
@@ -263,7 +267,7 @@ export class Broker {
   }
 
   /** Opens a pending request for the phones to answer. */
-  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "want" | "what" | "detail" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
+  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "want" | "what" | "detail" | "phoneOnly" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
     const id = crypto.randomUUID();
     const req: PendingRequest = {
       id,
@@ -458,10 +462,10 @@ export class Broker {
     return [...this.waiting.values()].filter((w) => w.req.kind === "input" && w.req.expires > this.now()).map((w) => w.req);
   }
 
-  /** A waiting approval request, as the desktop page shows it (null once answered, lapsed or unknown). */
+  /** A waiting approval request, as the desktop page shows it (null once answered, lapsed, unknown, or phone-only). */
   waitingApprove(id: unknown): PendingRequest | null {
     const w = typeof id === "string" ? this.waiting.get(id) : undefined;
-    return w && w.req.kind === "approve" && w.req.expires > this.now() ? w.req : null;
+    return w && w.req.kind === "approve" && !w.req.phoneOnly && w.req.expires > this.now() ? w.req : null;
   }
 
   /** The text a device signs to approve this request (a passkey signs its SHA-256 as the WebAuthn challenge). */
@@ -481,6 +485,8 @@ export class Broker {
       this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, what: w?.req.what, device, note: `passkey: ${why}` });
       return PASSKEY_REFUSED;
     };
+    const raw = typeof m.request === "string" ? this.waiting.get(m.request) : undefined;
+    if (raw && raw.req.kind === "approve" && raw.req.phoneOnly) return refuse("that request requires a phone", raw);
     const r = this.waitingApprove(m.request);
     const w = r ? this.waiting.get(r.id) : undefined;
     if (!r || !w) return refuse("that request isn't a waiting approval");

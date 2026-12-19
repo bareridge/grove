@@ -468,9 +468,10 @@ def test_a_class_with_an_equals_sign_in_a_pattern_and_a_hand_written_definition(
 
 # --- the review bot's watcher: --on pr-head, step review-bot (GH-93) -------------------------
 
-def head_pr(number, sha, base="main", checks=("SUCCESS",), draft=False):
+def head_pr(number, sha, base="main", checks=("SUCCESS",), draft=False, labels=()):
     return {"number": number, "title": f"PR {number}", "url": f"https://github.com/acme/demo/pull/{number}", "headRefOid": sha,
             "baseRefName": base, "isDraft": draft, "author": {"login": "sam"},
+            "labels": [{"name": l} for l in labels],
             "statusCheckRollup": [{"__typename": "CheckRun", "conclusion": c} for c in checks]}
 
 
@@ -501,6 +502,89 @@ def test_pr_head_fires_once_per_head_after_ci_finished_into_main_or_edge(sb, gh_
     assert "new head 99999999 on PR #2" in sb.grove("schedule", "tick").out
 
 
+def test_pr_head_requeues_once_when_full_review_label_is_added(sb, gh_repo):
+    watcher(sb)
+    answer(sb, "pr-list.json", [])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # PR #10 appears with red CI (skipped by bot) and no full-review label: fires once.
+    sha1 = "a" * 40
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",))])
+    out = sb.grove("schedule", "tick").out
+    assert f"new head {sha1[:8]} on PR #10" in out
+    assert any("pr list" in c and "labels" in c for c in sb.gh_calls())
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # Adding full-review re-queues the same head once.
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",), labels=("full-review",))])
+    out = sb.grove("schedule", "tick").out
+    assert f"full-review requested for {sha1[:8]} on PR #10" in out
+    assert len(runs(sb)) == 2
+
+    # Subsequent ticks (and CI reruns) do not loop.
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("",), labels=("full-review",))])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",), labels=("full-review",))])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # Removing full-review on that same head does not re-queue.
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",))])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # A PR that arrives already carrying full-review fires once, stays quiet if label is kept or removed,
+    # and fires again on a new commit.
+    sha2 = "b" * 40
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",)), head_pr(11, sha2, labels=("full-review",))])
+    out = sb.grove("schedule", "tick").out
+    assert f"full-review requested for {sha2[:8]} on PR #11" in out
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",)), head_pr(11, sha2)])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    sha3 = "c" * 40
+    answer(sb, "pr-list.json", [head_pr(10, sha1, checks=("FAILURE",)), head_pr(11, sha3, labels=("full-review",))])
+    out = sb.grove("schedule", "tick").out
+    assert f"full-review requested for {sha3[:8]} on PR #11" in out
+
+
+def test_pr_head_protects_full_review_marker_from_trimming_while_open(sb, gh_repo):
+    """After full-review is removed, `<num>@<sha>:full` stays protected from SEEN_KEEP trimming while the head is open."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [])
+    sb.grove("schedule", "tick")
+
+    sha1 = "a" * 40
+    answer(sb, "pr-list.json", [head_pr(1, sha1, labels=("full-review",))])
+    assert f"full-review requested for {sha1[:8]} on PR #1" in sb.grove("schedule", "tick").out
+
+    path = sb.home / ".grove" / "schedule" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert f"1@{sha1}" in state["seen"]["bot"] and f"1@{sha1}:full" in state["seen"]["bot"]
+
+    # Remove full-review while PR #1 stays open at sha1, and push both markers to the oldest end past SEEN_KEEP.
+    answer(sb, "pr-list.json", [head_pr(1, sha1)])
+    closed = [f"{n}@{'0' * 40}" for n in range(900, 900 + gs.SEEN_KEEP + 20)]
+    state["seen"]["bot"] = [f"1@{sha1}", f"1@{sha1}:full", *closed]
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    seen = json.loads(path.read_text(encoding="utf-8"))["seen"]["bot"]
+    assert len(seen) == gs.SEEN_KEEP and f"1@{sha1}" in seen and f"1@{sha1}:full" in seen
+
+    # Re-adding full-review on the same open head does not queue a duplicate full review.
+    answer(sb, "pr-list.json", [head_pr(1, sha1, labels=("full-review",))])
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+
+    # Once PR #1 is no longer open, both markers can be trimmed away past SEEN_KEEP.
+    answer(sb, "pr-list.json", [])
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["seen"]["bot"] = [f"1@{sha1}", f"1@{sha1}:full", *closed]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert sb.grove("schedule", "tick").text.strip().endswith("Nothing due.")
+    seen = json.loads(path.read_text(encoding="utf-8"))["seen"]["bot"]
+    assert len(seen) == gs.SEEN_KEEP and f"1@{sha1}" not in seen and f"1@{sha1}:full" not in seen
+
+
 def test_pr_head_needs_autoreview_in_the_policy(sb, gh_repo):
     sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
@@ -522,7 +606,8 @@ def test_review_bot_step_is_shadow_until_the_policy_posts():
     run = {"ctx": {"repo": "demo", "number": 7}, "schedule": "bot", "id": 1}
     assert gs.step_argv(run, {"do": "review-bot"}, G(False)) == ["review", "demo", "7"]
     assert gs.step_argv(run, {"do": "review-bot"}, G(True)) == ["review", "demo", "7", "--post"]
-    assert gs.verdict_line("x\n\x1b[1mVerdict: MERGE at abc\x1b[0m\ny") == "Verdict: MERGE at abc"
+    assert gs.verdict_line("x\n\x1b[1m**grove review: changes requested** \u00b7 `abc`\x1b[0m\ny") == "grove review: changes requested \u00b7 `abc`"
+    assert gs.verdict_line("x\n**grove review: approved** \u00b7 `abc`\ny") == "grove review: approved \u00b7 `abc`"
     assert gs.verdict_line("nothing") == ""
 
 
@@ -592,3 +677,43 @@ def test_a_run_that_waited_reviews_only_the_head_it_was_queued_for_once_its_ci_i
     view(new, done)
     sb.grove("schedule", "tick")
     assert runs(sb)[-1]["status"] == "done" and f"head {new}" in (sb.root / "brief.txt").read_text(encoding="utf-8")
+
+
+def test_pr_head_and_bot_head_use_the_fork_repo_from_pr_home(sb, repo):
+    """When gh-resolved or the tracker picks a fork, pr-head and bot_head query that fork, not the repo URL."""
+    base = sb.dev / "demo" / "main"
+    sb.repos[0]["url"] = "https://github.com/upstream/demo.git"
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.git("remote", "add", "fork", "https://github.com/fork/demo.git", cwd=base)
+    sb.git("config", "remote.fork.gh-resolved", "base", cwd=base)
+
+    sha = "a" * 40
+    sb.grove("schedule", "add", "bot", "--on", "pr-head", "--repo", "demo", "--action", "review-bot")
+    answer(sb, "pr-list.json", [])
+    sb.grove("schedule", "tick")
+
+    answer(sb, "pr-list.json", [{**head_pr(42, sha), "url": "https://github.com/fork/demo/pull/42"}])
+    sb.set_pr(42, title="Fork PR", headRefOid=sha, state="OPEN",
+              statusCheckRollup=[{"__typename": "CheckRun", "conclusion": ""}])
+    sb.grove("schedule", "tick")
+
+    calls = sb.gh_calls()
+    list_calls = [c for c in calls if "pr list" in c]
+    view_calls = [c for c in calls if "pr view 42" in c]
+    assert list_calls and all("-R fork/demo" in c and "upstream/demo" not in c for c in list_calls)
+    assert view_calls and all("-R fork/demo" in c and "upstream/demo" not in c for c in view_calls)
+
+    # Also verify tracker=github:fork/demo without gh-resolved selects fork/demo.
+    sb.git("config", "--unset", "remote.fork.gh-resolved", cwd=base)
+    sb.repos[0]["tracker"] = {"type": "github", "repo": "fork/demo"}
+    sb.save_repos()
+    sb.set_pr(42, title="Fork PR", headRefOid=sha, state="OPEN",
+              statusCheckRollup=[{"__typename": "CheckRun", "conclusion": "SUCCESS"}])
+    answer(sb, "pr-list.json", [{**head_pr(43, "b" * 40), "url": "https://github.com/fork/demo/pull/43"}])
+    before = len(sb.gh_calls())
+    sb.grove("schedule", "tick")
+    after_calls = sb.gh_calls()[before:]
+    assert any("pr list" in c and "-R fork/demo" in c for c in after_calls)
+    assert any("pr view 42" in c and "-R fork/demo" in c for c in after_calls)
+    assert all("upstream/demo" not in c for c in after_calls)

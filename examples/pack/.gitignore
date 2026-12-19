@@ -2,3 +2,5 @@
 /config.json
 /repos.local.json
 /peers.local.json
+# The engine checkout (updated with `grove update`, not committed in the pack).
+/grove/

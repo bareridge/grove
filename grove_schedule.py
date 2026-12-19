@@ -4,7 +4,7 @@ A schedule is a trigger and what to do when it fires:
 
     trigger   (none: by hand, grove schedule run)
               --on pr-head                     a PR into main or edge of --repo (an autoReview repo) has a head not reviewed
-                                               yet and its CI has finished (failed jobs then land in the review's Blockers)
+                                               yet and its CI has finished (failed jobs then land in the review's Fix before merging)
               --cron '0 2 * * *'               a 5-field cron line (local time)
               --on review-requested            a PR asks the gh user's review (any repo cloned here, or --repo)
               --on issue-labeled:<label>       an open issue of --repo gets the label
@@ -383,7 +383,8 @@ def step_argv(run: dict, st: dict, g=None) -> list[str]:
 def bot_head(g, ctx: dict) -> tuple[str, str]:
     """Before a queued review starts: ("ok" | "stale" | "wait", why). The head the run was queued for must still be the PR's
     head (a push since gets its own run) and its CI finished (a rerun, or a lookup that failed, waits)."""
-    slug = g.repo_slug(ctx.get("repo") or "")
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
     if not slug:
         return "wait", "waiting: the PR's repo is not known on GitHub here"
     pr, why = g.gh_json(["pr", "view", str(ctx["number"]), "-R", slug, "--json", "headRefOid,state,statusCheckRollup"])
@@ -399,11 +400,11 @@ def bot_head(g, ctx: dict) -> tuple[str, str]:
 
 
 def verdict_line(out: str) -> str:
-    """The review's "Verdict: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
+    """The review's "grove review: ..." line, for the run's record (a shadow review posts nothing, so this is where it is kept)."""
     for l in out.splitlines():
         l = re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
-        if l.startswith("Verdict:"):
-            return l[:120]
+        if l.startswith("**grove review:"):
+            return l.replace("**", "")[:120]
     return ""
 
 
@@ -496,7 +497,8 @@ def persist(g, run: dict) -> None:
 
 
 def find_pr(g, ctx: dict) -> dict | None:
-    slug = g.repo_slug(ctx.get("repo") or "")
+    repo = ctx.get("repo") or ""
+    slug = g.pr_slug(repo) if repo else ""
     if not slug:
         return None
     args = ["pr", "list", "-R", slug, "--state", "all", "--limit", "5", "--json", "number,url,state"]
@@ -537,7 +539,7 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = {u: ({"repo": cloned[p["repo"].lower()], "number": p["number"], "title": p["title"], "url": u,
                       "author": p["author"]}, f"review of {p['repo']}#{p['number']} requested") for u, p in cur.items()}
     else:
-        slug = g.repo_slug(s["repo"])
+        slug = g.repo_slug(s["repo"]) if kind == "issue-labeled" else g.pr_slug(s["repo"])
         if not slug:
             state["errors"][name] = f"{s['repo']} is not a GitHub repo known here"
             return []
@@ -553,13 +555,31 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
                 state["errors"][name] = f"{s['repo']} has no autoReview in its policy (grove policy {s['repo']} --set autoReview=true)"
                 return []
             found, why = g.gh_json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json",
-                                    "number,title,url,headRefOid,baseRefName,isDraft,author,statusCheckRollup"])
-            # one row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not
-            rows = {f"{p['number']}@{p['headRefOid']}": ({"repo": s["repo"], "number": p["number"], "title": p["title"],
-                                                         "url": p["url"], "sha": p["headRefOid"],
-                                                         "author": (p.get("author") or {}).get("login", "")},
-                                                        f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
-                    for p in found or [] if p.get("baseRefName") in REVIEW_BASES and not p.get("isDraft") and g.pr_checks(p)[2] == 0}
+                                    "number,title,url,headRefOid,baseRefName,isDraft,author,labels,statusCheckRollup"])
+            # One row per head, once its CI has finished: a push comes back as a new key, a rerun of the same head does not.
+            # Adding full-review queues a skipped/already-seen head once (`<n>@<sha>:full`); removing it does not re-queue.
+            # Protect both `<n>@<sha>` and `<n>@<sha>:full` from trimming while the head remains open.
+            rows = {}
+            record_keys: set[str] = set()
+            protect_keys: set[str] = set()
+            for p in found or []:
+                if p.get("number") is not None and p.get("headRefOid"):
+                    open_head = f"{p['number']}@{p['headRefOid']}"
+                    protect_keys.add(open_head)
+                    protect_keys.add(f"{open_head}:full")
+                if p.get("baseRefName") not in REVIEW_BASES or p.get("isDraft") or g.pr_checks(p)[2] != 0:
+                    continue
+                head_key = f"{p['number']}@{p['headRefOid']}"
+                full = any((l.get("name") if isinstance(l, dict) else l) == "full-review" for l in (p.get("labels") or ()))
+                key = f"{head_key}:full" if full else head_key
+                record_keys.add(head_key)
+                if full:
+                    record_keys.add(key)
+                why_text = (f"full-review requested for {p['headRefOid'][:8]} on PR #{p['number']}" if full
+                            else f"new head {p['headRefOid'][:8]} on PR #{p['number']}")
+                rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
+                              "url": p["url"], "sha": p["headRefOid"],
+                              "author": (p.get("author") or {}).get("login", "")}, why_text)
         else:
             found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
                                     "number,title,url,headRefOid,statusCheckRollup"])
@@ -572,19 +592,23 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
         items = rows
     state["errors"].pop(name, None)
     seen = state["seen"].get(name)
-    state["seen"][name] = sorted(items)
-    if kind == "pr-head" and seen is not None:
+    if kind == "pr-head":
+        if seen is None:
+            state["seen"][name] = sorted(record_keys)
+            return []
         # A head stays seen: its checks rerunning (pending, then done) is not a new head. Oldest first, new ones last; past the
-        # limit the oldest go, and never a head that is open now (it would be reviewed again).
-        order = [*seen, *sorted(k for k in items if k not in seen)]
+        # limit the oldest go, and never a key that is open now (it would be reviewed again).
+        order = [*seen, *sorted(k for k in record_keys if k not in seen)]
         drop = len(order) - SEEN_KEEP
         keep = []
         for k in order:
-            if drop > 0 and k not in items:
+            if drop > 0 and k not in protect_keys:
                 drop -= 1
                 continue
             keep.append(k)
         state["seen"][name] = keep
+        return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]
+    state["seen"][name] = sorted(items)
     if seen is None:
         return []
     return [(items[k][1], items[k][0]) for k in sorted(items) if k not in seen]

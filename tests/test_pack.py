@@ -423,7 +423,7 @@ def test_dev_claude_md_takes_the_packs_conventions():
 def engine_copy(dst: Path) -> Path:
     """This checkout's engine files (grove.py, the managed files) copied to dst."""
     dst.mkdir(parents=True, exist_ok=True)
-    for f in ("grove.py", "pyproject.toml"):
+    for f in ("grove.py", "grove_update.py", "grove_fs.py", "pyproject.toml", ".gitignore"):
         shutil.copy2(CHECKOUT / f, dst / f)
     for d in ("dev", "desk", "claude"):
         shutil.copytree(CHECKOUT / d, dst / d)

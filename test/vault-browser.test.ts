@@ -9,6 +9,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { secrets } from "../bridge/secrets";
+import { DeviceKeys } from "../bridge/secrets/keys";
 import { challengeOf, enrollText } from "../bridge/secrets/passkey";
 import { hashOf, openSealed, newVaultKey, passkeyVaultText, sealTo as bridgeSealTo, vaultText } from "../bridge/secrets/vault/seal";
 import { vault } from "../bridge/secrets/vault";
@@ -332,6 +333,102 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       // Done: the box is gone, and a second confirm is refused.
       expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "done" });
       expect(await confirm(h, ask)).toBe(400);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("switching the vault off cancels an enrollment still on its way: its later confirm enables nothing", async () => {
+    const h = await rig();
+    try {
+      const first = await enable(h);
+      const askFirst = await first.res.json();
+      const cardFirst = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === askFirst.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(cardFirst, { key: UNSEAL_KEY, keyTo: first.mine.publicKey, recipient: first.mine.publicKey }) });
+      await h.get(`/secret/vault/enroll/${askFirst.id}`);
+      expect(await confirm(h, askFirst)).toBe(200);
+      // Another browser starts enabling, and the phone approves it ...
+      const later = await enable(h);
+      const ask = await later.res.json();
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === ask.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: later.mine.publicKey, recipient: later.mine.publicKey }) });
+      // ... but the vault is switched off before that browser confirms.
+      expect((await h.post("/secret/vault/off", { credentialId: first.cred })).status).toBe(200);
+      expect(await confirm(h, ask)).toBe(400);
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+      expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("a confirm that arrives while the switch-off is being saved enables nothing", async () => {
+    const h = await rig();
+    try {
+      const first = await enable(h);
+      const askFirst = await first.res.json();
+      const cardFirst = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === askFirst.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(cardFirst, { key: UNSEAL_KEY, keyTo: first.mine.publicKey, recipient: first.mine.publicKey }) });
+      await h.get(`/secret/vault/enroll/${askFirst.id}`);
+      expect(await confirm(h, askFirst)).toBe(200);
+      // Another browser's enrollment is approved and ready; it confirms while the vault is being switched off.
+      const later = await enable(h);
+      const ask = await later.res.json();
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === ask.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: later.mine.publicKey, recipient: later.mine.publicKey }) });
+      await h.get(`/secret/vault/enroll/${ask.id}`);
+      // Hold the switch-off's save open, confirm while it is held, then let the save finish.
+      const proto = DeviceKeys.prototype as any; // save is private: the test reaches it to hold it open
+      const save = proto.save;
+      let held: () => void = () => {};
+      let reached: () => void = () => {};
+      const atSave = new Promise<void>((r) => (reached = r));
+      let first_ = true;
+      proto.save = async function (this: DeviceKeys, ...a: any[]) {
+        if (first_) {
+          first_ = false;
+          reached();
+          await new Promise<void>((r) => (held = r));
+        }
+        return save.apply(this, a);
+      };
+      try {
+        const off = h.post("/secret/vault/off", { credentialId: first.cred });
+        await atSave;
+        expect(await confirm(h, ask)).toBe(400);
+        held();
+        expect((await off).status).toBe(200);
+      } finally {
+        proto.save = save;
+      }
+      // The switch-off wins.
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+      expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("switching the vault off before the phone approves a waiting enrollment: the late approval enables nothing", async () => {
+    const h = await rig();
+    try {
+      const first = await enable(h);
+      const askFirst = await first.res.json();
+      const cardFirst = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === askFirst.id);
+      await h.call({ t: "vault.unseal", ...h.p.unseal(cardFirst, { key: UNSEAL_KEY, keyTo: first.mine.publicKey, recipient: first.mine.publicKey }) });
+      await h.get(`/secret/vault/enroll/${askFirst.id}`);
+      expect(await confirm(h, askFirst)).toBe(200);
+      // Another browser starts enabling; the vault is switched off while it is still waiting for the phone.
+      const later = await enable(h);
+      const ask = await later.res.json();
+      const card = await h.pending((r) => r.kind === "vault" && r.op === "enroll" && r.id === ask.id);
+      expect((await h.post("/secret/vault/off", { credentialId: first.cred })).status).toBe(200);
+      // The phone answers late: whatever it is told, the enrollment stays denied.
+      await h.call({ t: "vault.unseal", ...h.p.unseal(card, { key: UNSEAL_KEY, keyTo: later.mine.publicKey, recipient: later.mine.publicKey }) }).catch(() => {});
+      expect(await (await h.get(`/secret/vault/enroll/${ask.id}`)).json()).toEqual({ state: "denied" });
+      expect(await confirm(h, ask)).toBe(400);
+      expect((await h.call({ t: "secrets.passkeys" })).passkeys[0].vault).toBeUndefined();
+      expect((await h.post("/secret/vault/request", { op: "list" })).status).toBe(409);
     } finally {
       h.close();
     }

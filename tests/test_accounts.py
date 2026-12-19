@@ -311,3 +311,46 @@ def test_login_runs_the_agents_sign_in_in_the_accounts_own_folder(sb, work):
     assert "signed in" in out
     assert 'No account "nope"' in sb.grove("account", "login", "nope", ok=False).text
     assert "no sign-in of its own" in sb.grove("account", "login", "default", ok=False).text
+
+
+def test_a_named_account_without_agent_isolates_the_default_agent_claude(sb, repo, grove_mod, fakes, monkeypatch):
+    """A named account like {"org": {}} omits agent, yet still resolves to default_agent()'s isolation."""
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    configure(sb, accounts={"org": {}, "default": {}}, accountFor={"scopes": {"work": "org"}})
+    assert grove_mod.account_isolation({"name": "org"}) == "claude-config"
+    assert grove_mod.account_isolation({"name": "default"}) is None
+    assert grove_mod.claude_homes() == [sb.home / ".claude", sb.home / ".grove" / "accounts" / "org" / "claude"]
+    assert "claude-config" in sb.grove("account").out
+
+    sb.grove("new-quick", "demo", "Plain")
+    path = sb.dev / "demo" / "quick-Plain"
+    with pytest.raises(grove_mod.Fail) as e:
+        grove_mod.herdr_open("demo", path, "1/1")
+    assert "grove account login org" in str(e.value) and "none uses another account" in str(e.value)
+    assert not (sb.home / ".claude.json").exists()
+
+    with pytest.raises(grove_mod.Fail) as e:
+        grove_mod.herdr_open("demo", path, "1/1", agent="agy")
+    assert "keeps Claude Code apart" in str(e.value)
+
+    folder = sb.home / ".grove" / "accounts" / "org" / "claude"
+    (folder / ".credentials.json").write_text("{}", encoding="utf-8")
+    assert grove_mod.herdr_open("demo", path, "1/1")
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    assert f"CLAUDE_CONFIG_DIR={folder}" in create
+    assert json.loads((folder / ".claude.json").read_text(encoding="utf-8"))["projects"][str(path)]["hasTrustDialogAccepted"]
+    assert not (sb.home / ".claude.json").exists()
+
+
+def test_a_named_account_without_agent_isolates_the_default_agent_agy(sb, repo, grove_mod, monkeypatch):
+    """When config.json sets agent=agy, a named account omitting agent gets agy-state isolation."""
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    configure(sb, agent="agy", accounts={"org": {}, "default": {}}, accountFor={"scopes": {"work": "org"}})
+    assert grove_mod.account_isolation({"name": "org"}) == "agy-state"
+    assert grove_mod.account_isolation({"name": "default"}) is None
+    signed, todo = grove_mod.account_signed_in({"name": "org"})
+    assert not signed and "grove account login org" in todo
+    assert "keeps Antigravity apart" in grove_mod.isolation_refusal({"name": "org"}, "claude")
+
+    sign_in_agy(sb)
+    assert grove_mod.account_signed_in({"name": "org"}) == (True, "")

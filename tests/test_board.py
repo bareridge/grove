@@ -546,7 +546,7 @@ def test_board_json_stdout_is_the_document_alone(sb, repo):
 
 BOARD_KEYS = {"version", "at", "remote_read", "herdr", "jira", "default_model", "rows", "review_requests",
               "review_requests_why", "my_prs", "my_prs_why", "pr_errors"}
-INFO_KEYS = {"version", "name", "environment", "host", "dev_root", "pack", "pack_path", "grove_version", "contracts", "jira", "features", "commands"}
+INFO_KEYS = {"version", "name", "environment", "host", "dev_root", "pack", "pack_path", "grove_version", "engine", "contracts", "jira", "features", "commands"}
 
 
 def test_info_json_stdout_is_the_document_alone(sb, repo):
