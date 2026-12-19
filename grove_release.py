@@ -233,12 +233,20 @@ def parse_version(v: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
+_PEP440_PRE_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:a|b|rc)\d+$")
+
+
 def bump_version(current: str, kind: str) -> str:
-    """patch, minor or major from current (a pre-release suffix is dropped first); or an explicit X.Y.Z."""
+    """patch, minor or major from current; or an explicit X.Y.Z. A pre-release (1.2.3-edge.0, 1.2.3a0) comes before its
+    release, so a patch from it is that release (1.2.3); minor and major count from its base version."""
     if kind not in ("patch", "minor", "major"):
         parse_version(kind)
         return kind.lstrip("v")
-    major, minor, patch = parse_version(current)
+    pre = bool(_PEP440_PRE_RE.match(current.strip().lstrip("v")) or (VERSION_RE.match(current.strip().lstrip("v")) or [0] * 5)[4])
+    base = _PEP440_PRE_RE.sub(r"\1", current.strip().lstrip("v"))
+    major, minor, patch = parse_version(base)
+    if pre and kind == "patch":
+        return f"{major}.{minor}.{patch}"
     return {"major": f"{major + 1}.0.0", "minor": f"{major}.{minor + 1}.0", "patch": f"{major}.{minor}.{patch + 1}"}[kind]
 
 
@@ -285,6 +293,7 @@ def write_text(path: Path, text: str) -> None:
     """Write text exactly (no newline translation); Path.write_text only takes newline= from Python 3.10."""
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
+_PY_VERSION = re.compile(r'^(__version__\s*(?::\s*str\s*)?=\s*)(["\'])([^"\']+)\2', re.M)
 _GRADLE_VERSION = re.compile(r'^(\s*version\s*=?\s*)(["\'])([^"\']+)\2', re.M)
 
 
@@ -305,6 +314,8 @@ def _find(name: str, text: str):
     if name.endswith(".toml"):
         span = _table_span(text, ("project", "package", "tool.poetry"))
         m = _TOML_VERSION.search(text, *span) if span else None
+    elif name.endswith(".py"):
+        m = _PY_VERSION.search(text)
     elif name.endswith((".gradle", ".kts")):
         m = _GRADLE_VERSION.search(text)
     else:
@@ -330,8 +341,21 @@ def read_version(path: Path) -> str | None:
         return None
 
 
+_PRE_RE = re.compile(r"^(\d+\.\d+\.\d+)-([A-Za-z]+)\.?(\d+)$")
+_PEP440_PRE = {"edge": "a", "alpha": "a", "a": "a", "beta": "b", "b": "b", "rc": "rc"}
+
+
+def file_version(name: str, v: str) -> str:
+    """v as the file spells it: pyproject.toml and a Python module's __version__ are PEP 440 (1.2.3-edge.0 -> 1.2.3a0); other files get v as configured."""
+    m = _PRE_RE.match(v)
+    if (name == "pyproject.toml" or name.endswith(".py")) and m and m[2].lower() in _PEP440_PRE:
+        return f"{m[1]}{_PEP440_PRE[m[2].lower()]}{m[3]}"
+    return v
+
+
 def set_version(path: Path, new: str) -> str | None:
     """Write new as the file's version; the old one, or None when the file has none."""
+    new = file_version(path.name, new)
     text = read_text(path)
     hit = _find(path.name, text)
     if not hit:
@@ -526,6 +550,27 @@ class Release:
             raise ReleaseError(f"gh {' '.join(args[:3])} failed: {why}")
         return data
 
+    def gh_pr(self, n: int):
+        """gh's JSON for PR #n, or None when this repo has no such PR (a subject from copied history). Only gh's own "Could not
+        resolve to a PullRequest" is that miss; every other failure (unreachable or no access to the repo, host, auth, network,
+        rate limit) is a ReleaseError naming the repo and the PR. gh is run here, not through grove.gh_json, whose "not found"
+        covers repository errors too."""
+        gh = self.g.gh_exe()
+        if not gh:
+            raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: gh not on PATH")
+        r = subprocess.run([gh, "pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body"], cwd=self.base,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        err = (r.stderr or "").strip()
+        if r.returncode:
+            if "Could not resolve to a PullRequest" in err:
+                return None
+            raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: "
+                               f"{(err.splitlines() or [f'gh exit {r.returncode}'])[-1]}")
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise ReleaseError(f"gh pr view {n} for {self.slug or self.repo} gave unreadable output") from None
+
     def shell(self, command: str, cwd: Path) -> None:
         self.g.step(f"  $ {command}")
         r = subprocess.run(command, shell=True, cwd=cwd)
@@ -561,14 +606,16 @@ class Release:
         subjects = self.git("log", "--first-parent", "--format=%s", rng, check=False).splitlines()
         prs = []
         for n in pr_numbers(subjects):
-            raw = self.gh_json("pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body")
+            raw = self.gh_pr(n)
+            if raw is None:
+                self.g.note(f"#{n}: no such PR in {self.slug or self.repo} (a subject from copied history?)")
+                continue
             prs.append(shape_pr(raw))
         current = version_from_tag(self.policy, last) if last else None
         if current is None:
             files = self.policy["versionFiles"]
             text = self.show(src, files[0]) if files else None
             current = (version_in(files[0], text) if text is not None else None) or "0.0.0"
-            current = re.sub(r"-.*$", "", current)
         want = self.version_arg or "patch"  # every release is +0.0.1 unless minor, major or a version is asked for
         version = bump_version(current, want)
         if last and parse_version(version) <= parse_version(current):
