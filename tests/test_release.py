@@ -91,7 +91,8 @@ def test_versions_are_plus_a_patch_unless_asked():
     assert gr.bump_version("1.4.2", "minor") == "1.5.0"
     assert gr.bump_version("1.4.2", "major") == "2.0.0"
     assert gr.bump_version("1.4.2", "2.5.0") == "2.5.0"
-    assert gr.bump_version("1.4.2-edge.0", "patch") == "1.4.3"
+    assert gr.bump_version("1.4.2-edge.0", "patch") == "1.4.2" == gr.bump_version("1.4.2a0", "patch")  # a pre-release comes before its release
+    assert gr.bump_version("1.4.2-edge.0", "minor") == "1.5.0" and gr.bump_version("1.4.2rc1", "major") == "2.0.0"
     with pytest.raises(gr.ReleaseError):
         gr.bump_version("1.0.0", "soon")
 
@@ -249,8 +250,7 @@ def test_a_release_from_a_pre_release_gives_the_plain_version(sb, current):
     sb.git("push", "-q", "origin", ":refs/tags/v0.1.0", cwd=base)
     sb.commit(base, {"pyproject.toml": PYPROJECT.replace("0.1.0", current)}, "pre-release")
     sb.git("push", "-q", "origin", "main", cwd=base)
-    assert "-> v1.2.3" not in sb.grove("release", "demo", "--dry-run").out  # patch bump of 1.2.3 is 1.2.4
-    assert "-> v1.2.4" in sb.grove("release", "demo", "--dry-run").out
+    assert "-> v1.2.3" in sb.grove("release", "demo", "--dry-run").out  # the pre-release's own release
 
 
 def test_a_feature_label_still_gives_a_patch_and_minor_is_asked_for(sb):
