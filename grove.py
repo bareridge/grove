@@ -7068,6 +7068,7 @@ def review_pr(a, gr, poster) -> None:
             mine = poster.reviews(where, n)
         except (gr.GitHubError, ValueError) as e:
             raise Fail(f"Cannot read the App's earlier reviews of PR #{n}: {e}")
+        mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
         if any((r.get("commit_id") or "") == head for r in mine):
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
             # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
@@ -7081,6 +7082,8 @@ def review_pr(a, gr, poster) -> None:
             same = last.get("sha") == theirs["sha"]  # our own record of that review, when we have it
             last = {"sha": theirs["sha"], "blockers": last["blockers"] if same else theirs["blockers"]}
             unknown_earlier = bool(theirs.get("unreadable")) and not same
+        else:  # no live review of the App's on GitHub (none yet, or all dismissed): a record of ours is of a withdrawn review
+            last = {}
     rng_from = last.get("sha", "")
     expected = list(last.get("blockers", [])) if rng_from and rng_from != head else []  # asked to be answered one by one
     if rng_from == head or (rng_from and not git_ok("merge-base", "--is-ancestor", rng_from, head, cwd=path)):
