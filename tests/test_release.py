@@ -1343,3 +1343,291 @@ def test_status_says_so_when_the_from_branch_cannot_be_read(sb):
     assert "could not be read" in r.out and "origin/edge is not there" in r.out and "0 unreleased" not in r.out
     import grove_release as rel
     assert "could not be read: boom" in rel.format_status({"repo": "x", "last_tag": None, "unreleased": [], "why": "boom", "in_progress": None})
+
+
+# --- GH-136: per-repo release lock -----------------------------------------------
+
+def ready_to_publish(sb, **release):
+    """A release whose PR is merged and tagged, ready for `--merge` to enter publish without a TTY or bridge."""
+    base, sha = merge_world(sb, **release)
+    sb.git("tag", "-a", "v0.1.1", sha, "-m", "Release v0.1.1", cwd=base)
+    sb.git("push", "-q", "origin", "refs/tags/v0.1.1", cwd=base)
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["merge_sha"] = sha
+    state["done"] = ["prepared", "merged", "tagged"]
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    return base, sha, state_path, state_path.with_suffix(".lock")
+
+
+def test_concurrent_merge_is_refused_while_publishing_and_lock_releases_on_completion(sb):
+    import time
+    _, _, _, lock = ready_to_publish(sb)
+    pause_gh = (
+        "import os, pathlib, time\n"
+        "if __import__('sys').argv[1:3] == ['release', 'create'] and os.environ.get('PAUSE_READY'):\n"
+        "    ready, go = pathlib.Path(os.environ['PAUSE_READY']), pathlib.Path(os.environ['PAUSE_GO'])\n"
+        "    ready.write_text('waiting', encoding='utf-8')\n"
+        "    deadline = time.time() + 15\n"
+        "    while not go.exists() and time.time() < deadline:\n"
+        "        time.sleep(0.05)\n"
+    )
+    sb._stub("gh", pause_gh + GH)
+    ready = sb.root / "publish.ready"
+    go = sb.root / "publish.go"
+    env1 = dict(sb.env, PAUSE_READY=str(ready), PAUSE_GO=str(go))
+    p1 = subprocess.Popen(
+        [sys.executable, str(sb.tool / "grove.py"), "release", "demo", "--merge"],
+        cwd=sb.root, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.time() + 30
+        while not ready.exists():
+            assert p1.poll() is None, f"first run exited early: {p1.communicate()}"
+            assert time.time() < deadline, "first run never reached gh release create"
+            time.sleep(0.05)
+        assert lock.exists() and lock.read_text(encoding="utf-8").strip() == str(p1.pid)
+        calls_before = len(sb.calls("gh"))
+        r2 = sb.grove("release", "demo", "--merge", ok=False)
+        assert r2.code == 1
+        assert "already in progress" in r2.err and str(p1.pid) in r2.err
+        assert lock.exists() and lock.read_text(encoding="utf-8").strip() == str(p1.pid)
+        assert len(sb.calls("gh")) == calls_before
+        go.write_text("go", encoding="utf-8")
+        out1, err1 = p1.communicate(timeout=30)
+        assert p1.returncode == 0, out1 + err1
+    finally:
+        go.write_text("go", encoding="utf-8")
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=10)
+    assert (sb.bin / "releases.txt").read_text(encoding="utf-8") == "v0.1.1"
+    release_creates = [c for c in (json.loads(l) for l in sb.calls("gh")) if c[:2] == ["release", "create"]]
+    assert len(release_creates) == 1
+    assert not lock.exists()
+    r3 = sb.grove("release", "demo", "--merge")
+    assert "done already" in r3.out and not lock.exists()
+
+
+def test_release_lock_is_released_after_failed_run(sb):
+    _, _, _, lock = ready_to_publish(sb, announce=f'"{sys.executable}" -c "import sys; sys.exit(5)"')
+    r = sb.grove("release", "demo", "--merge", ok=False)
+    assert r.code == 1 and "announce command failed (exit 5)" in r.err
+    assert not lock.exists()
+    sb.repos[0]["release"]["announce"] = None
+    sb.save_repos()
+    r2 = sb.grove("release", "demo", "--merge")
+    assert r2.code == 0 and "published: done already" in r2.out
+    assert not lock.exists()
+
+
+def test_stale_release_lock_is_recovered(sb):
+    _, _, _, lock = ready_to_publish(sb)
+    lock.write_text("999999999", encoding="utf-8")
+    r = sb.grove("release", "demo", "--merge")
+    assert r.code == 0 and (sb.bin / "releases.txt").read_text(encoding="utf-8") == "v0.1.1"
+    assert not lock.exists()
+    lock.write_text("not-a-pid", encoding="utf-8")
+    r2 = sb.grove("release", "demo", "--merge")
+    assert r2.code == 0 and not lock.exists()
+
+
+def test_release_lock_is_per_repo_and_read_only_modes_do_not_block(sb):
+    _, _, _, lock = ready_to_publish(sb)
+    sb.add_repo("other", files={"pyproject.toml": PYPROJECT}, tracker=None)
+    other_lock = sb.home / ".grove" / "release" / "other.lock"
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        lock.write_text(str(sleeper.pid), encoding="utf-8")
+        r_merge = sb.grove("release", "demo", "--merge", ok=False)
+        assert r_merge.code == 1 and "already in progress" in r_merge.err
+        r_run = sb.grove("release", "demo", ok=False)
+        assert r_run.code == 1 and "already in progress" in r_run.err
+        r_status = sb.grove("release", "demo", "--status")
+        assert r_status.code == 0
+        r_dry = sb.grove("release", "demo", "--dry-run")
+        assert r_dry.code == 0 and "nothing changed" in r_dry.out
+        r_other = sb.grove("release", "other")
+        assert r_other.code == 0 and not other_lock.exists()
+    finally:
+        sleeper.kill()
+        sleeper.wait(timeout=10)
+
+
+def test_release_lock_is_never_seen_empty_and_keeps_new_holders_lock(sb, monkeypatch):
+    import grove as g
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    lock_path = state_path.with_suffix(".lock")
+    real_link = g.os.link
+    inner = []
+
+    def link_(src, dst, *a, **k):
+        res = real_link(src, dst, *a, **k)
+        if Path(dst) == lock_path and not inner:
+            inner.append(1)
+            try:
+                with pytest.raises(gr.ReleaseError, match="already in progress"):
+                    with gr.release_lock(g, state_path, "demo"):
+                        pass
+            finally:
+                inner.pop()
+                inner.append(2)
+        return res
+
+    monkeypatch.setattr(g.os, "link", link_)
+    with gr.release_lock(g, state_path, "demo"):
+        assert lock_path.exists()
+    assert inner == [2] and not lock_path.exists()
+
+    with gr.release_lock(g, state_path, "demo"):
+        replacement = lock_path.with_name("demo.lock.new")
+        replacement.write_text("12345", encoding="utf-8")
+        os.replace(replacement, lock_path)
+    assert lock_path.exists() and lock_path.read_text(encoding="utf-8") == "12345"
+
+
+def test_concurrent_stale_lock_recovery_never_lets_two_releases_acquire_the_lock(sb, monkeypatch):
+    import threading
+    import grove as g
+
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    lock_path = state_path.with_suffix(".lock")
+    recover_path = lock_path.with_name("demo.lock.recover")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Part A: pause inside recovery right before path.unlink -> a second recoverer is refused without touching lock_path.
+    lock_path.write_text("999999999", encoding="utf-8")
+    real_unlink = Path.unlink
+    paused_unlink = []
+
+    def unlink_(self, *a, **k):
+        if self == lock_path and not paused_unlink:
+            paused_unlink.append(1)
+            assert lock_path.exists()
+            with pytest.raises(gr.ReleaseError, match="already in progress"):
+                with gr.release_lock(g, state_path, "demo"):
+                    pass
+            assert lock_path.exists()
+        return real_unlink(self, *a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", unlink_)
+        with gr.release_lock(g, state_path, "demo"):
+            assert not recover_path.exists()
+    assert paused_unlink == [1] and not lock_path.exists() and not recover_path.exists()
+
+    # Part B: pause before acquiring recover while Run B recovers and holds the live lock -> Run A refuses and keeps B's lock.
+    lock_path.write_text("999999999", encoding="utf-8")
+    real_link = g.os.link
+    b_holding = threading.Event()
+    b_release = threading.Event()
+    b_errors = []
+    paused_recover = []
+    thread_b = []
+
+    def run_b():
+        try:
+            with gr.release_lock(g, state_path, "demo"):
+                b_holding.set()
+                assert b_release.wait(timeout=10)
+        except BaseException as e:
+            b_errors.append(e)
+            b_holding.set()
+
+    def link_(src, dst, *a, **k):
+        if Path(dst) == recover_path and not paused_recover:
+            paused_recover.append(1)
+            t = threading.Thread(target=run_b, daemon=True)
+            thread_b.append(t)
+            t.start()
+            assert b_holding.wait(timeout=10)
+        return real_link(src, dst, *a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(g.os, "link", link_)
+        with pytest.raises(gr.ReleaseError, match="already in progress"):
+            with gr.release_lock(g, state_path, "demo"):
+                pass
+    assert paused_recover == [1]
+    assert lock_path.exists() and not recover_path.exists()
+    b_release.set()
+    thread_b[0].join(timeout=10)
+    assert not b_errors and not lock_path.exists() and not recover_path.exists()
+
+
+def test_stale_release_lock_recovers_without_psutil_including_windows(sb, monkeypatch):
+    import ctypes
+    import grove as g
+
+    state_path = sb.home / ".grove" / "release" / "demo.json"
+    lock_path = state_path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Part A: current OS without psutil.
+    with monkeypatch.context() as mp:
+        mp.setattr(g, "psutil", None)
+        lock_path.write_text("999999999", encoding="utf-8")
+        with gr.release_lock(g, state_path, "demo"):
+            assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+        assert not lock_path.exists()
+        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+        with pytest.raises(gr.ReleaseError, match="already in progress"):
+            with gr.release_lock(g, state_path, "demo"):
+                pass
+        lock_path.unlink(missing_ok=True)
+
+    # Part B: Windows _win_pid_alive without psutil.
+    last_err = [0]
+    closed = []
+
+    def open_process(access, inherit, pid):
+        last_err[0] = 0
+        if pid == 999999999:
+            last_err[0] = 87  # ERROR_INVALID_PARAMETER
+            return None
+        if pid == 4242:
+            return 101
+        if pid == 5000:
+            return 102
+        if pid == 6000:
+            last_err[0] = 5  # ERROR_ACCESS_DENIED
+            return None
+        last_err[0] = 87
+        return None
+
+    def get_exit_code_process(handle, code_ref):
+        code_ref._obj.value = 259 if handle == 102 else 1
+        return 1
+
+    def close_handle(handle):
+        closed.append(handle)
+        return 1
+
+    import types
+    fake_k32 = types.SimpleNamespace(  # plain functions, so grove can set argtypes/restype on them as on ctypes'
+        OpenProcess=open_process, GetExitCodeProcess=get_exit_code_process, CloseHandle=close_handle)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: fake_k32, raising=False)
+        mp.setattr(ctypes, "get_last_error", lambda: last_err[0], raising=False)
+        mp.setattr(g, "psutil", None)
+        mp.setattr(g.os, "name", "nt")
+        assert g._pid_alive(999999999) is False
+        assert g._pid_alive(4242) is False
+        assert g._pid_alive(5000) is True
+        assert g._pid_alive(6000) is True
+        assert g._pid_alive(0x1_0000_0000) is False
+        assert closed == [101, 102]
+
+        for dead_pid in ("999999999", "4242"):
+            lock_path.write_text(dead_pid, encoding="utf-8")
+            with gr.release_lock(g, state_path, "demo"):
+                assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+            assert not lock_path.exists()
+
+        for live_pid in ("5000", "6000"):
+            lock_path.write_text(live_pid, encoding="utf-8")
+            with pytest.raises(gr.ReleaseError, match="already in progress"):
+                with gr.release_lock(g, state_path, "demo"):
+                    pass
+            lock_path.unlink(missing_ok=True)
