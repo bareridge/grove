@@ -658,6 +658,28 @@ def test_a_dismissed_review_of_the_commit_makes_way_for_a_new_one(sb, pr, app):
     assert "never two reviews for one commit" in third.out and len(post_calls(app)) == 2  # the new one is live: no third
 
 
+def test_a_dismissed_reviews_items_never_reach_the_next_review(sb, pr, app):
+    """The App asks for changes and grove saves its items; someone dismisses that review; a new commit's review
+    starts afresh: the whole PR, no earlier items in the brief (neither GitHub's copy nor grove's own record)."""
+    changes = sb.root / "changes_agent.py"
+    changes.write_text("import re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(brief)\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                       "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n1. the withdrawn flag\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {changes} {sb.root / 'brief.txt'}"
+    sb.grove("review", "demo", "12", "--post")
+    assert post_calls(app)[0][3]["event"] == "REQUEST_CHANGES" and list((sb.home / ".grove" / "review").glob("last/*"))  # grove saved its items
+    app.reviews[0]["state"] = "DISMISSED"
+    author = sb.root / "author"
+    new = sb.commit(author, {"feature.py": "def f():\n    return 2\n"})
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/12/head", "--force", cwd=author)
+    sb.set_pr(12, title="Add f", headRefOid=new, body="b", baseRefName="main", author={"login": "someone"}, isCrossRepository=False, labels=[],
+              files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "test"}])
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {sb.root / 'agent.py'} {sb.root / 'brief.txt'}"
+    sb.grove("review", "demo", "12", "--post")
+    brief = (sb.root / "brief.txt").read_text(encoding="utf-8")
+    assert "the withdrawn flag" not in brief and "Earlier items to say" not in brief and f"{pr}..{new}" not in brief
+    assert post_calls(app)[1][3]["event"] == "APPROVE"
+
+
 def test_the_agent_never_sees_the_key_and_a_missing_key_fails_before_the_work(sb, pr, app):
     spy = sb.root / "spy_agent.py"
     spy.write_text("import os, re, sys\nbrief = sys.stdin.read()\nopen(sys.argv[1], 'w').write(repr(sorted(k for k in os.environ if k.startswith('GROVE_REVIEW_'))))\n"
