@@ -205,6 +205,16 @@ def test_any_other_gh_failure_stops_the_plan_naming_the_repo_and_pr(sb):
     assert "gh pr view " in out and " failed for demo" in out and "rate limit" in out and "demo" in out
 
 
+@pytest.mark.parametrize("msg", ["Could not resolve to a Repository with the name x/y", "HTTP 404: Not Found",
+                                 "Could not resolve host: api.github.com"])
+def test_a_repository_error_is_not_a_missing_pr(sb, msg):
+    world(sb)
+    (sb.bin / "gh-fail.txt").write_text(msg, encoding="utf-8")
+    r = sb.grove("release", "demo", "--dry-run", ok=None)
+    out = r.out + r.err
+    assert r.code != 0 and "failed for demo" in out and msg in out and "no such PR" not in out
+
+
 def test_pyproject_gets_the_pre_release_in_pep_440_and_other_files_as_configured(tmp_path):
     py, js = tmp_path / "pyproject.toml", tmp_path / "package.json"
     py.write_text(PYPROJECT, encoding="utf-8")

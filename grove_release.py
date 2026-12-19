@@ -543,14 +543,25 @@ class Release:
         return data
 
     def gh_pr(self, n: int):
-        """gh's JSON for PR #n, or None when this repo has no such PR (a subject from copied history); any other gh failure
-        (auth, network, rate limit) is a ReleaseError naming the repo and the PR."""
-        data, why = self.g.gh_json(["pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body"], cwd=self.base)
-        if data is not None:
-            return data
-        if why == "not found":
-            return None
-        raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: {why}")
+        """gh's JSON for PR #n, or None when this repo has no such PR (a subject from copied history). Only gh's own "Could not
+        resolve to a PullRequest" is that miss; every other failure (unreachable or no access to the repo, host, auth, network,
+        rate limit) is a ReleaseError naming the repo and the PR. gh is run here, not through grove.gh_json, whose "not found"
+        covers repository errors too."""
+        gh = self.g.gh_exe()
+        if not gh:
+            raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: gh not on PATH")
+        r = subprocess.run([gh, "pr", "view", str(n), *self.R, "--json", "number,title,url,labels,body"], cwd=self.base,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        err = (r.stderr or "").strip()
+        if r.returncode:
+            if "Could not resolve to a PullRequest" in err:
+                return None
+            raise ReleaseError(f"gh pr view {n} failed for {self.slug or self.repo}: "
+                               f"{(err.splitlines() or [f'gh exit {r.returncode}'])[-1]}")
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise ReleaseError(f"gh pr view {n} for {self.slug or self.repo} gave unreadable output") from None
 
     def shell(self, command: str, cwd: Path) -> None:
         self.g.step(f"  $ {command}")
