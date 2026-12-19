@@ -1,6 +1,6 @@
 [project]
 name = "grove"
-version = "1.2.2a0"
+version = "1.2.2"
 description = "grove: the worktree workflow engine, one command for Windows, WSL / Linux and macOS."
 readme = "README.md"
 requires-python = ">=3.9"
