@@ -369,6 +369,13 @@ export class GroveActions {
       case "new-review":
         if (!/^\d{1,7}$/.test(String(m.number ?? ""))) return "A PR number is digits.";
         return { args: ["new-review", repo, String(m.number)], env: herdr, timeoutMs: 180000 };
+      case "review-press": {
+        // The Run full review button: grove labels the PR full-review (its own checks: autoReviewTiers, the PR open, the head still the one asked about).
+        if (!/^\d{1,7}$/.test(String(m.number ?? ""))) return "A PR number is digits.";
+        const sha = str(m.sha);
+        if (sha && !/^[0-9a-f]{7,64}$/i.test(sha)) return "A commit is hex digits.";
+        return { args: ["review-press", repo, String(m.number), ...(sha ? ["--sha", sha] : [])], timeoutMs: 60000 };
+      }
       case "nudge": {
         const text = str(m.message).trim();
         if (!/^\d{1,7}$/.test(String(m.number ?? "")) || !text || text.length > 2000) return "A nudge needs a PR number and a message.";

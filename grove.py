@@ -22,6 +22,7 @@ typically; GROVE_DEV_ROOT overrides it):
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
   grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
+  grove review-press <repo> <PR>          the Run full review button: label the PR full-review (--sha, --webhook)
   grove review-record [<repo>]            per repo: PRs triage would have skipped or light-reviewed, and the misses
   grove review        <repo> <PR#> [--post]   review a PR in bot mode (autoReview repos): print the verdict; --post posts it as a comment
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
@@ -7276,6 +7277,91 @@ def review_protected(entry: dict) -> tuple[str, ...]:
     return (rel.get("stable") or "main",)
 
 
+def open_pr_heads(slugs_to_repos: dict[str, str]) -> dict[tuple[str, int], str]:
+    """{(repo, PR number): head sha} of the open PRs of these GitHub repos ({slug: grove repo name}), one gh call each."""
+    out: dict[tuple[str, int], str] = {}
+    for slug, name in slugs_to_repos.items():
+        found, _ = gh_json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,headRefOid"])
+        for p in found or []:
+            if isinstance(p.get("number"), int) and p.get("headRefOid"):
+                out[(name, p["number"])] = p["headRefOid"]
+    return out
+
+
+def bot_skipped_prs() -> list[dict]:
+    """The open PRs the review bot skipped or light-reviewed at their current head (autoReviewTiers repos only), each with
+    its title and url: what grove tui and Grove Mobile list, with the Run full review action. [] when nothing is on."""
+    gr = sibling_module("grove_review")
+    rows = gr.shadow_rows(REVIEW_DIR / "shadow.jsonl")
+    names = {}
+    for r in load_repos():
+        pol = policy(r)
+        if pol["autoReview"] and pol["autoReviewTiers"] and any(x["repo"] == r["name"] and x["would"] != "full" for x in rows):
+            if slug := pr_slug(r["name"]):
+                names[slug] = r["name"]
+    if not names:
+        return []
+    heads = open_pr_heads(names)
+    out = []
+    for item in gr.bot_skipped(rows, heads):
+        slug = next(s for s, n in names.items() if n == item["repo"])
+        info, _ = gh_json(["pr", "view", str(item["pr"]), "-R", slug, "--json", "title,url"])
+        out.append({**item, "title": (info or {}).get("title", ""), "url": (info or {}).get("url", "")})
+    return out
+
+
+def cmd_review_press(a) -> None:
+    """grove review-press <repo> <PR> [--sha <sha>]: what pressing Run full review does: puts the full-review label on the PR
+    (as the gh login), so the watcher queues the full review of the head. Only in a repo with autoReview and autoReviewTiers,
+    on an open PR; with --sha, only while the PR is still at that commit (a button on an older head does nothing).
+    With --webhook the arguments are read from a check_run webhook on stdin, after its signature (--signature,
+    GROVE_REVIEW_WEBHOOK_SECRET) is verified."""
+    gr = sibling_module("grove_review")
+    repo, n, sha = a.repo, a.pr, getattr(a, "sha", None)
+    if getattr(a, "webhook", False):
+        packed = os.environ.get("GROVE_REVIEW_WEBHOOK_BODY")  # the bridge passes the body this way: it cannot feed stdin
+        raw = base64.b64decode(packed) if packed else sys.stdin.buffer.read()
+        if not gr.verify_signature(os.environ.get(gr.WEBHOOK_SECRET_ENV, ""), raw, getattr(a, "signature", "") or ""):
+            raise Fail("The webhook's signature does not verify: nothing is done.")
+        try:
+            tgt = gr.press_target(json.loads(raw))
+        except ValueError as e:
+            raise Fail(f"Not a Run full review press ({e}): nothing is done.")
+        known = [r["name"] for r in load_repos() if tgt["repo"] in repo_slugs(r["name"])]
+        if not known:
+            raise Fail(f"{tgt['repo']} is not a repo grove works with here: nothing is done.")
+        repo, n, sha = known[0], str(tgt["pr"]), tgt["sha"]
+    entry = find_repo(repo or "")
+    pol = policy(entry) if entry else None
+    if not (pol and pol["autoReview"] and pol["autoReviewTiers"]):
+        raise Fail(f"{repo} has no autoReview and autoReviewTiers in its policy: there is nothing to run in full.")
+    n = pr_number(n or "")
+    slug = pr_slug(repo)
+    got, why = gh_json(["pr", "view", n, "-R", slug, "--json", "state,headRefOid,labels"])
+    if got is None:
+        raise Fail(f"Cannot read PR #{n} of {repo} ({why}).")
+    if got.get("state") != "OPEN":
+        raise Fail(f"PR #{n} is {str(got.get('state')).lower()}: no review to run.")
+    if sha and got.get("headRefOid") != sha:
+        raise Fail(f"PR #{n} is at {str(got.get('headRefOid'))[:8]} now, not {sha[:8]}: that button is for an older commit.")
+    if any(l.get("name") == "full-review" for l in got.get("labels") or []):
+        ok(f"PR #{n} already has the full-review label: the full review is queued.")
+        return
+    api = gh_label_api(gr)
+    try:
+        api("POST", f"/repos/{slug}/issues/{n}/labels", {"labels": ["full-review"]})
+    except gr.GitHubError as e:
+        if e.status == 404 or e.status == 422:  # the label does not exist yet: create it once, then add it
+            try:
+                api("POST", f"/repos/{slug}/labels", {"name": "full-review", "color": "0e8a16", "description": "Ask grove's review bot for the full review"})
+                api("POST", f"/repos/{slug}/issues/{n}/labels", {"labels": ["full-review"]})
+            except gr.GitHubError as e2:
+                raise Fail(f"Could not add the full-review label: {e2}")
+        else:
+            raise Fail(f"Could not add the full-review label: {e}")
+    ok(f"Added the full-review label to PR #{n} of {repo}: the watcher queues the full review of {str(got.get('headRefOid'))[:8]}.")
+
+
 def cmd_review_record(a) -> None:
     """grove review-record [<repo>]: per repo, how many PRs triage would have skipped or light-reviewed, and the misses."""
     gr = sibling_module("grove_review")
@@ -7311,6 +7397,18 @@ def gh_label_api(gr):
             raise gr.GitHubError(int(next(g for g in m.groups() if g)) if m else 0, err.strip())
         return json.loads(p.stdout) if (p.stdout or "").strip() else {}
     return api
+
+
+def review_check_run(gr, poster, where: str, head: str, mode: str, why: str) -> None:
+    """The App's check run with the Run full review action, on a skipped or light-reviewed head. Never raises and
+    never changes the review: without checks: write the label still works."""
+    if not poster:
+        return
+    try:
+        poster.check_run(where, head, mode, why)
+        dim("  check run: posted, with a Run full review action.")
+    except (gr.GitHubError, ValueError) as e:
+        warn(f"No check run with the Run full review action ({e}); the full-review label still asks for it. The App needs checks: write.")
 
 
 def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, current: list[str], post: bool) -> None:
@@ -7457,6 +7555,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
         skip_noted(where, n, head)
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        review_check_run(gr, poster, where, head, "skip", decision[1])
         review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     else:
@@ -7523,6 +7622,8 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
         bot_review_remember(where, n, head, parsed["blockers"])
         ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
+        if mode == "light":
+            review_check_run(gr, poster, where, head, "light", decision[1])
         review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     import tempfile
@@ -13491,6 +13592,11 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
+    sp = add("review-press", cmd_review_press, "what pressing Run full review does: label the PR full-review so the watcher queues the full review")
+    sp.add_argument("repo", nargs="?", help=repo_help); sp.add_argument("pr", nargs="?", help="the PR's number")
+    sp.add_argument("--sha", metavar="<sha>", help="only while the PR is still at this commit")
+    sp.add_argument("--webhook", action="store_true", help="read a check_run webhook from stdin instead (the bridge passes it), verified by --signature and GROVE_REVIEW_WEBHOOK_SECRET")
+    sp.add_argument("--signature", metavar="sha256=<hex>", help="the webhook's X-Hub-Signature-256")
     sp = add("review-record", cmd_review_record, "per repo: PRs triage would have skipped or light-reviewed, and how many the full review requested changes on")
     sp.add_argument("repo", nargs="?", help="only this repo (default: every repo in the record)")
     sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")

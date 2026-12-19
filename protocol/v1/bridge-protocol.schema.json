@@ -898,6 +898,50 @@
             ]
           }
         },
+        "botSkipped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "number": {
+                "type": "number"
+              },
+              "sha": {
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "skip",
+                  "light"
+                ]
+              },
+              "why": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "grove",
+              "repo",
+              "number",
+              "sha",
+              "mode",
+              "title",
+              "url"
+            ]
+          }
+        },
         "notes": {
           "type": "array",
           "items": {

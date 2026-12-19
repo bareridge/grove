@@ -679,7 +679,7 @@ class FakeGitHub:
         import http.server
         import threading
         self.calls, self.reviews, self.pub, self.refuse_comments = [], [], pubkey, False
-        self.repo_labels, self.pr_labels, self.labels_status = {}, [], 200
+        self.repo_labels, self.pr_labels, self.labels_status, self.checks_status = {}, [], 200, 200
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -732,6 +732,8 @@ class FakeGitHub:
                     return 404, {}
                 self.pr_labels.remove(name)
                 return 200, []
+        if method == "POST" and path.endswith("/check-runs"):
+            return (403, {"message": "Resource not accessible by integration"}) if self.checks_status == 403 else (201, {"id": 9})
         if method == "POST" and path.endswith("/comments"):
             return 201, {"id": 1}
         if method == "GET" and _re.search(r"/pulls/\d+/reviews", path):
@@ -1899,3 +1901,113 @@ def test_review_expect_head_stops_without_reviewing_when_head_moves(sb, pr):
     assert not (sb.root / "brief.txt").exists()
     assert not (sb.bin / "posted.md").exists()
     assert sum(line.startswith("pr view 12 ") for line in sb.gh_calls()) == 2
+
+
+# --- the Run full review button (GH-104) -----------------------------------------------------
+
+def test_the_check_run_is_neutral_and_carries_the_action():
+    p = gr.check_run_payload("a" * 40, "skip", "spam")
+    assert p["conclusion"] == "neutral" and p["status"] == "completed" and p["head_sha"] == "a" * 40
+    assert [x["identifier"] for x in p["actions"]] == [gr.ACTION_ID] and p["actions"][0]["label"] == "Run full review"
+    assert len(p["actions"][0]["label"]) <= 20 and len(p["actions"][0]["description"]) <= 40 and len(gr.ACTION_ID) <= 20
+    assert "not an approval" in p["output"]["summary"]
+
+
+def test_a_webhook_signature_is_checked_in_constant_time_and_never_without_a_secret():
+    import hashlib
+    import hmac
+    body = b'{"a": 1}'
+    good = "sha256=" + hmac.new(b"s3", body, hashlib.sha256).hexdigest()
+    assert gr.verify_signature("s3", body, good)
+    assert not gr.verify_signature("s3", body + b" ", good) and not gr.verify_signature("other", body, good)
+    assert not gr.verify_signature("", body, good) and not gr.verify_signature("s3", body, "") and not gr.verify_signature("s3", body, good[7:])
+
+
+def press_payload(**over):
+    p = {"action": "requested_action", "requested_action": {"identifier": gr.ACTION_ID},
+         "check_run": {"name": gr.CHECK_NAME, "head_sha": "b" * 40, "pull_requests": [{"number": 12}]},
+         "repository": {"full_name": "owner/demo"}}
+    p.update(over)
+    return p
+
+
+def test_only_a_pressed_run_full_review_is_a_press():
+    assert gr.press_target(press_payload()) == {"repo": "owner/demo", "pr": 12, "sha": "b" * 40}
+    for bad in (press_payload(action="created"), press_payload(requested_action={"identifier": "other"}),
+                press_payload(check_run={"name": "ci", "head_sha": "b" * 40, "pull_requests": [{"number": 12}]}),
+                press_payload(check_run={"name": gr.CHECK_NAME, "head_sha": "b" * 40, "pull_requests": []}),
+                press_payload(repository={"full_name": "no-slash"}), []):
+        with pytest.raises(ValueError):
+            gr.press_target(bad)
+
+
+def test_bot_skipped_lists_only_open_heads_still_skipped_or_light():
+    row = lambda pr, sha, mode, at=0: {"repo": "r", "pr": pr, "sha": sha, "mode": mode, "why": "w", "would": mode, "at": at}  # noqa: E731
+    rows_ = [row(1, "a", "skip"), row(2, "b", "light"), row(2, "b", "full"), row(3, "c", "skip"), row(4, "d", "light"), row(5, "e", "skip")]
+    got = gr.bot_skipped(rows_, {("r", 1): "a", ("r", 2): "b", ("r", 3): "moved", ("r", 4): "d"})
+    assert [(x["pr"], x["mode"]) for x in got] == [(1, "skip"), (4, "light")]  # 2 got its full review, 3 moved on, 5 is closed
+
+
+@pytest.fixture
+def press(tiers, pr):
+    tiers.repos[0]["url"] = "https://github.com/owner/demo.git"
+    tiers.save_repos()
+    tier_on(tiers)
+    tiers.set_pr(12, state="OPEN", headRefOid=pr, labels=[], title="Add f")
+    return tiers
+
+
+def api_calls(sb):
+    log = sb.bin / "gh-calls.log"
+    return [l for l in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []) if l.startswith("api -X POST")]
+
+
+def test_pressing_the_button_labels_the_pr_full_review(press, pr):
+    r = press.grove("review-press", "demo", "12", "--sha", pr)
+    assert "Added the full-review label" in r.out
+    assert any("/issues/12/labels" in c for c in api_calls(press))
+
+
+def test_a_press_on_an_older_head_a_closed_pr_or_an_already_labelled_pr_does_nothing(press, pr):
+    assert "older commit" in press.grove("review-press", "demo", "12", "--sha", "0" * 40, ok=False).err
+    press.set_pr(12, state="MERGED", headRefOid=pr, labels=[], title="Add f")
+    assert "no review to run" in press.grove("review-press", "demo", "12", ok=False).err
+    press.set_pr(12, state="OPEN", headRefOid=pr, labels=[{"name": "full-review"}], title="Add f")
+    assert "already has" in press.grove("review-press", "demo", "12").out
+    assert not api_calls(press)
+
+
+def test_a_repo_without_the_tiers_has_nothing_to_run_in_full(tiers, pr):
+    tiers.set_pr(12, state="OPEN", headRefOid=pr, labels=[], title="Add f")
+    assert "autoReviewTiers" in tiers.grove("review-press", "demo", "12", ok=False).err
+
+
+def test_a_signed_webhook_press_is_acted_on_and_a_forged_one_is_not(press, pr):
+    import hashlib
+    import hmac
+    body = json.dumps(press_payload(check_run={"name": gr.CHECK_NAME, "head_sha": pr, "pull_requests": [{"number": 12}]})).encode()
+    press.env[gr.WEBHOOK_SECRET_ENV] = "whsec"
+    sig = "sha256=" + hmac.new(b"whsec", body, hashlib.sha256).hexdigest()
+    bad = press.grove("review-press", "--webhook", "--signature", "sha256=" + "0" * 64, input=body.decode(), ok=False)
+    assert "signature does not verify" in bad.err and not api_calls(press)
+    assert "Added the full-review label" in press.grove("review-press", "--webhook", "--signature", sig, input=body.decode()).out
+    assert any("/issues/12/labels" in c for c in api_calls(press))
+
+
+def test_a_skipped_pr_gets_a_check_run_with_the_action_and_a_missing_checks_permission_is_only_said(tiers, pr, app, monkeypatch):
+    tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    r = tiers.grove("review", "demo", "12", "--post")
+    runs = [c for c in app.calls if c[0] == "POST" and c[1].endswith("/check-runs")]
+    assert len(runs) == 1 and runs[0][3]["head_sha"] == pr and runs[0][3]["actions"][0]["identifier"] == gr.ACTION_ID
+    assert "Posted a skip note" in r.out
+
+
+def test_a_refused_check_run_never_stops_the_skip_note(tiers, pr, app):
+    tiers.grove("policy", "demo", "--set", "autoReviewTiers=true")
+    tiers.set_pr(12, title="Add f", headRefOid=pr, body="", baseRefName="edge", author={"login": "stranger"}, isCrossRepository=False,
+                 labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[{"conclusion": "SUCCESS", "name": "t"}])
+    app.checks_status = 403
+    r = tiers.grove("review", "demo", "12", "--post")
+    assert "Posted a skip note" in r.out and "checks: write" in r.err + r.out

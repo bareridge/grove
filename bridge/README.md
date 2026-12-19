@@ -386,6 +386,7 @@ It prints the https form (`https://<machine>.<tailnet>.ts.net/share/prompt?...`,
 | --- | --- | --- |
 | `GM_SHARE` | on | `off` is the kill switch: no extension, no links of either kind |
 | `GM_SHARE_WATCH` | off | `on` allows watch links |
+| `GM_REVIEW_WEBHOOK_SECRET` | unset | the review bot's GitHub App webhook secret: turns on `POST /review/webhook` (the Run full review button), the one path served with no tailnet login and guarded by the signature alone; expose only that path (`tailscale funnel --set-path`) |
 | `GM_SHARE_DIR` | `~/.config/grove-bridge/share` | The prompt key (`prompt.key`) and the watch links (`watch-links.json`, token hashes only) |
 | `GM_PUBLIC_URL` | the address the client came in on | The https address put in links |
 

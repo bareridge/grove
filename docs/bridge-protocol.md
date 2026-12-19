@@ -465,6 +465,7 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 | `rows` | `GroveRow[]` | The worktrees |
 | `reviews` | `{grove, repo, number, title, url, author, draft}[]` | PRs waiting for my review (each once, from the first grove that has it) |
 | `mine` | `{grove, repo, number, title, url, review, draft, failing}[]` | My open PRs (each once) |
+| `botSkipped` | `{grove, repo, number, sha, mode, why, title, url}[]?` | The open PRs the review bot skipped (`mode` `skip`) or light-reviewed (`light`) at their current head, in a repo with `autoReview` and `autoReviewTiers`. Absent when there are none; act on one with `review-press`. Each once |
 | `notes` | `string[]` | What couldn't be read, to show as is (`review requests not read: ...`), prefixed with the grove's name when there are several |
 | `load` | `object`, optional | The machine's load as grove reports it (`grove load --json`: `freeMemoryMB`, `agents`, `room`, ...), passed on unchanged for other machines' groves to balance work (`--machine auto`); from the first grove that sends one, absent when none does |
 
@@ -514,6 +515,7 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `new-quick` | `repo`, `name` (1–40 letters, digits, hyphens) | `grove new-quick <repo> <name>` |
 | `new-ticket` | `repo`, `key` (`GH-12`, `#12`, `12` or `PROJ-123`), `name?` | `grove new-ticket <repo> <key> [<name>]` |
 | `new-review` | `repo`, `number` (a PR number, digits) | `grove new-review <repo> <number>` |
+| `review-press` | `repo`, `number` (a PR number, digits), `sha?` (hex: only while the PR is still at it) | `grove review-press <repo> <number> [--sha <sha>]`: the Run full review button, which labels the PR `full-review` so the watcher queues the full review. grove refuses a repo without `autoReviewTiers`, a closed PR and a head that moved |
 | `issue-new` | `repo` (tracked in GitHub Issues), `title` (1–200), `body?` (up to 8,000), `start?: true`, `name?` | `gh issue create` (assigned to me); with `start`, then `new-ticket` for it. `out` is the issue's URL, or what starting it said |
 | `open` | `repo`, `folder` | `grove open <repo> <folder> --no-focus` |
 | `close` | `repo`, `folder` | `grove close <repo> <folder>`: park it, closing its workspace |
@@ -798,6 +800,7 @@ A bridge's core is everything above and below this section but [Notifications](#
 | `preview` | [Previews](#previews): `preview.*`, and `preview.ports`, `preview` back; a listener of its own | only when the bridge runs with `GM_PREVIEW=1` |
 | `mcp` | [MCP](#mcp): no WebSocket messages; the HTTP endpoint `/mcp` | unless the bridge runs with `GM_MCP=off` |
 | `diff` | [Turn diffs](#turn-diffs): `diff.get`, and `diff` back | unless the bridge runs with `GM_DIFF=off` |
+| `review` | [The review webhook](#post-reviewwebhook): no WebSocket messages; the HTTP endpoint `/review/webhook` | only when the bridge runs with `GM_REVIEW_WEBHOOK_SECRET` set |
 | `share` | [Share links](#share-links): `share.*`, and `share.prompt`, `share.draft`, `share.link`, `share.links` back; the pages `/share/prompt` and `/share/watch` | unless the bridge runs with `GM_SHARE=off`; watch links only with `GM_SHARE_WATCH=on` |
 
 ## Notifications
@@ -1500,6 +1503,13 @@ Uploads are kept for 7 days in `~/.cache/grove-mobile/uploads` (`GM_UPLOAD_DIR`;
 ### `POST /share/watch/message`
 
 *Provided by the `share` extension.* Header `X-Share-Token`, body `{"text": string}`. `202` `{"id", "state"}`: waiting for the owner. `400` (empty, over 2,000 characters, not JSON), `404`, `403` as above, `413` (over 16 KB), `429` (3 waiting already).
+
+### `POST /review/webhook`
+
+*Provided by the `review` extension, only when `GM_REVIEW_WEBHOOK_SECRET` is set.* GitHub's `check_run` webhook, sent when someone presses **Run full review** on the review bot's check run. **The one path a bridge serves with no tailnet login**: it answers before the login and Origin checks, because GitHub is not on the tailnet (expose just this path, for example with `tailscale funnel --set-path /review/webhook <port>`; never the whole bridge). Its only guard is the `X-Hub-Signature-256` header, an HMAC-SHA256 of the raw body made with the App's webhook secret, which must equal `GM_REVIEW_WEBHOOK_SECRET`.
+
+- `POST` only (`405`); a body over 64 KB is `413`; a missing or wrong signature, or no secret, is `401` and nothing runs.
+- Any event but `check_run` is `204` and dropped (GitHub's `ping` too). A `check_run` runs `grove review-press --webhook`, which verifies the signature again, checks the repo is one grove works with and has `autoReview` and `autoReviewTiers`, the PR is open and still at the head the button was on, then adds the `full-review` label. `202` whatever grove decided; its reason is in the bridge's log.
 
 ### `GET /app-release`
 
