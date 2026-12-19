@@ -957,6 +957,30 @@ def test_a_second_review_of_one_pr_at_once_is_refused(sb, pr, app):
     assert len(post_calls(app)) == 2 and not list(locks.iterdir())
 
 
+def test_concurrent_stale_review_lock_recovery_refuses_second_recoverer(sb, grove_mod, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setattr(grove_mod, "REVIEW_DIR", sb.home / ".grove" / "review")
+    lock_path = sb.home / ".grove" / "review" / "locks" / "o_r#5.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("999999999", encoding="utf-8")
+    real_unlink = Path.unlink
+    paused = []
+
+    def unlink_(self, *a, **k):
+        if self == lock_path and not paused:
+            paused.append(1)
+            with pytest.raises(grove_mod.Fail, match="already running|taking it over"):
+                with grove_mod.review_lock("o/r", "5"):
+                    pass
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink_)
+    monkeypatch.setattr(grove_mod, "PID_LOCK_GUARD_WAIT", 0.5)
+    with grove_mod.review_lock("o/r", "5"):
+        pass
+    assert paused == [1] and list(lock_path.parent.iterdir()) == []
+
+
 def test_a_fork_pr_is_read_only_nothing_is_installed_or_run(sb, pr):
     """GH-93: an outside fork's code never runs on the host: no install, and not the agent that may run commands."""
     sb.repos[0]["autoReview"] = True
