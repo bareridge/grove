@@ -1,14 +1,14 @@
 name: bridge tests
 
 # (This is the bridge's half of the repo: grove's own tests are test.yml, and each skips the other's files.)
-# Every pull request and every push to main or edge. Linux runs everything; Windows runs
+# Every pull request and every push to main (edge pushes run these through Edge release). Linux runs everything; Windows runs
 # `bun test` again, because the bridge runs on Windows too and some failures only show up
 # there (named pipes, spawning the fake herdr CLI, slow process start-up).
 on:
   pull_request:
     paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
   push:
-    branches: [main, edge]
+    branches: [main]
     paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
   # The release workflow runs these first, on the tagged commit.
   workflow_call:
