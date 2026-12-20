@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -24,6 +25,8 @@ b64 = base64.b64decode
 
 @pytest.fixture
 def sock():
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("the bridge's local socket is a Unix socket")
     d = Path(tempfile.mkdtemp(prefix="gs", dir="/tmp"))
     yield d / "s.sock"
     shutil.rmtree(d, ignore_errors=True)
