@@ -13,7 +13,7 @@ export interface BrowserVault {
   /** A browser asks a phone to approve a copy of the unseal key behind `device`'s passkey, sealed to `recipient`. */
   enroll(a: { device: string; recipient: string; recipient2?: string; detail: string }): Promise<{ id: string; expires: number; nonce: string; claim: string } | { error: string }>;
   /** `key` (the phone's box) is given for every poll while `ready`, until the asker confirms or the hold lapses. */
-  enrollState(id: string): { state: "waiting" | "ready" | "denied" | "expired" | "done"; key?: string };
+  enrollState(id: string): { state: "waiting" | "ready" | "denied" | "expired" | "done"; key?: string; seal?: string };
   /** The asker holds its wrapped copy: only now is the passkey enabled and the box dropped. False for a wrong claim, a lapsed hold or a passkey that is gone. */
   enrollConfirm(id: string, claim: unknown): Promise<boolean>;
   /** Switches a passkey's vault off for every browser that has it. False when it wasn't on. */

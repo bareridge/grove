@@ -99,10 +99,10 @@ async function enableOnce(p) {
     say("Touch your passkey...");
     const mine = await newBoxKey();
     const { challenge } = await api("/secret/vault/enroll/begin", { credentialId: p.credentialId });
-    const got = await assertion(await challengeOf(enrollText(p.credentialId, challenge, mine.publicKey)), [p.credentialId], true);
+    const got = await assertion(await challengeOf(enrollText(p.credentialId, challenge, mine.publicKey, mine.kem?.publicKey)), [p.credentialId], true);
     // Nothing has been asked of the bridge or the phone yet: a passkey without PRF stops here, as before.
     if (!got.prf || got.prf.byteLength !== 32) return say("This passkey or browser can't do PRF, so the vault stays on the phone. (A security key registered before Grove asked for PRF has to be registered again.)", true);
-    const ask = await api("/secret/vault/enroll", { credentialId: p.credentialId, recipient: mine.publicKey, ...got.proof });
+    const ask = await api("/secret/vault/enroll", { credentialId: p.credentialId, recipient: mine.publicKey, ...(mine.kem ? { recipient2: mine.kem.publicKey } : {}), ...got.proof });
     // The code comes from this page's own key, never from the bridge: the phone derives it from the key it was asked to seal to.
     $("match").textContent = await matchCode(mine.publicKey);
     $("matchbox").hidden = false;
@@ -112,7 +112,7 @@ async function enableOnce(p) {
       await new Promise((r) => setTimeout(r, 1500));
       const s = await api(`/secret/vault/enroll/${encodeURIComponent(ask.id)}`);
       if (s.state === "ready") {
-        const key = dec.decode(await openBox(s.key, mine, ask.id, ask.nonce));
+        const key = dec.decode(await openBox(s.key, mine, ask.id, ask.nonce, s.seal));
         if (!UNSEAL_KEY.test(key)) throw new Error("key");
         await saveCopy(p.credentialId, await wrap(key, got.prf, p.credentialId, location.origin));
         // The bridge enables the passkey only on this: a copy it never heard about is dropped again.
@@ -173,7 +173,7 @@ async function answerOnce(id, value, file) {
   const res = await api(`/secret/${encodeURIComponent(id)}/unseal`, { credentialId: got.credentialId, ...parts, ...got.proof });
   if (!res.ok) throw new Error(res.error || "refused");
   if (res.value && step.back) {
-    const opened = await openBox(res.value, step.back, req.id, req.nonce);
+    const opened = await openBox(res.value, step.back, req.id, req.nonce, res.seal);
     res.value = res.kind === "file" ? opened : dec.decode(opened); // a file stays bytes
   }
   return res;

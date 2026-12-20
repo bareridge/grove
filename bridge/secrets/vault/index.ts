@@ -163,7 +163,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
       if (typeof file === "string") return file;
       if (file && op !== "store") return "Only a store takes a file.";
       // `seal` says the boxes this answer carries are v2; only a request that offered `vaultKey2` may be answered so.
-      if (m.seal !== undefined && (m.seal !== VAULT_VERSION_V2 || !req.vaultKey2)) return "That request didn't offer that seal.";
+      if (m.seal !== undefined && (m.seal !== VAULT_VERSION_V2 || !(op === "enroll" ? req.recipient2 : req.vaultKey2))) return "That request didn't offer that seal.";
       const v2 = m.seal === VAULT_VERSION_V2;
       const keyBytes = sealedBytes(m.key, false, v2);
       const valueBytes = sealedBytes(m.value, !!file, v2);
@@ -206,7 +206,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     };
 
     /** A browser's ask to use the vault: the box the phone sealed to the browser's key, once it has, until the page fetches it. */
-    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; expires: number; keepUntil: number; cancel?: () => void }>();
+    const enrolls = new Map<string, { device: string; claim: string; state: "waiting" | "ready" | "denied" | "expired" | "done"; cipher?: string; seal?: string; expires: number; keepUntil: number; cancel?: () => void }>();
     /** How long an approved box waits for the page to fetch it and confirm (a lost response or a reload shouldn't cost a phone approval). */
     const KEEP_BOX_MS = 5 * 60_000;
 
@@ -231,6 +231,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
           // Only one still waiting: an enrollment that was switched off (denied) meanwhile is never revived by a late approval.
           if (e && e.state === "waiting") {
             e.cipher = m.key as string;
+            e.seal = m.seal === VAULT_VERSION_V2 ? VAULT_VERSION_V2 : undefined;
             e.state = "ready";
             e.keepUntil = Date.now() + KEEP_BOX_MS;
           }
@@ -336,7 +337,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
             e.state = "expired";
             return { state: "expired" };
           }
-          return { state: "ready", key: e.cipher };
+          return { state: "ready", key: e.cipher, ...(e.seal ? { seal: e.seal } : {}) };
         }
         return { state: e.state };
       },
