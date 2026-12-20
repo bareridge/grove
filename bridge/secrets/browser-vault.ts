@@ -11,7 +11,7 @@ export interface BrowserVault {
   /** A browser starts a `store`, `reveal`, `list` or `forget` of its own: no push to the phones. */
   open(op: string, name: string | undefined): Promise<{ id: string; expires: number } | { error: string }>;
   /** A browser asks a phone to approve a copy of the unseal key behind `device`'s passkey, sealed to `recipient`. */
-  enroll(a: { device: string; recipient: string; detail: string }): Promise<{ id: string; expires: number; nonce: string; claim: string } | { error: string }>;
+  enroll(a: { device: string; recipient: string; recipient2?: string; detail: string }): Promise<{ id: string; expires: number; nonce: string; claim: string } | { error: string }>;
   /** `key` (the phone's box) is given for every poll while `ready`, until the asker confirms or the hold lapses. */
   enrollState(id: string): { state: "waiting" | "ready" | "denied" | "expired" | "done"; key?: string };
   /** The asker holds its wrapped copy: only now is the passkey enabled and the box dropped. False for a wrong claim, a lapsed hold or a passkey that is gone. */

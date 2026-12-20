@@ -169,6 +169,6 @@ export function checkRegistration(
 export const ENROLL_VERSION = "grove-vault-enroll-v1";
 
 /** What a passkey's assertion signs to ask for the vault in its browser: the passkey, the bridge's one-time challenge and the page's one-time X25519 key (base64). */
-export function enrollText(a: { credentialId: string; challenge: string; recipient: string }): string {
-  return [ENROLL_VERSION, a.credentialId, a.challenge, a.recipient].join("\n");
+export function enrollText(a: { credentialId: string; challenge: string; recipient: string; recipient2?: string }): string {
+  return [ENROLL_VERSION, a.credentialId, a.challenge, a.recipient, ...(a.recipient2 ? ["recipient2", a.recipient2] : [])].join("\n");
 }
