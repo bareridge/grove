@@ -1,7 +1,7 @@
 // The request page: shows what is asked, seals the typed value in this browser, has the passkey
 // approve it, and sends the sealed bytes. The value is read from the box once, sealed, and the box
 // cleared; it isn't stored, logged, put in the URL or sent as it is. Errors are fixed messages.
-import { b64url, challengeFor, seal, unb64 } from "./seal.js";
+import { b64url, challengeFor, sealFor, unb64 } from "./seal.js";
 
 const $ = (id) => document.getElementById(id);
 const parts = location.pathname.split("/").filter(Boolean);
@@ -173,13 +173,13 @@ $("form").addEventListener("submit", async (e) => {
         // A file: read into memory only, sealed as its raw bytes; its name is sent beside the ciphertext, signed with it.
         const bytes = new Uint8Array(await picked.arrayBuffer());
         file = { kind: "file", filename: picked.name.split(/[\\/]/).pop() };
-        sealed = await seal(bytes, req.pubkey, req.id, req.nonce);
-      } else sealed = await seal(box.value, req.pubkey, req.id, req.nonce);
+        sealed = await sealFor(bytes, req);
+      } else sealed = await sealFor(box.value, req);
     } finally {
       box.value = ""; // the plain value leaves the page here
       $("file").value = "";
     }
-    const { challenge } = await challengeFor(req, sealed, file);
+    const { challenge } = await challengeFor(req, sealed.ciphertext, file, sealed.seal);
     say("Approve with your passkey...");
     const got = await navigator.credentials.get({
       publicKey: {
@@ -197,7 +197,8 @@ $("form").addEventListener("submit", async (e) => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         credentialId: b64url(new Uint8Array(got.rawId)),
-        ciphertext: sealed,
+        ciphertext: sealed.ciphertext,
+        ...(sealed.seal ? { seal: sealed.seal } : {}),
         ...(file ?? {}),
         authenticatorData: b64url(new Uint8Array(a.authenticatorData)),
         clientDataJSON: b64url(new Uint8Array(a.clientDataJSON)),
