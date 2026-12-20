@@ -6,7 +6,7 @@
 // path like op://Grove/item/field), never what it holds, appears anywhere but the reply
 // to the requester.
 import { createHash } from "node:crypto";
-import { fileMeta, fingerprint, hashOf, inputText, NAME, rawRequesterKey, sealedBytes, type FileMeta } from "./input";
+import { fileMeta, fingerprint, hashOf, INPUT_VERSION_V2, inputText, NAME, rawKemKey, rawRequesterKey, sealedBytes, type FileMeta } from "./input";
 import { approvalText, verifySignature, type DeviceKeys } from "./keys";
 import { challengeOf, PASSKEY_REFUSED, verifyAssertion, type PasskeyRecord } from "./passkey";
 
@@ -24,6 +24,8 @@ export interface PendingRequest {
   label?: string;
   /** Input only: the asker's X25519 public key (base64) and its fingerprint, which the asker prints too. */
   pubkey?: string;
+  /** Input only, when the asker offers `grove-input-v2`: its ML-KEM-768 encapsulation key (base64). The fingerprint stays the X25519 key's. */
+  pubkey2?: string;
   /** Input: the asker's key's fingerprint. Vault: the fingerprint of `vaultKey`. */
   fingerprint?: string;
   /** Input only: the asker wants a file (`want: "file"`): a phone leads with "choose a file". A phone may still send text. */
@@ -55,7 +57,7 @@ export interface PendingRequest {
  * What the asker is told: the value (1Password), the ciphertext only the asker can open
  * (input), or why not.
  */
-export type Outcome = { ok: true; value: string } | { ok: true; approved: true; device: string; request: string } | { ok: true; ciphertext: string; fingerprint: string; device: string; request: string; nonce: string; kind?: "file"; filename?: string } | { ok: true; value: string; kind: "file"; filename: string } | { ok: false; error: string };
+export type Outcome = { ok: true; value: string } | { ok: true; approved: true; device: string; request: string } | { ok: true; ciphertext: string; fingerprint: string; device: string; request: string; nonce: string; seal?: "grove-input-v2"; kind?: "file"; filename?: string } | { ok: true; value: string; kind: "file"; filename: string } | { ok: false; error: string };
 
 /** One line of the audit trail. It never has a value. */
 export interface AuditEntry {
@@ -129,6 +131,8 @@ export interface InputAsker {
   reason: string;
   /** The asker's X25519 public key, base64. */
   pubkey: string;
+  /** The asker's ML-KEM-768 encapsulation key (base64), to offer `grove-input-v2`. */
+  pubkey2?: unknown;
   /** `"file"`: the asker wants a file (a hint for the phone's screen, nothing more). */
   want?: unknown;
   worktree: string;
@@ -235,9 +239,12 @@ export class Broker {
     if (typeof a.name !== "string" || !NAME.test(a.name)) return none("The name is an environment variable's: letters, digits and _, not starting with a digit.");
     const raw = rawRequesterKey(a.pubkey);
     if (!raw) return none("The public key is an X25519 key: 32 raw bytes, base64.");
+    // `pubkey2` is optional: an asker that doesn't know v2 sends none. One that does and sends something malformed is refused, not downgraded.
+    const kem = a.pubkey2 === undefined ? null : rawKemKey(a.pubkey2);
+    if (a.pubkey2 !== undefined && !kem) return none("pubkey2 is an ML-KEM-768 encapsulation key: 1184 raw bytes, base64.");
     if (!this.o.keys.list.length) return none("No phone is paired to approve secrets on this bridge.");
     return this.enqueue(
-      { kind: "input", ref: "", name: a.name, label: (typeof a.label === "string" && a.label.trim() ? a.label : a.name).slice(0, 60), pubkey: a.pubkey, fingerprint: fingerprint(raw), ...(a.want === "file" ? { want: "file" as const } : {}), reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command },
+      { kind: "input", ref: "", name: a.name, label: (typeof a.label === "string" && a.label.trim() ? a.label : a.name).slice(0, 60), pubkey: a.pubkey, ...(kem ? { pubkey2: a.pubkey2 as string } : {}), fingerprint: fingerprint(raw), ...(a.want === "file" ? { want: "file" as const } : {}), reason: a.reason, worktree: a.worktree, agent: a.agent, command: a.command },
       this.inputTtl,
     );
   }
@@ -267,7 +274,7 @@ export class Broker {
   }
 
   /** Opens a pending request for the phones to answer. */
-  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "fingerprint" | "want" | "what" | "detail" | "phoneOnly" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
+  private enqueue(b: Pick<PendingRequest, "kind" | "ref" | "name" | "label" | "pubkey" | "pubkey2" | "fingerprint" | "want" | "what" | "detail" | "phoneOnly" | "op" | "vaultKey" | "recipient" | "reason" | "worktree" | "agent" | "command">, ttl: number, tell = true) {
     const id = crypto.randomUUID();
     const req: PendingRequest = {
       id,
@@ -373,7 +380,7 @@ export class Broker {
    * hash) as this request states them. The ciphertext goes to the asker as it came: the
    * bridge can't open it and keeps nothing of it. Returns the refusal, or null.
    */
-  provide(m: { request?: unknown; device?: unknown; ciphertext?: unknown; signature?: unknown; kind?: unknown; filename?: unknown }): string | null {
+  provide(m: { request?: unknown; device?: unknown; ciphertext?: unknown; signature?: unknown; kind?: unknown; filename?: unknown; seal?: unknown }): string | null {
     const refuse = (why: string, w?: Waiting, device?: string) => {
       this.o.audit({ at: this.now(), event: "refused", request: typeof m.request === "string" ? m.request : undefined, name: w?.req.name, device, note: why });
       return why;
@@ -386,14 +393,16 @@ export class Broker {
     if (!device) return refuse("That device isn't registered.", w);
     const file = fileMeta(m);
     if (typeof file === "string") return refuse(file, w, device.id);
-    const bytes = sealedBytes(m.ciphertext, !!file);
+    const v2 = m.seal === undefined ? false : m.seal === INPUT_VERSION_V2 && !!w.req.pubkey2;
+    if (m.seal !== undefined && !v2) return refuse("That request didn't offer that seal.", w, device.id);
+    const bytes = sealedBytes(m.ciphertext, !!file, v2);
     if (!bytes) return refuse(file ? "The ciphertext isn't a sealed file (base64 of the phone's key, iv and AES-GCM output, a file of at most 64 KiB)." : "The ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", w, device.id);
-    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes), file });
+    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes), file, version: v2 ? INPUT_VERSION_V2 : undefined });
     if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
 
     this.drop(w.req.id);
     this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id });
-    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce, ...(file ? { ...file } : {}) });
+    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce, ...(v2 ? { seal: INPUT_VERSION_V2 } : {}), ...(file ? { ...file } : {}) });
     return null;
   }
 
@@ -405,7 +414,7 @@ export class Broker {
    * (the audit trail says which check) and nothing is handed over. Returns the refusal, or null.
    */
   async providePasskey(
-    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; seal?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
     origin: string,
   ): Promise<string | null> {
     return this.providePasskeyFor(m, (id) => {
@@ -420,14 +429,14 @@ export class Broker {
    * it was approved for: the assertion must be for that origin, never one the message names.
    */
   async provideLinked(
-    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; seal?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
     find: (credentialId: unknown) => PasskeyFound | undefined,
   ): Promise<string | null> {
     return this.providePasskeyFor(m, find);
   }
 
   private async providePasskeyFor(
-    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
+    m: { request?: unknown; credentialId?: unknown; ciphertext?: unknown; seal?: unknown; kind?: unknown; filename?: unknown; authenticatorData?: unknown; clientDataJSON?: unknown; signature?: unknown },
     find: (credentialId: unknown) => PasskeyFound | undefined,
   ): Promise<string | null> {
     const refuse = (why: string, w?: Waiting, device?: string) => {
@@ -442,9 +451,11 @@ export class Broker {
     if (!device) return refuse("that passkey isn't registered", w);
     const file = fileMeta(m);
     if (typeof file === "string") return refuse("the file's kind or name isn't well formed", w, device.id);
-    const bytes = sealedBytes(m.ciphertext, !!file);
+    const v2 = m.seal === undefined ? false : m.seal === INPUT_VERSION_V2 && !!w.req.pubkey2;
+    if (m.seal !== undefined && !v2) return refuse("that request didn't offer that seal", w, device.id);
+    const bytes = sealedBytes(m.ciphertext, !!file, v2);
     if (!bytes) return refuse("the ciphertext isn't a sealed value", w, device.id);
-    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes), file });
+    const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes), file, version: v2 ? INPUT_VERSION_V2 : undefined });
     const v = verifyAssertion(device.key, { origin: device.origin, challenge: challengeOf(text), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
     if (!v.ok) return refuse(v.why, w, device.id);
 
@@ -452,7 +463,7 @@ export class Broker {
     // The counter moves in memory before anything awaits, so a replay of this assertion is refused at once.
     const saved = device.setCounter(v.counter);
     this.o.audit({ at: this.now(), event: "provided", request: w.req.id, name: w.req.name, worktree: w.worktree, device: device.id, note: device.note });
-    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce, ...(file ? { ...file } : {}) });
+    w.settle({ ok: true, ciphertext: m.ciphertext as string, fingerprint: w.req.fingerprint ?? "", device: device.id, request: w.req.id, nonce: w.req.nonce, ...(v2 ? { seal: INPUT_VERSION_V2 } : {}), ...(file ? { ...file } : {}) });
     await saved.catch(() => {});
     return null;
   }

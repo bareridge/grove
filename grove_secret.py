@@ -32,6 +32,11 @@ AES-256-GCM(value, tag), the key being HKDF-SHA256 of the shared secret, salted 
 recipient public keys, info "grove-input-v1\n<request id>", the associated data "<request id>\n<nonce>".
 docs/bridge-protocol.md in grove-bridge carries the same text.
 
+Where the cryptography package has ML-KEM, the ask also carries "pubkey2" (the 1184-byte ML-KEM-768 encapsulation
+key, base64); the fingerprint stays the X25519 key's. A phone or browser that knows "grove-input-v2" (hybrid
+X25519 + ML-KEM-768, see docs/bridge-protocol.md) seals to both and the answer says "seal": "grove-input-v2";
+any other answers v1 exactly as before. GROVE_NO_PQ=1 turns the offer off.
+
 The socket is GROVE_SECRETS_SOCKET or GM_SECRETS_SOCKET (the bridge's own name for it), else
 $XDG_RUNTIME_DIR/grove-bridge/secrets.sock, else <GM_SECRETS_DIR, default
 ~/.config/grove-bridge/secrets>/secrets.sock: the bridge's own defaults.
@@ -87,6 +92,8 @@ EXIT_FAIL, EXIT_DENIED, EXIT_EXPIRED, EXIT_UNREACHABLE, EXIT_OFF = 1, 20, 21, 22
 WAIT_LIMIT = 150.0
 ASK_WAIT_LIMIT = 330.0
 SEAL_VERSION = "grove-input-v1"
+SEAL_VERSION_V2 = "grove-input-v2"  # hybrid X25519 + ML-KEM-768, offered next to v1 where this install supports it
+KEM_EK_LEN, KEM_CT_LEN = 1184, 1088
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LABEL_MAX = 100
@@ -208,6 +215,48 @@ def _crypto():
 def _box_key(shared: bytes, eph: bytes, recipient: bytes, request: str) -> bytes:
     hashes, _, _, _, _, HKDF = _crypto()
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + recipient, info=f"{SEAL_VERSION}\n{request}".encode()).derive(shared)
+
+
+def pq_available() -> bool:
+    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here)."""
+    if os.environ.get("GROVE_NO_PQ"):
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415, F401
+    except ImportError:
+        return False
+    return True
+
+
+def _box_key_v2(shared: bytes, kem_shared: bytes, eph: bytes, recipient: bytes, kem_pub: bytes, kem_ct: bytes, request: str) -> bytes:
+    hashes, _, _, _, _, HKDF = _crypto()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + recipient + kem_pub + kem_ct, info=f"{SEAL_VERSION_V2}\n{request}".encode()).derive(shared + kem_shared)
+
+
+def seal_v2(value: str | bytes, recipient: bytes, kem_pub: bytes, request: str, nonce: str) -> bytes:
+    """What a v2-capable phone does: `grove-input-v2`, ciphertext = epk (32) || ML-KEM ciphertext (1088) || iv (12) || sealed || tag."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+    _, serialization, X25519PrivateKey, X25519PublicKey, AESGCM, _ = _crypto()
+    eph = X25519PrivateKey.generate()
+    eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    kem_shared, kem_ct = mlkem.MLKEM768PublicKey.from_public_bytes(kem_pub).encapsulate()
+    key = _box_key_v2(eph.exchange(X25519PublicKey.from_public_bytes(recipient)), kem_shared, eph_pub, recipient, kem_pub, kem_ct, request)
+    iv = os.urandom(12)
+    return eph_pub + kem_ct + iv + AESGCM(key).encrypt(iv, value if isinstance(value, bytes) else value.encode("utf-8"), f"{request}\n{nonce}".encode())
+
+
+def unseal_bytes_v2(blob: bytes, private, kem_private, recipient: bytes, kem_pub: bytes, request: str, nonce: str) -> bytes:
+    """`unseal_bytes` for `grove-input-v2`; a SecretError, with no detail, when it does not open."""
+    _, _, _, X25519PublicKey, AESGCM, _ = _crypto()
+    try:
+        if len(blob) < 32 + KEM_CT_LEN + 12 + 16:
+            raise ValueError
+        eph_pub, kem_ct = blob[:32], blob[32:32 + KEM_CT_LEN]
+        iv, body = blob[32 + KEM_CT_LEN:44 + KEM_CT_LEN], blob[44 + KEM_CT_LEN:]
+        key = _box_key_v2(private.exchange(X25519PublicKey.from_public_bytes(eph_pub)), kem_private.decapsulate(kem_ct), eph_pub, recipient, kem_pub, kem_ct, request)
+        return AESGCM(key).decrypt(iv, body, f"{request}\n{nonce}".encode())
+    except Exception:  # noqa: BLE001 - whatever the failure, say nothing of the bytes
+        raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
 
 
 def seal(value: str | bytes, recipient: bytes, request: str, nonce: str) -> bytes:
@@ -354,11 +403,19 @@ def ask_secret(name: str, label: str = "", reason: str = "", sock: Path | None =
     _, serialization, X25519PrivateKey, _, _, _ = _crypto()
     private = X25519PrivateKey.generate()
     pub = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    kem_private = kem_pub = None
+    if pq_available():
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+        kem_private = mlkem.MLKEM768PrivateKey.generate()
+        kem_pub = kem_private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    shown = fingerprint(pub)  # the X25519 key's, as ever: v2 adds a key to it and changes nothing the phone shows
     if say:
-        say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {fingerprint(pub)}; "
+        say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {shown}; "
             "check the phone shows the same before sending.")
     msg = {"op": "ask", "name": name, "label": label, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd(),
            "pubkey": base64.b64encode(pub).decode("ascii"), "link": True}
+    if kem_pub:
+        msg["pubkey2"] = base64.b64encode(kem_pub).decode("ascii")  # offered next to the X25519 key: a phone that knows v2 uses both
     if want_file:
         msg["want"] = "file"
 
@@ -375,10 +432,15 @@ def ask_secret(name: str, label: str = "", reason: str = "", sock: Path | None =
     request, nonce = reply.get("request"), reply.get("nonce")
     if not isinstance(request, str) or not isinstance(nonce, str) or not request or not nonce:
         raise SecretError("The bridge's answer had no request id and nonce, which the sealed value is bound to.")
-    if reply.get("fingerprint") not in (None, fingerprint(pub)):
+    if reply.get("fingerprint") not in (None, shown):
         raise SecretError("The bridge answered for another key than this request's; nothing was released.")
     is_file, filename = _file_of(reply)
-    data = unseal_bytes(blob, private, pub, request, nonce)
+    if reply.get("seal") == SEAL_VERSION_V2:
+        if not kem_private:
+            raise SecretError("The answer was sealed with a scheme this request did not offer; nothing was released.")
+        data = unseal_bytes_v2(blob, private, kem_private, pub, kem_pub, request, nonce)
+    else:
+        data = unseal_bytes(blob, private, pub, request, nonce)
     if is_file and len(data) > FILE_MAX:
         raise SecretError("The file is bigger than 64 KiB; nothing was released.")
     return Secret(data, filename, is_file)

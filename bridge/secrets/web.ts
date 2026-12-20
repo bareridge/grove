@@ -244,7 +244,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         return fixed(400, PASSKEY_REFUSED);
       }
       // Forwarded as they came: this bridge neither opens nor changes them, and the peer checks them itself.
-      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, kind: m.kind, filename: m.filename, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
+      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, seal: m.seal, kind: m.kind, filename: m.filename, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
       if (r.t !== "ok") o.broker.record({ event: "refused", request: a, device: o.keys.passkeyByCredential(credentialId)?.id, note: "linked passkey: the peer refused it" });
       return r.t === "ok" ? json({ ok: true }) : fixed(400, PASSKEY_REFUSED);
     }
@@ -327,6 +327,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         machine: r.machine,
         fingerprint: r.fingerprint,
         pubkey: r.pubkey,
+        ...(r.pubkey2 ? { pubkey2: r.pubkey2 } : {}),
         ...(r.want ? { want: r.want } : {}),
         nonce: r.nonce,
         expires: r.expires,

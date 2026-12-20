@@ -108,7 +108,7 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     }
     if (m.op === "ask") {
       const text = (v: unknown, n: number) => (typeof v === "string" ? v.slice(0, n) : "");
-      const r = o.broker.ask({ name: m.name, label: text(m.label, 60), reason: text(m.reason, 300), pubkey: m.pubkey, want: m.want, worktree: where.worktree, agent: where.agent, command: peer.command });
+      const r = o.broker.ask({ name: m.name, label: text(m.label, 60), reason: text(m.reason, 300), pubkey: m.pubkey, pubkey2: m.pubkey2, want: m.want, worktree: where.worktree, agent: where.agent, command: peer.command });
       cancelOn(r.cancel);
       if (m.link === true && r.id) {
         const base = await o.baseUrl?.().catch(() => null);

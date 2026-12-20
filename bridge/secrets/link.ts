@@ -64,7 +64,7 @@ export interface LinkedPasskey {
 
 /** What a linked bridge's page is told of a waiting typed-input request: what a phone sees, and nothing that holds a value (none exists yet). */
 export function linkView(r: PendingRequest) {
-  return { id: r.id, name: r.name ?? "", label: r.label ?? "", reason: r.reason, worktree: r.worktree, agent: r.agent, machine: r.machine, pubkey: r.pubkey ?? "", fingerprint: r.fingerprint ?? "", nonce: r.nonce, expires: r.expires };
+  return { id: r.id, name: r.name ?? "", label: r.label ?? "", reason: r.reason, worktree: r.worktree, agent: r.agent, machine: r.machine, pubkey: r.pubkey ?? "", ...(r.pubkey2 ? { pubkey2: r.pubkey2 } : {}), fingerprint: r.fingerprint ?? "", nonce: r.nonce, expires: r.expires };
 }
 
 /** The trusted origins and the passkeys this bridge's phone approved for them. */
