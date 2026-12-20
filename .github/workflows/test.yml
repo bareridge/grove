@@ -1,7 +1,6 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
 # that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed. Doc-only changes skip it, and so
-# does a change to the review bot's config (greptile.json, .greptile/).
+# platform-only line cannot land unnoticed. Doc-only changes skip it.
 #
 # The userspace contract (tests/contract/README.md) runs first, as its own
 # step, on every pull request this workflow tests.
@@ -18,10 +17,10 @@ on:
   pull_request:
     # edited: a description changed, so the gate reads the callout again (the tests themselves skip it)
     types: [opened, synchronize, reopened, edited]
-    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   push:
     branches: [main]
-    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   workflow_call:
 
 # A new push to a PR cancels the run it replaces (a description edit only its own gate run).
