@@ -86,6 +86,8 @@ cfg.extensions = extensions;
 
 const b = startBridge(cfg);
 await b.ready;
+// A stop from the supervisor or a Ctrl-C still saves the usage counts the debounce was holding.
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { b.stop(); process.exit(0); });
 const onUpdated = (r: Extract<Awaited<ReturnType<typeof checkForUpdate>>, { updated: true }>) => {
   console.log(`updated ${r.from} -> ${r.to} (${r.files.length} files)${r.restart ? ", restarting" : ""}`);
   b.setVersion(r.to);
