@@ -811,7 +811,7 @@ A device has one subscription, identified by its delivery and target (for Web Pu
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `string` | What the other `notify.*` messages call `sub` |
-| `delivery` | `string` | How the bridge reaches the device: `webpush`, or `fcm` for the native Android app when the bridge has a Firebase key |
+| `delivery` | `string` | How the bridge reaches the device: `webpush`, or `fcm` for the native Android app when the bridge has a Firebase key or a push relay |
 | `label` | `string` | What the device called itself (`Android · Chrome`) |
 | `prefs` | `Prefs` | Its switches |
 | `created` | `number` | When it subscribed (ms) |
@@ -849,7 +849,7 @@ A bridge older than these fields ignores them and sends `kinds` and `quiet` only
 
 What a client needs to subscribe, and this device's subscription if it has one. `id`; `delivery?: string` and `target?: any` (the device's target, to look its subscription up).
 
-Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, fcm?: {project: string}}` (`webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key, the Firebase project it sends through), and `subscription: Subscription | null`.
+Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, fcm?: {project: string}}` (`webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key (`project` is its Firebase project) or sends through a stateless push relay (`project: "relay"`, `relay: true`; the default unless `GM_FCM_RELAY_URL` is `off`); a key wins over the relay), and `subscription: Subscription | null`.
 
 ### `notify.subscribe` (to the bridge)
 
@@ -861,7 +861,7 @@ Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review"
 | `label` | `string?` | What to call the device (up to 60 characters) |
 | `prefs` | `Prefs?` | Its switches; only the fields given are set, the rest are defaults |
 
-An `fcm` push is a high-priority data message with only `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`).
+An `fcm` push is a high-priority data message with only `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers (and a relay, which only forwards it with the token) can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`).
 
 ### `notify.prefs` (to the bridge)
 
