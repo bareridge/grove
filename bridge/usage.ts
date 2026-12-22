@@ -6,6 +6,7 @@
 //
 // agy writes no token counts anywhere, so it has no rows here.
 import { Database } from "bun:sqlite";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,8 @@ import { readLive, statusDir, type LiveStatus } from "./status";
 
 /** How many days of counts are kept, and the most a summary can ask for. */
 export const RETENTION_DAYS = 90;
+/** The least time between two writes of the state file. */
+export const SAVE_EVERY_MS = 60_000;
 const CHUNK = 1 << 20;
 const DAY_MS = 86_400_000;
 
@@ -98,6 +101,7 @@ export class Usage {
   private loaded: Promise<void> | null = null;
   private scanning: Promise<void> | null = null;
   private lastScan = 0;
+  private lastSave = 0;
   private dirty = false;
   private readonly env: Record<string, string | undefined>;
   private readonly devRoot: string;
@@ -131,9 +135,8 @@ export class Usage {
     })());
   }
 
-  private async save() {
-    if (!this.dirty) return;
-    this.dirty = false;
+  /** The state as it is saved, with what fell out of retention dropped. */
+  private snapshot(): string {
     const cutoff = dayOf(this.now() - RETENTION_DAYS * DAY_MS);
     for (const [k, r] of this.rows) if (r.day < cutoff) this.rows.delete(k);
     for (const [id, d] of this.seen) if (d < cutoff) this.seen.delete(id);
@@ -145,14 +148,42 @@ export class Usage {
       seen: Object.fromEntries(this.seen),
       openCode: { since: this.ocSince, msgs: Object.fromEntries(this.ocMsgs) },
     };
+    return JSON.stringify(saved);
+  }
+
+  /**
+   * Writes the state if it changed, at most once per SAVE_EVERY_MS (a poll every few seconds
+   * would otherwise rewrite the whole file each time). Rows, file offsets and seen ids are
+   * written together, so a restart after a skipped save re-reads from the older offsets and
+   * counts the same samples once.
+   */
+  private async save(force = false) {
+    if (!this.dirty) return;
+    if (!force && this.now() - this.lastSave < SAVE_EVERY_MS) return;
+    this.dirty = false;
+    this.lastSave = this.now();
+    const json = this.snapshot();
     try {
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.statePath}.${process.pid}.tmp`;
-      await writeFile(tmp, JSON.stringify(saved), { mode: 0o600 });
+      await writeFile(tmp, json, { mode: 0o600 });
       await rename(tmp, this.statePath);
     } catch {
       this.dirty = true;
     }
+  }
+
+  /** Writes any unsaved state now and waits for it; for shutdown, which can't wait for the next save. */
+  flushSync() {
+    if (!this.dirty) return;
+    try {
+      const json = this.snapshot();
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.statePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, json, { mode: 0o600 });
+      renameSync(tmp, this.statePath);
+      this.dirty = false;
+    } catch {}
   }
 
   private key = (r: { day: string; agent: string; model: string; worktree: string }) => `${r.day}|${r.agent}|${r.model}|${r.worktree}`;
