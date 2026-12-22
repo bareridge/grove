@@ -244,6 +244,8 @@ export function startBridge(cfg: BridgeConfig) {
   const extPrefix = extensions.flatMap((x) => Object.entries(x.httpPrefix ?? {}));
   /** Each HTTP path an extension serves to any tailnet login (a watch link's viewer), to its handler. */
   const extGuest = new Map(extensions.flatMap((x) => Object.entries(x.guestHttp ?? {})));
+  /** Each HTTP path an extension serves with no login (a signed webhook), to its handler. */
+  const extPublic = new Map(extensions.flatMap((x) => Object.entries(x.publicHttp ?? {})));
   const CORE_PATHS = new Set(["/ws", "/upload", "/healthz", "/info"]);
   const connOf = (ws: ServerWebSocket<WsData>): Conn =>
     (ws.data.conn ??= { user: ws.data.user, origin: ws.data.origin, send: (msg) => send(ws, msg), data: (ws.data.ext ??= {}) });
@@ -594,6 +596,12 @@ export function startBridge(cfg: BridgeConfig) {
     async fetch(req, srv) {
       const auth = authorize(req, cfg);
       const url = new URL(req.url);
+      // A public route (a signed webhook) answers before any login check: its handler's signature check is all it has.
+      const publicRoute = CORE_PATHS.has(url.pathname) ? undefined : extPublic.get(url.pathname);
+      if (publicRoute) {
+        const res = await publicRoute(req, { url, user: "", cors: {}, origin: "" });
+        if (res) return res;
+      }
       // A guest route (a watch link) is for anyone on the tailnet: its extension checks its own token.
       const guestRoute = CORE_PATHS.has(url.pathname) ? undefined : extGuest.get(url.pathname);
       if (guestRoute && (auth.ok || auth.login)) {

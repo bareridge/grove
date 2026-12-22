@@ -101,7 +101,7 @@ def latest_for_channel(g, remote_tags: dict[str, str], channel: str, edge_head: 
         return tag, sha
     if channel == "edge":
         edge_tags = [
-            ((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), tag, sha)
+            (tuple(int(x) for x in m.groups()), tag, sha)
             for tag, sha in remote_tags.items()
             if (m := g.EDGE_TAG_RE.match(tag))
         ]
@@ -155,9 +155,9 @@ def is_newer(
         lm = g.EDGE_TAG_RE.match(latest_tag)
         if not lm:
             return False
-        latest_key = (int(lm.group(4)), int(lm.group(1)), int(lm.group(2)), int(lm.group(3)))
+        latest_key = tuple(int(x) for x in lm.groups())
         if current_tag and (m := g.EDGE_TAG_RE.match(current_tag)):
-            cur_key = (int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            cur_key = tuple(int(x) for x in m.groups())
             return cur_key < latest_key
         return True
     return False
@@ -436,7 +436,7 @@ def _intermediate_tags(g, engine_dir: Path, old_sha: str, new_sha: str, target_t
             continue
         if use_edge:
             if m := g.EDGE_TAG_RE.match(t):
-                matched.append(((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t))
+                matched.append((tuple(int(x) for x in m.groups()), t))
         else:
             if m := g.STABLE_TAG_RE.match(t):
                 matched.append(((int(m.group(1)), int(m.group(2)), int(m.group(3))), t))

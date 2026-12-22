@@ -898,6 +898,50 @@
             ]
           }
         },
+        "botSkipped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grove": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "number": {
+                "type": "number"
+              },
+              "sha": {
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "skip",
+                  "light"
+                ]
+              },
+              "why": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "grove",
+              "repo",
+              "number",
+              "sha",
+              "mode",
+              "title",
+              "url"
+            ]
+          }
+        },
         "notes": {
           "type": "array",
           "items": {
@@ -3339,6 +3383,23 @@
         },
         "recipient": {
           "type": "string"
+        },
+        "want": {
+          "enum": [
+            "file"
+          ]
+        },
+        "pubkey2": {
+          "type": "string",
+          "description": "Input only, optional: the asker's ML-KEM-768 encapsulation key (1184 bytes, base64), offered next to `pubkey` for grove-input-v2."
+        },
+        "vaultKey2": {
+          "type": "string",
+          "description": "Vault only, optional: the request's ML-KEM-768 encapsulation key (1184 bytes, base64), offered next to `vaultKey` for grove-vault-v2."
+        },
+        "recipient2": {
+          "type": "string",
+          "description": "Vault enroll only, optional: the browser's ML-KEM-768 encapsulation key (base64), offered next to `recipient` for grove-vault-v2."
         }
       },
       "required": [
@@ -3464,6 +3525,20 @@
         },
         "signature": {
           "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
+        },
+        "seal": {
+          "enum": [
+            "grove-input-v2"
+          ],
+          "description": "Optional: grove-input-v2, when the ciphertext is the hybrid X25519 + ML-KEM-768 box of a request that offered `pubkey2`. Absent: grove-input-v1."
         }
       },
       "required": [
@@ -3486,6 +3561,9 @@
           "items": {
             "$ref": "#/$defs/PendingSecretRequest"
           }
+        },
+        "files": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4658,12 +4736,43 @@
             },
             "ciphertext": {
               "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "file"
+              ]
+            },
+            "filename": {
+              "type": "string"
+            },
+            "seal": {
+              "enum": [
+                "grove-input-v2"
+              ]
             }
           },
           "required": [
             "request",
             "ciphertext"
           ]
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
+        },
+        "recipient2": {
+          "type": "string",
+          "description": "Optional, with `recipient`: the phone's or browser's ML-KEM-768 encapsulation key (base64); the bridge then seals what comes back (setup, reveal) as grove-vault-v2."
+        },
+        "seal": {
+          "enum": [
+            "grove-vault-v2"
+          ],
+          "description": "Optional: grove-vault-v2, when `key` and `value` are hybrid boxes sealed to the request's `vaultKey` and `vaultKey2`. Absent: grove-vault-v1."
         }
       },
       "required": [
@@ -4691,6 +4800,9 @@
           "type": "boolean"
         },
         "reveal": {
+          "type": "boolean"
+        },
+        "files": {
           "type": "boolean"
         }
       },
@@ -4762,6 +4874,20 @@
         },
         "provided": {
           "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "file"
+          ]
+        },
+        "filename": {
+          "type": "string"
+        },
+        "seal": {
+          "enum": [
+            "grove-vault-v2"
+          ],
+          "description": "Present when `key` or `value` was sealed to `recipient` and `recipient2` as grove-vault-v2."
         }
       },
       "required": [
@@ -5310,6 +5436,10 @@
               },
               "expires": {
                 "type": "number"
+              },
+              "pubkey2": {
+                "type": "string",
+                "description": "Optional: the asker's ML-KEM-768 encapsulation key (base64), for grove-input-v2."
               }
             },
             "required": [

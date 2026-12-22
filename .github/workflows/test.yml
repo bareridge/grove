@@ -1,7 +1,6 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
 # that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed. Doc-only changes skip it, and so
-# does a change to the review bot's config (greptile.json, .greptile/).
+# platform-only line cannot land unnoticed. Doc-only changes skip it.
 #
 # The userspace contract (tests/contract/README.md) runs first, as its own
 # step, on every pull request this workflow tests.
@@ -9,16 +8,19 @@
 # grove calls are pinned), so a change to them runs too. The userspace gate
 # job checks that a change to the contract, rather than an addition, is a
 # commit of its own saying "userspace change", named in the PR description by its subject line.
+# `edge` is not in the push list: Edge release (edge-release.yml) calls this
+# workflow on every edge push, and a standalone run would share its concurrency
+# group and be cancelled by it.
 name: tests
 
 on:
   pull_request:
     # edited: a description changed, so the gate reads the callout again (the tests themselves skip it)
     types: [opened, synchronize, reopened, edited]
-    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   push:
-    branches: [main, edge]
-    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "!greptile.json", "!.greptile/**", "claude/**", "dev/**", "tests/**"]
+    branches: [main]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
   workflow_call:
 
 # A new push to a PR cancels the run it replaces (a description edit only its own gate run).
@@ -41,6 +43,8 @@ jobs:
     timeout-minutes: 22  # the windows runner, one core, takes about 11 and growing
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}  # the selector diffs against the base; strings, as a bare 0 is falsy here
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -54,10 +58,31 @@ jobs:
       - name: userspace contract (tests/contract)
         timeout-minutes: 5
         run: uv run pytest tests/contract -o faulthandler_timeout=240
+      # A pull request to edge runs the tests its diff reaches (changed code + one degree out); everything else,
+      # and anything the selector cannot map, runs the full suite. The log lists each test file and why.
+      # Add the full-ci label (then push or re-run) to force the full suite.
+      - name: select the tests (.github/scripts/select_tests.py)
+        id: select
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: uv run python .github/scripts/select_tests.py "origin/$BASE_BRANCH" --event "$EVENT" --base-branch "$BASE_BRANCH" --labels "$LABELS" --github-output "$GITHUB_OUTPUT"
       # The engine's tests run against the fixture pack in tests/pack (conftest lays it beside each sandbox's grove.py).
       - name: the rest of the tests
+        if: ${{ steps.select.outputs.mode != 'none' }}
         timeout-minutes: 16
-        run: uv run pytest --ignore=tests/contract -o faulthandler_timeout=240
+        shell: bash
+        env:
+          MODE: ${{ steps.select.outputs.mode }}
+          FILES: ${{ steps.select.outputs.files }}
+        run: |
+          if [ "$MODE" = subset ]; then
+            uv run pytest $FILES -o faulthandler_timeout=240
+          else
+            uv run pytest --ignore=tests/contract -o faulthandler_timeout=240
+          fi
       # The example pack a new pack starts from is one grove reads: info and policy work with GROVE_PACK naming
       # it, in a dev folder of its own (nothing cloned there), and its pack.json sets no error.
       - name: the example pack is valid

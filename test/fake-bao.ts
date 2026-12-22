@@ -16,7 +16,7 @@ const stateFile = join(dir, "data", "fake-state.json");
 const mode = process.env.FAKE_BAO_MODE ?? "";
 // Made up: a real unseal key is 32 random bytes in base64.
 const KEY = "ZmFrZS11bnNlYWwta2V5LWZvci10ZXN0cy0xMjM0NTY=";
-type State = { init: boolean; approle: boolean; revoked: boolean; kv: Record<string, string>; secretId: string };
+type State = { init: boolean; approle: boolean; revoked: boolean; kv: Record<string, any>; secretId: string };
 const load = (): State => (existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { init: false, approle: false, revoked: false, kv: {}, secretId: "" });
 const save = (s: State) => (mkdirSync(join(dir, "data"), { recursive: true }), writeFileSync(stateFile, JSON.stringify(s)));
 let sealed = true;
@@ -82,7 +82,7 @@ Bun.serve({
     const name = path.replace(/^grove\/(data|metadata)\//, "");
     if (req.method === "POST") {
       if (mode === "crash-on-put") process.exit(3);
-      s.kv[name] = body.data.value;
+      s.kv[name] = body.data.kind ? body.data : body.data.value;
       save(s);
       return json({ data: { version: 1 } });
     }
@@ -93,6 +93,7 @@ Bun.serve({
     }
     if (!(name in s.kv)) return json({ errors: [] }, 404);
     if (mode === "garbage") return new Response("<html>not json</html>", { status: 200 });
-    return json({ data: { data: { value: s.kv[name] } } });
+    const v = s.kv[name];
+    return json({ data: { data: typeof v === "object" && v ? v : { value: v } } });
   },
 });

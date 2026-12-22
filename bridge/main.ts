@@ -82,6 +82,11 @@ if (!/^(off|0|false|no)$/i.test(env.GM_SHARE ?? "")) {
   const s = await import("./share");
   extensions.push(s.share({ ...s.shareConfigFromEnv(env), notify: (n) => announce?.(n) }));
 }
+// The review webhook (the Run full review button) exists only when GM_REVIEW_WEBHOOK_SECRET is set: not even loaded otherwise.
+if (env.GM_REVIEW_WEBHOOK_SECRET?.trim()) {
+  const r = await import("./review");
+  extensions.push(r.review(r.reviewConfigFromEnv(env)));
+}
 cfg.extensions = extensions;
 
 const b = startBridge(cfg);
