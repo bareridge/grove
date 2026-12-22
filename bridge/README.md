@@ -40,7 +40,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/preview/` | The preview extension: `index.ts` (the messages), `ports.ts` (a worktree's listening ports, from `/proc`), `proxy.ts` (the preview listener) |
 | `bridge/mcp/` | The MCP extension: `index.ts` (Streamable HTTP at `/mcp`), `rpc.ts` (JSON-RPC), `tools.ts`, `events.ts`, `runtime.ts`, `stdio.ts` |
 | `bridge/share/` | The share extension: `prompt.ts` (signed prompt links), `links.ts` (watch links and their waiting messages), `page.ts` (the pages it serves), `cli.ts` (`bun run share:prompt`) |
-| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts`, `files.ts` (`GET /file`) |
+| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `unifiedpush.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts`, `files.ts` (`GET /file`) |
 | `bridge/peer.ts` | Who is asking on a local socket (`/proc`) and from which worktree and pane: shared by the secrets socket and the agent-message socket |
 | `bridge/herdr*.ts`, `state.ts`, `stream.ts`, `relay.ts`, `wsl-relay.py` | herdr: the client, the session view, the live view, WSL's herdr through a relay |
 | `bridge/grove*.ts`, `epic.ts`, `plugins.ts` | grove: boards, actions, epics, plugins |
@@ -218,6 +218,8 @@ The bridge checks `origin/main` every `GM_UPDATE_MINUTES` (default 30), or `orig
 - **Android push** goes through Firebase Cloud Messaging once the bridge has a service-account key (`GM_FCM_KEY_FILE`; Firebase console, Project settings > Service accounts > Generate new private key). It is a password: keep it on the bridge's machine, readable only by you, never in a repo. An FCM push carries no words, only how many updates and what a tap opens; the app wakes and asks the bridge for the rest over the tailnet (`notices.watch` with `since`). The app side of this (`google-services.json`, building the APK) is in grove-mobile's README.
 
 ### Agent messages
+
+**UnifiedPush** is the Firebase-free alternative for the Android app, with nothing to configure on the bridge: the app registers with a distributor on the phone (ntfy, Sunup, ...) and subscribes the endpoint it gets (`delivery: "unifiedpush"`, target `{endpoint}`). The bridge accepts only `https` endpoints that are not loopback, private or link-local, and POSTs the same wordless wake-up an FCM push carries; the distributor's server sees only counts and where a tap goes. A `404`/`410` answer drops the subscription.
 
 Agents and scripts tell you things themselves: `grove notify "Tests pass" "42 of 42" --priority high` (grove's side), which sends one JSON line on the bridge's local socket. The bridge knows the sender's machine, worktree, agent and pane (from `/proc` and herdr, like the secrets socket: only this user's processes get in), and pushes it as a notice of kind `agent` through the same Web Push and FCM subscriptions, switches (a device can turn agent messages off, or mute a worktree) and quiet hours as everything else. A tap opens the sender's chat, or its link.
 

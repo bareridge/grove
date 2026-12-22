@@ -1,0 +1,9 @@
+{
+  "t": "notify.subscribe",
+  "id": 3,
+  "delivery": "unifiedpush",
+  "target": {
+    "endpoint": "https://ntfy.example.test/upMadeUpTopic"
+  },
+  "label": "Android"
+}
