@@ -103,7 +103,7 @@ export function fcmDelivery(sender: Pick<FcmSender, "send">, projectId: string, 
 }
 
 /** The Bare Ridge relay: a stateless Cloudflare Worker holding the one Firebase key official APK builds use. */
-export const DEFAULT_FCM_RELAY_URL = "https://fcm-relay.bareridge.com/push";
+export const DEFAULT_FCM_RELAY_URL = "https://fcm-relay.jjrpf.com/push";
 
 /** GM_FCM_RELAY_URL: unset = the default relay; off/0/false/no/none = no relay; else a custom https (or loopback http) URL. */
 export function relayUrlFromEnv(env: Record<string, string | undefined>): string | null {
