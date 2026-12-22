@@ -2011,3 +2011,16 @@ def test_a_refused_check_run_never_stops_the_skip_note(tiers, pr, app):
     app.checks_status = 403
     r = tiers.grove("review", "demo", "12", "--post")
     assert "Posted a skip note" in r.out and "checks: write" in r.err + r.out
+
+
+def test_a_result_line_without_a_sha_or_with_the_placeholder_takes_the_runs_sha():
+    head = "999002d7a17d" + "0" * 28
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    for line in ("Result: approve", "Result: approve at <sha>"):
+        p = gr.parse_review(line + body, head)
+        assert p["verdict"] == "MERGE" and p["sha"] == head
+    with pytest.raises(ValueError):
+        gr.parse_review("Result: approve" + body)  # no run sha to take: still refused
+    with pytest.raises(gr.StaleReview):
+        gr.parse_review("Result: approve at abc1234" + body, head)
+    assert "Result: approve|changes at 999002d7a17d\n" in gr.restate_brief("r", "e", None, head)
