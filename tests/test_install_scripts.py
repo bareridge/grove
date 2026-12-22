@@ -2,22 +2,24 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import subprocess
 
 import pytest
 
 from conftest import CHECKOUT
 
+POSIX = pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="the installer runs on POSIX with bash")
 SH = CHECKOUT / "install.sh"
 PS1 = CHECKOUT / "install.ps1"
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+@POSIX
 def test_install_sh_parses():
     assert subprocess.run(["bash", "-n", str(SH)]).returncode == 0
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+@POSIX
 def test_install_sh_dry_run_changes_nothing(tmp_path):
     r = subprocess.run(["bash", str(SH), "--dry-run", "--dev", str(tmp_path / "dev"), "acme/team-pack"],
                        capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
@@ -27,7 +29,7 @@ def test_install_sh_dry_run_changes_nothing(tmp_path):
     assert not (tmp_path / "dev").exists()
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+@POSIX
 def test_install_sh_rejects_a_bare_name(tmp_path):
     r = subprocess.run(["bash", str(SH), "--dry-run", "justaname"], capture_output=True, text=True,
                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})

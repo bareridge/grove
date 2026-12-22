@@ -57,6 +57,7 @@ pkg_install() {  # pkg_install <apt name> <brew name> <pacman name> <dnf name>
   elif have brew; then run brew install "$2"
   elif have pacman; then run $SUDO pacman -S --noconfirm "$3"
   elif have dnf; then run $SUDO dnf install -y "$4"
+  elif [ "$DRY" = 1 ]; then echo "  [dry-run] install $1 with your package manager"
   else die "no package manager I know (apt, brew, pacman, dnf): install $1 yourself and run this again"
   fi
 }
