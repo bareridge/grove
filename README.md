@@ -224,6 +224,20 @@ Any other agent (Cursor, Kiro, Grok, an Agent Client Protocol agent) is defined 
 
 ## Setting up a new machine
 
+**The short way.** One script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and shows a QR code for [Grove Mobile](https://github.com/bareridge/grove-mobile). It is safe to run again, and `--dry-run` shows what it would do:
+
+```bash
+# Linux, WSL, macOS
+curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | bash -s -- <owner>/<pack repo>
+```
+
+```powershell
+# Windows (uses winget)
+irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; .\install.ps1 <owner>/<pack repo>
+```
+
+Options: `--dev <folder>` (`-Dev`), `--no-claude` (`-NoClaude`), `--engine-url`. The rest of this section is what the script does, step by step.
+
 The same steps on every OS: install [uv](https://docs.astral.sh/uv/), clone the pack's repo as `<dev>/<pack repo>/main` with its submodule, install the `grove` command from the engine inside it, then run `grove setup install`. `<dev>` is the folder you clone the pack into: `grove` takes the folder that holds the pack's base clone as its dev folder, so nothing records it (`C:\dev` on Windows and `~/dev` elsewhere, typically).
 
 The install is **editable** on purpose. `uv tool install` gives `grove` its own virtualenv with psutil, colorama and textual and puts the command on PATH (`~/.local/bin`, on Windows `%USERPROFILE%\.local\bin`; `uv tool update-shell` adds that folder if uv says it is missing). Editable, that command runs `grove.py` straight from the pack's `grove/`: pulling the pack's main (with `submodule.recurse`) updates it with no reinstall, and it reads the pack around it. A plain install would freeze a copy of `grove.py` in uv's tool folder, away from any pack, and need a reinstall after every pull. **Dependencies are pinned**: `constraints.txt`, exported from `uv.lock` (`uv export --no-hashes --no-dev --no-emit-project -o constraints.txt`; a test checks it matches the lock), holds the exact version of every dependency, so the same engine commit installs the same Textual and the rest on any day. `--constraints` is optional: without it the install resolves afresh, as before. `grove info` prints the installed Textual beside the pinned one and warns when they differ. Reinstall only when `pyproject.toml` changes (a new dependency or command) or when `uv.lock` and `constraints.txt` do (a new pinned version; `grove info` warns when the installed Textual differs from its pin): `uv tool install --editable --reinstall <dev>/<pack repo>/main/grove --constraints <dev>/<pack repo>/main/grove/constraints.txt`. pipx or pip work too (`pipx install --editable ...`).
