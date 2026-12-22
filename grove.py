@@ -6297,6 +6297,29 @@ def cmd_remove_quick(a) -> None:
 # reaper died (a reboot).
 
 STATE_DIR = Path.home() / ".grove"
+
+LOG_CAP = 5 * 1024 * 1024  # a log file this big is rotated
+LOG_KEEP = 2               # rotated copies kept beside the current file: name.log.1, name.log.2
+
+
+def rotate_log(path, cap: int = LOG_CAP, keep: int = LOG_KEEP) -> bool:
+    """Size-capped rotation by copy and truncate, so a process that holds the file open in append mode
+    (a detached runner, the bridge) keeps writing to it and nothing is reopened. True if it rotated."""
+    path = Path(path)
+    try:
+        if path.stat().st_size <= cap:
+            return False
+        for n in range(keep, 1, -1):
+            older = path.with_name(f"{path.name}.{n - 1}")
+            if older.exists():
+                os.replace(older, path.with_name(f"{path.name}.{n}"))
+        with open(path, "rb") as src, open(path.with_name(f"{path.name}.1"), "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        with open(path, "r+b") as f:
+            f.truncate(0)
+        return True
+    except OSError:  # a log is never worth failing over
+        return False
 # The reaper's clocks; GROVE_REAP_POLL / GROVE_REAP_SETTLE shorten them (the tests do).
 REAP_POLL = float(os.environ.get("GROVE_REAP_POLL") or 1.0)  # seconds between holder checks; 5x after the first ten minutes
 REAP_HERDR_SETTLE = float(os.environ.get("GROVE_REAP_SETTLE") or 5.0)  # herdr: at least this long, and two idle reads in a row, before closing
@@ -6427,6 +6450,7 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     marker.parent.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     args = [sys.executable, os.path.abspath(__file__), "_reap", json.dumps(job)]
+    rotate_log(log)
     with open(log, "a", encoding="utf-8") as out:
         kw = dict(cwd=base, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
@@ -9034,6 +9058,7 @@ def queue_ensure_runner() -> None:
         return
     log = STATE_DIR / "logs" / "queue.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    rotate_log(log)
     args = [sys.executable, os.path.abspath(__file__), "queue", "run", "--watch"]
     with open(log, "a", encoding="utf-8") as out:
         kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
@@ -9121,6 +9146,7 @@ def cmd_queue(a) -> None:
             QUEUE_PID.parent.mkdir(parents=True, exist_ok=True)
             QUEUE_PID.write_text(str(os.getpid()), encoding="utf-8")
         while True:
+            rotate_log(STATE_DIR / "logs" / "queue.log")
             line = queue_start_next()
             if line:
                 ok(line)
