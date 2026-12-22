@@ -186,20 +186,26 @@ export class GroveActions {
     private http: Fetch = fetch,
   ) {}
 
-  /** `grove policy`'s first table as rows, read at most every 30 s. */
+  /** `grove policy`'s first table as rows, read at most every 30 s. Each value is
+   *  read by its column's header, not its place: grove adds columns (PROTECTED came
+   *  between DIRECTPUSH and AUTOREVIEW), and a column this grove doesn't print reads
+   *  as its default. */
   async repos(force = false): Promise<RepoRow[]> {
     if (!force && this.repoRows && Date.now() - this.repoRows.at < 30000) return this.repoRows.rows;
     const out = await this.run(["policy"]);
     const rows: RepoRow[] = [];
-    let on = false;
+    let col: Map<string, number> | null = null;
     for (const line of out.split("\n")) {
-      if (/^REPO\s/.test(line)) on = true;
-      else if (!line.trim() && on) break; // only the first table: the repos
-      else if (on) {
-        const c = line.trim().split(/\s+/);
-        if (c.length < 7) continue;
-        rows.push({ name: c[0], from: c[1], scope: c[2], tracker: c[3], defaultChange: c[4], directPush: c[5] === "true", autoReview: c[6] === "true", ticketsFolder: c[7] && c[7] !== "-" ? c[7] : "" });
+      if (!col) {
+        if (/^REPO\s/.test(line)) col = new Map(line.trim().split(/\s+/).map((h, i) => [h, i]));
+        continue;
       }
+      if (!line.trim()) break; // only the first table: the repos
+      const c = line.trim().split(/\s+/);
+      const get = (h: string) => { const i = col!.get(h); return i === undefined ? "" : c[i] ?? ""; };
+      if (c.length < 5) continue;
+      const tickets = get("TICKETSFOLDER");
+      rows.push({ name: get("REPO"), from: get("FROM"), scope: get("SCOPE"), tracker: get("TRACKER"), defaultChange: get("DEFAULT"), directPush: get("DIRECTPUSH") === "true", autoReview: get("AUTOREVIEW") === "true", ticketsFolder: tickets && tickets !== "-" ? tickets : "" });
     }
     this.repoRows = { at: Date.now(), rows };
     return rows;
