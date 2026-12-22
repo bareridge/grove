@@ -15,6 +15,7 @@ import { FcmRelaySender, FcmSender, fcmDelivery, readServiceAccount, relayUrlFro
 import { readAllowedFile, type FileAuditEntry } from "./files";
 import { forwardOnce, forwardTargets, type ForwardFn } from "./forward";
 import { Notifier, notifyDir, publicSub, type Delivery, type Notice } from "./notify";
+import { unifiedPushDelivery } from "./unifiedpush";
 import { loadVapid, webPushDelivery, type VapidKeys } from "./webpush";
 
 export { pairingText } from "./pairing";
@@ -102,6 +103,7 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
     const deliveries: Record<string, Delivery> = {
       webpush: webPushDelivery(() => (vapid ??= loadVapid(dir)), { contact: cfg.pushContact || "https://github.com/bareridge/grove" }),
     };
+    deliveries.unifiedpush = unifiedPushDelivery({ http: host.http });
     if (cfg.fcmKeyFile) {
       try {
         const key = readServiceAccount(cfg.fcmKeyFile);
