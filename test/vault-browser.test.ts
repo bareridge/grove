@@ -575,7 +575,7 @@ describe.skipIf(!FAKE_RUNS)("the vault from a browser, through the bridge", () =
       const r = await answer(rev.id);
       expect(r.json.ok).toBe(true);
       expect(JSON.stringify(r.json)).not.toContain(VALUE);
-      expect(new TextDecoder().decode(await page.openBox(r.json.value, r.step.back!, rev.id, r.info.nonce))).toBe(VALUE);
+      expect(new TextDecoder().decode(await page.openBox(r.json.value, r.step.back!, rev.id, r.info.nonce, r.json.seal))).toBe(VALUE);
 
       // List and forget.
       expect((await answer((await open("list")).id)).json).toEqual({ ok: true, names: ["API_TOKEN"] });

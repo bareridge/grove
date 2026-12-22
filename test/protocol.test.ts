@@ -67,7 +67,7 @@ function codeNames(code: Code): Names {
     // The cases and comparisons on m.action, and the epic steps' table.
     actions: uniq([...all(/case "([a-z][a-z-]*)":/g, ga), ...all(/action === "([a-z][a-z-]*)"/g, ga + lf(code.groves)), ...all(/^\s*"(epic-[a-z]+)":/gm, ga)]),
     // Core HTTP paths in server.ts, plus each extension's `http: { "/path": handler }` table (and `httpPrefix`, whose keys are prefixes).
-    paths: uniq([...all(/url\.pathname === "(\/[^"]*)"/g, server), ...code.all.flatMap((f) => ["http", "guestHttp", "httpPrefix"].flatMap((t) => extensionKeys(lf(f), t, "\\/[^\"\\s]*")))]).filter((p) => p !== "/"),
+    paths: uniq([...all(/url\.pathname === "(\/[^"]*)"/g, server), ...code.all.flatMap((f) => ["http", "guestHttp", "httpPrefix", "publicHttp"].flatMap((t) => extensionKeys(lf(f), t, "\\/[^\"\\s]*")))]).filter((p) => p !== "/"),
   };
 }
 

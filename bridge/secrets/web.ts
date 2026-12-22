@@ -40,7 +40,7 @@ import { join } from "node:path";
 import type { HttpContext, HttpHandler } from "../extension";
 import type { Broker } from "./broker";
 import type { DeviceKeys } from "./keys";
-import { rawRequesterKey } from "./input";
+import { rawKemKey, rawRequesterKey } from "./input";
 import { challengeOf, checkRegistration, enrollText, passkeyKey, PASSKEY_REFUSED, rpIdOf, verifyAssertion } from "./passkey";
 import type { BrowserVault } from "./browser-vault";
 import type { LinkClient } from "./link-client";
@@ -56,7 +56,8 @@ const ASSETS: Record<string, string> = {
   "page.css": "text/css; charset=utf-8",
 };
 const ID = /^[0-9a-f-]{36}$/;
-const MAX_BODY = 16 * 1024;
+// Room for a sealed file (64 KiB, base64) and an assertion.
+const MAX_BODY = 128 * 1024;
 const PAIR_FAILS = 5;
 const PAIR_ASKS = 5;
 const PAIR_WINDOW = 5 * 60000;
@@ -153,9 +154,11 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
       enrollChallenges.delete(d.credentialId!); // one use, whatever follows
       if (!issued || issued.expires <= now()) return refuse("no live challenge for that passkey", d.id);
       if (typeof m.recipient !== "string" || !rawRequesterKey(m.recipient)) return refuse("the recipient isn't an X25519 public key", d.id);
+      // `recipient2` is optional (a page that knows `grove-vault-v2` sends it); one that is malformed is refused, not dropped.
+      if (m.recipient2 !== undefined && !rawKemKey(m.recipient2)) return refuse("recipient2 isn't an ML-KEM-768 encapsulation key", d.id);
       const v = verifyAssertion(
         { credentialId: d.credentialId!, publicKey: d.publicKey, alg: d.alg!, counter: d.counter ?? 0 },
-        { origin: ctx.origin, challenge: challengeOf(enrollText({ credentialId: d.credentialId!, challenge: issued.challenge, recipient: m.recipient })), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
+        { origin: ctx.origin, challenge: challengeOf(enrollText({ credentialId: d.credentialId!, challenge: issued.challenge, recipient: m.recipient, recipient2: m.recipient2 as string | undefined })), authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature },
       );
       if (!v.ok) return refuse(v.why, d.id);
       enrollAsks = enrollAsks.filter((t) => t > now() - PAIR_WINDOW);
@@ -163,7 +166,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
       await o.keys.setCounter(d.id, v.counter);
       // No match code here: the phone derives it from `recipient` itself, so nothing this bridge says can stand in for it.
       const detail = `Browser: ${browserOf(req.headers.get("user-agent")).slice(0, 60)}\nPasskey name: ${d.name.slice(0, 60) || "Passkey"}`;
-      const r = await vault.enroll({ device: d.id, recipient: m.recipient, detail });
+      const r = await vault.enroll({ device: d.id, recipient: m.recipient, ...(m.recipient2 ? { recipient2: m.recipient2 as string } : {}), detail });
       if ("error" in r) return fixed(409, r.error);
       enrollAsks.push(now());
       return json({ id: r.id, expires: r.expires, nonce: r.nonce, claim: r.claim });
@@ -243,7 +246,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         return fixed(400, PASSKEY_REFUSED);
       }
       // Forwarded as they came: this bridge neither opens nor changes them, and the peer checks them itself.
-      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
+      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, seal: m.seal, kind: m.kind, filename: m.filename, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
       if (r.t !== "ok") o.broker.record({ event: "refused", request: a, device: o.keys.passkeyByCredential(credentialId)?.id, note: "linked passkey: the peer refused it" });
       return r.t === "ok" ? json({ ok: true }) : fixed(400, PASSKEY_REFUSED);
     }
@@ -287,6 +290,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
           op: vr.op,
           name: vr.name ?? "",
           vaultKey: vr.vaultKey,
+          ...(vr.vaultKey2 ? { vaultKey2: vr.vaultKey2 } : {}),
           fingerprint: vr.fingerprint,
           nonce: vr.nonce,
           expires: vr.expires,
@@ -326,6 +330,8 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         machine: r.machine,
         fingerprint: r.fingerprint,
         pubkey: r.pubkey,
+        ...(r.pubkey2 ? { pubkey2: r.pubkey2 } : {}),
+        ...(r.want ? { want: r.want } : {}),
         nonce: r.nonce,
         expires: r.expires,
         credentials: o.keys.list.filter((d) => d.kind === "passkey").map((d) => d.credentialId),

@@ -2,7 +2,7 @@
 // reaches only the asking process. Forged, replayed, late and altered approvals are refused,
 // and no value appears in the audit trail, the log or what phones are sent.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign, verify, type KeyObject } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -384,6 +384,9 @@ function asker() {
   return {
     pubkey: pub.toString("base64"),
     open(r: { id: string; nonce: string }, ciphertext: string): string {
+      return this.openRaw(r, ciphertext).toString("utf8");
+    },
+    openRaw(r: { id: string; nonce: string }, ciphertext: string): Buffer {
       const b = Buffer.from(ciphertext, "base64");
       const epk = b.subarray(0, 32), iv = b.subarray(32, 44), sealed = b.subarray(44);
       const shared = diffieHellman({ privateKey: createPrivateKey({ key: Buffer.concat([PKCS8_X25519, priv]), format: "der", type: "pkcs8" }), publicKey: createPublicKey({ key: Buffer.concat([SPKI_X25519, epk]), format: "der", type: "spki" }) });
@@ -391,13 +394,13 @@ function asker() {
       const d = createDecipheriv("aes-256-gcm", key, iv);
       d.setAAD(Buffer.from(`${r.id}\n${r.nonce}`));
       d.setAuthTag(sealed.subarray(-16));
-      return Buffer.concat([d.update(sealed.subarray(0, -16)), d.final()]).toString("utf8");
+      return Buffer.concat([d.update(sealed.subarray(0, -16)), d.final()]);
     },
   };
 }
 
 /** The phone side of an input: seals `value` to the request's key and signs it with its device key. */
-function provide(p: ReturnType<typeof phone>, r: PendingRequest, value: string, over: { key?: KeyObject; hashOf?: string; nonce?: string } = {}) {
+function provide(p: ReturnType<typeof phone>, r: PendingRequest, value: string | Buffer, over: { key?: KeyObject; hashOf?: string; nonce?: string; file?: { kind: "file"; filename: string }; signedFile?: { kind: "file"; filename: string } | null } = {}) {
   const raw = Buffer.from(r.pubkey!, "base64");
   const e = generateKeyPairSync("x25519");
   const epk = e.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
@@ -406,10 +409,92 @@ function provide(p: ReturnType<typeof phone>, r: PendingRequest, value: string, 
   const iv = randomBytes(12);
   const c = createCipheriv("aes-256-gcm", key, iv);
   c.setAAD(Buffer.from(`${r.id}\n${r.nonce}`));
-  const bytes = Buffer.concat([epk, iv, c.update(value, "utf8"), c.final(), c.getAuthTag()]);
-  const text = inputText({ request: r.id, name: r.name!, nonce: over.nonce ?? r.nonce, expires: r.expires, fingerprint: r.fingerprint!, ciphertextHash: over.hashOf ?? hashOf(bytes) });
-  return { request: r.id, ciphertext: bytes.toString("base64"), signature: sign(null, Buffer.from(text), over.key ?? p.privateKey).toString("base64") };
+  const bytes = Buffer.concat([epk, iv, c.update(typeof value === "string" ? Buffer.from(value, "utf8") : value), c.final(), c.getAuthTag()]);
+  const text = inputText({ request: r.id, name: r.name!, nonce: over.nonce ?? r.nonce, expires: r.expires, fingerprint: r.fingerprint!, ciphertextHash: over.hashOf ?? hashOf(bytes), file: over.signedFile === undefined ? (over.file ?? null) : over.signedFile });
+  return { request: r.id, ciphertext: bytes.toString("base64"), ...(over.file ?? {}), signature: sign(null, Buffer.from(text), over.key ?? p.privateKey).toString("base64") };
 }
+
+describe("files as secrets", () => {
+  const FILE = Buffer.concat([Buffer.from("-----BEGIN KEY-----\n"), Buffer.from([0, 1, 2, 255, 254]), Buffer.from("\n-----END KEY-----\n")]);
+  const meta = { kind: "file" as const, filename: "app-key.pem" };
+  const input = async (want?: string) => {
+    const s = await setup();
+    const a = asker();
+    const r = s.broker.ask({ name: "APP_KEY", label: "App key", reason: "deploy", pubkey: a.pubkey, want, worktree: "repo/GH-5-x", agent: "claude", command: "grove secret run" });
+    return { ...s, a, r, req: s.broker.pending()[0] };
+  };
+
+  test("a binary file round trips byte for byte, with its name, and the bridge never holds it", async () => {
+    const s = await input();
+    const msg = provide(s.p, s.req, FILE, { file: meta });
+    expect(s.broker.provide({ device: "pixel", ...msg })).toBeNull();
+    const out = (await s.r.done) as any;
+    expect(out).toMatchObject({ ok: true, kind: "file", filename: "app-key.pem" });
+    expect(s.a.openRaw(s.req, out.ciphertext).equals(FILE)).toBe(true);
+    // No file name or byte in the audit trail or what phones see.
+    expect(JSON.stringify(s.audit)).not.toContain("app-key");
+    expect(JSON.stringify(s.changes)).not.toContain("app-key");
+  });
+
+  test("a text file sealed as a file also round trips; text without kind is as before", async () => {
+    const s = await input();
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, "plain text\n", { file: meta }) })).toBeNull();
+    const out = (await s.r.done) as any;
+    expect(s.a.open(s.req, out.ciphertext)).toBe("plain text\n");
+    const t = await input();
+    expect(t.broker.provide({ device: "pixel", ...provide(t.p, t.req, SECRET) })).toBeNull();
+    expect(await t.r.done).not.toHaveProperty("kind");
+  });
+
+  test("the 64 KiB limit: a file at the limit is taken, one byte over is refused; a text value stays at 4096", async () => {
+    const s = await input();
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(65537, 7), { file: meta }) })).toMatch(/at most 64 KiB/);
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(65536, 7), { file: meta }) })).toBeNull();
+    const t = await input();
+    expect(t.broker.provide({ device: "pixel", ...provide(t.p, t.req, "x".repeat(4097)) })).toMatch(/isn't a sealed value/);
+    expect(t.broker.provide({ device: "pixel", ...provide(t.p, t.req, "x".repeat(4096)) })).toBeNull();
+  });
+
+  test("kind and name are signed: a relay can't turn text into a file, strip it, or rename it", async () => {
+    const s = await input();
+    const good = provide(s.p, s.req, FILE, { file: meta });
+    expect(s.broker.provide({ device: "pixel", ...good, filename: "other.pem" })).toMatch(/signature/);
+    const { kind: _k, filename: _f, ...stripped } = good as any;
+    expect(s.broker.provide({ device: "pixel", ...stripped })).toMatch(/signature/);
+    const text = provide(s.p, s.req, "text");
+    expect(s.broker.provide({ device: "pixel", ...text, ...meta })).toMatch(/signature/);
+    expect(s.broker.pending().length).toBe(1);
+  });
+
+  test("bad kinds and names are refused", async () => {
+    const s = await input();
+    for (const f of ["", "a/b", "..", ".", "a\\b", "bad\u0000", "x".repeat(256)]) expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, FILE, { file: { kind: "file", filename: f } }) })).toMatch(/base name/);
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, FILE), kind: "dir", filename: "a" })).toMatch(/kind is "file"/);
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, FILE), filename: "a" })).toMatch(/kind is "file"/);
+  });
+
+  test("an asker's want: file is shown to phones", async () => {
+    expect((await input("file")).req.want).toBe("file");
+    expect((await input()).req.want).toBeUndefined();
+    expect((await input("other")).req.want).toBeUndefined();
+  });
+
+  test("the vector in protocol/v1/vectors matches the bridge byte for byte", () => {
+    const v = JSON.parse(readFileSync(join(import.meta.dir, "..", "protocol", "v1", "vectors", "secret-file.json"), "utf8"));
+    const ct = Buffer.from(v.ciphertext, "base64");
+    expect(hashOf(ct)).toBe(v.ciphertextSha256);
+    expect(inputText({ request: v.request, name: v.name, nonce: v.nonce, expires: v.expires, fingerprint: v.fingerprint, ciphertextHash: v.ciphertextSha256, file: { kind: "file", filename: v.filename } })).toBe(v.signedText);
+    const pub = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(v.devicePublicKey, "base64")]), format: "der", type: "spki" });
+    expect(verify(null, Buffer.from(v.signedText), pub, Buffer.from(v.signature, "base64"))).toBe(true);
+    const a = Buffer.from(v.askerPrivateKey, "base64"), askerPub = Buffer.from(v.askerPublicKey, "base64");
+    const shared = diffieHellman({ privateKey: createPrivateKey({ key: Buffer.concat([PKCS8_X25519, a]), format: "der", type: "pkcs8" }), publicKey: createPublicKey({ key: Buffer.concat([SPKI_X25519, ct.subarray(0, 32)]), format: "der", type: "spki" }) });
+    const key = Buffer.from(hkdfSync("sha256", shared, Buffer.concat([ct.subarray(0, 32), askerPub]), `grove-input-v1\n${v.request}`, 32));
+    const d = createDecipheriv("aes-256-gcm", key, ct.subarray(32, 44));
+    d.setAAD(Buffer.from(`${v.request}\n${v.nonce}`));
+    d.setAuthTag(ct.subarray(-16));
+    expect(Buffer.concat([d.update(ct.subarray(44, -16)), d.final()]).toString("base64")).toBe(v.fileBase64);
+  });
+});
 
 describe("secure input", () => {
   const input = async (over: { inputTtlMs?: number } = {}) => {

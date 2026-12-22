@@ -580,10 +580,16 @@ def board_doc(g, only: str | None, local: bool = False, keep: dict | None = None
             pr.pop("_checks", None)
     jira_read = remote_read and bool(b.hdr)
     repos = sorted({r for r, _, _ in b.trees})
+    skipped: list = []
+    if remote_read:
+        try:
+            skipped = g.bot_skipped_prs()
+        except Exception:  # noqa: BLE001 - a display only: the board stays whole without it
+            skipped = []
 
     def why(read_why: str) -> str:
         return "" if local else remote_why or read_why
-    return {
+    doc = {
         "version": BOARD_JSON_VERSION,
         "at": int(time.time()),
         "remote_read": remote_read,
@@ -597,6 +603,9 @@ def board_doc(g, only: str | None, local: bool = False, keep: dict | None = None
         "my_prs_why": why(b.mine_why),
         "pr_errors": {} if local else {r: remote_why for r in repos} if remote_why else dict(b.pr_errors),
     }
+    if skipped:  # only with autoReviewTiers and something skipped: the document is otherwise exactly as it was
+        doc["bot_skipped"] = skipped
+    return doc
 
 
 def checkout_key(path) -> str:
@@ -1669,6 +1678,7 @@ p           repos: on or off here, rules, add a repo, up to date?
 a           only what needs you: an agent blocked or done, failing checks, changes requested
 R           the PRs asking for your review, every repo: open one in the browser, or check it out
             (a repo with autoReview, inside herdr: a new one is checked out and its claude reviews it on its own)
+B           the PRs grove's review bot skipped or light-reviewed (autoReviewTiers repos): Run full review, or open one
 P           my open PRs, every repo: waiting how long, asked whom, reviewed?, checks, ticket; go to its worktree or open it
             (approved, changes requested, new comments, checks failing, merged, closed: a toast; inside herdr, a review
             with something to answer goes to its worktree's claude, a parked one's workspace reopened (autoAddress);
@@ -1739,6 +1749,7 @@ class BoardScreen(Screen):
         Binding("p", "app.repos", "repos", show=False),
         Binding("a", "needs_you", "needs you", show=False),
         Binding("R", "reviews", "reviews", show=False),
+        Binding("B", "bot_skipped", "bot-skipped PRs", show=False),
         Binding("P", "mine", "my PRs", show=False),
         Binding("e", "epic", "epic", show=False),
         Binding("E", "app.epics", "epics", show=False),
@@ -2171,6 +2182,7 @@ class BoardScreen(Screen):
             items.append(("remove", "Remove", "x"))
         items += [("wrap_up", "Wrap up everything finished", "X"),
                   ("reviews", "PRs asking for my review", "R"),
+                  ("bot_skipped", "PRs the review bot skipped or light-reviewed", "B"),
                   ("mine", "My open PRs", "P"),
                   ("app.repos", "Repos", "p"),
                   ("app.epics", "Epics recorded here", "E"),
@@ -2232,6 +2244,9 @@ class BoardScreen(Screen):
 
     def action_reviews(self) -> None:
         self.tui.show_reviews()
+
+    def action_bot_skipped(self) -> None:
+        self.tui.show_bot_skipped()
 
     def action_mine(self) -> None:
         self.tui.show_mine()
@@ -3960,6 +3975,33 @@ class GroveTui(App, inherit_bindings=False):
             self.browse(pr["url"])
         elif act == "checkout":
             await self.check_out_review(repo, str(pr["number"]), pr["repo"])
+
+    async def show_bot_skipped(self) -> None:
+        """B: the open PRs the review bot skipped or light-reviewed at their current head (grove board --json's
+        bot_skipped); one picked is given the full review (grove review-press: the full-review label) or opens in the browser."""
+        g = self.g
+        self.notify("Reading the review bot's skipped and light-reviewed PRs…")
+        try:
+            found = await asyncio.to_thread(g.bot_skipped_prs)
+        except Exception as e:  # noqa: BLE001 - a read, shown as what it is
+            self.notify(f"Not read: {type(e).__name__}: {e}", severity="warning")
+            return
+        if not found:
+            self.notify("The review bot skipped or light-reviewed no open PR (it needs autoReview and autoReviewTiers on a repo).")
+            return
+        options = [(f"{p['repo']}#{p['pr']}", f"{p['repo']} #{p['pr']}  {p['title'][:50]}",
+                    ("skipped" if p["mode"] == "skip" else "light review") + (f": {p['why']}" if p["why"] else "")) for p in found]
+        picked = await self.ask(Choose(f"Skipped or light-reviewed · {len(found)}", options, "The bot's decision at the PR's current head."))
+        pr = next((p for p in found if f"{p['repo']}#{p['pr']}" == picked), None)
+        if not pr:
+            return
+        act = await self.ask(Choose(f"{pr['repo']} #{pr['pr']}", [("full", "Run full review", "labels it full-review: the watcher queues the full review of this head"),
+                                                                   ("open", "Open it in the browser", pr["url"])], pr["title"]))
+        if act == "full":
+            code, out = await self.grove(["review-press", pr["repo"], str(pr["pr"]), "--sha", pr["sha"]], f"full review of {pr['repo']} #{pr['pr']}")
+            self.after(code, out, f"Queued the full review of {pr['repo']} #{pr['pr']}.", "The full review was not queued")
+        elif act == "open" and pr["url"]:
+            self.browse(pr["url"])
 
     # --- my PRs ---------------------------------------------------------------------
 

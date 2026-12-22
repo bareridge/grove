@@ -465,6 +465,7 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 | `rows` | `GroveRow[]` | The worktrees |
 | `reviews` | `{grove, repo, number, title, url, author, draft}[]` | PRs waiting for my review (each once, from the first grove that has it) |
 | `mine` | `{grove, repo, number, title, url, review, draft, failing}[]` | My open PRs (each once) |
+| `botSkipped` | `{grove, repo, number, sha, mode, why, title, url}[]?` | The open PRs the review bot skipped (`mode` `skip`) or light-reviewed (`light`) at their current head, in a repo with `autoReview` and `autoReviewTiers`. Absent when there are none; act on one with `review-press`. Each once |
 | `notes` | `string[]` | What couldn't be read, to show as is (`review requests not read: ...`), prefixed with the grove's name when there are several |
 | `load` | `object`, optional | The machine's load as grove reports it (`grove load --json`: `freeMemoryMB`, `agents`, `room`, ...), passed on unchanged for other machines' groves to balance work (`--machine auto`); from the first grove that sends one, absent when none does |
 
@@ -514,6 +515,7 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `new-quick` | `repo`, `name` (1–40 letters, digits, hyphens) | `grove new-quick <repo> <name>` |
 | `new-ticket` | `repo`, `key` (`GH-12`, `#12`, `12` or `PROJ-123`), `name?` | `grove new-ticket <repo> <key> [<name>]` |
 | `new-review` | `repo`, `number` (a PR number, digits) | `grove new-review <repo> <number>` |
+| `review-press` | `repo`, `number` (a PR number, digits), `sha?` (hex: only while the PR is still at it) | `grove review-press <repo> <number> [--sha <sha>]`: the Run full review button, which labels the PR `full-review` so the watcher queues the full review. grove refuses a repo without `autoReviewTiers`, a closed PR and a head that moved |
 | `issue-new` | `repo` (tracked in GitHub Issues), `title` (1–200), `body?` (up to 8,000), `start?: true`, `name?` | `gh issue create` (assigned to me); with `start`, then `new-ticket` for it. `out` is the issue's URL, or what starting it said |
 | `open` | `repo`, `folder` | `grove open <repo> <folder> --no-focus` |
 | `close` | `repo`, `folder` | `grove close <repo> <folder>`: park it, closing its workspace |
@@ -798,6 +800,7 @@ A bridge's core is everything above and below this section but [Notifications](#
 | `preview` | [Previews](#previews): `preview.*`, and `preview.ports`, `preview` back; a listener of its own | only when the bridge runs with `GM_PREVIEW=1` |
 | `mcp` | [MCP](#mcp): no WebSocket messages; the HTTP endpoint `/mcp` | unless the bridge runs with `GM_MCP=off` |
 | `diff` | [Turn diffs](#turn-diffs): `diff.get`, and `diff` back | unless the bridge runs with `GM_DIFF=off` |
+| `review` | [The review webhook](#post-reviewwebhook): no WebSocket messages; the HTTP endpoint `/review/webhook` | only when the bridge runs with `GM_REVIEW_WEBHOOK_SECRET` set |
 | `share` | [Share links](#share-links): `share.*`, and `share.prompt`, `share.draft`, `share.link`, `share.links` back; the pages `/share/prompt` and `/share/watch` | unless the bridge runs with `GM_SHARE=off`; watch links only with `GM_SHARE_WATCH=on` |
 
 ## Notifications
@@ -811,7 +814,7 @@ A device has one subscription, identified by its delivery and target (for Web Pu
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `string` | What the other `notify.*` messages call `sub` |
-| `delivery` | `string` | How the bridge reaches the device: `webpush`, `unifiedpush` for the Android app without Google services, or `fcm` for the native Android app when the bridge has a Firebase key |
+| `delivery` | `string` | How the bridge reaches the device: `webpush`, `unifiedpush` for the Android app without Google services, or `fcm` for the native Android app when the bridge has a Firebase key or a push relay |
 | `label` | `string` | What the device called itself (`Android · Chrome`) |
 | `prefs` | `Prefs` | Its switches |
 | `created` | `number` | When it subscribed (ms) |
@@ -849,7 +852,7 @@ A bridge older than these fields ignores them and sends `kinds` and `quiet` only
 
 What a client needs to subscribe, and this device's subscription if it has one. `id`; `delivery?: string` and `target?: any` (the device's target, to look its subscription up).
 
-Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, unifiedpush: {}, fcm?: {project: string}}` (`unifiedpush`: always listed, it needs no key on the bridge; `webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key, the Firebase project it sends through), and `subscription: Subscription | null`.
+Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, unifiedpush: {}, fcm?: {project: string, relay?: true}}` (`unifiedpush`: always listed, it needs no key on the bridge; `webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key (`project` is its Firebase project) or sends through a stateless push relay (`project: "relay"`, `relay: true`; the default unless `GM_FCM_RELAY_URL` is `off`); a key wins over the relay), and `subscription: Subscription | null`.
 
 ### `notify.subscribe` (to the bridge)
 
@@ -861,7 +864,7 @@ Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review"
 | `label` | `string?` | What to call the device (up to 60 characters) |
 | `prefs` | `Prefs?` | Its switches; only the fields given are set, the rest are defaults |
 
-A `unifiedpush` wake-up is one `POST` to the endpoint with the same data as an `fcm` push, as a JSON object of strings (no words); a `404` or `410` from the distributor removes the subscription. An `fcm` push is a high-priority data message with only `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`).
+A `unifiedpush` wake-up is one `POST` to the endpoint with the same data as an `fcm` push, as a JSON object of strings (no words); a `404` or `410` from the distributor removes the subscription. An `fcm` push is a high-priority data message with only `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers (and a relay, which only forwards it with the token) can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`).
 
 ### `notify.prefs` (to the bridge)
 
@@ -946,6 +949,8 @@ The **fingerprint** is the first 16 hex digits of SHA-256 over the raw public ke
 
 **The seal** (`grove-input-v1`). The phone makes an ephemeral X25519 key pair (`epk`), computes the shared secret with the request's `pubkey`, and derives a 32-byte key with HKDF-SHA256: salt `epk || pubkey` (64 bytes), info `grove-input-v1\n<request id>`. It seals the UTF-8 value (at most 4096 bytes) with AES-256-GCM under a random 12-byte `iv`, with `<request id>\n<nonce>` as the additional data. The ciphertext on the wire is base64 of `epk (32) || iv (12) || encrypted value || tag (16)`. The asker, holding the private key, opens it, uses the value in memory only, and drops the key.
 
+**Post-quantum seal** (`grove-input-v2`). Everything here is additive and opt-in on both sides; `grove-input-v1` above is unchanged and is what every phone, browser and asker that doesn't know v2 keeps using. An asker whose runtime has ML-KEM-768 (FIPS 203, from a vetted library: Python's `cryptography`) adds `pubkey` **and** `pubkey2` to its ask: `pubkey2` is the ML-KEM-768 encapsulation key (1184 bytes, base64) of the same request. The `fingerprint` is still of `pubkey` alone, so nothing a v1 phone shows changes. A phone or browser that knows v2 (a browser needs WebCrypto ML-KEM-768 and falls back to v1 without it) encapsulates to `pubkey2` (`ss2`, a 1088-byte ciphertext `ct`), makes its X25519 pair as before (`ss1`, `epk`) and derives the key with HKDF-SHA256: input key material `ss1 || ss2`, salt `epk || pubkey || pubkey2 || ct`, info `grove-input-v2\n<request id>`; AES-256-GCM and the additional data are as in v1. The ciphertext is base64 of `epk (32) || ct (1088) || iv (12) || encrypted || tag (16)`, the `secrets.provide` carries `seal: "grove-input-v2"`, the signed text begins `grove-input-v2` instead of `grove-input-v1` (the other lines are the same), and the answer to the asker repeats `seal`. A request without `pubkey2` is answered, and refused if it says `seal`, exactly as before; an answer to a request that offered `pubkey2` may still be v1 (no `seal`). The bridge checks only shape and the signature, and still can't open either box. The X25519 half stays authenticated by the fingerprint, so an active attacker who can break X25519 is not stopped by v2; v2 is what keeps a recorded ciphertext from being opened later. Test vectors: [`protocol/v1/vectors/input-v2.json`](../protocol/v1/vectors/input-v2.json), a value sealed by one implementation for every other to open (ML-KEM encapsulation is randomized, so a vector fixes the ciphertext and a reader decapsulates it).
+
 **Provided values are signed.** `secrets.provide` counts only with the signature of a registered device over these lines, joined by `\n`: `grove-input-v1`, the request `id`, its `name`, its `nonce`, its `expires` (ms, decimal), its `fingerprint`, and the lowercase hex SHA-256 of the ciphertext's decoded bytes. The bridge checks the signature, that the request is still waiting and hasn't lapsed, and that the ciphertext is the right shape; it then hands the ciphertext on and forgets the request, so a replay, a late answer, another request's answer, or a swapped ciphertext releases nothing. A denial is a `secrets.decide` with `deny`, signed as below (its `ref` is `""`); an `approve` of an input request is refused.
 
 **Approvals are signed.** A phone makes an Ed25519 key pair, keeps the private half, and registers the public half with `secrets.register`; the pairing code proves someone at the bridge's machine allowed it. An answer counts only if it carries the signature of a registered device over these lines, joined by `\n`: `grove-secret-v1`, the request `id`, its `ref`, its `nonce`, its `expires` (ms, as a decimal number), the `decision` (`approve` or `deny`) and the `scope` (`once` or `worktree`; `once` for a denial). A request that is unknown, already answered or lapsed, a device that isn't registered, or a signature that doesn't match is refused, so a replayed, forged or late answer releases nothing.
@@ -995,6 +1000,18 @@ The push for it is a `waiting` notice like any request (`what: "secret requested
 
 **What this does not protect against:** a process running as the same user on that machine, which could read the child's environment (or the token file), as the socket trusts the machine's user. Typed input keeps the value out of transcripts, the bridge and its logs; it does not isolate a hostile process of the same user. `GM_SECRETS=off` is the kill switch: the extension isn't loaded, there is no socket, and the messages below are unknown.
 
+**Files as secrets.** A secret can be a file (a GitHub App's `.pem` key, a service-account JSON, a `.p12`, an SSH key). Everything below is additive: a request, phone or asker that doesn't use it behaves exactly as before, and a text value is still UTF-8 of at most 4096 bytes.
+
+- **The capability.** A bridge that takes files says `files: true` in `secrets.pending` and in `vault.status` (the places a phone already reads). A phone shows its file picker only for a bridge that says so; a bridge without it gets a UTF-8 text file of at most 4096 bytes as an ordinary text value, which every bridge takes.
+- **A file value.** `secrets.provide` (and the browser's `POST /secret/<id>/provide`, and a linked bridge's) may carry `kind: "file"` and `filename: string` next to `ciphertext`. `filename` is a base name only: 1 to 255 bytes of UTF-8, no `/`, `\` or control characters, not `.` or `..`. It is shown to the person and never used as a path. Without `kind` the value is text, as before. `kind` with any other value, or `filename` without `kind: "file"`, is refused.
+- **The seal.** The same `grove-input-v1` box; the sealed bytes are the file's raw bytes, **1 to 65536 bytes** (a text value is at most 4096). The ciphertext on the wire is therefore at most 32 + 12 + 65536 + 16 bytes before base64. The bridge refuses a bigger one with `The ciphertext isn't a sealed file (... a file of at most 64 KiB).`; so does the vault.
+- **The signature.** For a file the signed text is the lines above plus two more: `file` and the `filename`, joined by `\n` like the rest (`grove-input-v1`, id, name, nonce, expires, fingerprint, hash, `file`, `<filename>`). A text value's signed text is unchanged. So a relay can't turn a text into a file, or rename one.
+- **What the asker is told.** The answer to `ask` carries `"kind":"file","filename":"<name>"` next to `ciphertext`; the asker opens the box to the file's exact bytes.
+- **What the asker may want.** `{"op":"ask", ..., "want":"file"}` says the asker wants a file; the request in `secrets.pending` has `want: "file"` and a phone leads with "Choose file" rather than the secure field. It is a hint: a phone may still send text, and the asker takes either.
+- **Nothing leaks.** The bridge relays only ciphertext for typed input, and a file's bytes and its name are in no log, audit line, error, notice or push.
+
+Test vectors: [`protocol/v1/vectors/secret-file.json`](../protocol/v1/vectors/secret-file.json) holds a binary file sealed to a made-up asker key, with its hash, the exact signed text and the Ed25519 signature, from made-up keys. `test/secret-file.test.ts` checks the bridge and the vector agree byte for byte.
+
 A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or no token for 1Password is answered with an error at once.
 
 `PendingRequest`:
@@ -1006,7 +1023,10 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 | `ref` | `string` | The 1Password reference asked for (`op://Grove/item/field`); `""` for `input` |
 | `name`, `label` | `string?` | `input` only: the environment variable and what to call it on the phone |
 | `pubkey`, `fingerprint` | `string?` | `input` only: the asker's X25519 public key (base64) to seal to, and its fingerprint |
+| `pubkey2` | `string?` | `input` only, optional: the asker's ML-KEM-768 encapsulation key (base64) for [`grove-input-v2`](#secrets); absent for an asker that doesn't know it |
+| `want` | `"file"?` | `input` only: the asker asked for a file ([files as secrets](#secrets)); a phone leads with its file picker. A hint, never a requirement |
 | `op`, `vaultKey` | `string?` | `vault` only: what is asked, and the bridge's one-time X25519 public key (base64) to seal to; its fingerprint is in `fingerprint`, and `name` may name the secret. `op` `enroll` is a desktop browser's ask ([below](#the-vault-from-a-desktop-browser)): there `vaultKey` is not what the phone seals to |
+| `vaultKey2`, `recipient2` | `string?` | `vault` only, optional: the request's one-time ML-KEM-768 encapsulation key (base64), and for `enroll` the browser's, for [`grove-vault-v2`](#secrets) |
 | `recipient` | `string?` | `vault` `enroll` only: the browser's one-time X25519 public key (base64) the phone seals the unseal key to. `detail` names the browser and the passkey and nothing that vouches for the key: the phone derives the [match code](#the-vault-from-a-desktop-browser) from `recipient` itself |
 | `phoneOnly` | `true?` | `approve` only: only a paired phone may approve; desktop passkeys are refused and no desktop link is offered |
 | `reason` | `string` | Why, in the agent's words (up to 300 characters) |
@@ -1030,7 +1050,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.pending` (from the bridge)
 
-`requests: PendingRequest[]`: every request waiting for an answer (empty when none).
+`requests: PendingRequest[]`: every request waiting for an answer (empty when none). `files?: true`: the bridge takes [files as secrets](#secrets) (`kind: "file"` on `secrets.provide`, up to 64 KiB).
 
 ### `secrets.decide` (to the bridge)
 
@@ -1038,7 +1058,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.provide` (to the bridge)
 
-`id`, `request: string`, `device: string`, `ciphertext: string` (the sealed value, [above](#secrets)), `signature: string` (base64 Ed25519 over the lines above). For a request of `kind` `input`. Answered by `ok` once the ciphertext was handed to the asker, or `error` (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`, `The ciphertext isn't a sealed value...`).
+`id`, `request: string`, `device: string`, `ciphertext: string` (the sealed value, [above](#secrets)), `kind?: "file"`, `filename?: string` (a file value, only to a bridge that says `files: true`; [above](#secrets)), `seal?: "grove-input-v2"` (the ciphertext is the hybrid box, only for a request that offered `pubkey2`), `signature: string` (base64 Ed25519 over the lines above, with `file` and the name added for a file). For a request of `kind` `input`. Answered by `ok` once the ciphertext was handed to the asker, or `error` (`That request isn't waiting...`, `That request has lapsed.`, `The signature doesn't match this request.`, `The ciphertext isn't a sealed value...`).
 
 
 ### `secrets.passkeys` (to the bridge)
@@ -1098,6 +1118,8 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 **The seal** (`grove-vault-v1`) is the typed-input seal with its own label. The phone makes an ephemeral X25519 key pair (`epk`), computes the shared secret with the request's `vaultKey`, and derives a 32-byte key with HKDF-SHA256: salt `epk || vaultKey` (64 bytes), info `grove-vault-v1\n<request id>`. It seals the UTF-8 unseal key (the 44-character base64 string OpenBao printed) or value (at most 4096 bytes) with AES-256-GCM under a random 12-byte `iv`, with `<request id>\n<nonce>` as the additional data. The ciphertext is base64 of `epk (32) || iv (12) || encrypted || tag (16)`. For a `setup` or a `reveal` the bridge seals the other way: to the `recipient` the phone gave (a one-time raw X25519 public key, base64), with the same derivation (`epk || recipient`) and the same additional data, and the phone opens it with its private half.
 
+**Post-quantum seal** (`grove-vault-v2`), additive and opt-in like the input's. Where the bridge's runtime has ML-KEM-768 it adds the request's one-time encapsulation key as `vaultKey2` (base64, 1184 bytes) next to `vaultKey` (and, for an `enroll`, the browser's as `recipient2` next to `recipient`). A phone or browser that knows v2 seals `key` and `value` to both exactly as for typed input (HKDF input `ss1 || ss2`, salt `epk || vaultKey || vaultKey2 || ct`, info `grove-vault-v2\n<request id>`; box `epk (32) || ct (1088) || iv (12) || encrypted || tag (16)`) and sends `seal: "grove-vault-v2"` in `vault.unseal`; the signed text then begins `grove-vault-v2`. Going the other way, a phone or browser that gives `recipient` may also give `recipient2` (its ML-KEM-768 encapsulation key, signed as an extra pair of lines `recipient2`, `<recipient2>` at the end of the text, and for a passkey in its challenge text the same way): the bridge then seals the setup's `key` or the reveal's `value` to both and says `seal: "grove-vault-v2"` in the answer (and, for an `enroll`, the box the phone made, in the poll). A side that sends neither is answered exactly as before. Test vectors: [`protocol/v1/vectors/vault-v2.json`](../protocol/v1/vectors/vault-v2.json).
+
 **Unseals are signed.** `vault.unseal` counts only with the signature of a registered device over these lines, joined by `\n`: `grove-vault-v1`, the request `id`, its `op`, its `name` (`""` for none), its `nonce`, its `expires` (ms, decimal), its `fingerprint`, the lowercase hex SHA-256 of the `key`'s decoded bytes (`""` when it carries none), the same for the `value`, and the `recipient` as sent (`""` when none). The bridge checks the signature, that the request is still waiting and hasn't lapsed, and that the request carries what its `op` takes and nothing else, opens what was sealed (a key sealed to another request's key, or altered, is refused), and only then takes the request: a replay, a late or forged answer, or another request's answer releases nothing. A denial is a `secrets.decide` with `deny` (its `ref` is `""`); an `approve` of a vault request is refused.
 
 **The socket.** Beside `read`, `ask` and `pair`, with the vault on:
@@ -1109,7 +1131,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 <- {"ok":true,"setup":true,"remembered":true}                       (no approval, nothing unsealed)
 ```
 
-`vault-read` has the same peer checks as `read`. `vault-has` answers from an index of names the bridge keeps (`names.json` in the vault folder, mode `0600`, names only) that `store`, `forget` and `list` update, so a process can tell whether to ask the phone at all.
+A remembered **file** comes back as `{"ok":true,"value":"<base64 of the file's bytes>","kind":"file","filename":"..."}` (to the asking process only); a text value is as before. `vault-read` has the same peer checks as `read`. `vault-has` answers from an index of names the bridge keeps (`names.json` in the vault folder, mode `0600`, names only) that `store`, `forget` and `list` update, so a process can tell whether to ask the phone at all.
 
 **What is and isn't sent.** A vault request is told to phones like any other (the `secrets.pending` list; a push for an agent's request, `an agent wants to unseal the vault to read API_TOKEN`, and none for one the phone itself opened). The value goes to the asking process only (a `read`), or to the vault (a `store`). The unseal key reaches the bridge sealed and goes to `bao` over its Unix socket in a request body: never argv, the environment, a file, a log or the audit trail. The audit trail (`audit.log`) records `unsealed` with the op, the name and the device (and `revealed`, naming the device, once a reveal's value has been sealed to the phone), and `vault-failed` with a fixed message, never a value or a key; the vault keeps its own audit log, which hashes values (HMAC).
 
@@ -1139,7 +1161,7 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.status` (from the bridge)
 
-`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so).
+`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so), `files?: true` (the bridge takes a `store` of a file, and `reveal` gives one back; [files as secrets](#secrets)).
 
 ### `vault.request` (to the bridge)
 
@@ -1151,13 +1173,13 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.unseal` (to the bridge)
 
-`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `input?: { request: string, ciphertext: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
+`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `kind?: "file"`, `filename?: string` (the `store`'s value is a file of at most 64 KiB; the vault text gains the lines `file` and the name, as for `secrets.provide`), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `recipient2?: string` (with `recipient`: its ML-KEM-768 encapsulation key, base64) and `seal?: "grove-vault-v2"` (`key` and `value` are the hybrid boxes, only for a request that offered `vaultKey2`; [above](#secrets)), `input?: { request: string, ciphertext: string, kind?: "file", filename?: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them, a file's `kind` and `filename` too), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
 
 With `input`, the one `signature` covers both: it is over `grove-together-v1`, the vault text above and the input text of `secrets.provide`, joined by `\n`, each built exactly as it is alone from its own request. Everything is checked before anything runs: both requests waiting and not lapsed, the input ciphertext well formed, the signature. Any failure is an `error` and nothing is stored or handed over. Then the `store` runs, and only if it succeeded the ciphertext goes to the input's asker, as `secrets.provide` does (the audit trail has `unsealed`, then `provided`). If the store fails nothing is handed over and the input request stays waiting, so the phone can still send it with `secrets.provide`. Without `input`, nothing changes.
 
 ### `vault.result` (from the bridge)
 
-`id`, `request: string`, `op`, `ok: boolean`, and: for `store`, `read`, `reveal` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, and for `reveal` the `value`, each sealed to the `recipient` (a name the vault doesn't have is the fixed error below, with no `value`); `provided: true` for a `store` that carried an `input` once the ciphertext was handed to the asker; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
+`id`, `request: string`, `op`, `ok: boolean`, `seal?: "grove-vault-v2"` (the `key` or `value` below is the hybrid box, because the answer gave `recipient2`), and: for `store`, `read`, `reveal` and `forget` the `name` (a `read`'s value goes to the asking process, never here); for `list` the `names`; for `setup` the new unseal `key`, and for `reveal` the `value` (a stored file also has `kind: "file"` and its `filename`, and the sealed bytes are the file's), each sealed to the `recipient` (a name the vault doesn't have is the fixed error below, with no `value`); `provided: true` for a `store` that carried an `input` once the ciphertext was handed to the asker; when `ok` is false, a fixed `error` (`The vault wouldn't unseal with that key.`, `The vault took too long and was stopped.`, `The vault didn't start...`, `The vault has no secret called ...`). A failed operation has already ended the request: the asker is told too.
 
 ## Schedules
 
@@ -1487,6 +1509,13 @@ Uploads are kept for 7 days in `~/.cache/grove-mobile/uploads` (`GM_UPLOAD_DIR`;
 ### `POST /share/watch/message`
 
 *Provided by the `share` extension.* Header `X-Share-Token`, body `{"text": string}`. `202` `{"id", "state"}`: waiting for the owner. `400` (empty, over 2,000 characters, not JSON), `404`, `403` as above, `413` (over 16 KB), `429` (3 waiting already).
+
+### `POST /review/webhook`
+
+*Provided by the `review` extension, only when `GM_REVIEW_WEBHOOK_SECRET` is set.* GitHub's `check_run` webhook, sent when someone presses **Run full review** on the review bot's check run. **The one path a bridge serves with no tailnet login**: it answers before the login and Origin checks, because GitHub is not on the tailnet (expose just this path, for example with `tailscale funnel --set-path /review/webhook <port>`; never the whole bridge). Its only guard is the `X-Hub-Signature-256` header, an HMAC-SHA256 of the raw body made with the App's webhook secret, which must equal `GM_REVIEW_WEBHOOK_SECRET`.
+
+- `POST` only (`405`); a body over 64 KB is `413`; a missing or wrong signature, or no secret, is `401` and nothing runs.
+- Any event but `check_run` is `204` and dropped (GitHub's `ping` too). A `check_run` runs `grove review-press --webhook`, which verifies the signature again, checks the repo is one grove works with and has `autoReview` and `autoReviewTiers`, the PR is open and still at the head the button was on, then adds the `full-review` label. `202` whatever grove decided; its reason is in the bridge's log.
 
 ### `GET /app-release`
 

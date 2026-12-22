@@ -6,7 +6,7 @@
 // that grove's own GroveActions against that grove's own board, so a folder that only
 // grove A has is refused for grove B.
 import { MAX_RUNNING, planTask, spawnGrove, streamTask, type StreamGrove } from "./remote-task";
-import { ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
+import { ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveBotSkipped, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
 import { execGh, GroveActions, type ActionResult, type Fetch, type JiraAuth, type RepoRow, type RunGh, type TicketRow } from "./grove-actions";
 import type { EpicPlan } from "./epic";
 import { scopedId } from "./herdrs";
@@ -130,6 +130,8 @@ export type MergedBoard = Omit<GroveBoardDoc, "rows" | "reviews" | "mine" | "sel
   rows: (GroveRow & { grove: string; plugins?: RowPlugin[] })[];
   reviews: (GroveReview & { grove: string })[];
   mine: (GroveMine & { grove: string })[];
+  /** What the review bot skipped or light-reviewed; absent when none. */
+  botSkipped?: (GroveBotSkipped & { grove: string })[];
 };
 
 export interface GroveUpdate {
@@ -347,6 +349,8 @@ export class Groves {
     const reviews: (GroveReview & { grove: string })[] = docs.flatMap(({ e, doc }) => doc.reviews.map((p) => ({ ...p, grove: e.spec.id }))).filter(once);
     seen.clear();
     const mine: (GroveMine & { grove: string })[] = docs.flatMap(({ e, doc }) => doc.mine.map((p) => ({ ...p, grove: e.spec.id }))).filter(once);
+    seen.clear();
+    const botSkipped: (GroveBotSkipped & { grove: string })[] = docs.flatMap(({ e, doc }) => (doc.botSkipped ?? []).map((p) => ({ ...p, grove: e.spec.id }))).filter(once);
     const first = docs[0].doc;
     return {
       groves,
@@ -358,6 +362,7 @@ export class Groves {
         rows,
         reviews,
         mine,
+        ...(botSkipped.length ? { botSkipped } : {}),
         notes: docs.flatMap(({ e, doc }) => doc.notes.map((n) => label(e, n))),
         // One machine, whatever groves it runs: the first grove that says what its load is.
         ...(docs.find((d) => d.doc.load)?.doc.load ? { load: docs.find((d) => d.doc.load)!.doc.load } : {}),

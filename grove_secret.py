@@ -6,7 +6,7 @@ this one request, so only this process can read it. The bridge relays the cipher
 cannot open it; nothing stores the value. grove's side is this module:
 
     grove secret run --env TOKEN[=label] [--env ...] [--reason TEXT] -- <command>
-    grove secret get NAME[=label] --to-file <path>
+    grove secret get NAME[=label] --to-file <path> [--file]
 
 `run` asks for each secret, waits for the phone, and runs the command with the values in its
 environment only. `get` writes one value to a new file (mode 0600) for a tool that needs a
@@ -31,6 +31,11 @@ an ephemeral-static X25519 box ("grove-input-v1"): ciphertext = ephemeral public
 AES-256-GCM(value, tag), the key being HKDF-SHA256 of the shared secret, salted with ephemeral ||
 recipient public keys, info "grove-input-v1\n<request id>", the associated data "<request id>\n<nonce>".
 docs/bridge-protocol.md in grove-bridge carries the same text.
+
+Where the cryptography package has ML-KEM, the ask also carries "pubkey2" (the 1184-byte ML-KEM-768 encapsulation
+key, base64); the fingerprint stays the X25519 key's. A phone or browser that knows "grove-input-v2" (hybrid
+X25519 + ML-KEM-768, see docs/bridge-protocol.md) seals to both and the answer says "seal": "grove-input-v2";
+any other answers v1 exactly as before. GROVE_NO_PQ=1 turns the offer off.
 
 The socket is GROVE_SECRETS_SOCKET or GM_SECRETS_SOCKET (the bridge's own name for it), else
 $XDG_RUNTIME_DIR/grove-bridge/secrets.sock, else <GM_SECRETS_DIR, default
@@ -87,6 +92,8 @@ EXIT_FAIL, EXIT_DENIED, EXIT_EXPIRED, EXIT_UNREACHABLE, EXIT_OFF = 1, 20, 21, 22
 WAIT_LIMIT = 150.0
 ASK_WAIT_LIMIT = 330.0
 SEAL_VERSION = "grove-input-v1"
+SEAL_VERSION_V2 = "grove-input-v2"  # hybrid X25519 + ML-KEM-768, offered next to v1 where this install supports it
+KEM_EK_LEN, KEM_CT_LEN = 1184, 1088
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LABEL_MAX = 100
@@ -210,27 +217,114 @@ def _box_key(shared: bytes, eph: bytes, recipient: bytes, request: str) -> bytes
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + recipient, info=f"{SEAL_VERSION}\n{request}".encode()).derive(shared)
 
 
-def seal(value: str, recipient: bytes, request: str, nonce: str) -> bytes:
+def pq_available() -> bool:
+    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here)."""
+    if os.environ.get("GROVE_NO_PQ"):
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415, F401
+    except ImportError:
+        return False
+    return True
+
+
+def _box_key_v2(shared: bytes, kem_shared: bytes, eph: bytes, recipient: bytes, kem_pub: bytes, kem_ct: bytes, request: str) -> bytes:
+    hashes, _, _, _, _, HKDF = _crypto()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + recipient + kem_pub + kem_ct, info=f"{SEAL_VERSION_V2}\n{request}".encode()).derive(shared + kem_shared)
+
+
+def seal_v2(value: str | bytes, recipient: bytes, kem_pub: bytes, request: str, nonce: str) -> bytes:
+    """What a v2-capable phone does: `grove-input-v2`, ciphertext = epk (32) || ML-KEM ciphertext (1088) || iv (12) || sealed || tag."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+    _, serialization, X25519PrivateKey, X25519PublicKey, AESGCM, _ = _crypto()
+    eph = X25519PrivateKey.generate()
+    eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    kem_shared, kem_ct = mlkem.MLKEM768PublicKey.from_public_bytes(kem_pub).encapsulate()
+    key = _box_key_v2(eph.exchange(X25519PublicKey.from_public_bytes(recipient)), kem_shared, eph_pub, recipient, kem_pub, kem_ct, request)
+    iv = os.urandom(12)
+    return eph_pub + kem_ct + iv + AESGCM(key).encrypt(iv, value if isinstance(value, bytes) else value.encode("utf-8"), f"{request}\n{nonce}".encode())
+
+
+def unseal_bytes_v2(blob: bytes, private, kem_private, recipient: bytes, kem_pub: bytes, request: str, nonce: str) -> bytes:
+    """`unseal_bytes` for `grove-input-v2`; a SecretError, with no detail, when it does not open."""
+    _, _, _, X25519PublicKey, AESGCM, _ = _crypto()
+    try:
+        if len(blob) < 32 + KEM_CT_LEN + 12 + 16:
+            raise ValueError
+        eph_pub, kem_ct = blob[:32], blob[32:32 + KEM_CT_LEN]
+        iv, body = blob[32 + KEM_CT_LEN:44 + KEM_CT_LEN], blob[44 + KEM_CT_LEN:]
+        key = _box_key_v2(private.exchange(X25519PublicKey.from_public_bytes(eph_pub)), kem_private.decapsulate(kem_ct), eph_pub, recipient, kem_pub, kem_ct, request)
+        return AESGCM(key).decrypt(iv, body, f"{request}\n{nonce}".encode())
+    except Exception:  # noqa: BLE001 - whatever the failure, say nothing of the bytes
+        raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
+
+
+def seal(value: str | bytes, recipient: bytes, request: str, nonce: str) -> bytes:
     """What the phone does: encrypts a value to a request's public key. Here for tests and the docs."""
     _, serialization, X25519PrivateKey, X25519PublicKey, AESGCM, _ = _crypto()
     eph = X25519PrivateKey.generate()
     eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     key = _box_key(eph.exchange(X25519PublicKey.from_public_bytes(recipient)), eph_pub, recipient, request)
     iv = os.urandom(12)
-    return eph_pub + iv + AESGCM(key).encrypt(iv, value.encode("utf-8"), f"{request}\n{nonce}".encode())
+    return eph_pub + iv + AESGCM(key).encrypt(iv, value if isinstance(value, bytes) else value.encode("utf-8"), f"{request}\n{nonce}".encode())
 
 
 def unseal(blob: bytes, private, recipient: bytes, request: str, nonce: str) -> str:
     """Decrypts what the phone sealed to this request's key; a SecretError, with no detail, when it does not open."""
+    try:
+        return unseal_bytes(blob, private, recipient, request, nonce).decode("utf-8")
+    except UnicodeDecodeError:
+        raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
+
+
+def unseal_bytes(blob: bytes, private, recipient: bytes, request: str, nonce: str) -> bytes:
+    """`unseal`, as the exact bytes: a file's content is not necessarily text."""
     _, _, _, X25519PublicKey, AESGCM, _ = _crypto()
     try:
         eph_pub, iv, body = blob[:32], blob[32:44], blob[44:]
         if len(blob) < 44 + 16:
             raise ValueError
         key = _box_key(private.exchange(X25519PublicKey.from_public_bytes(eph_pub)), eph_pub, recipient, request)
-        return AESGCM(key).decrypt(iv, body, f"{request}\n{nonce}".encode()).decode("utf-8")
+        return AESGCM(key).decrypt(iv, body, f"{request}\n{nonce}".encode())
     except Exception:  # noqa: BLE001 - whatever the failure, say nothing of the bytes
         raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
+
+
+FILE_MAX = 64 * 1024  # a file as a secret: the bridge's limit too (a text value is at most 4096 bytes)
+
+
+class Secret:
+    """What was obtained: the exact bytes, and, for a file, its name (shown, never used as a path). Never printed or put in an error."""
+
+    __slots__ = ("data", "filename", "is_file")
+
+    def __init__(self, data: bytes, filename: str | None = None, is_file: bool = False):
+        self.data, self.filename, self.is_file = data, filename, is_file
+
+    def text(self) -> str:
+        try:
+            return self.data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SecretError("The secret is not text: use grove secret get NAME --to-file <path> for a file.") from None
+
+    def env_text(self, name: str) -> str:
+        """The value for an environment variable: a file only when it is text (no NUL byte, valid UTF-8)."""
+        if self.is_file and b"\x00" in self.data:
+            raise SecretError(f"{name} is a binary file, which cannot go in an environment variable: use grove secret get {name} --to-file <path>.")
+        if self.is_file:
+            try:
+                return self.data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise SecretError(f"{name} is a binary file, which cannot go in an environment variable: use grove secret get {name} --to-file <path>.") from None
+        return self.text()
+
+
+def _file_of(reply: dict) -> tuple[bool, str | None]:
+    """Whether the bridge says the value is a file (`kind: "file"`), and the name it gave."""
+    if reply.get("kind") != "file":
+        return False, None
+    name = reply.get("filename")
+    return True, name if isinstance(name, str) else None
 
 
 def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pending=None) -> dict:
@@ -301,14 +395,29 @@ def request(ref: str, reason: str = "", sock: Path | None = None, wait: float = 
 def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
     """Asks for a secret typed on the phone: a key pair for this request alone, the public half sent, the answer
     decrypted in memory. Its value, or a SecretError."""
+    return ask_secret(name, label, reason, sock, wait, say).text()
+
+
+def ask_secret(name: str, label: str = "", reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None, want_file: bool = False) -> Secret:
+    """`ask`, giving the exact bytes and whether it is a file. `want_file` tells the phone a file is wanted (it may still send text)."""
     _, serialization, X25519PrivateKey, _, _, _ = _crypto()
     private = X25519PrivateKey.generate()
     pub = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    kem_private = kem_pub = None
+    if pq_available():
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+        kem_private = mlkem.MLKEM768PrivateKey.generate()
+        kem_pub = kem_private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    shown = fingerprint(pub)  # the X25519 key's, as ever: v2 adds a key to it and changes nothing the phone shows
     if say:
-        say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {fingerprint(pub)}; "
+        say(f"Asking for {name}{f' ({label})' if label else ''}: the request's key fingerprint is {shown}; "
             "check the phone shows the same before sending.")
     msg = {"op": "ask", "name": name, "label": label, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd(),
            "pubkey": base64.b64encode(pub).decode("ascii"), "link": True}
+    if kem_pub:
+        msg["pubkey2"] = base64.b64encode(kem_pub).decode("ascii")  # offered next to the X25519 key: a phone that knows v2 uses both
+    if want_file:
+        msg["want"] = "file"
 
     def pending(note: dict) -> None:
         url = note.get("url")
@@ -323,9 +432,18 @@ def ask(name: str, label: str = "", reason: str = "", sock: Path | None = None, 
     request, nonce = reply.get("request"), reply.get("nonce")
     if not isinstance(request, str) or not isinstance(nonce, str) or not request or not nonce:
         raise SecretError("The bridge's answer had no request id and nonce, which the sealed value is bound to.")
-    if reply.get("fingerprint") not in (None, fingerprint(pub)):
+    if reply.get("fingerprint") not in (None, shown):
         raise SecretError("The bridge answered for another key than this request's; nothing was released.")
-    return unseal(blob, private, pub, request, nonce)
+    is_file, filename = _file_of(reply)
+    if reply.get("seal") == SEAL_VERSION_V2:
+        if not kem_private:
+            raise SecretError("The answer was sealed with a scheme this request did not offer; nothing was released.")
+        data = unseal_bytes_v2(blob, private, kem_private, pub, kem_pub, request, nonce)
+    else:
+        data = unseal_bytes(blob, private, pub, request, nonce)
+    if is_file and len(data) > FILE_MAX:
+        raise SecretError("The file is bigger than 64 KiB; nothing was released.")
+    return Secret(data, filename, is_file)
 
 
 TIMEOUT_RE = re.compile(r"^(\d+)\s*(s|m|h)?$", re.I)
@@ -390,31 +508,48 @@ def main_approve(a) -> int:
 
 def vault_read(name: str, reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> str:
     """A remembered secret: the bridge asks the phone to unseal the vault for this one read. Its value, or a SecretError."""
+    return vault_read_secret(name, reason, sock, wait, say).text()
+
+
+def vault_read_secret(name: str, reason: str = "", sock: Path | None = None, wait: float = ASK_WAIT_LIMIT, say=None) -> Secret:
+    """`vault_read`, with a remembered file as its exact bytes (the bridge sends it base64 beside `kind: "file"`)."""
     reply = _exchange({"op": "vault-read", "name": name, "reason": reason, "pid": os.getpid(), "cwd": os.getcwd()}, name, sock, wait, say)
     value = reply.get("value")
     if not isinstance(value, str):
         raise SecretError("The bridge's answer had no value.")
-    return value
+    is_file, filename = _file_of(reply)
+    if not is_file:
+        return Secret(value.encode("utf-8"))
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        raise SecretError("The bridge's answer was not a file it could give.") from None
+    return Secret(data, filename, True)
 
 
 def obtain(name: str, source: Source, reason: str, sock: Path | None, say, stored: bool = True) -> str:
+    return obtain_secret(name, source, reason, sock, say, stored).text()
+
+
+def obtain_secret(name: str, source: Source, reason: str, sock: Path | None, say, stored: bool = True, want_file: bool = False) -> Secret:
     if source[0] == "op":
-        return request(source[1], reason, sock, say=say)
+        return Secret(request(source[1], reason, sock, say=say).encode("utf-8"))
     if stored and name and name in (remembered_names() or ()):
         if say:
             say(f"{name} is remembered in the Grove vault: asking the phone to approve reading it.")
         try:
-            return vault_read(name, reason, sock, say=say)
+            return vault_read_secret(name, reason, sock, say=say)
         except SecretError as e:
             if e.code != EXIT_FAIL:  # denied, no answer, bridge unreachable or secrets off: as for any request, no second ask
                 raise
             if say:
                 say(f"The vault could not give {name} ({e}) Asking for it to be typed instead.")
-    return ask(name, source[1], reason, sock, say=say)
+    return ask_secret(name, source[1], reason, sock, say=say, want_file=want_file)
 
 
-def run(env_items: list[str], command: list[str], reason: str = "", sock: Path | None = None, say=None, stored: bool = True) -> int:
-    """Runs the command with the secrets in its environment only; its exit code."""
+def run(env_items: list[str], command: list[str], reason: str = "", sock: Path | None = None, say=None, stored: bool = True, want_file: bool = False) -> int:
+    """Runs the command with the secrets in its environment only; its exit code. A secret that is a text file goes in
+    as its text; a binary one is refused (`get --to-file` is for that), before anything runs."""
     pairs = parse_env(env_items)
     if not pairs:
         raise SecretError("Give at least one --env NAME[=label].")
@@ -422,7 +557,7 @@ def run(env_items: list[str], command: list[str], reason: str = "", sock: Path |
         raise SecretError("Give the command to run after --, e.g. grove secret run --env TOKEN -- some-cli")
     env = dict(os.environ)
     for name, source in pairs:
-        env[name] = obtain(name, source, reason, sock, say, stored)
+        env[name] = obtain_secret(name, source, reason, sock, say, stored, want_file).env_text(name)
     try:
         return subprocess.run(command, env=env).returncode
     except FileNotFoundError:
@@ -431,8 +566,9 @@ def run(env_items: list[str], command: list[str], reason: str = "", sock: Path |
         raise SecretError(f"Could not run {command[0]}: {e.strerror or type(e).__name__}") from None
 
 
-def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False, sock: Path | None = None, say=None, stored: bool = True) -> Path:
-    """One secret (NAME[=label], or an op:// reference) into a new file, mode 0600. Never stdout: that is the agent's transcript."""
+def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False, sock: Path | None = None, say=None, stored: bool = True, want_file: bool = False) -> Path:
+    """One secret (NAME[=label], or an op:// reference) into a new file, mode 0600, its exact bytes (a file's too).
+    Never stdout: that is the agent's transcript."""
     if target.startswith("op:") or "://" in target:
         name, source = "", parse_source(target)
     else:
@@ -453,13 +589,13 @@ def get_to_file(target: str, to_file: str, reason: str = "", force: bool = False
         raise SecretError(f"{path} exists; --force replaces it.")
     if not path.parent.is_dir():
         raise SecretError(f"{path.parent} is not a folder.")
-    value = obtain(name, source, reason, sock, say, stored)
+    value = obtain_secret(name, source, reason, sock, say, stored, want_file).data
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | (os.O_TRUNC if force else os.O_EXCL)
     try:
         fd = os.open(path, flags, 0o600)
     except OSError as e:
         raise SecretError(f"Could not write {path}: {e.strerror or type(e).__name__}") from None
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+    with os.fdopen(fd, "wb") as f:
         if force and hasattr(os, "fchmod"):
             os.fchmod(f.fileno(), 0o600)  # --force reuses a file that may have had a wider mode
         f.write(value)
@@ -472,7 +608,7 @@ def main_run(a) -> int:
         command = list(a.command)
         if command[:1] == ["--"]:
             command = command[1:]
-        return run(a.env or [], command, a.reason or "", say=say, stored=not getattr(a, "no_stored", False))
+        return run(a.env or [], command, a.reason or "", say=say, stored=not getattr(a, "no_stored", False), want_file=getattr(a, "file", False))
     except SecretError as e:
         print(str(e), file=sys.stderr)
         return e.code
@@ -625,7 +761,7 @@ def main_drop(a) -> int:
 def main_get(a) -> int:
     say = lambda m: print(m, file=sys.stderr)  # noqa: E731
     try:
-        path = get_to_file(a.target, a.to_file or "", a.reason or "", a.force, say=say, stored=not getattr(a, "no_stored", False))
+        path = get_to_file(a.target, a.to_file or "", a.reason or "", a.force, say=say, stored=not getattr(a, "no_stored", False), want_file=getattr(a, "file", False))
     except SecretError as e:
         print(str(e), file=sys.stderr)
         return e.code

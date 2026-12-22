@@ -52,6 +52,7 @@ export interface PeerRequest {
   agent: string;
   machine: string;
   pubkey: string;
+  pubkey2?: string;
   fingerprint: string;
   nonce: string;
   expires: number;
