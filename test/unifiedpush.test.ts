@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { unifiedPushDelivery, validEndpoint } from "../bridge/mobile/unifiedpush";
 
-const notice = { title: "Waiting on you: GH-1-Demo (api)", body: "Fix login bug", tag: "agent:g:r1", open: "/?pane=w1%3Ap1", count: 2, kind: "waiting" };
+const notice = { title: "Waiting on you: GH-1-Demo (api)", body: "Fix login bug", tag: "agent:g:r1", open: "/?pane=w1%3Ap1", count: 2, kind: "waiting" as const };
 const EP = "https://ntfy.example.test/upABC123";
 
 describe("UnifiedPush endpoint validation", () => {
