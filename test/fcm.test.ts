@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { dataOf, FcmSender, fcmDelivery, readServiceAccount, signAssertion } from "../bridge/mobile/fcm";
+import { DEFAULT_FCM_RELAY_URL, dataOf, FcmRelaySender, FcmSender, fcmDelivery, readServiceAccount, relayUrlFromEnv, signAssertion } from "../bridge/mobile/fcm";
 import { startBridge } from "../bridge/server";
 import { mobile, mobileConfigFromEnv } from "../bridge/mobile";
 import { startFakeHerdr } from "./fake-herdr";
@@ -107,6 +107,91 @@ describe("FCM sender", () => {
     };
     expect((await run(good)).deliveries).toMatchObject({ fcm: { project: "demo-project" }, webpush: {} });
     expect((await run(bad)).deliveries.fcm).toBeUndefined();
+    fake.close();
+  });
+});
+
+describe("FCM relay", () => {
+  const notice = { title: "Waiting: secret-repo", body: "agent words", tag: "pr:r1", open: "/?pane=w1%3Ap1", count: 2, kind: "pr" as const, priority: "high" as const };
+  const relay = (status = 200, headers: Record<string, string> = {}, body: any = {}) => {
+    const calls: { url: string; init: any }[] = [];
+    const http = (async (url: string, init?: any) => (calls.push({ url, init }), Response.json(body, { status, headers }))) as any;
+    return { http, calls };
+  };
+
+  test("posts only the token and the wake-up data", async () => {
+    const r = relay();
+    expect(await new FcmRelaySender("https://relay.test/push", r.http).send("tok", notice)).toBe("ok");
+    expect(r.calls[0].url).toBe("https://relay.test/push");
+    expect(r.calls[0].init.headers.authorization).toBeUndefined();
+    expect(JSON.parse(r.calls[0].init.body)).toEqual({ token: "tok", data: dataOf(notice) });
+    expect(r.calls[0].init.body).not.toContain("secret-repo");
+    expect(r.calls[0].init.body).not.toContain("agent words");
+  });
+
+  test("as a Delivery: 2xx ok, 404/410 gone, 429 and other errors keep the subscription", async () => {
+    const via = (r: ReturnType<typeof relay>) => fcmDelivery(new FcmRelaySender("https://relay.test/", r.http), "relay", { relay: true });
+    expect(await via(relay()).info()).toEqual({ project: "relay", relay: true });
+    expect(await via(relay()).send({ token: "t" }, notice)).toEqual({ ok: true });
+    for (const st of [404, 410]) expect(await via(relay(st)).send({ token: "t" }, notice)).toMatchObject({ ok: false, gone: true });
+    const limited = await via(relay(429, { "retry-after": "30" })).send({ token: "t" }, notice);
+    expect(limited).toMatchObject({ ok: false, error: expect.stringContaining("30") });
+    expect((limited as any).gone).toBeUndefined();
+    for (const st of [400, 500, 503]) {
+      const res = await via(relay(st, {}, { error: "nope" })).send({ token: "t" }, notice);
+      expect(res).toMatchObject({ ok: false, error: expect.stringContaining(String(st)) });
+      expect((res as any).gone).toBeUndefined();
+    }
+  });
+
+  test("GM_FCM_RELAY_URL: default, off, custom, and bad values", () => {
+    expect(relayUrlFromEnv({})).toBe(DEFAULT_FCM_RELAY_URL);
+    for (const off of ["off", "0", "false", "none"]) expect(relayUrlFromEnv({ GM_FCM_RELAY_URL: off })).toBeNull();
+    expect(relayUrlFromEnv({ GM_FCM_RELAY_URL: "https://my.relay/send" })).toBe("https://my.relay/send");
+    expect(relayUrlFromEnv({ GM_FCM_RELAY_URL: "http://127.0.0.1:8787/send" })).toBe("http://127.0.0.1:8787/send");
+    expect(() => relayUrlFromEnv({ GM_FCM_RELAY_URL: "http://evil.test/" })).toThrow("https");
+    expect(() => relayUrlFromEnv({ GM_FCM_RELAY_URL: "nonsense" })).toThrow("not a URL");
+  });
+
+  test("a bad GM_FCM_RELAY_URL is said in the log and turns the relay off; the bridge still starts", async () => {
+    for (const bad of ["nonsense", "http://evil.test/"]) {
+      const cfg = mobileConfigFromEnv({ GM_FCM_RELAY_URL: bad });
+      expect(cfg.fcmRelayUrl).toBeNull(); // not the default relay: another was asked for
+      expect(cfg.fcmRelayProblem).toContain("GM_FCM_RELAY_URL");
+    }
+    expect(mobileConfigFromEnv({})).toMatchObject({ fcmRelayUrl: DEFAULT_FCM_RELAY_URL });
+    expect(mobileConfigFromEnv({}).fcmRelayProblem).toBeUndefined();
+    const dir = mkdtempSync(join(tmpdir(), "gm-fcm-bad-relay-"));
+    const fake = await startFakeHerdr();
+    const { fcmRelayUrl, fcmRelayProblem } = mobileConfigFromEnv({ GM_FCM_RELAY_URL: "nonsense" });
+    const b = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify({}), extensions: [mobile({ notifyDir: join(dir, "n"), fcmRelayUrl, fcmRelayProblem })] });
+    await b.ready;
+    expect((await fetch(`http://127.0.0.1:${b.server.port}/`)).status).toBeLessThan(500);
+    b.stop();
+    fake.close();
+  });
+
+  test("a bridge advertises fcm by relay, by key file (which wins), or not at all", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gm-fcm-relay-"));
+    const good = join(dir, "key.json");
+    writeFileSync(good, JSON.stringify(KEY));
+    const fake = await startFakeHerdr();
+    const run = async (cfg: any) => {
+      const b = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify({}), extensions: [mobile({ notifyDir: join(dir, "n"), ...cfg })] });
+      await b.ready;
+      const ws = new WebSocket(`ws://127.0.0.1:${b.server.port}/ws`);
+      const got: any[] = [];
+      ws.onmessage = (e) => got.push(JSON.parse(String(e.data)));
+      await new Promise((r) => (ws.onopen = r));
+      ws.send(JSON.stringify({ t: "notify.get", id: 1 }));
+      for (let i = 0; i < 100 && !got.some((m) => m.id === 1); i++) await Bun.sleep(20);
+      ws.close();
+      b.stop();
+      return got.find((m) => m.id === 1);
+    };
+    expect((await run({ fcmRelayUrl: "https://relay.test/" })).deliveries.fcm).toMatchObject({ relay: true });
+    expect((await run({ fcmRelayUrl: "https://relay.test/", fcmKeyFile: good })).deliveries.fcm).toEqual({ project: "demo-project" });
+    expect((await run({ fcmRelayUrl: null })).deliveries.fcm).toBeUndefined();
     fake.close();
   });
 });
