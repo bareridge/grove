@@ -112,7 +112,7 @@ describe("FCM sender", () => {
 });
 
 describe("FCM relay", () => {
-  const notice = { title: "Waiting: secret-repo", body: "agent words", tag: "pr:r1", open: "/?pane=w1%3Ap1", count: 2, kind: "pr", priority: "high" };
+  const notice = { title: "Waiting: secret-repo", body: "agent words", tag: "pr:r1", open: "/?pane=w1%3Ap1", count: 2, kind: "pr" as const, priority: "high" as const };
   const relay = (status = 200, headers: Record<string, string> = {}, body: any = {}) => {
     const calls: { url: string; init: any }[] = [];
     const http = (async (url: string, init?: any) => (calls.push({ url, init }), Response.json(body, { status, headers }))) as any;
@@ -151,6 +151,24 @@ describe("FCM relay", () => {
     expect(relayUrlFromEnv({ GM_FCM_RELAY_URL: "http://127.0.0.1:8787/send" })).toBe("http://127.0.0.1:8787/send");
     expect(() => relayUrlFromEnv({ GM_FCM_RELAY_URL: "http://evil.test/" })).toThrow("https");
     expect(() => relayUrlFromEnv({ GM_FCM_RELAY_URL: "nonsense" })).toThrow("not a URL");
+  });
+
+  test("a bad GM_FCM_RELAY_URL is said in the log and turns the relay off; the bridge still starts", async () => {
+    for (const bad of ["nonsense", "http://evil.test/"]) {
+      const cfg = mobileConfigFromEnv({ GM_FCM_RELAY_URL: bad });
+      expect(cfg.fcmRelayUrl).toBeNull(); // not the default relay: another was asked for
+      expect(cfg.fcmRelayProblem).toContain("GM_FCM_RELAY_URL");
+    }
+    expect(mobileConfigFromEnv({})).toMatchObject({ fcmRelayUrl: DEFAULT_FCM_RELAY_URL });
+    expect(mobileConfigFromEnv({}).fcmRelayProblem).toBeUndefined();
+    const dir = mkdtempSync(join(tmpdir(), "gm-fcm-bad-relay-"));
+    const fake = await startFakeHerdr();
+    const { fcmRelayUrl, fcmRelayProblem } = mobileConfigFromEnv({ GM_FCM_RELAY_URL: "nonsense" });
+    const b = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify({}), extensions: [mobile({ notifyDir: join(dir, "n"), fcmRelayUrl, fcmRelayProblem })] });
+    await b.ready;
+    expect((await fetch(`http://127.0.0.1:${b.server.port}/`)).status).toBeLessThan(500);
+    b.stop();
+    fake.close();
   });
 
   test("a bridge advertises fcm by relay, by key file (which wins), or not at all", async () => {

@@ -131,7 +131,7 @@ export class FcmRelaySender {
   ) {}
 
   async send(token: string, payload: Payload): Promise<"ok" | "invalid"> {
-    const res = await this.http(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, data: dataOf(payload) }) });
+    const res = await this.http(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, data: dataOf(payload) }), signal: AbortSignal.timeout(10_000) });
     if (res.ok) return "ok";
     if (res.status === 404 || res.status === 410) return "invalid";
     if (res.status === 429) {

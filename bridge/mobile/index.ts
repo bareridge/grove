@@ -26,6 +26,8 @@ export interface MobileConfig {
   fcmKeyFile?: string;
   /** The stateless push relay for fcm wake-ups (GM_FCM_RELAY_URL; unset = Bare Ridge's, null = none). A key file wins over it. */
   fcmRelayUrl?: string | null;
+  /** What is wrong with GM_FCM_RELAY_URL, when it can't be used: said in the log, and there is no relay. */
+  fcmRelayProblem?: string;
   /** How notices reach devices; default Web Push (and FCM with a key). Tests give a fake. */
   deliveries?: Record<string, Delivery>;
   /** Background reads for notifications: a full grove read this often (GM_NOTIFY_FULL_MINUTES, default 5). */
@@ -60,10 +62,19 @@ export interface MobileConfig {
 export const notifySocketPath = (env: Record<string, string | undefined> = process.env) =>
   env.GM_NOTIFY_SOCKET || (env.XDG_RUNTIME_DIR ? join(env.XDG_RUNTIME_DIR, "grove-bridge", "notify.sock") : join(notifyDir(env), "notify.sock"));
 
+/** A bad GM_FCM_RELAY_URL never stops the bridge, and never falls back to the default relay: the user asked for another one. */
+function relayConfig(env: Record<string, string | undefined>): Pick<MobileConfig, "fcmRelayUrl" | "fcmRelayProblem"> {
+  try {
+    return { fcmRelayUrl: relayUrlFromEnv(env) };
+  } catch (e: any) {
+    return { fcmRelayUrl: null, fcmRelayProblem: String(e?.message ?? e) };
+  }
+}
+
 export function mobileConfigFromEnv(env: Record<string, string | undefined> = process.env): MobileConfig {
   return {
     fcmKeyFile: env.GM_FCM_KEY_FILE || undefined,
-    fcmRelayUrl: relayUrlFromEnv(env),
+    ...relayConfig(env),
     notifyDir: notifyDir(env),
     notifyFullMs: Math.max(1, Number(env.GM_NOTIFY_FULL_MINUTES) || 5) * 60000,
     notifyLocalMs: env.GM_NOTIFY_LOCAL_SECONDS === "0" ? 0 : Math.max(10, Number(env.GM_NOTIFY_LOCAL_SECONDS) || 60) * 1000,
@@ -99,6 +110,7 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
         host.log(`push: Firebase is off: ${e?.message ?? e}`);
       }
     }
+    if (cfg.fcmRelayProblem) host.log(`push: the push relay is off: ${cfg.fcmRelayProblem}`);
     // No key file (or a bad one): wake-ups go through the relay unless it is switched off.
     if (!deliveries.fcm && cfg.fcmRelayUrl) deliveries.fcm = fcmDelivery(new FcmRelaySender(cfg.fcmRelayUrl, host.http), "relay", { relay: true });
     const notifier = new Notifier({

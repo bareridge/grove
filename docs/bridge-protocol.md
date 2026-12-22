@@ -849,7 +849,7 @@ A bridge older than these fields ignores them and sends `kinds` and `quiet` only
 
 What a client needs to subscribe, and this device's subscription if it has one. `id`; `delivery?: string` and `target?: any` (the device's target, to look its subscription up).
 
-Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, fcm?: {project: string}}` (`webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key (`project` is its Firebase project) or sends through a stateless push relay (`project: "relay"`, `relay: true`; the default unless `GM_FCM_RELAY_URL` is `off`); a key wins over the relay), and `subscription: Subscription | null`.
+Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review", "agent"]`), `deliveries: {webpush: {publicKey: string}, fcm?: {project: string, relay?: true}}` (`webpush`: the bridge's VAPID public key, base64url, for `PushManager.subscribe`'s `applicationServerKey`, made the first time it is asked for; `fcm`: only when the bridge has a Firebase key (`project` is its Firebase project) or sends through a stateless push relay (`project: "relay"`, `relay: true`; the default unless `GM_FCM_RELAY_URL` is `off`); a key wins over the relay), and `subscription: Subscription | null`.
 
 ### `notify.subscribe` (to the bridge)
 
