@@ -70,6 +70,12 @@ export interface BridgeExtension {
    */
   httpPrefix?: Record<string, HttpHandler>;
   /**
+   * HTTP paths served with no login at all, ahead of every check (a webhook from GitHub, which has no
+   * tailnet login). The handler is the only guard: it must verify a signature itself and answer anything
+   * else with an error. Exact paths; core paths can't be taken over.
+   */
+  publicHttp?: Record<string, HttpHandler>;
+  /**
    * HTTP paths it serves to any tailnet login, also one GM_ALLOW_USERS leaves out (still never
    * without a login, and still Origin-checked). The extension decides who gets what, by a token
    * of its own: a watch link. Core paths can't be taken over.

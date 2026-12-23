@@ -87,11 +87,11 @@ export class FcmSender {
 }
 
 /** The notifier's way of reaching an Android app: a `fcm` subscription's target is `{token}`. */
-export function fcmDelivery(sender: FcmSender, projectId: string): Delivery {
+export function fcmDelivery(sender: Pick<FcmSender, "send">, projectId: string, extra: Record<string, unknown> = {}): Delivery {
   return {
     target: (t: unknown) => (validToken((t as any)?.token) ? { token: (t as any).token } : null),
     key: (t: { token: string }) => t.token,
-    info: async () => ({ project: projectId }),
+    info: async () => ({ project: projectId, ...extra }),
     async send(target: { token: string }, payload: Payload): Promise<DeliveryResult> {
       try {
         return (await sender.send(target.token, payload)) === "ok" ? { ok: true } : { ok: false, gone: true, error: "Firebase no longer knows this token" };
@@ -100,4 +100,45 @@ export function fcmDelivery(sender: FcmSender, projectId: string): Delivery {
       }
     },
   };
+}
+
+/** The Bare Ridge relay: a stateless Cloudflare Worker holding the one Firebase key official APK builds use. */
+export const DEFAULT_FCM_RELAY_URL = "https://fcm-relay.jjrpf.com/push";
+
+/** GM_FCM_RELAY_URL: unset = the default relay; off/0/false/no/none = no relay; else a custom https (or loopback http) URL. */
+export function relayUrlFromEnv(env: Record<string, string | undefined>): string | null {
+  const raw = (env.GM_FCM_RELAY_URL ?? "").trim();
+  if (!raw) return DEFAULT_FCM_RELAY_URL;
+  if (/^(off|0|false|no|none)$/i.test(raw)) return null;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`GM_FCM_RELAY_URL is not a URL: ${raw}`);
+  }
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname))) throw new Error("GM_FCM_RELAY_URL must be https");
+  return u.toString();
+}
+
+/**
+ * Forwards a wake-up to a stateless push relay: one POST of the opaque token and dataOf(payload),
+ * never a word of the notice. The relay applies per-token rate limits (and overrides) on its side.
+ */
+export class FcmRelaySender {
+  constructor(
+    private url: string,
+    private http: Fetch = fetch,
+  ) {}
+
+  async send(token: string, payload: Payload): Promise<"ok" | "invalid"> {
+    const res = await this.http(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, data: dataOf(payload) }), signal: AbortSignal.timeout(10_000) });
+    if (res.ok) return "ok";
+    if (res.status === 404 || res.status === 410) return "invalid";
+    if (res.status === 429) {
+      const wait = res.headers?.get?.("retry-after");
+      throw new Error(`The push relay is rate-limiting this device${wait ? ` (retry after ${wait}s)` : ""}`);
+    }
+    const body: any = await res.json().catch(() => ({}));
+    throw new Error(`The push relay answered ${res.status}: ${body?.error?.message ?? body?.error ?? ""}`.trim());
+  }
 }

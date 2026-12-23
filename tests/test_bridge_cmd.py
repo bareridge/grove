@@ -7,7 +7,11 @@ import json
 import subprocess
 import sys
 import threading
+import time
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,7 +39,7 @@ def test_an_unknown_setting_is_refused():
         gb.bridge_env({"alow": []}, {})
 
 
-@pytest.mark.parametrize("which, needle", [("linux", "ExecStart="), ("mac", "<key>KeepAlive</key>"), ("windows", "conhost.exe --headless")])
+@pytest.mark.parametrize("which, needle", [("linux", "ExecStart="), ("mac", "<key>KeepAlive</key>"), ("windows", "<Command>conhost.exe</Command>")])
 def test_the_service_each_system_gets(monkeypatch, which, needle):
     monkeypatch.setattr(gb, "kind", lambda: which)
     text = gb.service_text()
@@ -180,3 +184,403 @@ def test_status_of_a_real_bridge(sb, real_bridge):
     (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": real_bridge}}), encoding="utf-8")
     r = sb.grove("bridge", "status")
     assert f"running on port {real_bridge}" in r.out
+
+
+# --- Windows Task Scheduler XML, elevation checks, and groves setting (GH-142) ---
+
+NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+
+def _parse_task(xml_text: str) -> ET.Element:
+    root = ET.fromstring(xml_text)
+    assert ET.fromstring(xml_text.encode("utf-16")).tag == root.tag
+    return root
+
+
+def test_windows_task_xml_settings_and_order(monkeypatch):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setenv("USERDOMAIN", "BOX")
+    monkeypatch.setenv("USERNAME", "alice")
+    text = gb.service_text()
+    assert text.startswith('<?xml version="1.0" encoding="UTF-16"?>')
+    root = _parse_task(text)
+    assert root.attrib["version"] == "1.2"
+
+    trigger = root.find("t:Triggers/t:LogonTrigger", NS)
+    assert [c.tag.split("}")[-1] for c in trigger] == ["Enabled", "UserId"]
+    assert trigger.findtext("t:Enabled", namespaces=NS) == "true"
+    assert trigger.findtext("t:UserId", namespaces=NS) == "BOX\\alice"
+
+    principal = root.find("t:Principals/t:Principal", NS)
+    assert [c.tag.split("}")[-1] for c in principal] == ["UserId", "LogonType", "RunLevel"]
+    assert principal.findtext("t:UserId", namespaces=NS) == "BOX\\alice"
+    assert principal.findtext("t:LogonType", namespaces=NS) == "InteractiveToken"
+    assert principal.findtext("t:RunLevel", namespaces=NS) == "LeastPrivilege"
+
+    settings = root.find("t:Settings", NS)
+    assert settings.findtext("t:ExecutionTimeLimit", namespaces=NS) == "PT0S"
+    assert settings.findtext("t:DisallowStartIfOnBatteries", namespaces=NS) == "false"
+    assert settings.findtext("t:StopIfGoingOnBatteries", namespaces=NS) == "false"
+    assert settings.findtext("t:MultipleInstancesPolicy", namespaces=NS) == "IgnoreNew"
+    assert settings.findtext("t:AllowStartOnDemand", namespaces=NS) == "true"
+    assert settings.findtext("t:RestartOnFailure/t:Interval", namespaces=NS) == "PT1M"
+    assert settings.findtext("t:RestartOnFailure/t:Count", namespaces=NS) == "3"
+
+    exe = root.find("t:Actions/t:Exec", NS)
+    assert exe.findtext("t:Command", namespaces=NS) == "conhost.exe"
+    args = exe.findtext("t:Arguments", namespaces=NS)
+    assert args.startswith("--headless ") and "grove.py" in args and '"bridge" "run"' in args
+    assert exe.findtext("t:WorkingDirectory", namespaces=NS) == str(gb.HERE)
+
+
+def test_windows_task_xml_omits_user_when_unset_and_escapes(monkeypatch):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.delenv("USERDOMAIN", raising=False)
+    root = _parse_task(gb.service_text())
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", NS) is None
+    assert root.find("t:Principals/t:Principal/t:UserId", NS) is None
+
+    monkeypatch.setenv("USERDOMAIN", "A&B")
+    monkeypatch.setenv("USERNAME", "u<1>")
+    monkeypatch.setattr(gb, "HERE", Path("/tmp/a&b/<c>"))
+    root = _parse_task(gb.service_text())
+    assert root.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=NS) == "A&B\\u<1>"
+    assert root.findtext("t:Principals/t:Principal/t:UserId", namespaces=NS) == "A&B\\u<1>"
+    assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=NS) == str(Path("/tmp/a&b/<c>"))  # backslashes on Windows
+
+
+def test_windows_service_install_uses_utf16_xml_and_cleans_up(monkeypatch):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb, "is_admin", lambda: True)
+    calls = []
+    seen_files = []
+
+    def fake_run(args, check=True):
+        calls.append(args)
+        if "/XML" in args:
+            xml_path = Path(args[args.index("/XML") + 1])
+            seen_files.append(xml_path)
+            raw = xml_path.read_bytes()
+            assert raw.startswith(b"\xff\xfe")
+            parsed = ET.fromstring(raw.decode("utf-16"))
+            assert parsed.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=NS) == "PT0S"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gb, "run", fake_run)
+    gb.service("install")
+    assert calls[0] == ["schtasks", "/End", "/TN", gb.NAME]
+    assert calls[1][:6] == ["schtasks", "/Create", "/F", "/TN", gb.NAME, "/XML"]
+    assert calls[2] == ["schtasks", "/Run", "/TN", gb.NAME]
+    assert len(seen_files) == 1 and not seen_files[0].exists()
+
+    # Temp file is still removed when schtasks /Create fails.
+    seen_files.clear()
+
+    def failing_run(args, check=True):
+        if "/XML" in args:
+            seen_files.append(Path(args[args.index("/XML") + 1]))
+            raise gb.Problem("boom")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gb, "run", failing_run)
+    with pytest.raises(gb.Problem, match="boom"):
+        gb.service("install")
+    assert len(seen_files) == 1 and not seen_files[0].exists()
+
+
+def test_windows_setup_requires_admin_before_changing_anything(monkeypatch):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb, "is_admin", lambda: False)
+    saved = []
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **kw: pytest.fail("must not run bun install or schtasks"))
+    g = SimpleNamespace(
+        config_data=lambda: {},
+        save_config_value=lambda k, v: saved.append((k, v)),
+    )
+    a = SimpleNamespace(allow="me@example.com", dry_run=False)
+    with pytest.raises(gb.Problem, match="elevated shell"):
+        gb.setup(g, a)
+    assert saved == []
+
+
+def test_windows_setup_dry_run_works_without_admin(monkeypatch, capsys):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb, "is_admin", lambda: False)
+    monkeypatch.setattr(gb, "detect_wsl_grove", lambda: None)
+    monkeypatch.setattr(gb, "old_way", lambda port: "")
+    monkeypatch.setattr(gb.shutil, "which", lambda tool: f"/fake/{tool}")
+    g = SimpleNamespace(
+        config_data=lambda: {},
+        save_config_value=lambda *a: pytest.fail("dry run must not save config"),
+    )
+    a = SimpleNamespace(allow="me@example.com", dry_run=True)
+    gb.setup(g, a)
+    out = capsys.readouterr().out
+    assert '"allow": ["me@example.com"]' in out and "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in out
+
+
+def test_windows_service_remove_and_restart_admin_checks(monkeypatch):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb, "is_admin", lambda: False)
+    calls = []
+    monkeypatch.setattr(gb, "run", lambda args, check=True: calls.append(args) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    # remove fails without admin when the task is installed
+    monkeypatch.setattr(gb, "installed", lambda: True)
+    with pytest.raises(gb.Problem, match="elevated shell"):
+        gb.service("remove")
+    assert calls == []
+
+    # remove succeeds without admin when no task is installed
+    monkeypatch.setattr(gb, "installed", lambda: False)
+    gb.service("remove")
+    assert calls == [["schtasks", "/End", "/TN", gb.NAME], ["schtasks", "/Delete", "/F", "/TN", gb.NAME]]
+
+    # restart works without admin
+    calls.clear()
+    gb.service("restart")
+    assert calls == [["schtasks", "/End", "/TN", gb.NAME], ["schtasks", "/Run", "/TN", gb.NAME]]
+
+
+def test_groves_setting_serializes_and_env_wins():
+    groves = [{"id": "windows", "name": "Windows"}, {"id": "wsl", "name": "WSL", "wsl": True}]
+    env = gb.bridge_env({"groves": groves}, {})
+    assert env["GM_GROVES"] == json.dumps(groves, separators=(",", ":"))
+    assert env["GM_MANAGED"] == "1"
+
+    env_override = gb.bridge_env({"groves": groves}, {"GM_GROVES": '[{"id":"env"}]'})
+    assert env_override["GM_GROVES"] == '[{"id":"env"}]'
+
+
+@pytest.mark.parametrize("bad", [
+    [],
+    "windows",
+    [{}],
+    [{"id": "bad id"}],
+    [{"id": "windows"}, {"id": "WINDOWS"}],
+    ["not-an-object"],
+])
+def test_invalid_groves_setting_is_refused(bad):
+    with pytest.raises(gb.Problem, match="bridge.groves"):
+        gb.bridge_env({"groves": bad}, {})
+
+
+@pytest.mark.parametrize("bad", [[], "bad"])
+def test_invalid_groves_ignored_when_gm_groves_env_overrides(bad):
+    env = gb.bridge_env({"groves": bad}, {"GM_GROVES": '[{"id":"env"}]'})
+    assert env["GM_GROVES"] == '[{"id":"env"}]'
+    assert env["GM_MANAGED"] == "1"
+
+
+def test_status_displays_groves_when_configured_or_from_env(sb, old_bridge):
+    groves = [{"id": "windows", "name": "Windows"}, {"id": "wsl", "name": "WSL", "wsl": True}]
+    (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": old_bridge, "groves": groves}}), encoding="utf-8")
+    r = sb.grove("bridge", "status")
+    assert "groves:  windows, wsl (wsl)" in r.out
+
+    # GM_GROVES env var overrides config.json and says where it came from
+    sb.env["GM_GROVES"] = json.dumps([{"id": "dev", "wsl": "Ubuntu"}])
+    r = sb.grove("bridge", "status")
+    assert "groves:  dev (wsl: Ubuntu) (from GM_GROVES)" in r.out
+
+    # Omitted when unset
+    del sb.env["GM_GROVES"]
+    (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": old_bridge}}), encoding="utf-8")
+    r = sb.grove("bridge", "status")
+    assert "groves:" not in r.out
+
+
+def test_setup_dry_run_prints_groves_from_config(sb, bun):
+    groves = [{"id": "windows", "name": "Windows"}, {"id": "wsl", "name": "WSL", "wsl": True}]
+    (sb.tool / "config.json").write_text(json.dumps({"bridge": {"groves": groves}}), encoding="utf-8")
+    r = sb.grove("bridge", "setup", "--allow", "me@example.com", "--dry-run")
+    assert '"groves": [{"id": "windows", "name": "Windows"}, {"id": "wsl", "name": "WSL", "wsl": true}]' in r.out
+
+
+def test_detect_wsl_grove(monkeypatch):
+    # Off Windows: never calls wsl.exe
+    monkeypatch.setattr(gb, "kind", lambda: "linux")
+    monkeypatch.setattr(gb.shutil, "which", lambda t: "/usr/bin/wsl.exe")
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **kw: pytest.fail("must not run wsl.exe off Windows"))
+    assert gb.detect_wsl_grove() is None
+
+    # On Windows, missing wsl.exe
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb.shutil, "which", lambda t: None)
+    assert gb.detect_wsl_grove() is None
+
+    # On Windows, grove found (verifies stdin=DEVNULL)
+    monkeypatch.setattr(gb.shutil, "which", lambda t: "C:\\Windows\\System32\\wsl.exe")
+    seen_kwargs = []
+
+    def ok_run(args, **kw):
+        seen_kwargs.append((args, kw))
+        return SimpleNamespace(returncode=0, stdout="/home/alice/.local/bin/grove\n", stderr="")
+
+    monkeypatch.setattr(gb.subprocess, "run", ok_run)
+    assert gb.detect_wsl_grove() == {"id": "wsl", "name": "WSL", "wsl": True}
+    assert seen_kwargs[0][1]["stdin"] is subprocess.DEVNULL
+
+    # Non-zero exit or timeout returns None
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    assert gb.detect_wsl_grove() is None
+
+    def timeout_run(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="wsl.exe", timeout=10)
+
+    monkeypatch.setattr(gb.subprocess, "run", timeout_run)
+    assert gb.detect_wsl_grove() is None
+
+
+def _run_windows_setup(monkeypatch, config, isatty=True, answer="", wsl_result=None):
+    monkeypatch.setattr(gb, "kind", lambda: "windows")
+    monkeypatch.setattr(gb, "is_admin", lambda: True)
+    monkeypatch.setattr(gb, "old_way", lambda port: "")
+    monkeypatch.setattr(gb, "service", lambda action: None)
+    monkeypatch.setattr(gb, "serve_hint", lambda port: "")
+    monkeypatch.setattr(gb.shutil, "which", lambda t: f"C:\\bin\\{t}.exe")
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
+    detect_calls = []
+    monkeypatch.setattr(gb, "detect_wsl_grove", lambda: detect_calls.append(1) or wsl_result)
+    monkeypatch.setattr(gb.sys, "stdin", SimpleNamespace(isatty=lambda: isatty))
+
+    def fake_input(prompt):
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    saved = {}
+    g = SimpleNamespace(config_data=lambda: config, save_config_value=lambda k, v: saved.__setitem__(k, v))
+    a = SimpleNamespace(allow="me@example.com", dry_run=False)
+    gb.setup(g, a)
+    return saved["bridge"], detect_calls
+
+
+@pytest.mark.parametrize("answer, expect_groves", [
+    ("", True),
+    ("y", True),
+    ("YES", True),
+    ("n", False),
+])
+def test_setup_offers_wsl_grove_interactively(monkeypatch, answer, expect_groves):
+    monkeypatch.delenv("GM_GROVE", raising=False)
+    wsl = {"id": "wsl", "name": "WSL", "wsl": True}
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer=answer, wsl_result=wsl)
+    if expect_groves:
+        assert section["groves"] == [{"id": "windows", "name": "Windows"}, wsl]
+    else:
+        assert "groves" not in section
+
+
+def test_setup_wsl_offer_preserves_gm_grove_command(monkeypatch):
+    wsl = {"id": "wsl", "name": "WSL", "wsl": True}
+    monkeypatch.setenv("GM_GROVE", r"C:\tools\grove.exe")
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer="y", wsl_result=wsl)
+    assert section["groves"] == [
+        {"id": "windows", "name": "Windows", "command": [r"C:\tools\grove.exe"]},
+        wsl,
+    ]
+
+    monkeypatch.delenv("GM_GROVE", raising=False)
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=True, answer="y", wsl_result=wsl)
+    assert "command" not in section["groves"][0]
+
+
+@pytest.mark.parametrize("isatty, answer", [(False, ""), (True, EOFError())])
+def test_setup_hints_wsl_grove_when_non_interactive(monkeypatch, capsys, isatty, answer):
+    wsl = {"id": "wsl", "name": "WSL", "wsl": True}
+    section, _ = _run_windows_setup(monkeypatch, {}, isatty=isatty, answer=answer, wsl_result=wsl)
+    assert "groves" not in section
+    assert 'To serve both groves, add to config.json "bridge"' in capsys.readouterr().out
+
+
+def test_setup_skips_wsl_detection_when_groves_already_set(monkeypatch):
+    existing = [{"id": "only"}]
+    section, detect_calls = _run_windows_setup(
+        monkeypatch,
+        {"bridge": {"groves": existing}},
+        wsl_result={"id": "wsl", "name": "WSL", "wsl": True},
+    )
+    assert detect_calls == []
+    assert section["groves"] == existing
+
+# --- log rotation: bridge.log and the logs/ files stop growing -----------------------------------
+
+def test_rotate_log_caps_bridge_log_and_keeps_two_copies(tmp_path):
+    import grove
+    log = tmp_path / "bridge.log"
+    for n in range(4):
+        log.write_bytes(f"gen{n}\n".encode() + b"x" * 100)
+        assert grove.rotate_log(log, cap=50, keep=2)
+        assert log.stat().st_size == 0
+    assert log.with_name("bridge.log.1").read_text().startswith("gen3")
+    assert log.with_name("bridge.log.2").read_text().startswith("gen2")
+    assert not log.with_name("bridge.log.3").exists()
+
+
+def test_rotate_log_leaves_a_small_or_missing_file_alone(tmp_path):
+    import grove
+    log = tmp_path / "queue.log"
+    assert not grove.rotate_log(log, cap=50)
+    log.write_text("small")
+    assert not grove.rotate_log(log, cap=50)
+    assert log.read_text() == "small" and not log.with_name("queue.log.1").exists()
+
+
+def test_a_writer_holding_a_logs_file_keeps_writing_after_rotation(tmp_path):
+    import grove
+    log = tmp_path / "logs" / "schedule.log"
+    log.parent.mkdir()
+    with open(log, "a", encoding="utf-8") as out:  # as the detached runner holds it
+        out.write("a" * 100 + "\n")
+        out.flush()
+        assert grove.rotate_log(log, cap=50)
+        out.write("after\n")
+        out.flush()
+    assert log.read_text() == "after\n"
+    assert log.with_name("schedule.log.1").read_text().endswith("a" * 100 + "\n")
+
+
+def test_bridge_logs_follow_restarts_after_a_rotation(monkeypatch, tmp_path, capsys):
+    import grove
+    log = tmp_path / "bridge.log"
+    log.write_text("old line\n" * 20)
+    monkeypatch.setattr(gb, "LOG", log)
+
+    def sleep(_):
+        if grove.rotate_log(log, cap=10):
+            with open(log, "a") as f:
+                f.write("fresh\n")
+        else:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(gb.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        gb.logs(None, type("A", (), {"follow": True})())
+    assert "fresh" in capsys.readouterr().out
+
+
+def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
+    """The writer is a child that got the log as stdout, as the bridge and the runners do: after
+    rotation its next line lands at the new end of the file, not at its old offset (no NULs)."""
+    import grove
+    log = tmp_path / "bridge.log"
+    script = ("import sys,time\n"
+              "for i in range(60):\n"
+              "    print('line', i, 'x' * 40, flush=True)\n"
+              "    time.sleep(0.05)\n")
+    with grove.open_log_append(log) as out:
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=out, stderr=out)
+        rotated = 0
+        while child.poll() is None:
+            rotated += grove.rotate_log(log, cap=600, keep=2)
+            time.sleep(0.1)
+        child.wait()
+    assert rotated >= 2
+    for name in ("bridge.log", "bridge.log.1", "bridge.log.2"):
+        data = (tmp_path / name).read_bytes()
+        assert b"\x00" not in data, name
+    assert log.stat().st_size <= 600 + 100
+    assert b"line 59" in log.read_bytes()

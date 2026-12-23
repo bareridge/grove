@@ -71,6 +71,17 @@ export interface GroveReview {
   draft: boolean;
 }
 
+/** A PR the review bot skipped or light-reviewed at its current head; only sent with autoReviewTiers. */
+export interface GroveBotSkipped {
+  repo: string;
+  number: number;
+  sha: string;
+  mode: "skip" | "light";
+  why: string;
+  title: string;
+  url: string;
+}
+
 export interface GroveMine {
   repo: string;
   number: number;
@@ -137,6 +148,8 @@ export interface GroveBoardDoc {
   rows: GroveRow[];
   reviews: GroveReview[];
   mine: GroveMine[];
+  /** The PRs the review bot skipped or light-reviewed (act on them with `review-press`); absent when none. */
+  botSkipped?: GroveBotSkipped[];
   notes: string[];
   /** A full read got the review requests (false when it couldn't, or on a local read). */
   reviewsRead?: boolean;
@@ -312,6 +325,9 @@ export function slimBoard(doc: any): GroveBoardDoc {
   if (str(doc.my_prs_why)) notes.push(`my PRs not read: ${str(doc.my_prs_why)}`);
   if (doc.herdr && !doc.herdr.read) notes.push(`herdr not read: ${str(doc.herdr.why)}`);
   const self = slimSelf(doc.grove);
+  const botSkipped: GroveBotSkipped[] = (Array.isArray(doc.bot_skipped) ? doc.bot_skipped : [])
+    .filter((p: any) => p && (p.mode === "skip" || p.mode === "light"))
+    .map((p: any) => ({ repo: str(p.repo), number: num(p.pr), sha: str(p.sha), mode: p.mode, why: str(p.why), title: str(p.title), url: str(p.url) }));
   return {
     groveName: self?.name ?? "",
     self,
@@ -336,6 +352,7 @@ export function slimBoard(doc: any): GroveBoardDoc {
       draft: !!p.isDraft,
       failing: !!p.failing,
     })),
+    ...(botSkipped.length ? { botSkipped } : {}),
     notes,
     reviewsRead: !!doc.remote_read && !str(doc.review_requests_why),
     mineRead: !!doc.remote_read && !str(doc.my_prs_why),
@@ -366,7 +383,7 @@ export function overlay(local: GroveBoardDoc, full: GroveBoardDoc | null): Grove
       needsYou: r.needsYou || (f.pr?.state === "OPEN" && (f.pr.checks.failed > 0 || f.pr.decision === "CHANGES_REQUESTED")),
     };
   });
-  return { ...local, groveName: local.groveName || full.groveName, self: local.self ?? full.self, remote: true, rows, reviews: full.reviews, mine: full.mine, reviewsRead: full.reviewsRead, mineRead: full.mineRead, notes: [...new Set([...local.notes, ...full.notes])] };
+  return { ...local, groveName: local.groveName || full.groveName, self: local.self ?? full.self, remote: true, rows, reviews: full.reviews, mine: full.mine, ...(full.botSkipped ? { botSkipped: full.botSkipped } : {}), reviewsRead: full.reviewsRead, mineRead: full.mineRead, notes: [...new Set([...local.notes, ...full.notes])] };
 }
 
 export interface RunOptions {

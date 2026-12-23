@@ -11,10 +11,11 @@ import { listenLines, locateOnHost, peerOf } from "../peer";
 import type { Channel } from "../update";
 import { AppReleaseProxy, toPublicRelease, type DownloadAsset } from "./app-release";
 import { AgentGate, agentNotice, cleanMessage, forwardedNotice, type Limits } from "./agent";
-import { FcmSender, fcmDelivery, readServiceAccount } from "./fcm";
+import { FcmRelaySender, FcmSender, fcmDelivery, readServiceAccount, relayUrlFromEnv } from "./fcm";
 import { readAllowedFile, type FileAuditEntry } from "./files";
 import { forwardOnce, forwardTargets, type ForwardFn } from "./forward";
 import { Notifier, notifyDir, publicSub, type Delivery, type Notice } from "./notify";
+import { unifiedPushDelivery } from "./unifiedpush";
 import { loadVapid, webPushDelivery, type VapidKeys } from "./webpush";
 
 export { pairingText } from "./pairing";
@@ -24,6 +25,12 @@ export interface MobileConfig {
   notifyDir?: string;
   /** A Firebase service-account key's path (GM_FCM_KEY_FILE): notices then also reach Android apps. */
   fcmKeyFile?: string;
+  /** The stateless push relay for fcm wake-ups (GM_FCM_RELAY_URL; unset = Bare Ridge's, null = none). A key file wins over it. */
+  fcmRelayUrl?: string | null;
+  /** What is wrong with GM_FCM_RELAY_URL, when it can't be used: said in the log, and there is no relay. */
+  fcmRelayProblem?: string;
+  /** UnifiedPush delivery on or off (GM_UNIFIEDPUSH=on|off); unset = on for the edge channel only. */
+  unifiedPush?: boolean;
   /** How notices reach devices; default Web Push (and FCM with a key). Tests give a fake. */
   deliveries?: Record<string, Delivery>;
   /** Background reads for notifications: a full grove read this often (GM_NOTIFY_FULL_MINUTES, default 5). */
@@ -58,9 +65,29 @@ export interface MobileConfig {
 export const notifySocketPath = (env: Record<string, string | undefined> = process.env) =>
   env.GM_NOTIFY_SOCKET || (env.XDG_RUNTIME_DIR ? join(env.XDG_RUNTIME_DIR, "grove-bridge", "notify.sock") : join(notifyDir(env), "notify.sock"));
 
-export function mobileConfigFromEnv(env: Record<string, string | undefined> = process.env): MobileConfig {
+/** A bad GM_FCM_RELAY_URL never stops the bridge, and never falls back to the default relay: the user asked for another one. */
+function relayConfig(env: Record<string, string | undefined>): Pick<MobileConfig, "fcmRelayUrl" | "fcmRelayProblem"> {
+  try {
+    return { fcmRelayUrl: relayUrlFromEnv(env) };
+  } catch (e: any) {
+    return { fcmRelayUrl: null, fcmRelayProblem: String(e?.message ?? e) };
+  }
+}
+
+/** GM_UNIFIEDPUSH: on/off wins on either channel; otherwise UnifiedPush is on for the edge channel only. */
+export function unifiedPushFromEnv(env: Record<string, string | undefined>, channel?: Channel): boolean | undefined {
+  const v = (env.GM_UNIFIEDPUSH ?? "").trim();
+  if (/^(on|1|true|yes)$/i.test(v)) return true;
+  if (/^(off|0|false|no)$/i.test(v)) return false;
+  return channel ? channel === "edge" : undefined;
+}
+
+/** `channel` is the bridge's update channel (main.ts reads it before this), which decides UnifiedPush unless GM_UNIFIEDPUSH says. */
+export function mobileConfigFromEnv(env: Record<string, string | undefined> = process.env, channel?: Channel): MobileConfig {
   return {
+    unifiedPush: unifiedPushFromEnv(env, channel),
     fcmKeyFile: env.GM_FCM_KEY_FILE || undefined,
+    ...relayConfig(env),
     notifyDir: notifyDir(env),
     notifyFullMs: Math.max(1, Number(env.GM_NOTIFY_FULL_MINUTES) || 5) * 60000,
     notifyLocalMs: env.GM_NOTIFY_LOCAL_SECONDS === "0" ? 0 : Math.max(10, Number(env.GM_NOTIFY_LOCAL_SECONDS) || 60) * 1000,
@@ -88,6 +115,8 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
     const deliveries: Record<string, Delivery> = {
       webpush: webPushDelivery(() => (vapid ??= loadVapid(dir)), { contact: cfg.pushContact || "https://github.com/bareridge/grove" }),
     };
+    // Not tested on a real phone yet: off on the stable channel unless GM_UNIFIEDPUSH=on.
+    if (cfg.unifiedPush ?? host.channel === "edge") deliveries.unifiedpush = unifiedPushDelivery({ http: host.http });
     if (cfg.fcmKeyFile) {
       try {
         const key = readServiceAccount(cfg.fcmKeyFile);
@@ -96,6 +125,9 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
         host.log(`push: Firebase is off: ${e?.message ?? e}`);
       }
     }
+    if (cfg.fcmRelayProblem) host.log(`push: the push relay is off: ${cfg.fcmRelayProblem}`);
+    // No key file (or a bad one): wake-ups go through the relay unless it is switched off.
+    if (!deliveries.fcm && cfg.fcmRelayUrl) deliveries.fcm = fcmDelivery(new FcmRelaySender(cfg.fcmRelayUrl, host.http), "relay", { relay: true });
     const notifier = new Notifier({
       dir,
       groves: host.groves,

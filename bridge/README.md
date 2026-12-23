@@ -40,7 +40,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/preview/` | The preview extension: `index.ts` (the messages), `ports.ts` (a worktree's listening ports, from `/proc`), `proxy.ts` (the preview listener) |
 | `bridge/mcp/` | The MCP extension: `index.ts` (Streamable HTTP at `/mcp`), `rpc.ts` (JSON-RPC), `tools.ts`, `events.ts`, `runtime.ts`, `stdio.ts` |
 | `bridge/share/` | The share extension: `prompt.ts` (signed prompt links), `links.ts` (watch links and their waiting messages), `page.ts` (the pages it serves), `cli.ts` (`bun run share:prompt`) |
-| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts`, `files.ts` (`GET /file`) |
+| `bridge/mobile/` | The mobile extension: `notify.ts`, `webpush.ts`, `fcm.ts`, `unifiedpush.ts`, `agent.ts` and `forward.ts` (agent messages), `pairing.ts`, `qr.ts`, `app-release.ts`, `files.ts` (`GET /file`) |
 | `bridge/peer.ts` | Who is asking on a local socket (`/proc`) and from which worktree and pane: shared by the secrets socket and the agent-message socket |
 | `bridge/herdr*.ts`, `state.ts`, `stream.ts`, `relay.ts`, `wsl-relay.py` | herdr: the client, the session view, the live view, WSL's herdr through a relay |
 | `bridge/grove*.ts`, `epic.ts`, `plugins.ts` | grove: boards, actions, epics, plugins |
@@ -63,7 +63,7 @@ grove bridge status                          # also: logs [-f], restart, uninsta
 tailscale serve --bg 7341
 ```
 
-It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`; everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
+It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
 
 The manual way, from a clone of this repo:
 
@@ -112,11 +112,13 @@ The mobile extension's own, read only while it is on:
 | --- | --- | --- |
 | `GM_PUBLIC_URL` | asked of Tailscale | The https address the pairing QR code holds, for a machine where `tailscale` can't be asked |
 | `GM_NOTIFY_DIR` | `~/.cache/grove-mobile/notify` | The bridge's push keys, the subscribed devices and what was last seen |
-| `GM_FCM_KEY_FILE` | unset: no Android push | A Firebase service-account key (JSON), so notices also reach the native Android app with it closed |
+| `GM_FCM_KEY_FILE` | unset: use the relay | A Firebase service-account key (JSON), so notices reach the native Android app with it closed, sent straight to FCM; wins over the relay |
+| `GM_FCM_RELAY_URL` | unset: Bare Ridge's relay | A stateless push relay (Cloudflare Worker) that gets only the opaque token and wake-up data; your own `https` URL, or `off` for no relay (a URL it can't use is logged, and then there is no relay) |
 | `GM_NOTIFY_FULL_MINUTES` | `5` | While a device is subscribed and nobody has a client open, a full grove read this often |
 | `GM_NOTIFY_LOCAL_SECONDS` | `60` | The same, a quick read for a grove whose herdr the bridge doesn't show; `0` never |
 | `GM_PUSH_CONTACT` | this repository's URL | The contact Web Push services are given (a `mailto:` or `https:` URL) |
 | `GM_RELEASE_REPO` | `bareridge/grove-mobile` | GitHub repository (`owner/repo`) whose Android releases `/app-release` and `/app-release/apk` proxy via `gh` |
+| `GM_UNIFIEDPUSH` | edge channel on, stable off | `on` or `off` turns [UnifiedPush](#notifications) delivery on or off on either channel (not yet tested on a real phone, so the stable channel leaves it off) |
 | `GM_AGENT_NOTIFY` | on | `off`: no socket for [agent messages](#agent-messages) (the rest of the extension runs as before) |
 | `GM_NOTIFY_SOCKET` | `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, else `GM_NOTIFY_DIR/notify.sock` | The socket agents and scripts send messages on |
 | `GM_NOTIFY_FORWARD` | none | Comma-separated linked bridges (`host.tailnet.ts.net`, `wss://host/ws`) every agent message sent here is also forwarded to |
@@ -215,7 +217,8 @@ The bridge checks `origin/main` every `GM_UPDATE_MINUTES` (default 30), or `orig
 - **Only while someone listens.** With no device subscribed (or every one on Quiet) the bridge reads nothing extra. With one, it keeps reading while no client is open: herdr's events (free: it watches them anyway), a full `grove board --json` every `GM_NOTIFY_FULL_MINUTES`, and a quick `--local` read every `GM_NOTIFY_LOCAL_SECONDS` for a grove whose herdr it doesn't show.
 - **What changed** is one read of grove's JSON compared with the last: no workflow rule is worked out here. The first read announces nothing. What was seen is kept in `GM_NOTIFY_DIR/memory.json`, so a restart neither repeats old news nor loses what changed while it was down.
 - **Web Push** needs no account: the bridge makes its own VAPID key pair the first time a device asks (`GM_NOTIFY_DIR/vapid.json`, readable only by you) and encrypts each message for the one device it's for (RFC 8291).
-- **Android push** goes through Firebase Cloud Messaging once the bridge has a service-account key (`GM_FCM_KEY_FILE`; Firebase console, Project settings > Service accounts > Generate new private key). It is a password: keep it on the bridge's machine, readable only by you, never in a repo. An FCM push carries no words, only how many updates and what a tap opens; the app wakes and asks the bridge for the rest over the tailnet (`notices.watch` with `since`). The app side of this (`google-services.json`, building the APK) is in grove-mobile's README.
+- **Android push** goes through Firebase Cloud Messaging: by default via a stateless relay (`GM_FCM_RELAY_URL`, no setup; it gets only the app's opaque token and the wake-up data, and a `429` or error keeps the subscription, a `404`/`410` drops it), or direct with your own service-account key (`GM_FCM_KEY_FILE`, which wins; Firebase console, Project settings > Service accounts > Generate new private key). The key is a password: keep it on the bridge's machine, readable only by you, never in a repo. An FCM push carries no words, only how many updates and what a tap opens; the app wakes and asks the bridge for the rest over the tailnet (`notices.watch` with `since`). The app side of this (`google-services.json`, building the APK) is in grove-mobile's README.
+- **UnifiedPush** is the Firebase-free alternative for the Android app, on the edge channel only for now (it is not yet tested on a real phone): on the stable channel the bridge neither lists it nor accepts a new subscription, unless `GM_UNIFIEDPUSH=on`; `GM_UNIFIEDPUSH=off` turns it off on edge. A subscription made earlier is kept on a bridge that has it off, not sent to, and said once in the log. It needs no key on the bridge: the app registers with a distributor on the phone (ntfy, Sunup, ...) and subscribes the endpoint it gets (`delivery: "unifiedpush"`, target `{endpoint}`). The bridge accepts only `https` endpoints that are not loopback, private or link-local (a Tailscale address, `.local` and `.internal` count as private), and POSTs the same wordless wake-up an FCM push carries; the distributor's server sees only counts and where a tap goes. A `404`/`410` answer drops the subscription.
 
 ### Agent messages
 
@@ -386,6 +389,7 @@ It prints the https form (`https://<machine>.<tailnet>.ts.net/share/prompt?...`,
 | --- | --- | --- |
 | `GM_SHARE` | on | `off` is the kill switch: no extension, no links of either kind |
 | `GM_SHARE_WATCH` | off | `on` allows watch links |
+| `GM_REVIEW_WEBHOOK_SECRET` | unset | the review bot's GitHub App webhook secret: turns on `POST /review/webhook` (the Run full review button), the one path served with no tailnet login and guarded by the signature alone; expose only that path (`tailscale funnel --set-path`) |
 | `GM_SHARE_DIR` | `~/.config/grove-bridge/share` | The prompt key (`prompt.key`) and the watch links (`watch-links.json`, token hashes only) |
 | `GM_PUBLIC_URL` | the address the client came in on | The https address put in links |
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Usage, placeOf } from "../bridge/usage";
@@ -78,6 +78,27 @@ describe("usage", () => {
     expect((await second.summary({ force: true })).total).toMatchObject({ responses: 2, input: 3 });
     appendFileSync(f, line("c", "2026-12-13T09:06:00Z", { input_tokens: 4 }));
     expect((await second.summary({ force: true })).total).toMatchObject({ responses: 3, input: 7 });
+  });
+
+  test("saves at most once a minute, and flushSync writes the rest, with nothing counted twice", async () => {
+    const { home, env, proj } = setup();
+    const f = join(proj, "s1.jsonl");
+    let t = NOW;
+    const mk = () => new Usage({ env, devRoot: "/home/me/dev", dir: join(home, "usage"), now: () => t });
+    const first = mk();
+    writeFileSync(f, line("a", "2026-12-13T09:00:00Z", { input_tokens: 1 }));
+    await first.summary({ force: true });
+    const statePath = join(home, "usage", "usage.json");
+    const saved = readFileSync(statePath, "utf8");
+    appendFileSync(f, line("b", "2026-12-13T09:01:00Z", { input_tokens: 2 }));
+    t += 10_000;
+    await first.summary({ force: true });
+    expect(readFileSync(statePath, "utf8")).toBe(saved); // too soon: not rewritten
+    // A restart that lost the unsaved part reads it again, once.
+    expect((await mk().summary({ force: true })).total).toMatchObject({ responses: 2, input: 3 });
+    first.flushSync();
+    expect(readFileSync(statePath, "utf8")).not.toBe(saved);
+    expect((await mk().summary({ force: true })).total).toMatchObject({ responses: 2, input: 3 });
   });
 
   test("a resumed session's copied history is not counted twice", async () => {

@@ -22,6 +22,7 @@ typically; GROVE_DEV_ROOT overrides it):
                       --base ("directPush" repos). publish-quick <repo> <ShortName> is the same for a quick change.
   grove pre-finish    [<path>] [--skip-pre-finish]   run the repo's preFinish check (policy) before a push; publish runs it itself
   grove new-review    <repo> <PR#>            check out a PR to review it (again: move it to the PR's new head)
+  grove review-press <repo> <PR>          the Run full review button: label the PR full-review (--sha, --webhook)
   grove review-record [<repo>]            per repo: PRs triage would have skipped or light-reviewed, and the misses
   grove review        <repo> <PR#> [--post]   review a PR in bot mode (autoReview repos): print the verdict; --post posts it as a comment
   grove remove        [[<repo>] <folder>] [--force] [--close-holders] [--no-jira]
@@ -6296,6 +6297,57 @@ def cmd_remove_quick(a) -> None:
 # reaper died (a reboot).
 
 STATE_DIR = Path.home() / ".grove"
+
+LOG_CAP = 5 * 1024 * 1024  # a log file this big is rotated
+LOG_KEEP = 2               # rotated copies kept beside the current file: name.log.1, name.log.2
+
+
+def rotate_log(path, cap: int = LOG_CAP, keep: int = LOG_KEEP) -> bool:
+    """Size-capped rotation by copy and truncate, so a process that holds the file open in append mode
+    (a detached runner, the bridge) keeps writing to it and nothing is reopened. True if it rotated.
+    Lines written between the copy and the truncate are lost. The writer's file must be one that
+    always appends (open_log_append): a plain Windows handle keeps its old offset after the truncate."""
+    path = Path(path)
+    try:
+        if path.stat().st_size <= cap:
+            return False
+        for n in range(keep, 1, -1):
+            older = path.with_name(f"{path.name}.{n - 1}")
+            if older.exists():
+                os.replace(older, path.with_name(f"{path.name}.{n}"))
+        with open(path, "rb") as src, open(path.with_name(f"{path.name}.1"), "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        with open(path, "r+b") as f:
+            f.truncate(0)
+        return True
+    except OSError:  # a log is never worth failing over
+        return False
+
+
+def open_log_append(path):
+    """A binary file object on a log, every write of which goes to the file's current end, for the
+    process that writes it and for a child that gets it as stdout/stderr. On Linux and macOS that is
+    append mode, which a child inherits. On Windows a child does not inherit Python's append flag
+    and would keep its old offset after rotate_log truncates the file (NULs fill the gap), so the
+    handle is opened with FILE_APPEND_DATA and without FILE_WRITE_DATA: Windows then appends
+    whatever the offset. Shared for read, write and delete, so rotate_log can copy and truncate."""
+    path = str(path)
+    if os.name != "nt":
+        return open(path, "ab")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    FILE_APPEND_DATA, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x7, 4, 0x80
+    h = k32.CreateFileW(path, FILE_APPEND_DATA, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_APPEND | os.O_BINARY if hasattr(os, "O_BINARY") else os.O_APPEND), "ab")
+
+
 # The reaper's clocks; GROVE_REAP_POLL / GROVE_REAP_SETTLE shorten them (the tests do).
 REAP_POLL = float(os.environ.get("GROVE_REAP_POLL") or 1.0)  # seconds between holder checks; 5x after the first ten minutes
 REAP_HERDR_SETTLE = float(os.environ.get("GROVE_REAP_SETTLE") or 5.0)  # herdr: at least this long, and two idle reads in a row, before closing
@@ -6426,7 +6478,8 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     marker.parent.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     args = [sys.executable, os.path.abspath(__file__), "_reap", json.dumps(job)]
-    with open(log, "a", encoding="utf-8") as out:
+    rotate_log(log)
+    with open_log_append(log) as out:
         kw = dict(cwd=base, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
             p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
@@ -7005,40 +7058,180 @@ def bot_review_save_raw(slug: str, n: str, sha: str, reply: str, kind: str = "re
     return path
 
 
-def review_lock(slug: str, n: str):
-    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
-    released after; one left by a process that is gone is taken over."""
+def _win_pid_alive(pid: int) -> bool:
+    """Windows process check without psutil, via kernel32 OpenProcess + GetExitCodeProcess."""
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    import ctypes  # noqa: PLC0415
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    handle = k32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: process exists
+    try:
+        code = ctypes.c_uint32()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether process pid is running (not gone, and not a zombie)."""
+    if pid <= 0:
+        return False
+    if psutil is not None:
+        if not psutil.pid_exists(pid):
+            return False
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.Error:
+            return True
+    if os.name == "nt":
+        return _win_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(path: Path) -> int | None:
+    """The PID stored in a lock file, 0 if unreadable/corrupt, or None if the file disappeared."""
+    try:
+        return int(path.read_text(encoding="utf-8").strip() or 0)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return 0
+
+
+def _unlink_if_same(path: Path, expected_id: tuple[int, int]) -> None:
+    try:
+        cur = path.stat()
+        if (cur.st_dev, cur.st_ino) == expected_id:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+PID_LOCK_GUARD_WAIT = 2.0  # seconds a lock's taking or releasing waits for another one in progress
+
+
+def _pid_lock_guard(path: Path):
+    """The OS file lock every take-over and release of the locks in path's folder happens under, so a stale
+    lock is checked and removed in one step that no other run can come between. It lives beside that folder
+    and is never removed; the OS drops it when its holder exits, crashed or not. Yields whether it was got
+    within PID_LOCK_GUARD_WAIT seconds."""
     import contextlib
 
     @contextlib.contextmanager
     def held():
-        path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
+        guard = path.parent.parent / f".{path.parent.name}.lockguard"
+        fd = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                import fcntl  # noqa: PLC0415
+
+                def take():
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def give():
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except ImportError:
+                import msvcrt  # noqa: PLC0415
+
+                def take():
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+                def give():
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            deadline = time.monotonic() + PID_LOCK_GUARD_WAIT
+            got = False
+            while True:
+                try:
+                    take()
+                    got = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+            try:
+                yield got
+            finally:
+                if got:
+                    give()
+        finally:
+            os.close(fd)
+    return held()
+
+
+def pid_lock(path: Path, busy, fail=Fail):
+    """One process at a time at path: a lock file naming its process, written whole first then linked into place
+    so a concurrent arrival never sees it empty. One left by a process that is gone is taken over; on exit, only
+    this holder's own lock is removed. Taking over and removing happen under _pid_lock_guard, so two runs that
+    find the same stale lock can never both take it, nor one remove the other's. busy(pid) formats the refusal."""
+    import contextlib
+
+    def refuse(pid):
+        if pid and _pid_alive(pid):
+            return fail(busy(pid))
+        return fail(f"Cannot take the lock {path}: another run is taking it over right now. Try again.")
+
+    @contextlib.contextmanager
+    def held():
         path.parent.mkdir(parents=True, exist_ok=True)
-        mine = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        mine = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
         mine.write_text(str(os.getpid()), encoding="utf-8")  # written whole first, then linked into place: never seen empty
         try:
-            for _ in range(2):
-                try:
-                    os.link(mine, path)  # atomic: it exists with its content, or another process holds it
-                    break
-                except FileExistsError:
+            mine_id = (lambda st: (st.st_dev, st.st_ino))(mine.stat())
+            with _pid_lock_guard(path) as got:
+                if not got:
+                    raise refuse(_read_lock_pid(path))
+                for _ in range(3):
                     try:
-                        pid = int(path.read_text(encoding="utf-8").strip() or 0)
-                    except (OSError, ValueError):
-                        pid = 0
-                    import psutil
-                    if pid and psutil.pid_exists(pid):
-                        raise Fail(f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
-                    path.unlink(missing_ok=True)  # its owner is gone
-            else:
-                raise Fail(f"Cannot take the review lock {path}.")
+                        os.link(mine, path)  # atomic: it exists with its content, or another process holds it
+                        break
+                    except FileExistsError:
+                        pid = _read_lock_pid(path)
+                        if pid is None:
+                            continue
+                        if _pid_alive(pid):
+                            raise fail(busy(pid))
+                        # Its owner is gone, and under the guard nobody else can take or remove it meanwhile.
+                        path.unlink(missing_ok=True)
+                else:
+                    raise fail(f"Cannot take the lock {path}.")
         finally:
             mine.unlink(missing_ok=True)
         try:
             yield
         finally:
-            path.unlink(missing_ok=True)
+            with _pid_lock_guard(path):  # removed even if the guard is not got in time: it is this holder's own
+                _unlink_if_same(path, mine_id)
     return held()
+
+
+def review_lock(slug: str, n: str):
+    """Never two reviews at once of one PR: a lock file naming its process, taken before the work and
+    released after; one left by a process that is gone is taken over."""
+    path = REVIEW_DIR / "locks" / (re.sub(r"[^A-Za-z0-9._-]", "_", slug) + f"#{n}.lock")
+    return pid_lock(path, lambda pid: f"A review of PR #{n} is already running (process {pid}); there is never a second one at once.")
 
 
 def review_app_poster(gr, post: bool):
@@ -7136,6 +7329,91 @@ def review_protected(entry: dict) -> tuple[str, ...]:
     return (rel.get("stable") or "main",)
 
 
+def open_pr_heads(slugs_to_repos: dict[str, str]) -> dict[tuple[str, int], str]:
+    """{(repo, PR number): head sha} of the open PRs of these GitHub repos ({slug: grove repo name}), one gh call each."""
+    out: dict[tuple[str, int], str] = {}
+    for slug, name in slugs_to_repos.items():
+        found, _ = gh_json(["pr", "list", "-R", slug, "--state", "open", "--limit", "100", "--json", "number,headRefOid"])
+        for p in found or []:
+            if isinstance(p.get("number"), int) and p.get("headRefOid"):
+                out[(name, p["number"])] = p["headRefOid"]
+    return out
+
+
+def bot_skipped_prs() -> list[dict]:
+    """The open PRs the review bot skipped or light-reviewed at their current head (autoReviewTiers repos only), each with
+    its title and url: what grove tui and Grove Mobile list, with the Run full review action. [] when nothing is on."""
+    gr = sibling_module("grove_review")
+    rows = gr.shadow_rows(REVIEW_DIR / "shadow.jsonl")
+    names = {}
+    for r in load_repos():
+        pol = policy(r)
+        if pol["autoReview"] and pol["autoReviewTiers"] and any(x["repo"] == r["name"] and x["would"] != "full" for x in rows):
+            if slug := pr_slug(r["name"]):
+                names[slug] = r["name"]
+    if not names:
+        return []
+    heads = open_pr_heads(names)
+    out = []
+    for item in gr.bot_skipped(rows, heads):
+        slug = next(s for s, n in names.items() if n == item["repo"])
+        info, _ = gh_json(["pr", "view", str(item["pr"]), "-R", slug, "--json", "title,url"])
+        out.append({**item, "title": (info or {}).get("title", ""), "url": (info or {}).get("url", "")})
+    return out
+
+
+def cmd_review_press(a) -> None:
+    """grove review-press <repo> <PR> [--sha <sha>]: what pressing Run full review does: puts the full-review label on the PR
+    (as the gh login), so the watcher queues the full review of the head. Only in a repo with autoReview and autoReviewTiers,
+    on an open PR; with --sha, only while the PR is still at that commit (a button on an older head does nothing).
+    With --webhook the arguments are read from a check_run webhook on stdin, after its signature (--signature,
+    GROVE_REVIEW_WEBHOOK_SECRET) is verified."""
+    gr = sibling_module("grove_review")
+    repo, n, sha = a.repo, a.pr, getattr(a, "sha", None)
+    if getattr(a, "webhook", False):
+        packed = os.environ.get("GROVE_REVIEW_WEBHOOK_BODY")  # the bridge passes the body this way: it cannot feed stdin
+        raw = base64.b64decode(packed) if packed else sys.stdin.buffer.read()
+        if not gr.verify_signature(os.environ.get(gr.WEBHOOK_SECRET_ENV, ""), raw, getattr(a, "signature", "") or ""):
+            raise Fail("The webhook's signature does not verify: nothing is done.")
+        try:
+            tgt = gr.press_target(json.loads(raw))
+        except ValueError as e:
+            raise Fail(f"Not a Run full review press ({e}): nothing is done.")
+        known = [r["name"] for r in load_repos() if tgt["repo"] in repo_slugs(r["name"])]
+        if not known:
+            raise Fail(f"{tgt['repo']} is not a repo grove works with here: nothing is done.")
+        repo, n, sha = known[0], str(tgt["pr"]), tgt["sha"]
+    entry = find_repo(repo or "")
+    pol = policy(entry) if entry else None
+    if not (pol and pol["autoReview"] and pol["autoReviewTiers"]):
+        raise Fail(f"{repo} has no autoReview and autoReviewTiers in its policy: there is nothing to run in full.")
+    n = pr_number(n or "")
+    slug = pr_slug(repo)
+    got, why = gh_json(["pr", "view", n, "-R", slug, "--json", "state,headRefOid,labels"])
+    if got is None:
+        raise Fail(f"Cannot read PR #{n} of {repo} ({why}).")
+    if got.get("state") != "OPEN":
+        raise Fail(f"PR #{n} is {str(got.get('state')).lower()}: no review to run.")
+    if sha and got.get("headRefOid") != sha:
+        raise Fail(f"PR #{n} is at {str(got.get('headRefOid'))[:8]} now, not {sha[:8]}: that button is for an older commit.")
+    if any(l.get("name") == "full-review" for l in got.get("labels") or []):
+        ok(f"PR #{n} already has the full-review label: the full review is queued.")
+        return
+    api = gh_label_api(gr)
+    try:
+        api("POST", f"/repos/{slug}/issues/{n}/labels", {"labels": ["full-review"]})
+    except gr.GitHubError as e:
+        if e.status == 404 or e.status == 422:  # the label does not exist yet: create it once, then add it
+            try:
+                api("POST", f"/repos/{slug}/labels", {"name": "full-review", "color": "0e8a16", "description": "Ask grove's review bot for the full review"})
+                api("POST", f"/repos/{slug}/issues/{n}/labels", {"labels": ["full-review"]})
+            except gr.GitHubError as e2:
+                raise Fail(f"Could not add the full-review label: {e2}")
+        else:
+            raise Fail(f"Could not add the full-review label: {e}")
+    ok(f"Added the full-review label to PR #{n} of {repo}: the watcher queues the full review of {str(got.get('headRefOid'))[:8]}.")
+
+
 def cmd_review_record(a) -> None:
     """grove review-record [<repo>]: per repo, how many PRs triage would have skipped or light-reviewed, and the misses."""
     gr = sibling_module("grove_review")
@@ -7173,6 +7451,18 @@ def gh_label_api(gr):
     return api
 
 
+def review_check_run(gr, poster, where: str, head: str, mode: str, why: str) -> None:
+    """The App's check run with the Run full review action, on a skipped or light-reviewed head. Never raises and
+    never changes the review: without checks: write the label still works."""
+    if not poster:
+        return
+    try:
+        poster.check_run(where, head, mode, why)
+        dim("  check run: posted, with a Run full review action.")
+    except (gr.GitHubError, ValueError) as e:
+        warn(f"No check run with the Run full review action ({e}); the full-review label still asks for it. The App needs checks: write.")
+
+
 def review_labels(gr, poster, where: str, n: str, tri: dict, rules: dict, current: list[str], post: bool) -> None:
     """Put triage's labels on the PR (a dry run only says what it would do). Never raises and never changes the review."""
     plan = gr.label_plan(tri, rules, current)
@@ -7203,10 +7493,13 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     base = ticket_base(a.repo)
     path = review_path(a.repo, n)
     where, remote = review_home(a.repo, base, getattr(a, "pr_repo", None) or "")
-    pr, why = gh_json(["pr", "view", n, "-R", where, "--json",
-                       "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"], cwd=base)
-    if pr is None:
-        raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+    pr_fields = "number,title,body,author,baseRefName,headRefOid,isCrossRepository,isDraft,labels,files,additions,deletions,statusCheckRollup"
+    def read_pr() -> dict:
+        got, why = gh_json(["pr", "view", n, "-R", where, "--json", pr_fields], cwd=base)
+        if got is None:
+            raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+        return got
+    pr = read_pr()
     fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
     tiers = policy(find_repo(a.repo))["autoReviewTiers"]
     # With the tiers on, nothing is installed until the mode is full: a light review reads a diff, and an install runs the PR's scripts.
@@ -7215,6 +7508,11 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     head = git_out("rev-parse", "HEAD", cwd=path)
     if getattr(a, "expect_head", None) and head != a.expect_head:  # the watcher's run was queued for another head: it never reviews this one
         raise Fail(f"PR #{n} is at {head[:8]}, not {a.expect_head[:8]} (the head this review was queued for): nothing is reviewed.")
+    if head != pr.get("headRefOid"):  # a push landed between reading the PR and fetching its head: re-read so the brief and CI match the checkout
+        pr = read_pr()
+        if head != pr.get("headRefOid"):
+            raise Fail(f"PR #{n} moved while preparing the review (checkout {head[:8]}, PR head {str(pr.get('headRefOid') or '')[:8]}): nothing is reviewed.")
+        fork = bool(pr.get("isCrossRepository"))
     git("fetch", "--quiet", remote, pr["baseRefName"], cwd=path)
     last = bot_review_last(where, n)
     unknown_earlier = False
@@ -7309,6 +7607,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
                 raise Fail(f"gh could not post the note: {(p.stderr or '').strip()[-300:]}")
         skip_noted(where, n, head)
         ok(f"Posted a skip note on PR #{n} at {head[:8]} (no review, no approval).")
+        review_check_run(gr, poster, where, head, "skip", decision[1])
         review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     else:
@@ -7326,7 +7625,7 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     else:
         brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
                                expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
-                               related=gr.related_repos(rules, related_base))
+                               related=gr.related_repos(rules, related_base), ci_state="green" if gr.ci_all_succeeded(pr.get("statusCheckRollup")) else "")
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
     # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
@@ -7375,6 +7674,8 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             raise Fail(f"The App could not post the review: {e}. The review is printed above.")
         bot_review_remember(where, n, head, parsed["blockers"])
         ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}.")
+        if mode == "light":
+            review_check_run(gr, poster, where, head, "light", decision[1])
         review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
         return
     import tempfile
@@ -8785,8 +9086,9 @@ def queue_ensure_runner() -> None:
         return
     log = STATE_DIR / "logs" / "queue.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    rotate_log(log)
     args = [sys.executable, os.path.abspath(__file__), "queue", "run", "--watch"]
-    with open(log, "a", encoding="utf-8") as out:
+    with open_log_append(log) as out:
         kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
             p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
@@ -8872,6 +9174,7 @@ def cmd_queue(a) -> None:
             QUEUE_PID.parent.mkdir(parents=True, exist_ok=True)
             QUEUE_PID.write_text(str(os.getpid()), encoding="utf-8")
         while True:
+            rotate_log(STATE_DIR / "logs" / "queue.log")
             line = queue_start_next()
             if line:
                 ok(line)
@@ -9174,7 +9477,7 @@ def engine_release(path: Path = HERE) -> str:
     stable = [(tuple(int(x) for x in m.groups()), t) for t in tags if (m := STABLE_TAG_RE.match(t))]
     if stable:
         return max(stable)[1]
-    edge = [((int(m.group(4)), int(m.group(1)), int(m.group(2)), int(m.group(3))), t)
+    edge = [(tuple(int(x) for x in m.groups()), t)
             for t in tags if (m := EDGE_TAG_RE.match(t))]
     if edge:
         return max(edge)[1]
@@ -12945,7 +13248,10 @@ def notify_hint() -> str:
 
 
 NOTIFY_HINT = ("To reach the user's phone (a long task finished, you need their input, a result): "
-               "`grove notify \"<title>\" \"<body>\"`; it never blocks you.")
+               "`grove notify \"<title>\" \"<body>\"`; it never blocks you. "
+               "Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
+               "`grove approve \"<what>\" --detail \"<the command, source, size>\" && <step>`; "
+               "it waits for Approve on the phone and exits non-zero on deny or timeout.")
 
 
 def cmd_notify(a) -> None:
@@ -13343,6 +13649,11 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
+    sp = add("review-press", cmd_review_press, "what pressing Run full review does: label the PR full-review so the watcher queues the full review")
+    sp.add_argument("repo", nargs="?", help=repo_help); sp.add_argument("pr", nargs="?", help="the PR's number")
+    sp.add_argument("--sha", metavar="<sha>", help="only while the PR is still at this commit")
+    sp.add_argument("--webhook", action="store_true", help="read a check_run webhook from stdin instead (the bridge passes it), verified by --signature and GROVE_REVIEW_WEBHOOK_SECRET")
+    sp.add_argument("--signature", metavar="sha256=<hex>", help="the webhook's X-Hub-Signature-256")
     sp = add("review-record", cmd_review_record, "per repo: PRs triage would have skipped or light-reviewed, and how many the full review requested changes on")
     sp.add_argument("repo", nargs="?", help="only this repo (default: every repo in the record)")
     sp = add("review", cmd_review, "review a PR in bot mode (autoReview repos): print the verdict, post it only with --post")
@@ -13512,12 +13823,14 @@ def parser() -> argparse.ArgumentParser:
     ssp.add_argument("--env", action="append", metavar="NAME[=label]", help="a variable, and what the phone calls it (or NAME=op://vault/item/field, the 1Password form); repeatable")
     ssp.add_argument("--reason", metavar="<text>", help=reason_help)
     ssp.add_argument("--no-stored", action="store_true", help="always ask for the value to be typed, even where the Grove vault remembers it")
+    ssp.add_argument("--file", action="store_true", help="ask the phone for a file (it may still send text); a text file goes in the environment, a binary one is refused (use get --to-file)")
     ssp.add_argument("command", nargs=argparse.REMAINDER, help="after --: the command")
     ssp = ssub.add_parser("get", allow_abbrev=False, help="write one secret to a new file (0600), for a tool that needs a file; never to stdout")
     ssp.add_argument("target", metavar="NAME[=label]", help="what to ask for (or an op://vault/item/field reference, the 1Password form)")
     ssp.add_argument("--to-file", metavar="<path>", help="the file to write (required)")
     ssp.add_argument("--reason", metavar="<text>", help=reason_help)
     ssp.add_argument("--force", action="store_true", help="replace the file if it exists")
+    ssp.add_argument("--file", action="store_true", help="ask the phone for a file (up to 64 KiB, written byte for byte); it may still send text")
     ssp.add_argument("--no-stored", action="store_true", help="always ask for the value to be typed, even where the Grove vault remembers it")
     ssub.add_parser("list", allow_abbrev=False, help="the names the Grove vault remembers (never a value)")
     ssp = ssub.add_parser("forget", allow_abbrev=False, help="forget a remembered secret (the phone approves)")

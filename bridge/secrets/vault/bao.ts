@@ -333,16 +333,25 @@ export class Bao {
 
 /** What one approved operation may do: use `grove/`, nothing else. */
 export interface Api {
-  put(name: string, value: string): Promise<void>;
+  /** A file is kept as base64 in `value`, with `kind: "file"` and its name beside it; a text value is as it always was. */
+  put(name: string, value: string, file?: { kind: "file"; filename: string }): Promise<void>;
   get(name: string): Promise<string>;
+  /** `get`, and what kind of value it is (a file's name is shown, never used as a path). */
+  entry(name: string): Promise<{ value: string; kind?: "file"; filename?: string }>;
   list(): Promise<string[]>;
   forget(name: string): Promise<void>;
 }
 
 function api(c: Client, token: string): Api {
   return {
-    async put(name, value) {
-      await c.call("POST", `grove/data/${name}`, { data: { value } }, token);
+    async put(name, value, file) {
+      await c.call("POST", `grove/data/${name}`, { data: file ? { value, kind: file.kind, filename: file.filename } : { value } }, token);
+    },
+    async entry(name) {
+      const r = await c.call("GET", `grove/data/${name}`, undefined, token);
+      const d = r?.data?.data;
+      if (typeof d?.value !== "string") throw new VaultError(`The vault has no secret called ${name}.`, "notfound");
+      return d.kind === "file" && typeof d.filename === "string" ? { value: d.value, kind: "file", filename: d.filename } : { value: d.value };
     },
     async get(name) {
       const r = await c.call("GET", `grove/data/${name}`, undefined, token);

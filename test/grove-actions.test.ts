@@ -126,6 +126,22 @@ describe("jira, repos and policy", () => {
     expect(rows.map((r) => [r.name, r.tracker, r.defaultChange, r.directPush])).toEqual([["demo", "github:me/demo", "quick", false], ["other", "none", "quick", true], ["jw", "jira:JW", "ticket", false]]);
   });
 
+  test("the repos list reads each value by its column's header, as grove prints it today", async () => {
+    // grove policy as it prints now: PROTECTED sits between DIRECTPUSH and AUTOREVIEW.
+    const today = "REPO  FROM  SCOPE  TRACKER  DEFAULT  DIRECTPUSH  PROTECTED  AUTOREVIEW  TICKETSFOLDER\n" +
+      "app  repos.local.json  work  jira:JW  ticket  false  true  false  -\n" +
+      "notes  repos.local.json  work  jira:JW  ticket  true  false  true  tickets\n\nWorktree setup\n";
+    const actions = new GroveActions(async () => today, new GroveBoard({ run: async () => "{}" }));
+    const rows = await actions.repos();
+    expect(rows.map((r) => [r.name, r.directPush, r.autoReview, r.ticketsFolder])).toEqual([["app", false, false, ""], ["notes", true, true, "tickets"]]);
+  });
+
+  test("a column the grove doesn't print reads as its default", async () => {
+    const older = "REPO  FROM  SCOPE  TRACKER  DEFAULT  DIRECTPUSH\napp  x  work  none  quick  true\n";
+    const actions = new GroveActions(async () => older, new GroveBoard({ run: async () => "{}" }));
+    expect(await actions.repos()).toEqual([{ name: "app", from: "x", scope: "work", tracker: "none", defaultChange: "quick", directPush: true, autoReview: false, ticketsFolder: "" }]);
+  });
+
   test("policy changes take only known keys and values", async () => {
     const { actions, calls } = setup();
     expect((await actions.perform({ action: "policy-set", repo: "demo", key: "directPush", value: true })).ok).toBe(true);
