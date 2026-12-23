@@ -153,6 +153,7 @@ KINDS = [
     ("a new method of an existing class (WrapUp.on_key)", "grove_tui.py",
      "    def on_mount(self) -> None:\n        table = self.query_one(DataTable)\n        for label, key in ((\"\", \"tick\"), (\"WHAT\"",
      "    def on_key(self, event) -> None:\n        raise RuntimeError(\"testmap: a new method\")\n\n    def on_mount(self) -> None:\n        table = self.query_one(DataTable)\n        for label, key in ((\"\", \"tick\"), (\"WHAT\""),
+    ("a class constant and an unused constant together (WrapUp.BINDINGS, DEFAULT_MAX_AGE)", "grove_update.py", "@both", None),
     ("two constants, one used and one used by nothing (CACHE_NAME, DEFAULT_MAX_AGE)", "grove_update.py", None, None),
 ]
 
@@ -169,7 +170,11 @@ def kinds(run: Runner, work: Path) -> int:
         worktree(wt, base)
         path = wt / rel
         text = path.read_text(encoding="utf-8")
-        if old is None:
+        if old == "@both":  # the BINDINGS edit is in grove_tui.py: this one changes the unused constant in its own file
+            text = text.replace("DEFAULT_MAX_AGE = 3600", "DEFAULT_MAX_AGE = 3601")
+            tui = wt / "grove_tui.py"
+            tui.write_text(tui.read_text(encoding="utf-8").replace('Binding("space", "tick", "tick"), ', ""), encoding="utf-8")
+        elif old is None:
             text = text.replace('CACHE_NAME = "engine-update.json"', 'CACHE_NAME = "engine-update2.json"').replace("DEFAULT_MAX_AGE = 3600", "DEFAULT_MAX_AGE = 3601")
         else:
             assert text.count(old) == 1, (what, text.count(old))
