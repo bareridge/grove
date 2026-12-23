@@ -172,8 +172,11 @@ def main(argv=None) -> int:
                 failed = [l for l in r.stdout.splitlines() if l.startswith(("FAILED", "ERROR"))][:2]
                 sh("git", "checkout", "--", rel, cwd=wt)
                 verdict = "a selected test FAILED" if r.returncode else "NO selected test failed"
-                print(f"   break {k}: {verdict} {failed[0] if failed else ''}")
-                broke.append((n, k, bool(r.returncode), failed[0] if failed else ""))
+                hit = re.match(r"(?:FAILED|ERROR) (tests/[^:\s]+)", failed[0]) if failed else None
+                via = next((w.split(": ", 1)[1] for w in res["why"] if hit and w.startswith(hit.group(1) + ":")), "")
+                via = "selected because: " + (via if via.startswith("executes") else via + " (not by the map)") if via else ""
+                print(f"   break {k}: {verdict} {failed[0] if failed else ''} [{via}]")
+                broke.append((n, k, bool(r.returncode), f"{failed[0] if failed else ''} [{via}]"))
     print("\nPR    state   mode: files / tests  (with callers+callees)         | changed functions only")
     for n, state, c, all_files, total in rows:
         cells = []
