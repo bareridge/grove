@@ -102,6 +102,37 @@ pick_engine_ref() {  # pick_engine_ref <engine repo> <pack.json>
   git -C "$repo" tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true
 }
 
+# The engine checkout: cloned and put at the chosen release when missing; when it is there,
+# put at the pack's "engine" release again (a second run must not leave the wrong version),
+# unless it has local changes, which are left alone. With no "engine" in pack.json an existing
+# checkout is the pack's own (a submodule pinned by the pack) and is not touched.
+ensure_engine() {  # ensure_engine <engine dir> <pack.json>
+  local dir="$1" pj="$2" ref
+  if [ "$DRY" = 1 ]; then
+    say "Putting the engine at its release in $dir"
+    echo "  [dry-run] git clone $ENGINE_URL $dir (or, if it is there, fetch and check out the release)"
+    return 0
+  fi
+  if [ ! -f "$dir/grove.py" ]; then
+    # A pack that follows a release channel has a gitignored grove/ clone: make it.
+    say "Cloning the engine to $dir"
+    git clone "$ENGINE_URL" "$dir"
+  elif [ -z "$(engine_setting "$pj")" ]; then
+    echo "  the engine is already at $dir (the pack's own; left as it is)"
+    return 0
+  elif [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+    warn "$dir has local changes: leaving the engine as it is (commit or stash them, then run this again to move it to the pack's release)"
+    return 0
+  else
+    say "Checking the engine's release in $dir"
+    git -C "$dir" fetch --tags --quiet origin || warn "could not fetch the engine's releases: using the ones already here"
+  fi
+  ref="$(pick_engine_ref "$dir" "$pj")"
+  if [ -n "$ref" ]; then
+    git -C "$dir" checkout --quiet "$ref" || die "could not check out the engine release $ref in $dir"
+  fi
+}
+
 main() {
   local DEV="${GROVE_DEV_ROOT:-$HOME/dev}" PACK="" WANT_CLAUDE=1
   while [ $# -gt 0 ]; do
@@ -153,13 +184,13 @@ main() {
   if ! have uv; then
     say "Installing uv"
     if [ "$DRY" = 1 ]; then echo "  [dry-run] curl -LsSf https://astral.sh/uv/install.sh | sh"
-    else curl -LsSf https://astral.sh/uv/install.sh | sh </dev/null; fi
+    else curl -LsSf https://astral.sh/uv/install.sh | sh; fi
     ensure_path
   fi
   if [ "$WANT_CLAUDE" = 1 ] && ! have claude; then
     say "Installing Claude Code"
     if [ "$DRY" = 1 ]; then echo "  [dry-run] curl -fsSL https://claude.ai/install.sh | bash"
-    else curl -fsSL https://claude.ai/install.sh | bash </dev/null || warn "Claude Code did not install; see https://claude.com/claude-code"; fi
+    else curl -fsSL https://claude.ai/install.sh | bash || warn "Claude Code did not install; see https://claude.com/claude-code"; fi
     ensure_path
   fi
 
@@ -190,16 +221,7 @@ main() {
     run git clone --recurse-submodules "$PACK_URL" "$PACK_DIR"
   fi
 
-  if [ "$DRY" = 1 ] || [ ! -f "$ENGINE_DIR/grove.py" ]; then
-    # A pack that follows a release channel has a gitignored grove/ clone: make it.
-    say "Cloning the engine to $ENGINE_DIR"
-    run git clone "$ENGINE_URL" "$ENGINE_DIR"
-    if [ "$DRY" = 0 ]; then
-      local ref
-      ref="$(pick_engine_ref "$ENGINE_DIR" "$PACK_DIR/pack.json")"
-      [ -z "$ref" ] || git -C "$ENGINE_DIR" checkout --quiet "$ref"
-    fi
-  fi
+  ensure_engine "$ENGINE_DIR" "$PACK_DIR/pack.json"
 
   # --- install ---
   say "Installing the grove command"

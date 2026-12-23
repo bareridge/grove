@@ -34,8 +34,8 @@ def engine(tmp_path):
     repo.mkdir()
     git(repo, "init", "-q", "-b", "edge")
     for i, t in enumerate(TAGS):
-        (repo / "f").write_text(str(i))
-        git(repo, "add", "f")
+        (repo / "grove.py").write_text(str(i))
+        git(repo, "add", "grove.py")
         git(repo, "commit", "-q", "-m", t)
         git(repo, "tag", t)
     return repo
@@ -115,3 +115,61 @@ def test_edge_channel_follows_edge(engine, tmp_path):
 def test_install_ps1_parses():
     cmd = f"$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{PS1}',[ref]$null,[ref]$e); exit $e.Count"
     assert subprocess.run(["pwsh", "-NoProfile", "-Command", cmd]).returncode == 0
+
+
+def _stub_curl(tmp_path, marker_dir):
+    """A curl on PATH that prints a script which leaves a marker named after what asked for it."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    curl = bin_ / "curl"
+    curl.write_text('#!/bin/sh\nfor a; do u="$a"; done\n'
+                    'case "$u" in *astral.sh*) n=uv;; *claude.ai*) n=claude;; *) n=other;; esac\n'
+                    f'echo "touch {marker_dir}/$n"\n')
+    curl.chmod(0o755)
+    return bin_
+
+
+@POSIX
+def test_uv_and_claude_installers_really_run(tmp_path):
+    """`curl ... | sh` must read the downloaded script: a `</dev/null` there would run nothing."""
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    bin_ = _stub_curl(tmp_path, marks)
+    for tool in ("git", "gh", "python3", "sudo"):  # present, so only uv and claude are missing
+        (bin_ / tool).write_text("#!/bin/sh\nexit 0\n")
+        (bin_ / tool).chmod(0o755)
+    for tool in ("sh", "bash", "env", "touch", "basename", "dirname", "id", "cat", "head", "grep", "mkdir"):
+        found = shutil.which(tool)
+        if found:
+            (bin_ / tool).symlink_to(found)
+    r = subprocess.run(["bash", str(SH), "--dev", str(tmp_path / "dev"), "acme/team-pack"],
+                       capture_output=True, text=True, timeout=60,
+                       env={"PATH": str(bin_), "HOME": str(tmp_path)})
+    assert (marks / "uv").exists(), r.stdout + r.stderr
+    assert (marks / "claude").exists(), r.stdout + r.stderr
+
+
+@POSIX
+def test_existing_engine_is_put_at_the_pinned_tag_again(engine, tmp_path):
+    """A second run checks the engine's ref again; a dirty checkout is left alone; no "engine" means untouched."""
+    pj = tmp_path / "pack.json"
+    pj.write_text(json.dumps({"engine": {"tag": "v1.2.1"}}))
+    git(engine, "checkout", "-q", "v1.2.2")
+
+    def ensure():
+        return subprocess.run(["bash", "-c", f'GROVE_INSTALL_SOURCE_ONLY=1 . "{SH}"; ensure_engine "{engine}" "{pj}"'],
+                              capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+
+    def head():
+        return subprocess.run(["git", "-C", str(engine), "describe", "--tags", "--exact-match"],
+                              capture_output=True, text=True).stdout.strip()
+    (engine / "grove.py").write_text("edited")
+    r = ensure()
+    assert "local changes" in r.stderr and head() == "v1.2.2"
+    git(engine, "checkout", "--", "grove.py")
+    assert ensure().returncode == 0 and head() == "v1.2.1"
+    pj.write_text("{}")
+    git(engine, "checkout", "-q", "v1.2.2")
+    assert ensure().returncode == 0 and head() == "v1.2.2"
+    pj.write_text(json.dumps({"engine": {"tag": "v9.9.9"}}))
+    assert ensure().returncode != 0  # a tag that does not exist stops the run

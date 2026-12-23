@@ -81,14 +81,39 @@ else {
 }
 
 $EngineDir = Join-Path $PackDir "grove"
-if ($DryRun -or -not (Test-Path (Join-Path $EngineDir "grove.py"))) {
-    Say "Cloning the engine to $EngineDir"
-    Run { git clone $EngineUrl $EngineDir }
-    if (-not $DryRun) {
-        $ref = Pick-EngineRef $EngineDir (Join-Path $PackDir "pack.json")
-        if ($ref) { git -C $EngineDir checkout --quiet $ref }
+# The engine checkout: cloned and put at the chosen release when missing; when it is there, put at
+# the pack's "engine" release again (a second run must not leave the wrong version), unless it has
+# local changes, which are left alone. With no "engine" in pack.json an existing checkout is the
+# pack's own (a submodule pinned by the pack) and is not touched.
+function Ensure-Engine($Dir, $PackJson) {
+    if ($DryRun) {
+        Say "Putting the engine at its release in $Dir"
+        Write-Host "  [dry-run] git clone $EngineUrl $Dir (or, if it is there, fetch and check out the release)"
+        return
+    }
+    if (-not (Test-Path (Join-Path $Dir "grove.py"))) {
+        Say "Cloning the engine to $Dir"
+        git clone $EngineUrl $Dir
+        if ($LASTEXITCODE -ne 0) { Die "could not clone the engine" }
+    } else {
+        $hasEngine = $false
+        if (Test-Path $PackJson) { try { $hasEngine = [bool](Get-Content $PackJson -Raw | ConvertFrom-Json).engine } catch { } }
+        if (-not $hasEngine) { Write-Host "  the engine is already at $Dir (the pack's own; left as it is)"; return }
+        if (git -C $Dir status --porcelain) {
+            Write-Host "!! $Dir has local changes: leaving the engine as it is (commit or stash them, then run this again to move it to the pack's release)" -ForegroundColor Yellow
+            return
+        }
+        Say "Checking the engine's release in $Dir"
+        git -C $Dir fetch --tags --quiet origin
+        if ($LASTEXITCODE -ne 0) { Write-Host "!! could not fetch the engine's releases: using the ones already here" -ForegroundColor Yellow }
+    }
+    $ref = Pick-EngineRef $Dir $PackJson
+    if ($ref) {
+        git -C $Dir checkout --quiet $ref
+        if ($LASTEXITCODE -ne 0) { Die "could not check out the engine release $ref in $Dir" }
     }
 }
+Ensure-Engine $EngineDir (Join-Path $PackDir "pack.json")
 
 Say "Installing the grove command"
 Run { uv tool install --editable $EngineDir --constraints (Join-Path $EngineDir "constraints.txt") }
