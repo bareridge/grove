@@ -1,4 +1,8 @@
-"""pytest plugin: the test file each test belongs to, for the recorder (recorder.py).
+"""pytest plugin: the test running now, for the recorder (recorder.py).
+
+A test is recorded by its node id, unless it could need more than its own trace: when it uses a fixture of
+the repo that is shared (scope class, module, package or session), what the fixture ran was run for the first
+test only, so the test stands for its whole file.
 
     TESTMAP_DIR=/tmp/map TESTMAP_ROOT=$PWD PYTHONPATH=.github/scripts/testmap pytest -p pytest_testmap
 
@@ -20,12 +24,21 @@ def pytest_configure(config):
         recorder.start()
 
 
+def shared_state(item) -> bool:
+    info = getattr(item, "_fixtureinfo", None)
+    for defs in (getattr(info, "name2fixturedefs", None) or {}).values():
+        for d in defs:
+            if d.scope != "function" and not getattr(d.func, "__module__", "").startswith(("_pytest", "xdist", "pytest_")):
+                return True
+    return False
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     if not ACTIVE:
         yield
         return
-    recorder.set_test(item.path.relative_to(item.config.rootpath).as_posix())
+    recorder.set_test(item.path.relative_to(item.config.rootpath).as_posix() if shared_state(item) else item.nodeid)
     try:
         yield
     finally:

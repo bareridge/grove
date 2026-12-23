@@ -9,10 +9,11 @@ seen costs a dict lookup and a set test on each later call.
 Settings come from the environment, which the sandbox the tests build for grove keeps:
     TESTMAP_DIR    where each process appends its lines (one file per process; absent: nothing is recorded)
     TESTMAP_ROOT   the checkout; its top-level *.py are the modules whose functions are recorded
-    TESTMAP_TEST   the test file the process is working for (set by the pytest plugin around each test and
-                   handed on to subprocesses, which read it once at start)
+    TESTMAP_TEST   the test the process is working for: a node id (`tests/test_x.py::test_y[a]`), or just the
+                   file (`tests/test_x.py`) when a whole file stands for it (set by the pytest plugin around
+                   each test and handed on to subprocesses, which read it once at start)
 
-A line is `<test file>\t<module file>\t<qualname>`. A sandbox runs a copy of the modules (tests/conftest.py,
+A line is `<test>\t<module file>\t<qualname>` (tabs and newlines in a test id escaped). A sandbox runs a copy of the modules (tests/conftest.py,
 `tool/grove.py`), so a module is matched by its file name, wherever the copy lies.
 """
 from __future__ import annotations
@@ -31,6 +32,22 @@ test: str | None = os.environ.get("TESTMAP_TEST")
 _fd = -1
 
 
+def escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+def unescape(s: str) -> str:
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            out.append({"t": "\t", "n": "\n"}.get(s[i + 1], s[i + 1]))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
 def _classify(code):
     path = code.co_filename
     base = os.path.basename(path)
@@ -47,7 +64,7 @@ def _on_start(code, offset):
         return MON.DISABLE
     if test is not None and (test, key) not in _seen:
         _seen.add((test, key))
-        os.write(_fd, f"{test}\t{key[0]}\t{key[1]}\n".encode())
+        os.write(_fd, f"{escape(test)}\t{key[0]}\t{key[1]}\n".encode())
     return None
 
 
@@ -67,7 +84,7 @@ def start() -> bool:
 
 
 def set_test(name: str | None) -> None:
-    """The pytest plugin: the test file running now; subprocesses started meanwhile inherit it."""
+    """The pytest plugin: the test running now; subprocesses started meanwhile inherit it."""
     global test
     test = name
     if name is None:

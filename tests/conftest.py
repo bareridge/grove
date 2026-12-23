@@ -34,6 +34,7 @@ and grove tui's tests run on a world that is data (fake_board), with no git.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -277,7 +278,8 @@ class Sandbox:
         up each time, after."""
         tpl = template("world", name)
         if tpl is None:
-            build()
+            with whole_file():
+                build()
             keep_template("world", name, {"dev": self.dev, "origin": self.origin, "home": self.home, "tool": self.tool,
                                            "bin": self.bin}, root=self.root)
             return
@@ -366,6 +368,23 @@ def rmtree(path: Path) -> None:
 def _template_dir(kind: str, key) -> Path:
     digest = hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:12]
     return TEMPLATES / f"{kind}-{digest}"
+
+
+@contextlib.contextmanager
+def whole_file():
+    """The execution map's recorder (.github/scripts/testmap/): what runs in here is run for every test of this
+    file (a template built once per process stands in for each later test that copies it), not for the test
+    that happened to build it. Does nothing outside a recording."""
+    rec = sys.modules.get("recorder")
+    saved = getattr(rec, "test", None)
+    if not saved or "::" not in saved:
+        yield
+        return
+    rec.set_test(saved.split("::")[0])
+    try:
+        yield
+    finally:
+        rec.set_test(saved)
 
 
 def template(kind: str, key) -> Path | None:

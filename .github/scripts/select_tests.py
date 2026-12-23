@@ -2,10 +2,12 @@
 
 For a pull request targeting `edge`, the tests are picked by what they EXECUTE, not by what words they
 mention. An edge run records an execution map (.github/scripts/testmap/): for every function of the top-level
-modules, the test files that ran it, the `grove` subprocesses the tests start included. A pull request then
+modules, the tests (node ids) that ran it, the `grove` subprocesses the tests start included. A pull request then
 runs:
 
-  - every test file that executed a function the diff changes or removes (`grove.py::Grove.run`);
+  - every test that executed a function the diff changes or removes (`grove.py::Grove.run`), as that test alone
+    (its node id, a parametrized one included), or as its whole file where the map stands a file for the test:
+    one that uses a shared fixture, or work a template built once per process stood in for;
   - the tests that executed a direct caller or callee of one, when the name resolves to one function only;
   - for a changed module-level constant (or import), the tests that executed a function using the name, or use
     it themselves;
@@ -49,7 +51,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-MAP_VERSION = 1
+MAP_VERSION = 2
 NEIGHBOR_SHARE, NEIGHBOR_MIN = 0.1, 5  # a caller or callee that more than a tenth of the test files (at least 5) execute is left out
 INFRA = ["tests/conftest.py", "pyproject.toml", "uv.lock", ".github/workflows/test.yml", ".github/scripts/select_tests.py",
          ".github/scripts/testmap/*", "constraints.txt", "tests/fake_board.py", "tests/pack/*", "tests/userspace.py"]
@@ -331,11 +333,13 @@ def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
 
 def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_request", base_branch: str = "edge",
            labels: tuple[str, ...] = (), testmap: dict | None = None, map_problem: str | None = None,
-           unknown: tuple[str, ...] = (), old_source=None, neighbors: bool = True) -> dict:
-    """{"mode": full|subset|none, "files": [...], "why": [lines], "changed": [function keys]}.
+           unknown: tuple[str, ...] = (), old_source=None, neighbors: bool = True, granularity: str = "test") -> dict:
+    """{"mode": full|subset|none, "files": [whole test files], "ids": [single tests], "why": [lines], "changed": [function keys]}.
+    granularity "test": a test the map saw execute a function is picked on its own (its node id), unless the map
+    stands a whole file for it; "file": always the whole file.
     old_source(rel) is the base's text of a file (None: it did not exist)."""
     def full(reason: str) -> dict:
-        return {"mode": "full", "files": [], "why": [f"full suite: {reason}"], "changed": []}
+        return {"mode": "full", "files": [], "ids": [], "why": [f"full suite: {reason}"], "changed": []}
 
     root = Path(root)
     if event != "pull_request":
@@ -348,11 +352,16 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         def old_source(rel):
             return None
     lines_of = diff_lines(diff)
-    picked: dict[str, list[str]] = {}
+    picked: dict[str, list[str]] = {}  # whole test files -> why
+    one: dict[str, list[str]] = {}  # single tests (node ids) -> why
 
     def note(test: str, why: str) -> None:
         if why not in picked.setdefault(test, []):
             picked[test].append(why)
+
+    def note_one(test: str, why: str) -> None:
+        if why not in one.setdefault(test, []):
+            one[test].append(why)
 
     keys: dict[str, str] = {}  # changed function key -> why it changed
     consts: dict[str, set[str]] = {}  # rel -> constant names changed
@@ -441,13 +450,19 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             return full(map_problem or "there is no execution map")
         mods = repo_modules(root, testmap["modules"])
     funcs = testmap["funcs"] if testmap else {}
-    files = testmap["test_files"] if testmap else []
+    ran = testmap["tests"] if testmap else []
+    n_files = len({x.split("::")[0] for x in ran})
 
     def add(key: str, why: str) -> None:
         for i in funcs.get(key, []):
-            t = files[i]
-            if (root / t).is_file():
-                note(t, why)
+            tid = ran[i]
+            f = tid.split("::")[0]
+            if not (root / f).is_file():
+                continue
+            if "::" not in tid or granularity == "file":  # the map stands a whole file for it, or files were asked for
+                note(f, why)
+            else:
+                note_one(tid, why)
 
     for k, why in sorted(keys.items()):
         add(k, f"executes {k} ({why})")
@@ -469,7 +484,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             return full(f"{', '.join(sorted(names))} (changed) is used by no executed function and no test")
     if neighbors and keys:
         for k, of in sorted(neighbors_of(set(keys), mods).items()):
-            if len(funcs.get(k, [])) <= max(NEIGHBOR_MIN, NEIGHBOR_SHARE * len(files)):  # `ok` or `dim`, which most tests run, says nothing about this change
+            if len({ran[i].split("::")[0] for i in funcs.get(k, [])}) <= max(NEIGHBOR_MIN, NEIGHBOR_SHARE * n_files):  # `ok` or `dim`, which most tests run, says nothing about this change
                 add(k, f"executes {k}, which calls or is called by {of} (changed)")
     if touched:  # a test that scans the whole checkout (the private-identifier scan) sees every file
         tests = tests or test_texts(root)
@@ -479,9 +494,19 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     for t in unknown:
         if (root / t).is_file():
             note(t, "not in the execution map, or changed since it was recorded")
-    if not picked:
-        return {"mode": "none", "files": [], "why": ["no changed code needs tests beyond tests/contract"], "changed": sorted(keys)}
-    return {"mode": "subset", "files": sorted(picked), "why": [f"{t}: {'; '.join(w[:3])}" for t, w in sorted(picked.items())], "changed": sorted(keys)}
+    ids = sorted(i for i in one if i.split("::")[0] not in picked)  # a file picked whole already has them
+    if not picked and not ids:
+        return {"mode": "none", "files": [], "ids": [], "why": ["no changed code needs tests beyond tests/contract"], "changed": sorted(keys)}
+    why = [f"{f}: {'; '.join(w[:3])}" for f, w in sorted(picked.items())]
+    by_file: dict[str, list[str]] = {}
+    for i in ids:
+        by_file.setdefault(i.split("::")[0], []).append(i)
+    for f, group in sorted(by_file.items()):
+        reasons: list[str] = []
+        for i in group:
+            reasons += [w for w in one[i] if w not in reasons]
+        why.append(f"{f}: {len(group)} of its tests: {'; '.join(reasons[:3])}")
+    return {"mode": "subset", "files": sorted(picked), "ids": ids, "why": why, "changed": sorted(keys)}
 
 
 def refs_of(mods: dict, key: str) -> set[str]:
@@ -526,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--labels", default="")
     ap.add_argument("--map", help="the execution map (testmap/merge.py), when there is one")
     ap.add_argument("--no-neighbors", action="store_true", help="only the functions the diff changes, not their callers and callees")
+    ap.add_argument("--granularity", choices=("test", "file"), default="test", help="pick single tests the map saw execute a change, or their whole files")
+    ap.add_argument("--args-file", help="write the pytest arguments (whole files, then test ids), one per line, for `pytest @FILE`")
     ap.add_argument("--github-output")
     ap.add_argument("--json", help="write the whole result here")
     a = ap.parse_args(argv)
@@ -550,15 +577,17 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, KeyError, OSError) as e:
                 testmap, problem = None, f"the execution map is unreadable ({type(e).__name__}: {e})"
         r = select(ROOT, changed, diff, event=a.event, base_branch=a.base_branch, labels=labels, testmap=testmap,
-                   map_problem=problem, unknown=tuple(unknown), old_source=old_source, neighbors=not a.no_neighbors)
+                   map_problem=problem, unknown=tuple(unknown), old_source=old_source, neighbors=not a.no_neighbors, granularity=a.granularity)
     except Exception as e:  # cannot be mapped safely: the whole suite
-        r = {"mode": "full", "files": [], "why": [f"full suite: selector failed ({type(e).__name__}: {e})"], "changed": []}
+        r = {"mode": "full", "files": [], "ids": [], "why": [f"full suite: selector failed ({type(e).__name__}: {e})"], "changed": []}
     print(f"test selection: {r['mode']}")
     for line in r["why"]:
         print("  " + line)
     if a.github_output:
         with open(a.github_output, "a", encoding="utf-8") as f:
             f.write(f"mode={r['mode']}\nfiles={' '.join(r['files'])}\n")
+    if a.args_file:  # a file, not a command line: Windows allows about 8000 characters and a hundred test ids can pass that
+        Path(a.args_file).write_text("".join(x + "\n" for x in [*r["files"], *r.get("ids", [])]), encoding="utf-8")
     if a.json:
         Path(a.json).write_text(json.dumps(r, indent=1), encoding="utf-8")
     return 0

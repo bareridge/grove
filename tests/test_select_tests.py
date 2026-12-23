@@ -48,10 +48,10 @@ def repo(tmp_path: Path, change: dict[str, str | None]):
     return tmp_path, changed, git("diff", "--cached", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/")
 
 
-TESTS_ = ["tests/test_app.py", "tests/test_lib.py", "tests/test_other.py"]
+TESTS_ = ["tests/test_app.py::test_run", "tests/test_lib.py::test_helper", "tests/test_other.py"]  # the last stands for its whole file
 # what the recorder saw: test_lib runs helper and Box.grow; test_app runs run (which calls helper) and unrelated; nothing runs other()
-MAP = {"version": 1, "commit": "c" * 40, "os": __import__("platform").system(), "modules": {"lib.py": "x", "app.py": "y"},
-       "test_blobs": {}, "test_files": TESTS_,
+MAP = {"version": 2, "commit": "c" * 40, "os": __import__("platform").system(), "modules": {"lib.py": "x", "app.py": "y"},
+       "test_blobs": {}, "tests": TESTS_,
        "funcs": {"lib.py::helper": [0, 1], "lib.py::Box.grow": [1], "app.py::run": [0], "app.py::unrelated": [0], "app.py::loop": [0]}}
 
 
@@ -62,6 +62,7 @@ def pick(tmp_path, change, testmap=MAP, **kw):
         r = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=root, capture_output=True, text=True)
         return r.stdout if r.returncode == 0 else None
     kw.setdefault("old_source", old)
+    kw.setdefault("granularity", "file")
     return st.select(root, changed, diff, testmap=testmap, **kw)
 
 
@@ -74,6 +75,21 @@ def test_changed_function_selects_the_tests_that_executed_it(tmp_path):
     r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")}, neighbors=False)
     sub(r, "tests/test_app.py", "tests/test_lib.py")  # both ran helper
     assert r["changed"] == ["lib.py::helper"] and "lib.py::helper" in r["why"][0]
+
+
+def test_a_single_test_is_picked_on_its_own_unless_the_map_stands_a_file_for_it(tmp_path):
+    r = pick(tmp_path / "a", {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")}, granularity="test", neighbors=False)
+    assert r["mode"] == "subset" and r["files"] == [] and r["ids"] == ["tests/test_app.py::test_run", "tests/test_lib.py::test_helper"]
+    assert r["why"][0].startswith("tests/test_app.py: 1 of its tests: executes lib.py::helper")
+    m = dict(MAP, funcs={**MAP["funcs"], "lib.py::helper": [1, 2]})  # test_other stands whole for something that ran helper
+    r = pick(tmp_path / "b", {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")}, testmap=m, granularity="test", neighbors=False)
+    assert r["files"] == ["tests/test_other.py"] and r["ids"] == ["tests/test_lib.py::test_helper"]
+
+
+def test_a_file_picked_whole_swallows_its_single_tests(tmp_path):
+    change = {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1"), "tests/test_lib.py": BASE["tests/test_lib.py"] + "\n"}
+    r = pick(tmp_path, change, granularity="test", neighbors=False)
+    assert r["files"] == ["tests/test_lib.py"] and r["ids"] == ["tests/test_app.py::test_run"]
 
 
 def test_a_test_that_only_mentions_the_name_is_not_selected(tmp_path):
@@ -166,7 +182,7 @@ def test_a_brand_new_module_is_fine(tmp_path):
 
 def test_changed_test_runs_itself(tmp_path):
     r = pick(tmp_path, {"tests/test_other.py": "def test_x():\n    assert 2\n"})
-    assert r == {"mode": "subset", "files": ["tests/test_other.py"], "why": ["tests/test_other.py: changed itself"], "changed": []}
+    assert r == {"mode": "subset", "files": ["tests/test_other.py"], "ids": [], "why": ["tests/test_other.py: changed itself"], "changed": []}
 
 
 def test_a_test_the_map_has_not_seen_runs(tmp_path):
@@ -214,7 +230,7 @@ def test_a_test_that_scans_the_checkout_runs_for_any_changed_file(tmp_path):
 
 
 def test_a_neighbour_most_tests_execute_is_left_out(tmp_path):
-    many = dict(MAP, test_files=[f"tests/test_{i}.py" for i in range(20)] , funcs={**MAP["funcs"], "app.py::unrelated": list(range(20))})
+    many = dict(MAP, tests=[f"tests/test_{i}.py" for i in range(20)], funcs={**MAP["funcs"], "app.py::unrelated": list(range(20))})
     for i in range(20):
         BASE[f"tests/test_{i}.py"] = "def test_x():\n    assert 1\n"
     try:
