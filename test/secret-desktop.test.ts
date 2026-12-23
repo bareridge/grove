@@ -3,12 +3,13 @@
 // value, the asker opens it, and the phone's card goes away. Values are made up.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createDecipheriv, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startBridge } from "../bridge/server";
 import { secrets } from "../bridge/secrets";
+import { MAX_FILE } from "../bridge/secrets/input";
 import { challengeFor, seal } from "../bridge/secrets/page/seal.js";
 import { authenticator } from "./passkey-fixture";
 import { startFakeHerdr } from "./fake-herdr";
@@ -25,6 +26,9 @@ function asker() {
   return {
     pubkey: pub.toString("base64"),
     open(r: { id: string; nonce: string }, ciphertext: string): string {
+      return this.openBytes(r, ciphertext).toString("utf8");
+    },
+    openBytes(r: { id: string; nonce: string }, ciphertext: string): Buffer {
       const b = Buffer.from(ciphertext, "base64");
       const epk = b.subarray(0, 32), iv = b.subarray(32, 44), sealed = b.subarray(44);
       const shared = diffieHellman({ privateKey: createPrivateKey({ key: Buffer.concat([PKCS8, priv]), format: "der", type: "pkcs8" }), publicKey: createPublicKey({ key: Buffer.concat([SPKI, epk]), format: "der", type: "spki" }) });
@@ -32,7 +36,7 @@ function asker() {
       const d = createDecipheriv("aes-256-gcm", key, iv);
       d.setAAD(Buffer.from(`${r.id}\n${r.nonce}`));
       d.setAuthTag(sealed.subarray(-16));
-      return Buffer.concat([d.update(sealed.subarray(0, -16)), d.final()]).toString("utf8");
+      return Buffer.concat([d.update(sealed.subarray(0, -16)), d.final()]);
     },
   };
 }
@@ -216,4 +220,106 @@ describe("a desktop answers a typed request", () => {
       await h.done();
     }
   });
+});
+
+// A file at the limit (5 MiB, GH-195) is a line of about 7 MB on the asker's socket: it must arrive whole, whatever the reader's speed.
+/** One request line in; the answer read slowly (a small read, then a pause), as a busy asker would. Resolves with every byte received. */
+const slowRead = (path: string, msg: unknown, onLine?: (l: any) => void) =>
+  new Promise<Buffer>((resolve, reject) => {
+    const c = connect(path);
+    const got: Buffer[] = [];
+    let seen = "";
+    c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
+    c.on("data", (d) => {
+      got.push(d);
+      if (onLine && d.length < 1000) {
+        seen += d;
+        let i;
+        while ((i = seen.indexOf("\n")) >= 0) (onLine(JSON.parse(seen.slice(0, i))), (seen = seen.slice(i + 1)));
+      }
+      c.pause();
+      setTimeout(() => c.resume(), 1);
+    });
+    c.on("end", () => resolve(Buffer.concat(got)));
+    c.on("error", reject);
+  });
+
+/** A passkey registered with a code, as the desktop page does it. */
+async function registered(h: Awaited<ReturnType<typeof bridge>>) {
+  const pair = (await lines(h.socketPath, { op: "pair-browser" }))[0];
+  const auth = authenticator();
+  const begin = await (await h.post("/secret/pair/begin", { code: pair.code })).json();
+  expect((await h.post("/secret/pair/finish", { code: pair.code, name: "Desk", ...auth.register(begin.challenge, { origin: h.origin }) })).status).toBe(200);
+  return auth;
+}
+
+/** The page's own work for a file: seal it in the browser's code and have the passkey sign the answer, for the one request waiting. */
+async function pageProvides(h: Awaited<ReturnType<typeof bridge>>, auth: ReturnType<typeof authenticator>, bytes: Uint8Array, filename: string) {
+  const ext = (h.b as any).extensions.find((x: any) => x.name === "secrets");
+  let r: any;
+  for (let i = 0; i < 2000 && !(r = ext.broker.pending()[0]); i++) await Bun.sleep(10); // a slow machine takes seconds to start the client
+  expect(r).toBeDefined();
+  const file = { kind: "file", filename };
+  const ct = await seal(bytes, r.pubkey, r.id, r.nonce);
+  const { text } = await challengeFor(r, ct, file);
+  const res = await h.post(`/secret/${r.id}/provide`, { ciphertext: ct, ...file, ...auth.assert(text, { origin: h.origin, counter: 1 }) });
+  expect(res.status).toBe(200);
+  return r;
+}
+
+describe("a file of 5 MiB reaches the asker whole", () => {
+  const BIG = () => {
+    const b = new Uint8Array(MAX_FILE);
+    for (let i = 0; i < b.length; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(i + 65536, b.length)));
+    b[0] = 0; // binary
+    return b;
+  };
+
+  test("ask: through the real socket to a slow reader, byte for byte", async () => {
+    const h = await bridge();
+    try {
+      const auth = await registered(h);
+      const a = asker();
+      const bytes = BIG();
+      const answer = slowRead(h.socketPath, { op: "ask", name: "KEYSTORE", want: "file", pubkey: a.pubkey, pid: 4242 });
+      const r = await pageProvides(h, auth, bytes, "keystore.p12");
+      const raw = (await answer).toString("utf8");
+      expect(raw.endsWith("\n")).toBe(true);
+      const out = JSON.parse(raw.trimEnd());
+      expect(out).toMatchObject({ ok: true, kind: "file", filename: "keystore.p12", request: r.id });
+      expect(Buffer.compare(a.openBytes({ id: out.request, nonce: out.nonce }, out.ciphertext), Buffer.from(bytes))).toBe(0);
+    } finally {
+      await h.done();
+    }
+  }, 60000);
+
+  test("end to end: from the page's seal to `grove secret get --to-file`, byte for byte, with a throwaway home", async () => {
+    if (process.platform === "win32") return; // the client's local socket is a Unix socket
+    const root = join(import.meta.dir, "..");
+    const probe = (py: string) => Bun.spawnSync([py, "-c", "import cryptography, psutil, colorama"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    const python = [process.env.GROVE_TEST_PYTHON, join(root, ".venv", "bin", "python"), "python3"].find((p) => p && (p === "python3" || existsSync(p)) && probe(p));
+    if (!python) return console.warn("skipped: no python with grove's packages (uv sync, or GROVE_TEST_PYTHON)");
+    const h = await bridge();
+    try {
+      const auth = await registered(h);
+      const home = join(dir, "home");
+      mkdirSync(home, { recursive: true });
+      const dest = join(dir, "out.p12");
+      const proc = Bun.spawn([python, join(root, "grove.py"), "secret", "get", "KEYSTORE", "--file", "--to-file", dest, "--reason", "test"], {
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "", GROVE_PACK: join(root, "examples", "pack"), HOME: home, USERPROFILE: home, GROVE_SECRETS_SOCKET: h.socketPath, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const bytes = BIG();
+      await pageProvides(h, auth, bytes, "keystore.p12");
+      const code = await proc.exited;
+      const err = await new Response(proc.stderr).text();
+      expect({ code, err }).toEqual({ code: 0, err: expect.not.stringContaining("cannot read") });
+      expect(Buffer.compare(readFileSync(dest), Buffer.from(bytes))).toBe(0);
+      expect(readFileSync(dest).length).toBe(MAX_FILE);
+    } finally {
+      await h.done();
+    }
+  }, 120000);
 });

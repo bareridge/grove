@@ -32,6 +32,9 @@ jobs:
         with:
           bun-version: "1.4.5"
       - run: bun install --frozen-lockfile
+      # The client's own packages, for the test that runs `grove secret get` against the real bridge (it skips where there are none).
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
       - name: Unit, contract and protocol tests
         run: bun test
       - name: Typecheck

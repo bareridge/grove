@@ -61,6 +61,8 @@ const MAX_BODY = 128 * 1024;
 const MAX_BODY_FILE = Math.ceil(((MAX_FILE + 32 + 12 + 16 + KEM_CT) * 4) / 3) + MAX_BODY;
 // How many such bodies are read at once; another is refused until one is done (each is held in memory while it is read).
 const MAX_BIG_BODIES = 2;
+// A linked provide forwards up to ~7 MB over the link to the peer, which then checks it: more than the 10 s of a small message, or the page says nothing was handed over when it was.
+const LINK_PROVIDE_MS = 120_000;
 const PAIR_FAILS = 5;
 const PAIR_ASKS = 5;
 const PAIR_WINDOW = 5 * 60000;
@@ -95,16 +97,20 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
   };
 
   let bigBodies = 0;
+  /** Why a body was refused when it is something to tell the page (too big, too busy): the page says it to the person, instead of "nothing was handed over". */
+  const why = new WeakMap<Request, Response>();
+  const refusedBody = (req: Request) => why.get(req) ?? fixed(400, PASSKEY_REFUSED);
   /** The JSON object of a POST, or null. `max` is the most bytes it may have: a too-long one is refused from its Content-Length, or as soon as the bytes read pass it, never read to the end. */
   async function body(req: Request, ctx: HttpContext, max = MAX_BODY): Promise<Record<string, unknown> | null> {
     // A page of another site can't use the login: the Origin of a POST must be this bridge's own address.
     const origin = req.headers.get("origin");
     if (origin && origin !== ctx.origin) return null;
     const declared = Number(req.headers.get("content-length") ?? 0);
-    if (!(declared >= 0) || declared > max) return null;
+    const tooBig = () => (why.set(req, fixed(413, `That is bigger than this bridge takes (${Math.floor(MAX_FILE / 1048576)} MiB for a file).`)), null);
+    if (!(declared >= 0) || declared > max) return tooBig();
     const big = max > MAX_BODY;
     if (big) {
-      if (bigBodies >= MAX_BIG_BODIES) return null;
+      if (bigBodies >= MAX_BIG_BODIES) return (why.set(req, fixed(429, "This bridge is taking other large answers: try again in a moment.")), null);
       bigBodies++;
     }
     try {
@@ -118,7 +124,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         n += value.length;
         if (n > max) {
           void reader.cancel().catch(() => {});
-          return null;
+          return tooBig();
         }
         chunks.push(value);
       }
@@ -226,7 +232,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
 
     if (post && ID.test(a ?? "") && b === "unseal" && parts.length === 3) {
       const m = await body(req, ctx, MAX_BODY_FILE);
-      if (!m) return fixed(400, PASSKEY_REFUSED);
+      if (!m) return refusedBody(req);
       const r = await vault.unseal({ ...m, request: a }, ctx.origin);
       return json(r.body, r.status);
     }
@@ -263,7 +269,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
     }
 
     const m = await body(req, ctx, isProvide ? MAX_BODY_FILE : MAX_BODY);
-    if (!m) return fixed(400, PASSKEY_REFUSED);
+    if (!m) return refusedBody(req);
     if (isProvide) {
       const credentialId = m.credentialId;
       if (typeof credentialId !== "string" || !peer.credentials.includes(credentialId) || !o.keys.passkeyByCredential(credentialId) || !peer.request(a)) {
@@ -271,7 +277,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
         return fixed(400, PASSKEY_REFUSED);
       }
       // Forwarded as they came: this bridge neither opens nor changes them, and the peer checks them itself.
-      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, seal: m.seal, kind: m.kind, filename: m.filename, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature });
+      const r = await peer.ask("secrets.link.provide", { origin: peer.origin, request: a, credentialId, ciphertext: m.ciphertext, seal: m.seal, kind: m.kind, filename: m.filename, authenticatorData: m.authenticatorData, clientDataJSON: m.clientDataJSON, signature: m.signature }, LINK_PROVIDE_MS);
       if (r.t !== "ok") o.broker.record({ event: "refused", request: a, device: o.keys.passkeyByCredential(credentialId)?.id, note: "linked passkey: the peer refused it" });
       return r.t === "ok" ? json({ ok: true }) : fixed(400, PASSKEY_REFUSED);
     }
@@ -365,7 +371,7 @@ export function secretWeb(o: { broker: Broker; keys: DeviceKeys; vault?: Browser
 
     if (req.method === "POST" && ID.test(a ?? "") && b === "provide" && parts.length === 3) {
       const m = await body(req, ctx, MAX_BODY_FILE);
-      if (!m) return fixed(400, PASSKEY_REFUSED);
+      if (!m) return refusedBody(req);
       const err = await o.broker.providePasskey({ ...m, request: a }, ctx.origin);
       return err ? fixed(400, err) : json({ ok: true });
     }

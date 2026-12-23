@@ -171,12 +171,34 @@ describe("routes", () => {
     const stream = new ReadableStream<Uint8Array>({ pull(c) { pulled += 1 << 20; c.enqueue(new Uint8Array(1 << 20).fill(65)); if (pulled > 40 << 20) c.close(); } });
     const long = new Request(`${ORIGIN}${url}`, { method: "POST", body: stream, headers: { origin: ORIGIN }, duplex: "half" } as RequestInit);
     const refused = await secretWeb({ broker: s.broker, keys: s.keys })(long, { url: new URL(long.url), user: "u", cors: {}, origin: ORIGIN });
-    expect(refused!.status).toBe(400);
+    expect(refused!.status).toBe(413);
+    expect(await refused!.json()).toEqual({ error: expect.stringContaining("bigger than this bridge takes") });
     expect(pulled).toBeLessThan(20 << 20);
     expect(s.broker.pending()).toHaveLength(1);
     expect((await s.call("POST", url, { ciphertext: ct, ...file, ...s.auth.assert(text, { counter: 1 }) }, { origin: ORIGIN })).status).toBe(200);
     const done = (await s.r.done) as any;
     expect(done).toMatchObject({ ok: true, kind: "file", filename: "keystore.p12" });
+  });
+  test("a third large body at once is told to wait (429), and the slots come back", async () => {
+    const s = await setup();
+    const handler = secretWeb({ broker: s.broker, keys: s.keys });
+    const release: (() => void)[] = [];
+    const open = () => {
+      const stream = new ReadableStream<Uint8Array>({ start: (c) => void release.push(() => c.close()) });
+      const req = new Request(`${ORIGIN}/secret/${s.req.id}/provide`, { method: "POST", body: stream, headers: { origin: ORIGIN }, duplex: "half" } as RequestInit);
+      return handler(req, { url: new URL(req.url), user: "u", cors: {}, origin: ORIGIN });
+    };
+    const held = [open(), open()];
+    for (let i = 0; i < 100 && release.length < 2; i++) await Bun.sleep(10);
+    const third = (await open())!;
+    expect(third.status).toBe(429);
+    expect(await third.json()).toEqual({ error: expect.stringContaining("try again") });
+    // Ending the held bodies frees the slots: one more is taken (and refused on its content, as any bad body is).
+    const bad = new Request(`${ORIGIN}/secret/${s.req.id}/provide`, { method: "POST", body: "{}", headers: { origin: ORIGIN } });
+    for (const r of release) r();
+    const done = await Promise.all(held.map((h) => Promise.race([h, Bun.sleep(3000).then(() => null)])));
+    expect(done.every((r) => r === null || r.status === 400)).toBe(true);
+    expect((await handler(bad, { url: new URL(bad.url), user: "u", cors: {}, origin: ORIGIN }))!.status).toBe(400);
   });
   test("nothing the page sends or the bridge answers or audits holds the plain value", async () => {
     const s = await setup();

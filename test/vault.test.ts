@@ -353,6 +353,17 @@ const ask = (path: string, msg: unknown) =>
     c.on("error", reject);
   });
 
+/** `ask`, with the answer read slowly (a small read, then a pause): a file at the limit is one line of about 7 MB. */
+const slowAsk = (path: string, msg: unknown) =>
+  new Promise<any>((resolve, reject) => {
+    const c = connect(path);
+    const got: Buffer[] = [];
+    c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
+    c.on("data", (d) => (got.push(d), c.pause(), setTimeout(() => c.resume(), 1)));
+    c.on("end", () => resolve(JSON.parse(Buffer.concat(got).toString("utf8"))));
+    c.on("error", reject);
+  });
+
 async function bridgeWith(opts: { sealed?: boolean; vaultDir?: string; fakeEnv?: Record<string, string>; real?: string; vaultOver?: object } = {}) {
   const fake = await startFakeHerdr({ panes: [] });
   const sdir = join(dir, "secrets");
@@ -561,6 +572,13 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
       expect(await ask(h.socketPath, { op: "vault-has", name: "APP_KEY", pid: 1 })).toMatchObject({ remembered: false });
 
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(5 * 1024 * 1024, 9), file }) })).toMatchObject({ ok: true, op: "store" });
+      // A file at the limit reaches the asker whole through the real socket, even to a slow reader (the socket's write queue).
+      const atLimit = slowAsk(h.socketPath, { op: "vault-read", name: "APP_KEY", reason: "deploy", pid: 4242 });
+      const limitRead = await h.pending((x) => x.kind === "vault" && x.op === "read");
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(limitRead, { key }) })).toMatchObject({ ok: true });
+      const whole = await atLimit;
+      expect(whole).toMatchObject({ ok: true, kind: "file", filename: "app-key.pem" });
+      expect(Buffer.from(whole.value, "base64").equals(Buffer.alloc(5 * 1024 * 1024, 9))).toBe(true);
       r = await store();
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file }) })).toMatchObject({ ok: true, op: "store", name: "APP_KEY" });
 

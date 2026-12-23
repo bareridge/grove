@@ -1,7 +1,7 @@
 // The request page: shows what is asked, seals the typed value in this browser, has the passkey
 // approve it, and sends the sealed bytes. The value is read from the box once, sealed, and the box
 // cleared; it isn't stored, logged, put in the URL or sent as it is. Errors are fixed messages.
-import { b64url, challengeFor, sealFor, unb64 } from "./seal.js";
+import { b64url, challengeFor, MAX_FILE, sealFor, unb64 } from "./seal.js";
 
 const $ = (id) => document.getElementById(id);
 const parts = location.pathname.split("/").filter(Boolean);
@@ -164,6 +164,8 @@ $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const box = $("value");
   const picked = $("file").files[0] ?? null;
+  // Too big is said before it is read into memory, not after a passkey prompt and an upload.
+  if (picked && picked.size > MAX_FILE) return say("That file is bigger than 5 MiB, the most a request takes. Nothing was handed over.", true);
   $("send").disabled = true;
   try {
     let sealed;
@@ -205,6 +207,13 @@ $("form").addEventListener("submit", async (e) => {
         signature: b64url(new Uint8Array(a.signature)),
       }),
     });
+    if (res.status === 413 || res.status === 429) {
+      // The bridge's own words for "too big" and "busy": no value in them.
+      const why = await res.json().catch(() => ({}));
+      say(typeof why.error === "string" ? why.error : "That didn't go through. Nothing was handed over. Try again.", true);
+      $("send").disabled = false;
+      return;
+    }
     if (!res.ok) throw new Error("refused");
     clearInterval(tick);
     $("form").hidden = true;
