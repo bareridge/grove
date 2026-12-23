@@ -235,8 +235,11 @@ describe("BigUploads", () => {
     const running = u.chunk("me", s.id, 0, 200, slow);
     const outcome = running.then(() => "done", (e) => e);
     await Bun.sleep(20);
-    await u.cancel("me", s.id);
+    // The cancel stops the chunk and answers only when the bytes are gone, with no help from the client's side.
+    const cancelling = u.cancel("me", s.id);
+    await cancelling; // the chunk was still waiting for the client's next bytes: the cancel didn't wait for them
     release();
+    expect(readdirSync(join(uploads, ".big"))).toEqual([]);
     expect(await outcome).toMatchObject({ status: 404 });
     await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
     expect(readdirSync(join(uploads, ".big"))).toEqual([]);

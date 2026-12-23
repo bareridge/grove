@@ -118,6 +118,10 @@ export class BigUploads {
   private cancelled = new Set<string>();
   /** Finishes running now: a repeated finish waits for the same one. */
   private finishing = new Map<string, Promise<Placed>>();
+  /** Cancels waiting for a running chunk or finish to end. */
+  /** The reader of each chunk being written: a cancel stops it at once, even while it waits for the client's bytes. */
+  private readers = new Map<string, ReadableStreamDefaultReader<Uint8Array>>();
+  private waiting = new Map<string, Array<() => void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private gate: Promise<unknown> = Promise.resolve();
   private now: () => number;
@@ -252,13 +256,17 @@ export class BigUploads {
       const fh = await open(this.part(id), "r+");
       try {
         const reader = body.getReader();
+        this.readers.set(id, reader);
         for (;;) {
           if (this.cancelled.has(id)) {
             await reader.cancel().catch(() => {});
             throw new BigError(404, NOT_FOUND);
           }
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            if (this.cancelled.has(id)) throw new BigError(404, NOT_FOUND);
+            break;
+          }
           if (written + value.byteLength > length) {
             await reader.cancel().catch(() => {});
             throw new BigError(400, "The chunk is longer than its Content-Length.");
@@ -267,17 +275,19 @@ export class BigUploads {
           written += value.byteLength;
         }
       } finally {
+        this.readers.delete(id);
         await fh.close();
       }
       return { offset: at + written };
     } finally {
       this.busy.delete(id);
       if (this.cancelled.delete(id)) await this.remove(id);
-      // Bytes that arrived keep the upload alive, even when the chunk was cut short.
       else if (written > 0) {
+        // Bytes that arrived keep the upload alive, even when the chunk was cut short.
         m.expires = this.now() + DAY;
         await this.save(m).catch(() => {});
       }
+      this.ended(id);
     }
   }
 
@@ -292,6 +302,7 @@ export class BigUploads {
       this.finishing.delete(id);
       this.busy.delete(id);
       if (this.cancelled.delete(id)) await this.remove(id);
+      this.ended(id);
     });
     this.finishing.set(id, run);
     return run;
@@ -322,12 +333,19 @@ export class BigUploads {
     } catch {
       return;
     }
-    // A chunk or a finish is running: it stops (a chunk between two reads) and removes the files as it ends.
+    // A chunk or a finish is running: it stops (a chunk between two reads) and removes the files as it ends; the answer waits for that.
     if (this.busy.has(id)) {
       this.cancelled.add(id);
+      void this.readers.get(id)?.cancel().catch(() => {});
+      await new Promise<void>((r) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), r]));
       return;
     }
     await this.remove(m.id);
+  }
+
+  private ended(id: string) {
+    for (const r of this.waiting.get(id) ?? []) r();
+    this.waiting.delete(id);
   }
 
   private async remove(id: string) {
