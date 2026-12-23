@@ -694,6 +694,11 @@ def parse_review(text: str, sha: str = "", expected: list[str] | None = None, un
             "followups": [f for f in sections["followups"] if not is_nothing(f)], "earlier": earlier}
 
 
+# A line that is clearly a verdict and nothing else: an optional label (`Verdict:`, `Final verdict:`), the verdict word, `at` or `(`, an optional
+# `commit`, the sha, and only markup or punctuation after it. A line that goes on ("Changes at abc1234 are small") is prose.
+VERDICT_LINE = re.compile(r"^\W*(?:[\w ]{1,30}:\W*)?(?:approved?|changes(?: requested)?)\s*(?:at\b|\()?\s*(?:commit\s+)?\W*[0-9a-f]{7,40}\W*$", re.I)
+
+
 def restate_sha(reply: str, sha: str) -> str:
     """The sha to name in the restate request: `sha` (the head) when the reply's Result line names no commit. A Result line that
     names a commit (backticked, bold, or otherwise missed by the strict pattern) must name this head, or StaleReview: a review of
@@ -702,7 +707,7 @@ def restate_sha(reply: str, sha: str) -> str:
         # a Result line, or any line that is a verdict: `Verdict: approve at <sha>`, or `approve at <sha>` under a heading; prose that
         # merely mentions a commit, or says "the changes at <sha>", is none
         if (re.search(r"result\s*\W*\s*(approve|changes)", line, re.I) or re.match(r"^\W*result\b", line, re.I)
-                or re.match(r"^\W*(?:\w+\s*:\W*)?(approve|changes)\s+at\W+[0-9a-f]{7,40}(?![0-9a-z])", line, re.I)):
+                or VERDICT_LINE.match(line)):
             for tok in re.findall(r"(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])", line, re.I):
                 if sha and not sha.lower().startswith(tok.lower()):
                     raise StaleReview(f"the result is for {tok}, not the commit reviewed ({sha[:12]})")

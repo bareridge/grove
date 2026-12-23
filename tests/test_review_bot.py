@@ -2061,7 +2061,7 @@ def test_a_bold_result_for_another_commit_is_not_restated(sb, pr):
     assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not restated
 
 
-@pytest.mark.parametrize("text", ["**Verdict:** approve at `{}`\nbody", "Verdict: changes at {}\nbody", "## Result\n**approve at `{}`**\nbody", "## Result\napprove at {}\nbody"])
+@pytest.mark.parametrize("text", ["**Verdict:** approve at `{}`\nbody", "Verdict: changes at {}\nbody", "## Result\n**approve at `{}`**\nbody", "## Result\napprove at {}\nbody", "Approved at {}", "Verdict: approve (`{}`)", "Final verdict: approve at {}", "Verdict: approve at commit {}.", "**Final verdict:** changes requested at `{}`"])
 def test_restate_sha_checks_any_verdict_line(text):
     with pytest.raises(gr.StaleReview):
         gr.restate_sha(text.format("abc1234"), HEAD40)
@@ -2069,5 +2069,5 @@ def test_restate_sha_checks_any_verdict_line(text):
 
 
 def test_restate_sha_is_not_tripped_by_prose_that_mentions_a_commit():
-    for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean."):
+    for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean.", "Changes at abc1234 are small.", "Approved at abc1234 by nobody yet, see below.", "Verdict: see abc1234 for the earlier review"):
         assert gr.restate_sha(prose + "\nbody", HEAD40) == HEAD40
