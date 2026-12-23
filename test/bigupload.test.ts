@@ -70,7 +70,8 @@ describe("BigUploads", () => {
     expect(done).toMatchObject({ bytes: 900, image: false });
     expect(done.name).toMatch(/^\d{14}-[0-9a-f]{4}-my_build_1_\.bin$/);
     expect(new Uint8Array(readFileSync(done.path))).toEqual(data);
-    expect(statSync(done.path).mode & 0o777).toBe(0o600);
+    // Windows has no file modes.
+    if (process.platform !== "win32") expect(statSync(done.path).mode & 0o777).toBe(0o600);
     // A lost answer: finish again gives the same one; no more chunks.
     expect(await u.finish("me", s.id)).toEqual(done);
     await expect(u.chunk("me", s.id, 900, 1, body(bytes(1)))).rejects.toMatchObject({ status: 410 });
@@ -220,7 +221,7 @@ describe("into a worktree", () => {
     await expect(moveNoClobber(src, join(dir, "f.bin"))).rejects.toMatchObject({ code: "EEXIST" });
     expect(readFileSync(join(dir, "f.bin"), "utf8")).toBe("old");
     await moveNoClobber(src, join(dir, "g.bin"));
-    expect(statSync(join(dir, "g.bin")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect(statSync(join(dir, "g.bin")).mode & 0o777).toBe(0o600);
     const evil = tmp();
     const { symlinkSync } = await import("node:fs");
     symlinkSync(tmp(), join(evil, ".grove"));
