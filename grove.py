@@ -13265,6 +13265,15 @@ def cmd_notify(a) -> None:
         raise SystemExit(code)
 
 
+def cmd_send(a) -> None:
+    """grove send <file> [--to <device>] [--note <text>]: a file to the user's phone with Taildrop (grove_send.py)."""
+    config = config_data().get("send")
+    config = config if isinstance(config, dict) else {}
+    code = sibling_module("grove_send").main(a, config, lambda what, detail: secret_module().approve(what, detail))
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_approve(a) -> None:
     """grove approve: a yes from a paired device before a risky step (grove_secret.py). Exit 0 approved, 20 denied, 21 expired."""
     code = secret_module().main_approve(a)
@@ -13876,6 +13885,10 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--tag", metavar="<tag>", help="a newer message with the same tag from this worktree replaces the older one")
     sp.add_argument("--hook", nargs="?", const="", metavar="Notification|Stop", help="as an agent hook: read the event's JSON on stdin (never fails the agent)")
     sp.add_argument("--strict", action="store_true", help="exit 22 when the bridge is unreachable and 24 when it refuses, instead of 0 with a warning")
+    sp = add("send", cmd_send, "send a file to your phone with Taildrop (Tailscale): a build, a report, a log; the phone is told what arrived")
+    sp.add_argument("file", help="the file (inside this worktree unless you run it by hand; never a secret)")
+    sp.add_argument("--to", metavar="<device>", help="one of your own tailnet devices (default: config.json send.device, else the only phone)")
+    sp.add_argument("--note", metavar="<text>", help="a line for the phone's notification")
     sp = add("schedule", cmd_schedule, "work on a timer or an event: a nightly prompt, a review when one is requested; each run recorded, steps may wait for your approval")
     sp.add_argument("action", nargs="?", choices=["list", "add", "run", "pause", "resume", "remove", "runs", "approve", "deny", "tick"],
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")
