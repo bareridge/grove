@@ -192,6 +192,14 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      # The shards collected with the restored map in the tree (a test checks every tracked-looking file), so collect with it.
+      - name: restore the execution map
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: testmap.json
+          key: testmap-${{ runner.os }}-none
+          restore-keys: testmap-${{ runner.os }}-
       - uses: actions/download-artifact@v4
         with:
           pattern: ran-${{ matrix.os }}-*
