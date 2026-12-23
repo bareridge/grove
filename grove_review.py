@@ -699,7 +699,10 @@ def restate_sha(reply: str, sha: str) -> str:
     names a commit (backticked, bold, or otherwise missed by the strict pattern) must name this head, or StaleReview: a review of
     another commit is never restated, for it could be posted as one of this head. Else ""."""
     for line in reply.splitlines():
-        if re.search(r"result\s*\W*\s*(approve|changes)", line, re.I) or re.match(r"^\W*result\b", line, re.I):
+        # a Result line, or any line that is a verdict: `Verdict: approve at <sha>`, or `approve at <sha>` under a heading; prose that
+        # merely mentions a commit, or says "the changes at <sha>", is none
+        if (re.search(r"result\s*\W*\s*(approve|changes)", line, re.I) or re.match(r"^\W*result\b", line, re.I)
+                or re.match(r"^\W*(?:\w+\s*:\W*)?(approve|changes)\s+at\W+[0-9a-f]{7,40}(?![0-9a-z])", line, re.I)):
             for tok in re.findall(r"(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])", line, re.I):
                 if sha and not sha.lower().startswith(tok.lower()):
                     raise StaleReview(f"the result is for {tok}, not the commit reviewed ({sha[:12]})")

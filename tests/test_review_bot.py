@@ -2059,3 +2059,15 @@ def test_a_bold_result_for_another_commit_is_not_restated(sb, pr):
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
     assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not restated
+
+
+@pytest.mark.parametrize("text", ["**Verdict:** approve at `{}`\nbody", "Verdict: changes at {}\nbody", "## Result\n**approve at `{}`**\nbody", "## Result\napprove at {}\nbody"])
+def test_restate_sha_checks_any_verdict_line(text):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(text.format("abc1234"), HEAD40)
+    assert gr.restate_sha(text.format(HEAD40[:12]), HEAD40) == ""
+
+
+def test_restate_sha_is_not_tripped_by_prose_that_mentions_a_commit():
+    for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean."):
+        assert gr.restate_sha(prose + "\nbody", HEAD40) == HEAD40
