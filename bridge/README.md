@@ -63,7 +63,7 @@ grove bridge status                          # also: logs [-f], restart, uninsta
 tailscale serve --bg 7341
 ```
 
-It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
+It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `inbox`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
 
 The manual way, from a clone of this repo:
 

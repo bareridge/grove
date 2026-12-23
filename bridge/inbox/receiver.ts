@@ -28,6 +28,8 @@ export interface InboxConfig {
   days: number;
   /** How often free space is looked at while a round runs (ms). */
   pollMs: number;
+  /** How long a round must run before an error or low-disk state is replaced by `receiving` (no flipping). */
+  steadyMs: number;
   /** How long to wait before looking again after a pause or another bridge having the inbox (ms). */
   retryMs: number;
 }
@@ -47,6 +49,7 @@ export function inboxConfigFromEnv(env: Record<string, string | undefined> = pro
     minFree: Math.floor(num(env.GM_INBOX_MIN_FREE_MB, 500) * MB),
     days: num(env.GM_INBOX_DAYS, 14, 1),
     pollMs: 2000,
+    steadyMs: 2000,
     retryMs: 60_000,
   };
 }
@@ -162,6 +165,12 @@ export class Receiver {
     this.retry = setTimeout(() => void this.begin(), ms);
   }
 
+  /** A failure as a state: a full disk or an exceeded quota is `low-disk`, anything else `error`. */
+  private fail(e: any, what: string) {
+    if (e?.code === "ENOSPC" || e?.code === "EDQUOT") this.set("low-disk", "The disk is full or over its quota: files wait in Tailscale's own inbox, or stay unlisted here, until there is room.");
+    else this.set("error", `${what}: ${String(e?.message ?? e).slice(0, 160)}.`);
+  }
+
   /** Takes the inbox (one bridge per machine) and starts the first round. Whatever goes wrong is the state, then a retry. */
   private async begin() {
     if (this.stopped || this.child) return;
@@ -181,7 +190,7 @@ export class Receiver {
       await this.takeAll(true); // what an earlier run left: no round is running, so it may be cut short
       void this.round();
     } catch (e: any) {
-      this.set("error", `The inbox can't start: ${String(e?.message ?? e).slice(0, 160)}.`);
+      this.fail(e, "The inbox can't start");
       this.later(this.cfg.retryMs);
     }
   }
@@ -228,6 +237,8 @@ export class Receiver {
   /** One round of `tailscale file get --wait`: waits for files, copies them, exits 0 when every one is complete. */
   private async round() {
     if (this.stopped || this.child) return;
+    // Whole only if this round started with the folder empty and tailscale exits 0: anything already there is of unknown state.
+    const clean = ((await readdir(this.incoming).catch(() => [])) as string[]).length === 0;
     let child: ReturnType<typeof Bun.spawn>;
     try {
       child = Bun.spawn([this.cfg.tailscale, "file", "get", "--wait", "--conflict=rename", this.incoming], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
@@ -236,7 +247,10 @@ export class Receiver {
       return this.later(this.cfg.retryMs);
     }
     this.child = child;
-    this.set("receiving");
+    // An error or low-disk state is kept until the round has survived a moment: a failing Tailscale doesn't flip it back and forth.
+    let steady: ReturnType<typeof setTimeout> | null = null;
+    if (this.state === "error" || this.state === "low-disk") steady = setTimeout(() => this.child === child && this.set("receiving"), this.cfg.steadyMs);
+    else this.set("receiving");
     let lowDisk = false;
     const watch = setInterval(async () => {
       const free = await this.free();
@@ -257,10 +271,11 @@ export class Receiver {
       // the pipes closed under us: treated as a failed round
     }
     clearInterval(watch);
+    if (steady) clearTimeout(steady);
     if (this.child === child) this.child = null;
     try {
       if (code === 0 && !lowDisk && !this.stopped) {
-        await this.takeAll(false);
+        await this.takeAll(!clean);
         this.backoff = 5000; // a healthy round: the next failure waits the short time again
         return void setTimeout(() => void this.round(), 100);
       }
@@ -278,7 +293,7 @@ export class Receiver {
       this.backoff = Math.min(this.backoff * 2, 60_000);
       this.later(wait);
     } catch (e: any) {
-      this.set("error", `The inbox stopped: ${String(e?.message ?? e).slice(0, 160)}.`);
+      this.fail(e, "The inbox stopped");
       this.later(this.cfg.retryMs);
     }
   }
@@ -320,17 +335,20 @@ export class Receiver {
     const used = (await this.list()).reduce((n, f) => n + f.bytes, 0);
     if (used + size > this.cfg.maxTotal) return turn(`The inbox is full (${Math.round(this.cfg.maxTotal / MB)} MB); delete some files and send it again.`);
     const final = inboxName(sent);
+    // The mark is saved before the file is linked in: if it can't be (a full disk), this throws and the file stays in
+    // .incoming, unlisted, instead of being listed as whole. A crash between the two leaves a mark for no file, which is harmless.
+    if (incomplete) await this.mark(final, true);
     try {
       // link, then unlink: it fails rather than replace a file that is already there, and needs no space.
       await link(path, join(this.cfg.dir, final));
     } catch (e: any) {
+      if (incomplete) await this.mark(final, false).catch(() => {});
       this.log(`inbox: couldn't keep ${shown}: ${e?.message ?? e}`);
-      return false; // left in .incoming: the next round or start finds it again
+      return false; // left in .incoming: the next round or start finds it again, and takes it as incomplete
     }
-    if (incomplete) await this.mark(final, true);
     await unlink(path).catch(() => {});
     await chmod(join(this.cfg.dir, final), 0o600).catch(() => {}); // never executable
-    if (incomplete) this.say(`File may be incomplete: ${shown}`, `${human(size)}; it was still arriving when receiving stopped. Check it before using it.`, `inbox:${final}`);
+    if (incomplete) this.say(`File may be incomplete: ${shown}`, `${human(size)}; receiving stopped before it was known to be whole. Check it before using it.`, `inbox:${final}`);
     else this.say(`File received: ${shown}`, human(size), `inbox:${final}`);
     return true;
   }

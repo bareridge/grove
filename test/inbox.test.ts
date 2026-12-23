@@ -76,7 +76,7 @@ const drop = (name: string, data: string | Uint8Array = "hello\n", fmode = 0o644
 };
 
 function config(over: Partial<InboxConfig> = {}): InboxConfig {
-  return { dir: join(root, "inbox"), tailscale: over.tailscale ?? fakeTailscale(), maxFile: 1_000_000, maxTotal: 10_000_000, minFree: 0, days: 14, pollMs: 30, retryMs: 3_600_000, ...over };
+  return { dir: join(root, "inbox"), tailscale: over.tailscale ?? fakeTailscale(), maxFile: 1_000_000, maxTotal: 10_000_000, minFree: 0, days: 14, pollMs: 30, steadyMs: 150, retryMs: 3_600_000, ...over };
 }
 
 async function started(over: Partial<InboxConfig> = {}) {
@@ -221,6 +221,48 @@ describe.skipIf(!posix)("a round that does not finish", () => {
   });
 });
 
+describe.skipIf(!posix)("a mark that can't be saved", () => {
+  const leftover = (name = "left.bin") => {
+    mkdirSync(join(root, "inbox", ".incoming"), { recursive: true });
+    writeFileSync(join(root, "inbox", ".incoming", name), "who knows");
+  };
+
+  test("the file stays in .incoming, unlisted, and the state says so; it is never linked in unmarked", async () => {
+    leftover();
+    mkdirSync(join(root, "inbox", `.incomplete.json.${process.pid}`)); // writing the mark fails
+    const { rx, said } = await started();
+    expect(rx.state).toBe("error");
+    expect(await rx.list()).toEqual([]);
+    expect(readdirSync(rx.incoming)).toEqual(["left.bin"]);
+    expect(readdirSync(rx.cfg.dir).filter((f) => !f.startsWith("."))).toEqual([]); // no unmarked copy
+    expect(said).toEqual([]);
+  });
+
+  test("a full disk or quota while saving it is low-disk", async () => {
+    leftover();
+    const rx = new Receiver(config());
+    live.push(rx);
+    (rx as any).mark = async () => {
+      throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+    };
+    await rx.start();
+    expect(rx.state).toBe("low-disk");
+    expect(await rx.list()).toEqual([]);
+    expect(readdirSync(rx.incoming)).toEqual(["left.bin"]);
+  });
+
+  test("a round that starts with something already in .incoming takes everything as incomplete, even on exit 0", async () => {
+    leftover();
+    drop("new.txt", "whole");
+    const rx = new Receiver(config());
+    live.push(rx);
+    (rx as any).stopped = false; // a round alone, as after a leftover that could not be linked
+    await (rx as any).round();
+    await kept(rx, 2);
+    expect((await rx.list()).every((f) => f.incomplete)).toBe(true);
+  });
+});
+
 describe.skipIf(!posix)("tailscale's errors reach the state", () => {
   test.each([
     ["down", "error", "isn't running"],
@@ -255,8 +297,23 @@ describe.skipIf(!posix)("tailscale's errors reach the state", () => {
 
   test("with no tailscale command, it says so", async () => {
     const { rx } = await started({ tailscale: join(root, "nope") });
-    expect(rx.state).toBe("error");
+    await until("error", () => rx.state === "error");
     expect(rx.reason).toContain("no `tailscale` command");
+  });
+
+  test("an error stays until a round has run a moment: no flipping at each retry", async () => {
+    mode("down");
+    const { rx } = await started();
+    await until("error", () => rx.state === "error");
+    const seen: string[] = [];
+    rx.onChange = () => seen.push(rx.state);
+    await (rx as any).begin();
+    await sleep(100);
+    expect(rx.state).toBe("error");
+    expect(seen).not.toContain("receiving");
+    mode("ok");
+    await (rx as any).begin();
+    await until("steady", () => rx.state === "receiving"); // after steadyMs of a running round
   });
 
   test("a healthy round makes the next failure wait the short time again", async () => {
