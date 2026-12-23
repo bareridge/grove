@@ -111,7 +111,12 @@ def test_changed_constant_reaches_the_functions_that_use_it(tmp_path):
 
 
 def test_a_constant_used_when_the_module_loads_is_full(tmp_path):
-    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("LIMIT = 3", "LIMIT = 4") + "\nprint(LIMIT)\n"})
+    base = BASE["lib.py"].replace("LIMIT = 3\n", "LIMIT = 3\nprint(LIMIT)\n")
+    BASE["lib.py"], saved = base, BASE["lib.py"]
+    try:
+        r = pick(tmp_path, {"lib.py": base.replace("LIMIT = 3", "LIMIT = 4")})
+    finally:
+        BASE["lib.py"] = saved
     assert r["mode"] == "full" and "runs when the module loads" in r["why"][0]
 
 
