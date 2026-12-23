@@ -224,7 +224,7 @@ Any other agent (Cursor, Kiro, Grok, an Agent Client Protocol agent) is defined 
 
 ## Setting up a new machine
 
-**The short way.** One script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and shows a QR code for [Grove Mobile](https://github.com/bareridge/grove-mobile). It is safe to run again, and `--dry-run` shows what it would do:
+**The short way.** One script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and points to [Grove Mobile](https://github.com/bareridge/grove-mobile) (a QR code on Linux, WSL and macOS; on Windows the link). It is safe to run again, and `--dry-run` (`-DryRun` in PowerShell) shows what it would do. The engine is the newest `vX.Y.Z` release, unless the pack's `pack.json` has an `"engine"` (a held `tag`, or `"channel": "edge"`), which wins:
 
 ```bash
 # Linux, WSL, macOS
@@ -233,10 +233,10 @@ curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | b
 
 ```powershell
 # Windows (uses winget)
-irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; .\install.ps1 <owner>/<pack repo>
+irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <owner>/<pack repo>
 ```
 
-Options: `--dev <folder>` (`-Dev`), `--no-claude` (`-NoClaude`), `--engine-url`. The rest of this section is what the script does, step by step.
+Options: `--dev <folder>` (`-Dev`), `--no-claude` (`-NoClaude`), `--engine-url` (`-EngineUrl`). The rest of this section is what the script does, step by step.
 
 The same steps on every OS: install [uv](https://docs.astral.sh/uv/), clone the pack's repo as `<dev>/<pack repo>/main` with its submodule, install the `grove` command from the engine inside it, then run `grove setup install`. `<dev>` is the folder you clone the pack into: `grove` takes the folder that holds the pack's base clone as its dev folder, so nothing records it (`C:\dev` on Windows and `~/dev` elsewhere, typically).
 

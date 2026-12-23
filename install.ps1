@@ -1,6 +1,6 @@
 # Grove: one-command setup for Windows.
 #
-#   irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; .\install.ps1 <pack>
+#   irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <pack>
 #
 # <pack> is your pack's repo: owner/name, or a git URL. It is cloned to C:\dev\<name>\main
 # (or -Dev). Installs what is missing (Git, gh, uv, Claude Code) with winget, signs in to
@@ -24,6 +24,24 @@ function Refresh-Path {
     $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User") + ";$env:USERPROFILE\.local\bin"
 }
 
+# The release to check out, as `grove update` would: pack.json's "engine" wins ({"tag"} is held,
+# {"channel": "edge"} is the edge tag at origin/edge's head, else the newest edge tag); otherwise
+# the newest vX.Y.Z, never a -edge pre-release.
+function Pick-EngineRef($Repo, $PackJson) {
+    $ErrorActionPreference = "Continue"   # 5.1: redirected native stderr must not terminate
+    $eng = $null
+    if (Test-Path $PackJson) { try { $eng = (Get-Content $PackJson -Raw | ConvertFrom-Json).engine } catch { } }
+    if ($eng -and $eng.tag) { return "$($eng.tag)".Trim() }
+    $tags = @(git -C $Repo tag --list "v[0-9]*" --sort=-v:refname)
+    if ($eng -and $eng.channel -eq "edge") {
+        $edge = @($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+-edge\.\d+$' })
+        $head = (git -C $Repo rev-parse --verify -q origin/edge 2>$null)
+        if ($head) { foreach ($t in $edge) { if ((git -C $Repo rev-parse "$t^{commit}") -eq $head) { return $t } } }
+        return ($edge | Select-Object -First 1)
+    }
+    return ($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
+}
+
 if (-not $Pack) { $Pack = Read-Host "Your pack's repo (owner/name or a git URL)" }
 if (-not $Pack) { Die "a pack is needed: .\install.ps1 <owner/name> (see examples/pack in the engine)" }
 if ($Pack -match "://|^git@") { $PackUrl = $Pack }
@@ -44,8 +62,12 @@ if (-not $NoClaude -and -not (Have claude)) {
 }
 
 if (-not $DryRun) {
+    # Windows PowerShell 5.1 turns a native command's redirected stderr into a terminating error under "Stop".
+    $ErrorActionPreference = "Continue"
     gh auth status 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { Say "Signing in to GitHub"; gh auth login }
+    $signedIn = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = "Stop"
+    if (-not $signedIn) { Say "Signing in to GitHub"; gh auth login }
     gh auth setup-git
     if (-not (git config --global user.name))  { git config --global user.name  (Read-Host "Your name for commits") }
     if (-not (git config --global user.email)) { git config --global user.email (Read-Host "Your email for commits") }
@@ -63,8 +85,8 @@ if ($DryRun -or -not (Test-Path (Join-Path $EngineDir "grove.py"))) {
     Say "Cloning the engine to $EngineDir"
     Run { git clone $EngineUrl $EngineDir }
     if (-not $DryRun) {
-        $latest = (git -C $EngineDir tag --list "v[0-9]*" --sort=-v:refname | Select-Object -First 1)
-        if ($latest) { git -C $EngineDir checkout --quiet $latest }
+        $ref = Pick-EngineRef $EngineDir (Join-Path $PackDir "pack.json")
+        if ($ref) { git -C $EngineDir checkout --quiet $ref }
     }
 }
 
@@ -92,6 +114,5 @@ Write-Host @"
 
   Grove Mobile runs your agents from your phone and sends you a note when one
   needs you:  $MobileUrl
-  (a QR code for it is shown by install.sh; on Windows, open the link or run
-   uvx --from qrcode qr $MobileUrl)
+  (install.sh shows a QR code for it on Linux, WSL and macOS; here it is the link)
 "@
