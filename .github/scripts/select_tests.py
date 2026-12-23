@@ -360,7 +360,7 @@ def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
 
 def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_request", base_branch: str = "edge",
            labels: tuple[str, ...] = (), testmap: dict | None = None, map_problem: str | None = None,
-           unknown: tuple[str, ...] = (), old_source=None, neighbors: bool = True, granularity: str = "test") -> dict:
+           unknown: tuple[str, ...] = (), old_source=None, neighbors: bool = True, granularity: str = "file") -> dict:
     """{"mode": full|subset|none, "files": [whole test files], "ids": [single tests], "why": [lines], "changed": [function keys]}.
     granularity "test": a test the map saw execute a function is picked on its own (its node id), unless the map
     stands a whole file for it; "file": always the whole file.
@@ -596,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--labels", default="")
     ap.add_argument("--map", help="the execution map (testmap/merge.py), when there is one")
     ap.add_argument("--no-neighbors", action="store_true", help="only the functions the diff changes, not their callers and callees")
-    ap.add_argument("--granularity", choices=("test", "file"), default="test", help="pick single tests the map saw execute a change, or their whole files")
+    ap.add_argument("--granularity", choices=("test", "file"), default="file", help="pick single tests the map saw execute a change, or their whole files")
     ap.add_argument("--args-file", help="write the pytest arguments (whole files, then test ids), one per line, for `pytest @FILE`")
     ap.add_argument("--github-output")
     ap.add_argument("--json", help="write the whole result here")
