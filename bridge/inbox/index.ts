@@ -28,8 +28,6 @@ export interface InboxExtensionConfig extends InboxConfig {
   notify?: (n: InboxNotice) => void;
 }
 
-export const inboxEnabled = (env: Record<string, string | undefined> = process.env) => /^(1|on|true|yes)$/i.test(env.GM_INBOX ?? "");
-
 const NOT_FOUND = "No such file in the inbox.";
 
 export function inbox(cfg: InboxExtensionConfig): ExtensionFactory {
@@ -99,7 +97,8 @@ export function inbox(cfg: InboxExtensionConfig): ExtensionFactory {
           conn.send({ t: "inbox.assigned", id: m.id, file: m.file, grove: wt.spec.id, repo: wt.repo, folder: wt.folder, ...saved });
         },
       },
-      start: () => rx.start(),
+      // Never keeps the bridge from starting: a failure is the inbox's `state`, and it is tried again.
+      start: () => rx.start().catch((e) => host.log(`inbox: ${e?.message ?? e}`)),
       stop: () => rx.stop(),
       close: (conn) => void watchers.delete(conn),
     };

@@ -1,9 +1,15 @@
-// The inbox's receiving side: Taildrop's files, taken from `tailscale file get --wait --loop` into
-// a folder of the bridge's own, one safe file at a time. No bridge messages here (index.ts has them).
+// The inbox's receiving side: Taildrop's files, taken from `tailscale file get --wait` into a folder
+// of the bridge's own, one safe file at a time. No bridge messages here (index.ts has them).
+//
+// How it receives: one *round* at a time, never `--loop` (which never exits and prints its errors to
+// stdout every few seconds). A round waits for files, copies them into .incoming/ and exits 0 once
+// every one is complete: only then are they taken. A round that fails or is stopped may have left a
+// file cut short: it is kept, listed, and marked `incomplete`, and the user decides. Nothing is lost
+// silently, and nothing here may stop the bridge from starting: every failure becomes `state: "error"`.
 //
 // What a received file is: data from outside. Nothing in here opens it, runs it or hands it to an
 // agent; it is named safely, made mode 0600 and listed. docs/bridge-protocol.md ("Inbox") is the contract.
-import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, statfs, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { sniff } from "../attachments";
@@ -20,10 +26,9 @@ export interface InboxConfig {
   minFree: number;
   /** Days a file is kept. */
   days: number;
-  /** How often the incoming folder is looked at, and how long a file must be unchanged to count as arrived (ms). */
+  /** How often free space is looked at while a round runs (ms). */
   pollMs: number;
-  settleMs: number;
-  /** How long to wait before looking again after a pause, a failure or another bridge having the inbox (ms). */
+  /** How long to wait before looking again after a pause or another bridge having the inbox (ms). */
   retryMs: number;
 }
 
@@ -41,8 +46,7 @@ export function inboxConfigFromEnv(env: Record<string, string | undefined> = pro
     maxTotal: Math.floor(num(env.GM_INBOX_MAX_MB, 1000, 1) * MB),
     minFree: Math.floor(num(env.GM_INBOX_MIN_FREE_MB, 500) * MB),
     days: num(env.GM_INBOX_DAYS, 14, 1),
-    pollMs: 1000,
-    settleMs: 2000,
+    pollMs: 2000,
     retryMs: 60_000,
   };
 }
@@ -56,6 +60,8 @@ export interface InboxFile {
   type: string;
   image: boolean;
   at: number;
+  /** Set only when true: it was still arriving when receiving stopped, so it may be cut short. */
+  incomplete?: boolean;
 }
 
 /** A file's name in the folder: only these characters, never a leading dot: what a client may name. */
@@ -66,6 +72,19 @@ const STAMP = /^\d{14}-[0-9a-f]{4}-/;
 export function inboxName(raw: string, now = new Date(), rand: () => string = () => crypto.randomUUID().slice(0, 4)) {
   const at = now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
   return `${at}-${rand()}-${safeName(raw)}`;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** When the process with this pid started (Linux: /proc), so a pid reused after a reboot is not taken for the old holder. */
+export async function startOf(pid: number): Promise<string | null> {
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+    // Fields after the ")" that ends the command name: state is the first (field 3), start time the 20th (field 22).
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 const alive = (pid: number) => {
@@ -86,14 +105,12 @@ export class Receiver {
   log: (line: string) => void = () => {};
 
   private child: ReturnType<typeof Bun.spawn> | null = null;
-  private poll: ReturnType<typeof setInterval> | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
   private clean: ReturnType<typeof setInterval> | null = null;
   private stopped = true;
   private locked = false;
-  private seen = new Map<string, string>();
   private types = new Map<string, { type: string; image: boolean }>();
-  private scanning = false;
+  private marks = new Set<string>();
   private backoff = 5000;
   /** Names this receiver in .lock, beside the pid: two bridges are two processes, but a test makes two in one. */
   private token = crypto.randomUUID();
@@ -106,25 +123,27 @@ export class Receiver {
   private get lockPath() {
     return join(this.cfg.dir, ".lock");
   }
+  private get marksPath() {
+    return join(this.cfg.dir, ".incomplete.json");
+  }
 
+  /** Starts receiving. Never throws, and never waits for Tailscale: a failure is the state, and it is tried again. */
   async start() {
     this.stopped = false;
     if (process.platform === "win32" && this.cfg.tailscale === "tailscale") {
       return this.set("error", "The inbox can't run from Windows's Tailscale command line yet: use grove send, and the Android app's share sheet to a machine that can.");
     }
-    await mkdir(this.cfg.dir, { recursive: true, mode: 0o700 });
-    await this.begin();
     this.clean = setInterval(() => void this.cleanup().catch(() => {}), 3_600_000);
+    await this.begin();
     void this.cleanup().catch(() => {});
   }
 
   stop() {
     this.stopped = true;
-    for (const t of [this.poll, this.clean]) if (t) clearInterval(t);
+    if (this.clean) clearInterval(this.clean);
     if (this.retry) clearTimeout(this.retry);
-    this.poll = this.clean = this.retry = null;
+    this.clean = this.retry = null;
     this.child?.kill();
-    this.child = null;
     // Turned off: Taildrop's inbox is whoever's again. The lock goes; the files already here stay.
     if (this.locked) void unlink(this.lockPath).catch(() => {});
     this.locked = false;
@@ -143,86 +162,125 @@ export class Receiver {
     this.retry = setTimeout(() => void this.begin(), ms);
   }
 
-  /** Takes the inbox (one bridge per machine), then starts receiving. */
+  /** Takes the inbox (one bridge per machine) and starts the first round. Whatever goes wrong is the state, then a retry. */
   private async begin() {
-    if (this.stopped) return;
-    if (!(await this.lock())) {
-      this.set("other-bridge", "Another bridge on this machine has the inbox.");
-      return this.later(this.cfg.retryMs);
+    if (this.stopped || this.child) return;
+    try {
+      await mkdir(this.cfg.dir, { recursive: true, mode: 0o700 });
+      if (!(await this.lock())) {
+        this.set("other-bridge", "Another bridge on this machine has the inbox.");
+        return this.later(this.cfg.retryMs);
+      }
+      await this.loadMarks();
+      const free = await this.free();
+      if (free !== null && free < this.cfg.minFree) {
+        this.set("low-disk", `Under ${Math.ceil(this.cfg.minFree / MB)} MB free: files wait in Tailscale's own inbox until there is room.`);
+        return this.later(this.cfg.retryMs);
+      }
+      await mkdir(this.incoming, { recursive: true, mode: 0o700 });
+      await this.takeAll(true); // what an earlier run left: no round is running, so it may be cut short
+      void this.round();
+    } catch (e: any) {
+      this.set("error", `The inbox can't start: ${String(e?.message ?? e).slice(0, 160)}.`);
+      this.later(this.cfg.retryMs);
     }
-    const free = await this.free();
-    if (free !== null && free < this.cfg.minFree) {
-      this.set("low-disk", `Under ${Math.ceil(this.cfg.minFree / MB)} MB free: files wait in Tailscale's own inbox until there is room.`);
-      return this.later(this.cfg.retryMs);
-    }
-    await this.setAside();
-    await mkdir(this.incoming, { recursive: true, mode: 0o700 });
-    this.spawn();
-    this.poll ??= setInterval(() => void this.scan().catch((e) => this.log(`inbox: ${e?.message ?? e}`)), this.cfg.pollMs);
   }
 
-  /** One bridge receives: .lock names its process. Best effort between two starting at once (each checks it won). */
+  /** One bridge receives: .lock names its process (and when it started). Best effort between two starting at once. */
   private async lock(): Promise<boolean> {
     if (this.locked) return true;
-    const mine = JSON.stringify({ pid: process.pid, token: this.token, at: Date.now() });
-    for (let tries = 0; tries < 2; tries++) {
+    const start = await startOf(process.pid);
+    const mine = JSON.stringify({ pid: process.pid, start, token: this.token, at: Date.now() });
+    for (let tries = 0; tries < 3; tries++) {
       try {
         await writeFile(this.lockPath, mine, { flag: "wx", mode: 0o600 });
-        await new Promise((r) => setTimeout(r, 50));
-        const now = JSON.parse(await readFile(this.lockPath, "utf8").catch(() => "{}"));
-        if (now.token !== this.token) return false;
-        return (this.locked = true);
+        await sleep(50);
+        const now = await this.readLock();
+        return (this.locked = now?.token === this.token);
       } catch (e: any) {
         if (e?.code !== "EEXIST") throw e;
-        const held = JSON.parse(await readFile(this.lockPath, "utf8").catch(() => "{}"));
-        if (held.token === this.token) return (this.locked = true);
-        if (typeof held.pid === "number" && alive(held.pid)) return false;
-        await unlink(this.lockPath).catch(() => {}); // its process is gone
       }
+      let held = await this.readLock();
+      if (!held) {
+        // Empty or cut short: another bridge may be writing it this moment, or it is what a crash left.
+        await sleep(300);
+        held = await this.readLock();
+      }
+      if (held?.token === this.token) return (this.locked = true);
+      if (held && typeof held.pid === "number" && alive(held.pid)) {
+        const now = await startOf(held.pid);
+        if (!held.start || !now || held.start === now) return false; // the holder (a reused pid has another start time)
+      }
+      await unlink(this.lockPath).catch(() => {}); // unreadable, or its process is gone
     }
     return false;
   }
 
-  /**
-   * What an earlier run left in .incoming is not trusted: a copy cut short by a stop looks like a finished one.
-   * It is set aside in .unverified (never listed, never deleted by hand of the bridge before its days are up);
-   * the original is still in Tailscale's inbox until a copy is complete, so it is fetched again.
-   */
-  private async setAside() {
-    const left = await readdir(this.incoming).catch(() => [] as string[]);
-    if (!left.length) return;
-    const to = join(this.cfg.dir, ".unverified");
-    await mkdir(to, { recursive: true, mode: 0o700 });
-    for (const n of left) await rename(join(this.incoming, n), join(to, `${Date.now()}-${n}`)).catch(() => {});
-    this.seen.clear();
+  private async readLock(): Promise<{ pid?: number; start?: string | null; token?: string } | null> {
+    try {
+      const v = JSON.parse(await readFile(this.lockPath, "utf8"));
+      return v && typeof v === "object" ? v : null;
+    } catch {
+      return null;
+    }
   }
 
-  private spawn() {
+  /** One round of `tailscale file get --wait`: waits for files, copies them, exits 0 when every one is complete. */
+  private async round() {
     if (this.stopped || this.child) return;
     let child: ReturnType<typeof Bun.spawn>;
     try {
-      child = Bun.spawn([this.cfg.tailscale, "file", "get", "--wait", "--loop", "--conflict=rename", this.incoming], { stdout: "ignore", stderr: "pipe", stdin: "ignore" });
-    } catch (e: any) {
+      child = Bun.spawn([this.cfg.tailscale, "file", "get", "--wait", "--conflict=rename", this.incoming], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    } catch {
       this.set("error", "Tailscale's command line isn't here (no `tailscale` command), so the inbox can't receive.");
       return this.later(this.cfg.retryMs);
     }
     this.child = child;
     this.set("receiving");
-    void (async () => {
-      const err = await new Response(child.stderr as ReadableStream).text().catch(() => "");
-      await child.exited;
-      if (this.child !== child) return; // stopped, or replaced
-      this.child = null;
+    let lowDisk = false;
+    const watch = setInterval(async () => {
+      const free = await this.free();
+      if (free !== null && free < this.cfg.minFree && !lowDisk) {
+        lowDisk = true;
+        child.kill(); // the copy in progress is cut short: the exit below sets it aside
+      }
+    }, this.cfg.pollMs);
+    let out = "";
+    let err = "";
+    let code = 1;
+    try {
+      // The exit code first: a grandchild may hold the pipes open after tailscale is gone, so what it said is read with a limit.
+      const said = Promise.all([new Response(child.stdout as ReadableStream).text(), new Response(child.stderr as ReadableStream).text()]);
+      code = await child.exited;
+      [out, err] = await Promise.race([said, sleep(500).then(() => ["", ""])]);
+    } catch {
+      // the pipes closed under us: treated as a failed round
+    }
+    clearInterval(watch);
+    if (this.child === child) this.child = null;
+    try {
+      if (code === 0 && !lowDisk && !this.stopped) {
+        await this.takeAll(false);
+        this.backoff = 5000; // a healthy round: the next failure waits the short time again
+        return void setTimeout(() => void this.round(), 100);
+      }
+      await this.takeAll(true); // whatever the round left may be cut short
       if (this.stopped) return;
-      const low = err.toLowerCase();
-      if (low.includes("no space") || low.includes("disk quota")) this.set("low-disk", "The disk is full: files wait in Tailscale's own inbox until there is room.");
-      else if (low.includes("access denied") || low.includes("operator")) this.set("error", "This user is not the Tailscale operator: once, as root, `tailscale set --operator=$USER`.");
-      else if (low.includes("not running") || low.includes("logged out") || low.includes("stopped")) this.set("error", "Tailscale isn't running or is logged out.");
-      else this.set("error", `Tailscale's file receiving stopped: ${err.trim().split("\n").pop()?.slice(0, 160) || "no reason given"}.`);
-      const wait = this.state === "low-disk" ? this.cfg.retryMs : this.backoff;
+      const text = `${err}\n${out}`.toLowerCase();
+      if (lowDisk || text.includes("no space") || text.includes("disk quota")) {
+        this.set("low-disk", "The disk is full or nearly: files wait in Tailscale's own inbox until there is room.");
+        return this.later(this.cfg.retryMs);
+      }
+      if (text.includes("access denied") || text.includes("operator")) this.set("error", "This user is not the Tailscale operator: once, as root, `tailscale set --operator=$USER`.");
+      else if (text.includes("failed to connect") || text.includes("not running") || text.includes("logged out") || text.includes("stopped")) this.set("error", "Tailscale isn't running or is logged out.");
+      else this.set("error", `Tailscale's file receiving stopped: ${(err.trim() || out.trim()).split("\n").pop()?.slice(0, 160) || "no reason given"}.`);
+      const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, 60_000);
       this.later(wait);
-    })();
+    } catch (e: any) {
+      this.set("error", `The inbox stopped: ${String(e?.message ?? e).slice(0, 160)}.`);
+      this.later(this.cfg.retryMs);
+    }
   }
 
   private async free(): Promise<number | null> {
@@ -234,46 +292,24 @@ export class Receiver {
     }
   }
 
-  /** One look at .incoming: a file unchanged since the last look, and not touched for settleMs, has arrived. */
-  async scan() {
-    if (this.scanning || this.stopped) return;
-    this.scanning = true;
-    try {
-      const free = await this.free();
-      if (free !== null && free < this.cfg.minFree && this.child) {
-        this.child.kill(); // the exit handler would call it a failure
-        this.child = null;
-        this.set("low-disk", `Under ${Math.ceil(this.cfg.minFree / MB)} MB free: files wait in Tailscale's own inbox until there is room.`);
-        this.later(this.cfg.retryMs);
+  /** Everything in .incoming becomes a kept file: complete after a clean round, `incomplete` otherwise. */
+  private async takeAll(incomplete: boolean) {
+    const names = await readdir(this.incoming).catch(() => [] as string[]);
+    let any = false;
+    for (const n of names) {
+      const path = join(this.incoming, n);
+      const st = await lstat(path).catch(() => null);
+      if (!st) continue;
+      if (!st.isFile()) {
+        await rm(path, { recursive: true, force: true }).catch(() => {}); // a link, folder or device is not a file to take
+        continue;
       }
-      const names = await readdir(this.incoming).catch(() => [] as string[]);
-      const now = Date.now();
-      let taken = false;
-      for (const n of names) {
-        const path = join(this.incoming, n);
-        const st = await lstat(path).catch(() => null);
-        if (!st) continue;
-        if (!st.isFile()) {
-          await rm(path, { recursive: true, force: true }).catch(() => {}); // a link, folder or device is not a file to take
-          continue;
-        }
-        const key = `${st.size}:${st.mtimeMs}`;
-        const same = this.seen.get(n) === key;
-        this.seen.set(n, key);
-        // A time more than a second ahead (clock skew) says nothing about being written: only an unchanged file counts.
-        const age = now - st.mtimeMs;
-        if (!same || (this.cfg.settleMs > 0 && age > -1000 && age < this.cfg.settleMs)) continue;
-        this.seen.delete(n);
-        if (await this.take(n, path, st.size)) taken = true;
-      }
-      for (const n of [...this.seen.keys()]) if (!names.includes(n)) this.seen.delete(n);
-      if (taken) this.onChange();
-    } finally {
-      this.scanning = false;
+      if (await this.take(n, path, st.size, incomplete)) any = true;
     }
+    if (any) this.onChange();
   }
 
-  private async take(sent: string, path: string, size: number): Promise<boolean> {
+  private async take(sent: string, path: string, size: number, incomplete: boolean): Promise<boolean> {
     const shown = safeName(sent);
     const turn = async (why: string) => {
       await rm(path, { force: true }).catch(() => {});
@@ -285,20 +321,35 @@ export class Receiver {
     if (used + size > this.cfg.maxTotal) return turn(`The inbox is full (${Math.round(this.cfg.maxTotal / MB)} MB); delete some files and send it again.`);
     const final = inboxName(sent);
     try {
-      // link, then unlink: it fails rather than replace a file that is already there.
+      // link, then unlink: it fails rather than replace a file that is already there, and needs no space.
       await link(path, join(this.cfg.dir, final));
     } catch (e: any) {
-      if (e?.code === "ENOSPC" || e?.code === "EDQUOT") {
-        this.set("low-disk", "The disk is full: files wait until there is room.");
-        return false; // left in .incoming for the next look
-      }
       this.log(`inbox: couldn't keep ${shown}: ${e?.message ?? e}`);
-      return false;
+      return false; // left in .incoming: the next round or start finds it again
     }
+    if (incomplete) await this.mark(final, true);
     await unlink(path).catch(() => {});
     await chmod(join(this.cfg.dir, final), 0o600).catch(() => {}); // never executable
-    this.say(`File received: ${shown}`, human(size), `inbox:${final}`);
+    if (incomplete) this.say(`File may be incomplete: ${shown}`, `${human(size)}; it was still arriving when receiving stopped. Check it before using it.`, `inbox:${final}`);
+    else this.say(`File received: ${shown}`, human(size), `inbox:${final}`);
     return true;
+  }
+
+  private async loadMarks() {
+    try {
+      const v = JSON.parse(await readFile(this.marksPath, "utf8"));
+      this.marks = new Set(Array.isArray(v?.files) ? v.files.filter((f: unknown) => typeof f === "string") : []);
+    } catch {
+      this.marks = new Set();
+    }
+  }
+
+  private async mark(file: string, on: boolean) {
+    if (on === this.marks.has(file)) return;
+    on ? this.marks.add(file) : this.marks.delete(file);
+    const tmp = `${this.marksPath}.${process.pid}`;
+    await writeFile(tmp, JSON.stringify({ files: [...this.marks] }), { mode: 0o600 });
+    await rename(tmp, this.marksPath);
   }
 
   /** The files kept, newest first. */
@@ -314,7 +365,7 @@ export class Receiver {
         kind = await this.kindOf(join(this.cfg.dir, file), st.size);
         this.types.set(file, kind);
       }
-      out.push({ file, name: file.replace(STAMP, ""), bytes: st.size, type: kind.type, image: kind.image, at: Math.floor(st.mtimeMs) });
+      out.push({ file, name: file.replace(STAMP, ""), bytes: st.size, type: kind.type, image: kind.image, at: Math.floor(st.mtimeMs), ...(this.marks.has(file) ? { incomplete: true } : {}) });
     }
     return out.sort((a, b) => b.at - a.at || (a.file < b.file ? 1 : -1));
   }
@@ -349,11 +400,12 @@ export class Receiver {
     const st = await lstat(p).catch(() => null);
     if (st && st.isFile()) await rm(p, { force: true });
     this.types.delete(file);
+    await this.mark(file, false).catch(() => {});
     this.onChange();
     return true;
   }
 
-  /** Deletes what is older than the days a file is kept (and what was set aside for as long). Only while the inbox is on. */
+  /** Deletes what is older than the days a file is kept. Only while the inbox is on. */
   async cleanup(now = Date.now()) {
     const limit = this.cfg.days * 86_400_000;
     let any = false;
@@ -361,13 +413,9 @@ export class Receiver {
       if (now - f.at > limit) {
         await rm(join(this.cfg.dir, f.file), { force: true }).catch(() => {});
         this.types.delete(f.file);
+        await this.mark(f.file, false).catch(() => {});
         any = true;
       }
-    }
-    const aside = join(this.cfg.dir, ".unverified");
-    for (const n of await readdir(aside).catch(() => [] as string[])) {
-      const st = await stat(join(aside, n)).catch(() => null);
-      if (st && now - st.mtimeMs > limit) await rm(join(aside, n), { recursive: true, force: true }).catch(() => {});
     }
     if (any) this.onChange();
   }
