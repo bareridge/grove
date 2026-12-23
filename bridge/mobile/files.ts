@@ -151,6 +151,11 @@ export async function readAllowedFile(opts: {
     })),
   );
 
+  // Big uploads' staging folder (bridge/bigupload.ts): unfinished, unchecked files, never served.
+  const staging = join(resolve(uploadDir), ".big");
+  const stagingReal = await realpath(staging).catch(() => null);
+  const inStaging = (p: string) => isInsideOrSame(p, staging) || (stagingReal !== null && isInsideOrSame(p, stagingReal));
+
   let realTarget: string;
   try {
     realTarget = await realpath(candidate);
@@ -158,7 +163,7 @@ export async function readAllowedFile(opts: {
     if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
       const insideRawOrReal = roots.some((r) => isStrictlyInside(candidate, r.raw) || (r.real !== null && isStrictlyInside(candidate, r.real)));
       if (!insideRawOrReal) return { ok: false, status: 403, error: "That file is outside the allowed folders." };
-      if (isForbiddenName(candidate) || (await isUnderForbidden(candidate, null, env, notifyDir))) {
+      if (isForbiddenName(candidate) || inStaging(candidate) || (await isUnderForbidden(candidate, null, env, notifyDir))) {
         return { ok: false, status: 403, error: "That file can't be served." };
       }
       return { ok: false, status: 404, error: "File not found." };
@@ -170,7 +175,7 @@ export async function readAllowedFile(opts: {
     return { ok: false, status: 403, error: "That file is outside the allowed folders." };
   }
 
-  if (isForbiddenName(candidate) || isForbiddenName(realTarget) || (await isUnderForbidden(candidate, realTarget, env, notifyDir))) {
+  if (isForbiddenName(candidate) || isForbiddenName(realTarget) || inStaging(candidate) || inStaging(realTarget) || (await isUnderForbidden(candidate, realTarget, env, notifyDir))) {
     return { ok: false, status: 403, error: "That file can't be served." };
   }
 

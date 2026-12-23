@@ -330,6 +330,23 @@
           "items": {
             "type": "string"
           }
+        },
+        "bigUploads": {
+          "type": "object",
+          "properties": {
+            "max": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "chunk": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "max",
+            "chunk"
+          ]
         }
       },
       "required": [
@@ -5510,6 +5527,146 @@
         "match"
       ],
       "description": "secrets extension, only with GM_SECRETS_TRUST: the state of a passkey's trust ask."
+    },
+    "BigUploadStart": {
+      "type": "object",
+      "description": "POST /upload/big's body.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "size"
+      ]
+    },
+    "BigUploadState": {
+      "type": "object",
+      "description": "The answer of POST /upload/big and of GET /upload/big: done is false until the upload was finished.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "chunk": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "size",
+        "offset",
+        "chunk",
+        "expires",
+        "done"
+      ]
+    },
+    "BigUploadChunk": {
+      "type": "object",
+      "description": "The answer of PUT /upload/big.",
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset"
+      ]
+    },
+    "BigUploadDone": {
+      "type": "object",
+      "description": "The answer of POST /upload/big/finish.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "relative": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "bytes",
+        "image"
+      ]
+    },
+    "BigUploadError": {
+      "type": "object",
+      "description": "Every refusal of the /upload/big paths; a 409 says where the upload is.",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "error"
+      ]
     }
   }
 }
