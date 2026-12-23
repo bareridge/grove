@@ -52,19 +52,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      # Windows: the checkout and runner.temp are on D:, but TEMP/TMP default to C:, the slower drive. Every test
-      # makes its sandbox in the temp dir, so point TEMP/TMP (tempfile, and so pytest's base temp) at runner.temp.
-      - name: temp files on the checkout's drive (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/tmp"
-          echo "TEMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
-          echo "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
-      - name: show where temp files go (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        run: |
-          uv run python -c "import os, tempfile; t = tempfile.gettempdir(); print('tempdir', t); print('drives: checkout', os.path.splitdrive(os.getcwd())[0], 'temp', os.path.splitdrive(t)[0])"
       # The tests commit with their own git config; this covers anything that does not.
       - run: |
           git config --global user.name "grove CI"
