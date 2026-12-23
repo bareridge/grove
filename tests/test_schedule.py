@@ -267,6 +267,7 @@ def test_secrets_are_redacted_and_the_body_is_capped(tmp_path, sent):
 def test_silence_notifies_once_until_the_log_speaks_again(tmp_path, sent):
     log, s, c, st = watched(tmp_path, silence=5)
     try:
+        c.last -= 10   # the watch began before `now`: new output must be later than that on any clock, even one that has not ticked
         now = time.time()
         assert gs.console_look(None, s, c, st, now + 60) == []
         out = gs.console_look(None, s, c, st, now + 301)
