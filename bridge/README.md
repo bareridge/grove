@@ -118,7 +118,7 @@ The mobile extension's own, read only while it is on:
 | `GM_NOTIFY_LOCAL_SECONDS` | `60` | The same, a quick read for a grove whose herdr the bridge doesn't show; `0` never |
 | `GM_PUSH_CONTACT` | this repository's URL | The contact Web Push services are given (a `mailto:` or `https:` URL) |
 | `GM_RELEASE_REPO` | `bareridge/grove-mobile` | GitHub repository (`owner/repo`) whose Android releases `/app-release` and `/app-release/apk` proxy via `gh` |
-| `GM_UNIFIEDPUSH` | edge channel on, stable off | `on` or `off` turns [UnifiedPush](#push-notifications) delivery on or off on either channel (not yet tested on a real phone, so the stable channel leaves it off) |
+| `GM_UNIFIEDPUSH` | edge channel on, stable off | `on` or `off` turns [UnifiedPush](#notifications) delivery on or off on either channel (not yet tested on a real phone, so the stable channel leaves it off) |
 | `GM_AGENT_NOTIFY` | on | `off`: no socket for [agent messages](#agent-messages) (the rest of the extension runs as before) |
 | `GM_NOTIFY_SOCKET` | `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, else `GM_NOTIFY_DIR/notify.sock` | The socket agents and scripts send messages on |
 | `GM_NOTIFY_FORWARD` | none | Comma-separated linked bridges (`host.tailnet.ts.net`, `wss://host/ws`) every agent message sent here is also forwarded to |
