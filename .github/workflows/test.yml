@@ -61,6 +61,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tmp"
           echo "TEMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
           echo "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
+      - name: show where temp files go (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        run: uv run python -c "import os, tempfile; t = tempfile.gettempdir(); print('tempdir', t); print('drives: checkout', os.path.splitdrive(os.getcwd())[0], 'temp', os.path.splitdrive(t)[0])"
       # The tests commit with their own git config; this covers anything that does not.
       - run: |
           git config --global user.name "grove CI"
