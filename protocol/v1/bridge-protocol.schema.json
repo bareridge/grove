@@ -3564,6 +3564,10 @@
         },
         "files": {
           "type": "boolean"
+        },
+        "fileMax": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -4804,6 +4808,10 @@
         },
         "files": {
           "type": "boolean"
+        },
+        "vaultFileMax": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [

@@ -400,7 +400,7 @@ export class Broker {
     const v2 = m.seal === undefined ? false : m.seal === INPUT_VERSION_V2 && !!w.req.pubkey2;
     if (m.seal !== undefined && !v2) return refuse("That request didn't offer that seal.", w, device.id);
     const bytes = sealedBytes(m.ciphertext, !!file, v2);
-    if (!bytes) return refuse(file ? "The ciphertext isn't a sealed file (base64 of the phone's key, iv and AES-GCM output, a file of at most 64 KiB)." : "The ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", w, device.id);
+    if (!bytes) return refuse(file ? "The ciphertext isn't a sealed file (base64 of the phone's key, iv and AES-GCM output, a file of at most 5 MiB)." : "The ciphertext isn't a sealed value (base64 of the phone's key, iv and AES-GCM output).", w, device.id);
     const text = inputText({ request: w.req.id, name: w.req.name ?? "", nonce: w.req.nonce, expires: w.req.expires, fingerprint: w.req.fingerprint ?? "", ciphertextHash: hashOf(bytes), file, version: v2 ? INPUT_VERSION_V2 : undefined });
     if (!verifySignature(device, text, m.signature)) return refuse("The signature doesn't match this request.", w, device.id);
 

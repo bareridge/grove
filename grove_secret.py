@@ -290,7 +290,8 @@ def unseal_bytes(blob: bytes, private, recipient: bytes, request: str, nonce: st
         raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
 
 
-FILE_MAX = 64 * 1024  # a file as a secret: the bridge's limit too (a text value is at most 4096 bytes)
+FILE_MAX = 5 * 1024 * 1024  # a file as a secret: the bridge's limit too (a text value is at most 4096 bytes)
+ENV_FILE_MAX = 64 * 1024  # a text file put in an environment variable: it can't hold megabytes everywhere
 
 
 class Secret:
@@ -308,7 +309,9 @@ class Secret:
             raise SecretError("The secret is not text: use grove secret get NAME --to-file <path> for a file.") from None
 
     def env_text(self, name: str) -> str:
-        """The value for an environment variable: a file only when it is text (no NUL byte, valid UTF-8)."""
+        """The value for an environment variable: a file only when it is text (no NUL byte, valid UTF-8) and at most 64 KiB."""
+        if self.is_file and len(self.data) > ENV_FILE_MAX:
+            raise SecretError(f"{name} is a file of more than 64 KiB, which is too big for an environment variable: use grove secret get {name} --to-file <path>.")
         if self.is_file and b"\x00" in self.data:
             raise SecretError(f"{name} is a binary file, which cannot go in an environment variable: use grove secret get {name} --to-file <path>.")
         if self.is_file:
@@ -356,7 +359,7 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
                     raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED)
                 s.settimeout(left)
                 try:
-                    chunk = s.recv(65536)
+                    chunk = s.recv(1 << 20)
                 except socket.timeout:
                     raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED) from None
                 except OSError as e:
@@ -442,7 +445,7 @@ def ask_secret(name: str, label: str = "", reason: str = "", sock: Path | None =
     else:
         data = unseal_bytes(blob, private, pub, request, nonce)
     if is_file and len(data) > FILE_MAX:
-        raise SecretError("The file is bigger than 64 KiB; nothing was released.")
+        raise SecretError("The file is bigger than 5 MiB; nothing was released.")
     return Secret(data, filename, is_file)
 
 

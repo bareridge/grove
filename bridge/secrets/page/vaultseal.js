@@ -4,7 +4,7 @@
 //   - sealTo / openBox: the `grove-vault-v1` box (bridge/secrets/vault/seal.ts), to the request's key and back from the phone.
 //   - wrap / unwrap: the page's copy of the vault's unseal key, locked under the WebAuthn PRF output of one passkey.
 //   - the texts a passkey and an ephemeral key sign, which are exactly those of bridge/secrets/vault/seal.ts and passkey.ts.
-import { b64, b64url, canSealV2, unb64 } from "./seal.js";
+import { b64, b64url, canSealV2, MAX_FILE, MAX_VALUE, unb64 } from "./seal.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -59,6 +59,8 @@ export async function newBoxKey() {
 
 /** Seals bytes to a raw X25519 public key (base64): base64 of epk || iv || encrypted || tag, with `<request id>\n<nonce>` as additional data. */
 export async function sealTo(plain, pubB64, requestId, nonce, kemB64) {
+  // Before any key work (and long before an upload): nothing bigger than the biggest file goes in a box.
+  if (plain.length > MAX_FILE) throw new Error("size");
   const pub = unb64(pubB64);
   const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
   const epk = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
@@ -174,7 +176,8 @@ export async function finishAnswer(req, step, unsealKey, value, file) {
   // Hybrid (grove-vault-v2) when the request offered `vaultKey2` and this browser has ML-KEM; otherwise exactly as before.
   const kem = req.vaultKey2 && canSealV2() ? req.vaultKey2 : undefined;
   const parts = { key: await sealTo(enc.encode(unsealKey), req.vaultKey, req.id, req.nonce, kem) };
-  // A value is text, or (with `file`: { filename }) the bytes of a file of at most 64 KiB.
+  // A value is text, or (with `file`: { filename }) the bytes of a file of at most 5 MiB.
+  if (value !== undefined && typeof value === "string" && enc.encode(value).length > MAX_VALUE) throw new Error("size");
   if (value !== undefined) parts.value = await sealTo(typeof value === "string" ? enc.encode(value) : value, req.vaultKey, req.id, req.nonce, kem);
   if (step.back) parts.recipient = step.recipient;
   const recipient2 = step.back && step.recipient2 ? step.recipient2 : "";

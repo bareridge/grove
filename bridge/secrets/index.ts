@@ -13,6 +13,7 @@ import { opReader, tokenFile, type RunOp, runOp } from "./op";
 import { locateOnHost, worktreeName, type Where } from "../peer";
 import { listenSecrets } from "./socket";
 import { secretWeb } from "./web";
+import { MAX_FILE } from "./input";
 import { linkMessages, LinkTrust, trustList } from "./link";
 import { LinkClient, linkTargets } from "./link-client";
 import type { VaultFactory } from "./vault";
@@ -113,7 +114,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
     let link: ReturnType<typeof linkMessages> | null = null;
     const onChange = (pending: PendingRequest[], added?: PendingRequest) => {
       link?.changed();
-      for (const c of watchers) c.send({ t: "secrets.pending", requests: pending, files: true });
+      for (const c of watchers) c.send({ t: "secrets.pending", requests: pending, files: true, fileMax: MAX_FILE });
       if (added)
         cfg.notify?.({
           id: `secret:${added.id}`,
@@ -186,7 +187,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         },
         "secrets.watch": (conn, m) => {
           watchers.add(conn);
-          conn.send({ t: "secrets.pending", requests: broker.pending(), files: true });
+          conn.send({ t: "secrets.pending", requests: broker.pending(), files: true, fileMax: MAX_FILE });
           conn.send({ t: "ok", id: m.id });
         },
         "secrets.unwatch": (conn, m) => {
