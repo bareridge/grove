@@ -655,6 +655,8 @@ export function startBridge(cfg: BridgeConfig) {
       }
       if (req.method === "GET") return reply(await big.status(user, id));
       if (req.method === "DELETE") {
+        // A cancel answers when a running chunk or finish has ended, which can take as long as a finish: no idle timeout.
+        server.timeout(req, 0);
         await big.cancel(user, id);
         return reply({ ok: true });
       }

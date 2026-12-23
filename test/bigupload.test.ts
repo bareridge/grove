@@ -40,6 +40,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), "gm-big-"));
 const bytes = (n: number, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + seed) & 255);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const body = (b: Uint8Array) => new Blob([b]).stream();
+const DAY_MS = 24 * 3600 * 1000;
 const LIMITS = { max: 1000, total: 1500, reserve: 0, chunk: 400 };
 
 function make(dir = tmp(), over: Partial<typeof LIMITS> = {}, free?: () => Promise<number>) {
@@ -281,6 +282,98 @@ describe("BigUploads", () => {
     await expect(u.chunk("me", s.id, 0, 200, cut)).rejects.toThrow();
     now += 20 * 3600 * 1000; // 40 h after the start, 20 after the cut chunk
     expect((await u.status("me", s.id)).offset).toBe(50);
+  });
+
+  test("a cancel that lands during the save at the end of a chunk: nothing comes back", async () => {
+    const { u, uploads } = make();
+    const s = await u.start("me", { name: "x", size: 400 });
+    const real = (u as any).save.bind(u);
+    let release!: () => void;
+    let inSave!: () => void;
+    const saving = new Promise<void>((r) => (inSave = r));
+    const gate = new Promise<void>((r) => (release = r));
+    (u as any).save = async (m: unknown) => {
+      inSave();
+      await gate;
+      return real(m);
+    };
+    const chunk = u.chunk("me", s.id, 0, 100, body(bytes(100)));
+    await saving; // the bytes are written, the record is being saved
+    const cancelling = u.cancel("me", s.id);
+    await Bun.sleep(20);
+    release();
+    await cancelling;
+    await chunk;
+    expect(readdirSync(join(uploads, ".big"))).toEqual([]); // neither the bytes nor the record came back
+    await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
+    await u.start("me", { name: "y", size: 1000 }); // and its size counts for nothing
+  });
+
+  test("a cancel whose removal fails still answers (with an error), and frees the upload for the next call", async () => {
+    const { u } = make();
+    const s = await u.start("me", { name: "x", size: 400 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let pulls = 0;
+    const slow = new ReadableStream<Uint8Array>({ async pull(c) { if (pulls++ === 0) { await gate; c.enqueue(bytes(10)); } else c.close(); } });
+    const running = u.chunk("me", s.id, 0, 10, slow).catch((e) => e);
+    await Bun.sleep(10);
+    const real = (u as any).remove.bind(u);
+    (u as any).remove = async () => {
+      throw new Error("locked");
+    };
+    const outcome = await Promise.race([u.cancel("me", s.id).then(() => "ok", (e) => e), Bun.sleep(2000).then(() => "HUNG")]);
+    expect(outcome).toMatchObject({ status: 500 });
+    release();
+    await running;
+    (u as any).remove = real;
+    await u.cancel("me", s.id); // the upload is idle again and can be cancelled for real
+    await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("pairs of overlapping calls: chunk/chunk, chunk/finish, finish/chunk, status, prune and a cancel", async () => {
+    let now = 1_000_000;
+    const uploads = join(tmp(), "up");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const u = new BigUploads(uploads, LIMITS, { now: () => now, check: async () => {}, place: async ({ name, size, src }) => (await gate, placeInUploads(uploads, name, size, src)) });
+    const a = await u.start("me", { name: "a", size: 10 });
+    let pulls = 0;
+    let open!: () => void;
+    const hold = new Promise<void>((r) => (open = r));
+    const slow = new ReadableStream<Uint8Array>({ async pull(c) { if (pulls++ === 0) { await hold; c.enqueue(bytes(10)); } else c.close(); } });
+    const writing = u.chunk("me", a.id, 0, 10, slow);
+    await Bun.sleep(10);
+    // While a chunk runs: another chunk and a finish are refused; status reads; prune leaves it alone even when expired.
+    await expect(u.chunk("me", a.id, 0, 10, body(bytes(10)))).rejects.toMatchObject({ status: 409 });
+    await expect(u.finish("me", a.id)).rejects.toMatchObject({ status: 409 });
+    expect((await u.status("me", a.id)).offset).toBe(0);
+    now += 2 * DAY_MS;
+    expect(await u.prune()).toBe(0);
+    now -= 2 * DAY_MS;
+    open();
+    await writing;
+    // While a finish runs: a chunk is refused, a repeated finish joins it, status reads, prune leaves it.
+    const f1 = u.finish("me", a.id);
+    await Bun.sleep(10);
+    await expect(u.chunk("me", a.id, 10, 1, body(bytes(1)))).rejects.toMatchObject({ status: 409, message: "That upload is being finished." });
+    const f2 = u.finish("me", a.id);
+    expect((await u.status("me", a.id)).offset).toBe(10);
+    expect(await u.prune()).toBe(0);
+    release();
+    const [r1, r2] = await Promise.all([f1, f2]);
+    expect(r2).toEqual(r1);
+    // After it: idle, finished: status says done, a chunk is 410, a cancel removes the record (the placed file stays).
+    expect(await u.status("me", a.id)).toMatchObject({ done: true });
+    await expect(u.chunk("me", a.id, 10, 1, body(bytes(1)))).rejects.toMatchObject({ status: 410 });
+    await u.cancel("me", a.id);
+    expect(readFileSync(r1.path).length).toBe(10);
+    // A cancel and a chunk started together: whichever way, nothing is left and nothing hangs.
+    const b = await u.start("me", { name: "b", size: 10 });
+    const both = await Promise.all([u.chunk("me", b.id, 0, 10, body(bytes(10))).then(() => "chunk", () => "refused"), u.cancel("me", b.id)]);
+    expect(both[1]).toBeUndefined();
+    await expect(u.status("me", b.id)).rejects.toMatchObject({ status: 404 });
+    expect(readdirSync(join(uploads, ".big")).filter((f) => f.startsWith(b.id))).toEqual([]);
   });
 
   test("limits from the environment; 0 turns it off", () => {
@@ -581,6 +674,25 @@ posixOnlyDescribe("big upload into a WSL grove, through a stand-in wsl.exe", () 
       const [da, db] = [await a.json(), await b.json()];
       expect(db).toEqual(da);
       expect(new Uint8Array(readFileSync(da.path))).toEqual(data);
+    } finally {
+      rmSync(join(bin, "slow"), { force: true });
+    }
+  }, 40000);
+
+  test("a DELETE during a 12 s finish is answered when the finish ends, not cut off at 10 s", async () => {
+    const data = bytes(12, 7);
+    const s = await (await fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "slow2.bin", size: 12, grove: "wsl", repo: "demo", folder: "quick-Thing" }) })).json();
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "PUT", headers: { "upload-offset": "0" }, body: data });
+    writeFileSync(join(bin, "slow"), "");
+    try {
+      const first = fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" });
+      await Bun.sleep(1000);
+      const t0 = Date.now();
+      const del = await fetch(`${base}/upload/big?id=${s.id}`, { method: "DELETE" });
+      expect(await del.json()).toEqual({ ok: true });
+      expect(Date.now() - t0).toBeGreaterThan(10000); // it waited past Bun's idle timeout
+      expect((await first).status).toBe(200); // the file was already being placed: it stays
+      expect((await fetch(`${base}/upload/big?id=${s.id}`)).status).toBe(404);
     } finally {
       rmSync(join(bin, "slow"), { force: true });
     }

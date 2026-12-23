@@ -110,18 +110,35 @@ const defaultFree = async (dir: string) => {
   return Number(s.bavail) * Number(s.bsize);
 };
 
+/**
+ * What one upload is doing right now. An upload with no entry is idle: its record and bytes sit
+ * on disk, and any call may begin. Entries are made only by `begin` and ended only by `end`: every
+ * change of state is in those two, so the bytes, the record and "busy" can't disagree.
+ *
+ *   idle ──begin──▶ chunk (writing, then saving the record) ──end──▶ idle
+ *   idle ──begin──▶ finish (hashing, placing)               ──end──▶ idle
+ *   idle ──begin──▶ remove (a cancel, a prune)              ──end──▶ removed
+ *   chunk | finish ──cancel──▶ cancelled ──end──▶ removed   (end removes the files, then answers the cancels)
+ *
+ * A second call while one runs is refused (a chunk, a cancel waits instead), except a repeated
+ * finish, which joins the running one. `end` always runs, and always answers the waiting cancels,
+ * even when removing fails: a cancel that fails is better than one that hangs.
+ */
+interface Run {
+  kind: "chunk" | "finish" | "remove";
+  cancelled: boolean;
+  /** The chunk's reader: a cancel stops it at once, even while it waits for the client's bytes. */
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  /** A finish's result, for a repeated finish to join. */
+  result: Promise<Placed> | null;
+  /** The cancels waiting for this run to end. */
+  waiters: Array<(err?: Error) => void>;
+}
+
 export class BigUploads {
   /** The staging folder: <uploads>/.big */
   readonly dir: string;
-  private busy = new Set<string>();
-  /** Uploads whose cancel came while a chunk or a finish was running: removed when it ends. */
-  private cancelled = new Set<string>();
-  /** Finishes running now: a repeated finish waits for the same one. */
-  private finishing = new Map<string, Promise<Placed>>();
-  /** Cancels waiting for a running chunk or finish to end. */
-  /** The reader of each chunk being written: a cancel stops it at once, even while it waits for the client's bytes. */
-  private readers = new Map<string, ReadableStreamDefaultReader<Uint8Array>>();
-  private waiting = new Map<string, Array<() => void>>();
+  private runs = new Map<string, Run>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private gate: Promise<unknown> = Promise.resolve();
   private now: () => number;
@@ -182,6 +199,44 @@ export class BigUploads {
     }
   }
 
+  /**
+   * Starts a run on upload `id` for `user`, or refuses: 404 (not theirs, gone, or being cancelled),
+   * 409 (another run is on it). The check and the entry are one step with no await between, and the
+   * record is read again under the run, so a call that waited on the disk can't act on an upload
+   * that was removed meanwhile.
+   */
+  private async begin(user: string, id: string, kind: Run["kind"]): Promise<{ run: Run; m: Meta }> {
+    await this.load(id, user);
+    const busy = this.runs.get(id);
+    if (busy) {
+      if (busy.cancelled) throw new BigError(404, NOT_FOUND);
+      throw new BigError(409, busy.kind === "finish" ? "That upload is being finished." : "Another chunk of this upload is still being written.", await this.offsetOf(id));
+    }
+    const run: Run = { kind, cancelled: false, reader: null, result: null, waiters: [] };
+    this.runs.set(id, run);
+    try {
+      return { run, m: await this.load(id, user) };
+    } catch (e) {
+      await this.end(id);
+      throw e;
+    }
+  }
+
+  /** Ends the run on `id`: removes the files if it was cancelled, then answers the cancels waiting, whatever happened. */
+  private async end(id: string) {
+    const run = this.runs.get(id);
+    if (!run) return;
+    let err: Error | undefined;
+    try {
+      if (run.cancelled || run.kind === "remove") await this.remove(id);
+    } catch (e: any) {
+      err = e instanceof Error ? e : new Error(String(e));
+    } finally {
+      this.runs.delete(id);
+      for (const w of run.waiters) w(err);
+    }
+  }
+
   private state(m: Meta, offset: number): State {
     return { id: m.id, name: m.name, size: m.size, offset, chunk: this.limits.chunk, expires: m.expires, done: !!m.result };
   }
@@ -233,21 +288,20 @@ export class BigUploads {
 
   async status(user: string, id: string): Promise<State> {
     const m = await this.load(id, user);
+    if (this.runs.get(id)?.cancelled) throw new BigError(404, NOT_FOUND);
     return this.state(m, m.result ? m.size : await this.offsetOf(id));
   }
 
   /**
    * Writes one chunk at `offset`, which must be where the file is. `length` is the declared
    * Content-Length; the bytes read are counted too, and a body longer than it said is cut off.
+   * The record is saved while the run is still held, so a cancel can't land between.
    */
   async chunk(user: string, id: string, offset: number, length: number, body: ReadableStream<Uint8Array> | null): Promise<{ offset: number }> {
-    const m = await this.load(id, user);
-    if (m.result) throw new BigError(410, "That upload is finished.");
-    if (this.finishing.has(id)) throw new BigError(409, "That upload is being finished.", await this.offsetOf(id));
-    if (this.busy.has(id)) throw new BigError(409, "Another chunk of this upload is still being written.", await this.offsetOf(id));
-    this.busy.add(id);
+    const { run, m } = await this.begin(user, id, "chunk");
     let written = 0;
     try {
+      if (m.result) throw new BigError(410, "That upload is finished.");
       const at = await this.offsetOf(id);
       if (offset !== at) throw new BigError(409, "That chunk doesn't start where the upload is.", at);
       if (length > this.limits.chunk) throw new BigError(413, `That chunk is over ${this.limits.chunk} bytes.`);
@@ -256,15 +310,15 @@ export class BigUploads {
       const fh = await open(this.part(id), "r+");
       try {
         const reader = body.getReader();
-        this.readers.set(id, reader);
+        run.reader = reader;
         for (;;) {
-          if (this.cancelled.has(id)) {
+          if (run.cancelled) {
             await reader.cancel().catch(() => {});
             throw new BigError(404, NOT_FOUND);
           }
           const { done, value } = await reader.read();
           if (done) {
-            if (this.cancelled.has(id)) throw new BigError(404, NOT_FOUND);
+            if (run.cancelled) throw new BigError(404, NOT_FOUND);
             break;
           }
           if (written + value.byteLength > length) {
@@ -275,77 +329,87 @@ export class BigUploads {
           written += value.byteLength;
         }
       } finally {
-        this.readers.delete(id);
+        run.reader = null;
         await fh.close();
       }
       return { offset: at + written };
     } finally {
-      this.busy.delete(id);
-      if (this.cancelled.delete(id)) await this.remove(id);
-      else if (written > 0) {
+      try {
         // Bytes that arrived keep the upload alive, even when the chunk was cut short.
-        m.expires = this.now() + DAY;
-        await this.save(m).catch(() => {});
+        if (written > 0 && !run.cancelled) {
+          m.expires = this.now() + DAY;
+          await this.save(m).catch(() => {});
+        }
+      } finally {
+        await this.end(id);
       }
-      this.ended(id);
     }
   }
 
+  /** Checks and places a finished upload. A repeated finish while one runs gets the same answer. */
   async finish(user: string, id: string): Promise<Placed> {
-    const m = await this.load(id, user);
-    if (m.result) return m.result;
-    const running = this.finishing.get(id);
-    if (running) return running;
-    if (this.busy.has(id)) throw new BigError(409, "Another chunk of this upload is still being written.", await this.offsetOf(id));
-    this.busy.add(id);
-    const run = this.doFinish(m).finally(async () => {
-      this.finishing.delete(id);
-      this.busy.delete(id);
-      if (this.cancelled.delete(id)) await this.remove(id);
-      this.ended(id);
-    });
-    this.finishing.set(id, run);
-    return run;
+    const m0 = await this.load(id, user);
+    if (m0.result) return m0.result;
+    const running = this.runs.get(id);
+    if (running?.kind === "finish" && !running.cancelled && running.result) return running.result;
+    const { run, m } = await this.begin(user, id, "finish");
+    if (m.result) {
+      await this.end(id);
+      return m.result;
+    }
+    run.result = this.doFinish(m, run).finally(() => this.end(id));
+    return run.result;
   }
 
-  private async doFinish(m: Meta): Promise<Placed> {
+  private async doFinish(m: Meta, run: Run): Promise<Placed> {
     const id = m.id;
     const at = await this.offsetOf(id);
     if (at !== m.size) throw new BigError(409, "That upload isn't all there yet.", at);
-    if (m.sha256 && (await sha256File(this.part(id))) !== m.sha256) {
-      await this.remove(id);
-      throw new BigError(422, "That file's SHA-256 isn't the one it was started with.");
+    if (m.sha256) {
+      const got = await sha256File(this.part(id), () => run.cancelled);
+      if (run.cancelled) throw new BigError(404, NOT_FOUND);
+      if (got !== m.sha256) {
+        await this.remove(id);
+        throw new BigError(422, "That file's SHA-256 isn't the one it was started with.");
+      }
     }
-    if (this.cancelled.has(id)) throw new BigError(404, NOT_FOUND);
     await this.deps.check(m.target);
+    if (run.cancelled) throw new BigError(404, NOT_FOUND);
     const placed = await this.deps.place({ name: m.name, size: m.size, target: m.target, src: this.part(id) });
     await rm(this.part(id), { force: true });
     m.result = placed;
     m.expires = this.now() + DAY;
+    // Saved while the run is held; a cancel that came during the placing removes the record when the run ends (the placed file stays).
     await this.save(m);
     return placed;
   }
 
+  /**
+   * Cancels an upload and answers when its bytes are gone. A running chunk is stopped at once; a
+   * running finish stops where it can (between hashing and placing) and otherwise ends first.
+   */
   async cancel(user: string, id: string): Promise<void> {
-    let m: Meta;
     try {
-      m = await this.load(id, user);
+      await this.load(id, user);
     } catch {
       return;
     }
-    // A chunk or a finish is running: it stops (a chunk between two reads) and removes the files as it ends; the answer waits for that.
-    if (this.busy.has(id)) {
-      this.cancelled.add(id);
-      void this.readers.get(id)?.cancel().catch(() => {});
-      await new Promise<void>((r) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), r]));
+    const run = this.runs.get(id);
+    if (run) {
+      run.cancelled = true;
+      void run.reader?.cancel().catch(() => {});
+      const err = await new Promise<Error | undefined>((r) => run.waiters.push(r));
+      if (err) throw new BigError(500, "The upload couldn't be removed: " + err.message);
       return;
     }
-    await this.remove(m.id);
-  }
-
-  private ended(id: string) {
-    for (const r of this.waiting.get(id) ?? []) r();
-    this.waiting.delete(id);
+    try {
+      await this.begin(user, id, "remove");
+    } catch (e) {
+      // Another call got in first: it is cancelled now, if it still runs.
+      if (e instanceof BigError && e.status === 409) return this.cancel(user, id);
+      return;
+    }
+    await this.end(id);
   }
 
   private async remove(id: string) {
@@ -365,7 +429,7 @@ export class BigUploads {
     return out;
   }
 
-  /** Removes what expired: unfinished uploads a day after their last chunk, finished records a day after, stray files. */
+  /** Removes what expired: unfinished uploads a day after their last chunk, finished records a day after, stray files. An upload with a run on it is left alone. */
   async prune(): Promise<number> {
     let n = 0;
     const ids = new Set<string>();
@@ -374,9 +438,10 @@ export class BigUploads {
       if (ID.test(id)) ids.add(id);
     }
     for (const id of ids) {
+      if (this.runs.has(id)) continue;
       try {
         const m: Meta = JSON.parse(await readFile(this.meta(id), "utf8"));
-        if (m.expires < this.now()) {
+        if (m.expires < this.now() && !this.runs.has(id)) {
           await this.remove(id);
           n++;
         }
@@ -384,7 +449,7 @@ export class BigUploads {
         // No readable record: what is left of it is removed once a day old.
         for (const p of [this.part(id), this.meta(id) + ".tmp", this.meta(id)]) {
           try {
-            if (this.now() - (await stat(p)).mtimeMs > DAY) {
+            if (!this.runs.has(id) && this.now() - (await stat(p)).mtimeMs > DAY) {
               await rm(p, { force: true });
               n++;
             }
@@ -397,9 +462,12 @@ export class BigUploads {
 }
 
 /** SHA-256 of a file, hex, read in pieces. */
-export async function sha256File(path: string): Promise<string> {
+export async function sha256File(path: string, stop: () => boolean = () => false): Promise<string> {
   const h = new Bun.CryptoHasher("sha256");
-  for await (const part of createReadStream(path)) h.update(part as Uint8Array);
+  for await (const part of createReadStream(path)) {
+    if (stop()) break;
+    h.update(part as Uint8Array);
+  }
   return h.digest("hex");
 }
 
