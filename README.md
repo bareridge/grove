@@ -2,6 +2,32 @@
 
 The worktree workflow engine: working tickets (Jira, or a repo's own GitHub Issues) and quick changes in parallel with git worktrees and Claude Code, one command for Windows, WSL / Linux and macOS.
 
+## Install
+
+One command installs `grove` and the tools it needs, and sets it up.
+
+**Linux, WSL, macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | bash -s -- <owner>/<pack repo>
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <owner>/<pack repo>
+```
+
+`<owner>/<pack repo>` is your [pack](#packs): the repo with your settings and list of repos. No pack yet? Copy the example first: [Start your own pack](#start-your-own-pack).
+
+It installs git, the GitHub CLI, uv, Claude Code and `grove` where they are missing, signs you in to GitHub, and clones your pack and repos. It is safe to run again. Then open a new terminal and run `grove tui`.
+
+- **See what it would do first:** add `--dry-run` (`-DryRun` on Windows).
+- **Use it from your phone:** install [Grove Mobile](https://github.com/bareridge/grove-mobile) and set up the bridge, which the script does not do yet ([how](bridge/README.md)).
+- **Options, and every step by hand:** [Setting up a new machine](#setting-up-a-new-machine).
+
+## How it works
+
 **This repo is the engine, and holds no environment's details.** It is `grove.py` (the `grove` command), `grove_tui.py` (`grove tui`), the tracker-neutral Claude Code skills, the generic practice text installed as `<dev>/CLAUDE.md` and `<desk>/CLAUDE.md`, and its tests. What is one team's or one person's (their repos, Jira site and statuses, conventions, worktree profiles, tasks, logo) is a **pack**: a repo of their own whose `pack.json` declares which engine release it follows (normally the `stable` channel: `grove/` is a gitignored clone updated in place with `grove update`; holding at a tag or pinning as a git submodule are also supported). Every grove runs the same engine.
 
 One change = one branch = one worktree = one agent session:
@@ -224,17 +250,7 @@ Any other agent (Cursor, Kiro, Grok, an Agent Client Protocol agent) is defined 
 
 ## Setting up a new machine
 
-**The short way.** One script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and points to [Grove Mobile](https://github.com/bareridge/grove-mobile) (a QR code on Linux, WSL and macOS; on Windows the link). It is safe to run again, and `--dry-run` (`-DryRun` in PowerShell) shows what it would do. The engine is the newest `vX.Y.Z` release, unless the pack's `pack.json` has an `"engine"` (a held `tag`, or `"channel": "edge"`), which wins:
-
-```bash
-# Linux, WSL, macOS
-curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | bash -s -- <owner>/<pack repo>
-```
-
-```powershell
-# Windows (uses winget)
-irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <owner>/<pack repo>
-```
+**The short way** is the one command under [Install](#install). The script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and points to [Grove Mobile](https://github.com/bareridge/grove-mobile) (a QR code on Linux, WSL and macOS; on Windows the link). It is safe to run again, and `--dry-run` (`-DryRun` in PowerShell) shows what it would do. The engine is the newest `vX.Y.Z` release, unless the pack's `pack.json` has an `"engine"` (a held `tag`, or `"channel": "edge"`), which wins.
 
 Options: `--dev <folder>` (`-Dev`), `--no-claude` (`-NoClaude`), `--engine-url` (`-EngineUrl`). The rest of this section is what the script does, step by step.
 
