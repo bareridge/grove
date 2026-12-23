@@ -13265,6 +13265,48 @@ def cmd_notify(a) -> None:
         raise SystemExit(code)
 
 
+def send_roots() -> list[Path]:
+    """The worktrees an agent's `grove send` may send from: the one this herdr pane was opened in, when grove
+    knows it (the pane's workspace is that worktree's own); otherwise (outside herdr) every worktree grove made (a base clone's
+    main folder, and a repo grove does not know, are never among them)."""
+    trees = [(r, p) for r, p, _ in board_trees(board_repos())]
+    if os.environ.get("HERDR_ENV") == "1" and os.environ.get("HERDR_PANE_ID"):
+        try:
+            snap = herdr("api", "snapshot")["snapshot"]
+            ws = next((x.get("workspace_id") for x in snap.get("panes", []) if x.get("pane_id") == os.environ["HERDR_PANE_ID"]), None)
+            label = next((w.get("label") for w in snap.get("workspaces", []) if w.get("workspace_id") == ws), None)
+            mine = [p for r, p in trees if herdr_label(r, p.name) == label]
+            if mine:
+                return mine
+        except (HerdrError, KeyError, TypeError, ValueError):
+            pass
+        return []  # in a pane grove cannot place: no worktree is allowed, never another agent's
+    return [p for _, p in trees]
+
+
+def cmd_send(a) -> None:
+    """grove send <file> [--to <device>] [--note <text>]: a file to the user's phone with Taildrop (grove_send.py)."""
+    send = sibling_module("grove_send")
+    config = config_data().get("send")
+    config = config if isinstance(config, dict) else {}
+    secret = secret_module()
+    by_hand = send.is_by_hand()
+
+    def confirm(question: str) -> bool:
+        try:
+            return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError:
+            return False
+    try:
+        code = send.main(a, config, lambda what, detail, say=None: secret.approve(what, detail, say=say),
+                         roots=None if by_hand else send_roots(), confirm=confirm if by_hand else None)
+    except secret.SecretError as e:
+        print(str(e), file=sys.stderr)
+        code = e.code
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_approve(a) -> None:
     """grove approve: a yes from a paired device before a risky step (grove_secret.py). Exit 0 approved, 20 denied, 21 expired."""
     code = secret_module().main_approve(a)
@@ -13876,6 +13918,10 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--tag", metavar="<tag>", help="a newer message with the same tag from this worktree replaces the older one")
     sp.add_argument("--hook", nargs="?", const="", metavar="Notification|Stop", help="as an agent hook: read the event's JSON on stdin (never fails the agent)")
     sp.add_argument("--strict", action="store_true", help="exit 22 when the bridge is unreachable and 24 when it refuses, instead of 0 with a warning")
+    sp = add("send", cmd_send, "send a file to your phone with Taildrop (Tailscale): a build, a report, a log; the phone is told what arrived")
+    sp.add_argument("file", help="the file (inside this worktree unless you run it by hand; never a secret)")
+    sp.add_argument("--to", metavar="<device>", help="one of your own tailnet devices (default: config.json send.device, else the only phone)")
+    sp.add_argument("--note", metavar="<text>", help="a line for the phone's notification")
     sp = add("schedule", cmd_schedule, "work on a timer or an event: a nightly prompt, a review when one is requested; each run recorded, steps may wait for your approval")
     sp.add_argument("action", nargs="?", choices=["list", "add", "run", "pause", "resume", "remove", "runs", "approve", "deny", "tick"],
                     help="list (default), add <name>, run <name> (now), pause|resume|remove <name>, runs [<name>], approve|deny <run>, tick [--watch] (fire what is due)")

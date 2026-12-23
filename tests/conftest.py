@@ -138,6 +138,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
         shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
         shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
+        shutil.copy2(CHECKOUT / "grove_send.py", self.tool / "grove_send.py")
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
