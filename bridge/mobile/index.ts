@@ -29,6 +29,8 @@ export interface MobileConfig {
   fcmRelayUrl?: string | null;
   /** What is wrong with GM_FCM_RELAY_URL, when it can't be used: said in the log, and there is no relay. */
   fcmRelayProblem?: string;
+  /** UnifiedPush delivery on or off (GM_UNIFIEDPUSH=on|off); unset = on for the edge channel only. */
+  unifiedPush?: boolean;
   /** How notices reach devices; default Web Push (and FCM with a key). Tests give a fake. */
   deliveries?: Record<string, Delivery>;
   /** Background reads for notifications: a full grove read this often (GM_NOTIFY_FULL_MINUTES, default 5). */
@@ -72,8 +74,18 @@ function relayConfig(env: Record<string, string | undefined>): Pick<MobileConfig
   }
 }
 
-export function mobileConfigFromEnv(env: Record<string, string | undefined> = process.env): MobileConfig {
+/** GM_UNIFIEDPUSH: on/off wins on either channel; otherwise UnifiedPush is on for the edge channel only. */
+export function unifiedPushFromEnv(env: Record<string, string | undefined>, channel?: Channel): boolean | undefined {
+  const v = (env.GM_UNIFIEDPUSH ?? "").trim();
+  if (/^(on|1|true|yes)$/i.test(v)) return true;
+  if (/^(off|0|false|no)$/i.test(v)) return false;
+  return channel ? channel === "edge" : undefined;
+}
+
+/** `channel` is the bridge's update channel (main.ts reads it before this), which decides UnifiedPush unless GM_UNIFIEDPUSH says. */
+export function mobileConfigFromEnv(env: Record<string, string | undefined> = process.env, channel?: Channel): MobileConfig {
   return {
+    unifiedPush: unifiedPushFromEnv(env, channel),
     fcmKeyFile: env.GM_FCM_KEY_FILE || undefined,
     ...relayConfig(env),
     notifyDir: notifyDir(env),
@@ -103,7 +115,8 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
     const deliveries: Record<string, Delivery> = {
       webpush: webPushDelivery(() => (vapid ??= loadVapid(dir)), { contact: cfg.pushContact || "https://github.com/bareridge/grove" }),
     };
-    deliveries.unifiedpush = unifiedPushDelivery({ http: host.http });
+    // Not tested on a real phone yet: off on the stable channel unless GM_UNIFIEDPUSH=on.
+    if (cfg.unifiedPush ?? host.channel === "edge") deliveries.unifiedpush = unifiedPushDelivery({ http: host.http });
     if (cfg.fcmKeyFile) {
       try {
         const key = readServiceAccount(cfg.fcmKeyFile);

@@ -686,10 +686,19 @@ export class Notifier {
     return this.subs.list.filter((s) => forPrefs([n], s.prefs).length > 0).length;
   }
 
+  private missingLogged = new Set<string>();
+
   private async deliver(s: Subscription, payload: Payload | null): Promise<DeliveryResult> {
     if (!payload) return { ok: true };
     const d = this.o.deliveries[s.delivery];
-    if (!d) return { ok: false, error: `this bridge can't deliver by ${s.delivery}` };
+    if (!d) {
+      // A subscription made when this delivery was on (UnifiedPush on edge) is kept, not delivered to; said once.
+      if (!this.missingLogged.has(s.delivery)) {
+        this.missingLogged.add(s.delivery);
+        this.o.log?.(`notify: this bridge can't deliver by ${s.delivery} now; its subscriptions are kept and skipped`);
+      }
+      return { ok: false, error: `this bridge can't deliver by ${s.delivery}` };
+    }
     const r = await d.send(s.target, payload);
     if (r.gone) {
       await this.subs.remove(s.id);
