@@ -34,15 +34,13 @@ def fake(tmp_path, monkeypatch):
         (tmp_path / "cp_error").write_text(state["cp_error"])
         if WIN:  # a .bat: grove finds it through PATHEXT, as it would tailscale.exe
             script = bindir / "tailscale.bat"
+            fail = f"echo {state['cp_error']}>&2\nexit /b {state['cp_code']}\n" if state["cp_error"] else "exit /b 0\n"
             script.write_text(f"""@echo off
 if "%1"=="status" (type "{tmp_path}\\status.json" & exit /b 0)
-if "%1"=="file" if "%2"=="cp" (
-  echo %3 %4>> "{log}"
-  for %%I in ("{tmp_path}\\cp_error") do if %%~zI GTR 0 (type "{tmp_path}\\cp_error" 1>&2 & exit /b {state['cp_code']})
-  exit /b 0
-)
-exit /b 2
-""")
+if not "%1"=="file" exit /b 2
+if not "%2"=="cp" exit /b 2
+echo %3 %4>> "{log}"
+""" + fail)
             return
         script = bindir / "tailscale"
         script.write_text(f"""#!/bin/sh
