@@ -709,7 +709,7 @@ export function startBridge(cfg: BridgeConfig) {
           return Response.json({ error: e?.message ?? "Upload failed." }, { status: 400, headers: cors });
         }
       }
-      if (big.enabled && (url.pathname === "/upload/big" || url.pathname === "/upload/big/finish")) return bigRoute(req, url, auth.user, cors);
+      if (big.enabled && (url.pathname === "/upload/big" || url.pathname === "/upload/big/finish")) return bigRoute(req, url, auth.user, corsHeaders(req, trusted, true));
       if (url.pathname === "/healthz") return Response.json({ ok: true, herdr: herdrs.own.state.view.connected });
       if (url.pathname === "/info") return Response.json(info());
       const extRoute = extHttp.get(url.pathname) ?? (CORE_PATHS.has(url.pathname) ? undefined : extPrefix.find(([p]) => url.pathname.startsWith(p))?.[1]);

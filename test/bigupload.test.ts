@@ -303,3 +303,185 @@ describe("a real bridge", () => {
     expect((await fetch(`${base}/upload/big`, { method: "POST", headers: { origin: "https://evil.example" }, body: "{}" })).status).toBe(403);
   });
 });
+
+// GET /file and the CORS headers: what the staging folder and the old endpoints must keep.
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mobile } from "../bridge/mobile";
+
+describe("staging files are never served; old endpoints keep their CORS", () => {
+  let fake: FakeHerdr;
+  let bridge: ReturnType<typeof startBridge>;
+  const trusted = "https://app.example.ts.net";
+  const uploads = tmp();
+  const wt = tmp();
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  let base = "";
+  beforeAll(async () => {
+    fake = await startFakeHerdr();
+    bridge = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, uploadDir: uploads, trustedOrigins: [trusted], bigUploads: { ...LIMITS }, runGrove: async () => JSON.stringify({ ...GROVE_DOC, rows: [{ ...GROVE_DOC.rows[0], path: wt }] }), extensions: [mobile({ deliveries: {} })] });
+    await bridge.ready;
+    base = `http://127.0.0.1:${bridge.server.port}`;
+  });
+  afterAll(() => {
+    bridge.stop();
+    fake.close();
+  });
+  const file = (p: string) => fetch(`${base}/file?path=${encodeURIComponent(p)}`);
+
+  test("a staging file (a PNG, so it would be served anywhere else) is refused: by path, by link, by ..", async () => {
+    const s = await (await fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "a.png", size: 12 }) })).json();
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "PUT", headers: { "upload-offset": "0" }, body: PNG });
+    const part = join(uploads, ".big", `${s.id}.part`);
+    expect(readFileSync(part).length).toBe(12);
+    // The same bytes in the upload folder itself are served: the refusal is the staging folder's.
+    writeFileSync(join(uploads, "ok.png"), PNG);
+    expect((await file(join(uploads, "ok.png"))).status).toBe(200);
+    expect((await file(part)).status).toBe(403);
+    expect((await file(join(uploads, "x", "..", ".big", `${s.id}.part`))).status).toBe(403);
+    expect((await file(join(uploads, ".big", "..", ".big", `${s.id}.part`))).status).toBe(403);
+    // A link in the worktree (or in the upload folder) that leads to it.
+    symlinkSync(part, join(wt, "link.png"));
+    symlinkSync(part, join(uploads, "link2.png"));
+    symlinkSync(join(uploads, ".big"), join(uploads, "dirlink"));
+    expect((await file(join(wt, "link.png"))).status).toBe(403);
+    expect((await file(join(uploads, "link2.png"))).status).toBe(403);
+    expect((await file(join(uploads, "dirlink", `${s.id}.part`))).status).toBe(403);
+    // Not there (yet): refused the same, not "not found".
+    expect((await file(join(uploads, ".big", "0".repeat(32) + ".part"))).status).toBe(403);
+    // Finished, the file is in the folder and served.
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "DELETE" });
+  });
+
+  test("PUT, DELETE and Upload-Offset are allowed on the big paths only; /upload and /file keep theirs", async () => {
+    const pre = (path: string) => fetch(`${base}${path}`, { method: "OPTIONS", headers: { origin: trusted } });
+    const big = await pre("/upload/big");
+    expect(big.status).toBe(204);
+    expect(big.headers.get("access-control-allow-methods")).toBe("GET, POST, PUT, DELETE");
+    expect(big.headers.get("access-control-allow-headers")).toBe("content-type, x-filename, upload-offset");
+    expect((await pre("/upload/big/finish")).headers.get("access-control-allow-methods")).toBe("GET, POST, PUT, DELETE");
+    const old = await pre("/upload");
+    expect(old.status).toBe(204);
+    expect(old.headers.get("access-control-allow-methods")).toBe("POST");
+    expect(old.headers.get("access-control-allow-headers")).toBe("content-type, x-filename");
+    expect((await pre("/file?path=x")).headers.get("access-control-allow-methods")).toBe("GET, OPTIONS");
+    // And the answers of a real request.
+    const r = await fetch(`${base}/upload/big`, { method: "POST", headers: { origin: trusted }, body: JSON.stringify({ name: "a", size: 5 }) });
+    expect(r.headers.get("access-control-allow-origin")).toBe(trusted);
+    expect(r.headers.get("access-control-allow-methods")).toBe("GET, POST, PUT, DELETE");
+    await fetch(`${base}/upload/big?id=${(await r.json()).id}`, { method: "DELETE" });
+    const o = await fetch(`${base}/upload`, { method: "POST", headers: { origin: trusted, "x-filename": "a.txt" }, body: "hi" });
+    expect(o.headers.get("access-control-allow-methods")).toBe("POST");
+  });
+
+  test("by pane and by row, into the worktree's .grove/attachments: the board, the answer, the files", async () => {
+    const run = async (target: object, data: Uint8Array) => {
+      const s = await (await fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "rec ording.mp4", size: data.length, sha256: sha(data), ...target }) })).json();
+      await put2(s.id, 0, data.slice(0, 6));
+      await put2(s.id, 6, data.slice(6));
+      return { s, fin: await fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" }) };
+    };
+    const put2 = (id: string, o: number, b: Uint8Array) => fetch(`${base}/upload/big?id=${id}`, { method: "PUT", headers: { "upload-offset": String(o) }, body: b });
+    for (const target of [{ pane: "w1:p1" }, { repo: "demo", folder: "quick-Thing" }]) {
+      const data = bytes(12, 4);
+      const { fin } = await run(target, data);
+      expect(fin.status).toBe(200);
+      const done = await fin.json();
+      expect(done).toMatchObject({ grove: "local", repo: "demo", folder: "quick-Thing", bytes: 12, image: false });
+      expect(done.path).toBe(join(wt, ".grove", "attachments", done.name));
+      expect(done.relative).toBe(`.grove/attachments/${done.name}`);
+      expect(done.name).toMatch(/^\d{14}-[0-9a-f]{4}-rec_ording\.mp4$/);
+      expect(def("BigUploadDone")(done)).toBe(true);
+      expect(new Uint8Array(readFileSync(done.path))).toEqual(data);
+      if (process.platform !== "win32") expect(statSync(done.path).mode & 0o777).toBe(0o600);
+      expect(readFileSync(join(wt, ".grove", ".gitignore"), "utf8")).toBe("*\n");
+    }
+    // The staging copy is gone once the file is placed.
+    expect(readdirSync(join(uploads, ".big")).filter((f) => f.endsWith(".part"))).toEqual([]);
+  });
+
+  test("a destination that isn't on the board is refused at the start; one that went away, at finish (the upload stays)", async () => {
+    const start = (b: object) => fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "a", size: 4, ...b }) });
+    expect(await (await start({ pane: "w9:p9" })).json()).toEqual({ error: "no such pane" });
+    expect(await (await start({ repo: "demo", folder: "nope" })).json()).toEqual({ error: "That worktree isn't on the board." });
+    expect((await start({ pane: "w9:p9" })).status).toBe(400);
+    // Nothing was staged for a refused start.
+    const before = readdirSync(join(uploads, ".big")).length;
+    await start({ repo: "x", folder: "y" });
+    expect(readdirSync(join(uploads, ".big")).length).toBe(before);
+    // A worktree whose folder vanished, or whose .grove is a link: finish refuses, the upload is kept.
+    const s = await (await start({ pane: "w1:p1" })).json();
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "PUT", headers: { "upload-offset": "0" }, body: bytes(4) });
+    const grove = join(wt, ".grove");
+    const moved = join(tmp(), "g");
+    const { renameSync } = await import("node:fs");
+    renameSync(grove, moved);
+    mkdirSync(join(wt, "elsewhere"));
+    symlinkSync(join(wt, "elsewhere"), grove);
+    const f1 = await fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" });
+    expect(f1.status).toBe(400);
+    expect((await f1.json()).error).toContain(".grove isn't a folder");
+    expect(readdirSync(join(wt, "elsewhere"))).toEqual([]);
+    expect((await (await fetch(`${base}/upload/big?id=${s.id}`)).json()).offset).toBe(4);
+    rmSync(grove);
+    renameSync(moved, grove);
+    expect((await fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" })).status).toBe(200);
+  });
+});
+
+// A Windows bridge serving a WSL grove: wsl.exe here is a stand-in on PATH that runs what follows
+// its -e (the way test/attachments.test.ts does), so the real script runs, on Linux.
+const posixOnlyDescribe = process.platform === "win32" ? describe.skip : describe;
+posixOnlyDescribe("big upload into a WSL grove, through a stand-in wsl.exe", () => {
+  let fake: FakeHerdr;
+  let bridge: ReturnType<typeof startBridge>;
+  const bin = tmp();
+  const wt = tmp();
+  const log = join(bin, "calls");
+  const uploads = tmp();
+  const path = process.env.PATH;
+  let base = "";
+  beforeAll(async () => {
+    writeFileSync(join(bin, "wsl.exe"), `#!/bin/sh\necho "$@" | cut -c1-20 >> "${log}"\nwhile [ "$1" != "-e" ]; do shift; done\nshift\nexec "$@"\n`);
+    chmodSync(join(bin, "wsl.exe"), 0o755);
+    process.env.PATH = `${bin}:${path}`;
+    fake = await startFakeHerdr();
+    bridge = startBridge({
+      host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, uploadDir: uploads, bigUploads: { ...LIMITS },
+      groves: [{ id: "wsl", name: "", command: ["grove"], herdr: "none", wsl: "Ubuntu", color: "" }],
+      runGroveFor: () => async () => JSON.stringify({ ...GROVE_DOC, rows: [{ ...GROVE_DOC.rows[0], path: wt }] }),
+    });
+    await bridge.ready;
+    base = `http://127.0.0.1:${bridge.server.port}`;
+  });
+  afterAll(() => {
+    process.env.PATH = path;
+    bridge.stop();
+    fake.close();
+  });
+
+  test("streamed through wsl.exe in the grove's distro, under a temporary name, answered with the Linux path", async () => {
+    const data = bytes(12, 8);
+    const s = await (await fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "b.bin", size: 12, sha256: sha(data), grove: "wsl", repo: "demo", folder: "quick-Thing" }) })).json();
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "PUT", headers: { "upload-offset": "0" }, body: data });
+    const fin = await fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" });
+    expect(fin.status).toBe(200);
+    const done = await fin.json();
+    expect(done).toMatchObject({ grove: "wsl", bytes: 12 });
+    expect(done.path).toBe(`${wt}/.grove/attachments/${done.name}`);
+    expect(new Uint8Array(readFileSync(done.path))).toEqual(data);
+    expect(readdirSync(join(wt, ".grove", "attachments")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(statSync(done.path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(log, "utf8")).toStartWith("-d Ubuntu -e sh -c");
+  });
+
+  test("a name that already exists isn't replaced, and no half file is left", async () => {
+    const { writeWslFile } = await import("../bridge/attachments");
+    const src = join(tmp(), "src");
+    writeFileSync(src, "new bytes");
+    mkdirSync(join(wt, ".grove", "attachments"), { recursive: true });
+    writeFileSync(join(wt, ".grove", "attachments", "same.bin"), "old");
+    await expect(writeWslFile("Ubuntu")(wt, "same.bin", src)).rejects.toThrow();
+    expect(readFileSync(join(wt, ".grove", "attachments", "same.bin"), "utf8")).toBe("old");
+    expect(readdirSync(join(wt, ".grove", "attachments")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+});

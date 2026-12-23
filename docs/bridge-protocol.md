@@ -1540,7 +1540,7 @@ Refusals, each `{"error": string}`: `403` (as above); `404` (as above); `409` `T
 
 `?id=<id>`. Cancels an upload and removes its bytes: `200`, `{"ok": true}` (also for an upload that is already gone). A finished upload's file is not touched.
 
-**Limits** (the bridge's settings, `bridge/README.md`): per file `bridge.bigUploads.max` (default 1 GiB; `GM_BIG_UPLOAD_MAX`, `0` turns big uploads off); all unfinished uploads together (default 4 GiB); a reserve of free disk space that an upload may not use (default 1 GiB). Unfinished uploads are removed a day after their last chunk; finished files follow the 7-day rule of the upload folder. From a page on a trusted origin the answers carry the CORS headers of `POST /upload`, with the methods `GET`, `PUT`, `POST` and `DELETE` and the headers `content-type, upload-offset`.
+**Limits** (the bridge's settings, `bridge/README.md`): per file `bridge.bigUploads.max` (default 1 GiB; `GM_BIG_UPLOAD_MAX`, `0` turns big uploads off); all unfinished uploads together (default 4 GiB); a reserve of free disk space that an upload may not use (default 1 GiB). Unfinished uploads are removed a day after their last chunk; finished files follow the 7-day rule of the upload folder. From a page on a trusted origin the answers carry the CORS headers of `POST /upload`, and on these paths only also the methods `GET`, `PUT` and `DELETE` and the header `upload-offset`; every other endpoint keeps the methods and headers it had. Staging files are never served by [`GET /file`](#get-file), whatever their name or the link or `..` that leads to them.
 
 ### `GET /healthz`
 

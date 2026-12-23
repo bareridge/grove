@@ -66,14 +66,14 @@ export function originAllowed(req: Request, trusted: readonly string[]): boolean
   return req.headers.has("tailscale-user-login") || LOOPBACK.test(host);
 }
 
-/** The CORS headers for a trusted page on another origin (the upload endpoint), or none. */
-export function corsHeaders(req: Request, trusted: readonly string[]): Record<string, string> {
+/** The CORS headers for a trusted page on another origin (the upload endpoint), or none. `big`: for the big-upload paths only, which also take GET, PUT and DELETE and the Upload-Offset header. */
+export function corsHeaders(req: Request, trusted: readonly string[], big = false): Record<string, string> {
   const origin = req.headers.get("origin");
   if (!origin || !trusted.includes(origin.toLowerCase())) return {};
   return {
     "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE",
-    "access-control-allow-headers": "content-type, x-filename, upload-offset",
+    "access-control-allow-methods": big ? "GET, POST, PUT, DELETE" : "POST",
+    "access-control-allow-headers": big ? "content-type, x-filename, upload-offset" : "content-type, x-filename",
     "access-control-max-age": "600",
     vary: "origin",
   };
