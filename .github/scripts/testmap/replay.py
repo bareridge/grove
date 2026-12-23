@@ -82,42 +82,27 @@ def pr_range(n: int) -> tuple[str, str, str]:
     return sh("git", "merge-base", f"origin/{j['baseRefName']}", head).stdout.strip(), head, "open"
 
 
-WHOLE_FILE = '''@contextlib.contextmanager
-def whole_file():
-    rec = sys.modules.get("recorder")
-    saved = getattr(rec, "test", None)
-    if not saved or "::" not in saved:
-        yield
-        return
-    rec.set_test(saved.split("::")[0])
-    try:
-        yield
-    finally:
-        rec.set_test(saved)
-
-
-'''
-
-
 def patch_conftest(wt: Path) -> None:
-    """An older base has no whole_file() in its tests/conftest.py (what a template built once per process runs counts
-    for every test of the file, not the one that built it): lay the same two edits over it."""
+    """An older base has no recorder hook in World() in its tests/conftest.py (a world built once per process is
+    credited to every test that uses it): lay the same edit over it."""
     c = wt / "tests" / "conftest.py"
     text = c.read_text(encoding="utf-8")
-    if "def whole_file" in text:
+    if "use_template" in text:
         return
-    if "        if tpl is None:\n            build()\n" not in text:
+    old = "        tpl = template(\"world\", name)\n        if tpl is None:\n            build()\n"
+    if old not in text:
         print("  warning: tests/conftest.py has no world() build to mark; worlds count for the first test only")
         return
-    text = text.replace("        if tpl is None:\n            build()\n", "        if tpl is None:\n            with whole_file():\n                build()\n")
-    text = text.replace("def template(kind: str, key)", WHOLE_FILE + "def template(kind: str, key)", 1)
+    text = text.replace(old, "        tpl = template(\"world\", name)\n        rec = sys.modules.get(\"recorder\")\n        if rec:\n"
+                        "            rec.use_template(f\"world:{name}\")\n        if tpl is None:\n"
+                        "            with rec.template_build(f\"world:{name}\") if rec else contextlib.nullcontext():\n                build()\n")
     if "import contextlib" not in text:
         text = text.replace("import atexit\n", "import atexit\nimport contextlib\n", 1)
     c.write_text(text, encoding="utf-8")
 
 
 def record_map(run: Runner, work: Path, base: str) -> Path:
-    out = work / f"map2-{base[:9]}.json"
+    out = work / f"map3-{base[:9]}.json"
     if out.exists():
         return out
     wt = worktree(work / f"base-{base[:9]}", base)

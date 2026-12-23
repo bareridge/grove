@@ -9,6 +9,7 @@ test only, so the test stands for its whole file.
 xdist workers start with that environment, so each records for itself. Without TESTMAP_DIR it does nothing.
 """
 import os
+import sys
 
 import pytest
 
@@ -17,11 +18,25 @@ import recorder
 ACTIVE = bool(os.environ.get("TESTMAP_DIR"))
 
 
+def warn(message: str) -> None:
+    """A warning in the log (a GitHub annotation); recording is an extra, it never fails the run."""
+    print(f"::warning::execution map: {message}", file=sys.stderr)
+
+
 def pytest_configure(config):
-    if ACTIVE and not recorder.SUPPORTED:
-        raise pytest.UsageError("the execution map needs Python 3.12+ (sys.monitoring)")
-    if ACTIVE and not recorder._fd >= 0:  # sitecustomize starts it in every process that has this folder on PYTHONPATH
-        recorder.start()
+    global ACTIVE
+    if not ACTIVE:
+        return
+    if not recorder.SUPPORTED:
+        ACTIVE = False
+        warn(f"not recording: Python {sys.version_info[0]}.{sys.version_info[1]} has no sys.monitoring (3.12+)")
+        return
+    try:
+        if recorder._fd < 0:  # sitecustomize starts it in every process that has this folder on PYTHONPATH
+            recorder.start()
+    except Exception as e:
+        ACTIVE = False
+        warn(f"not recording: {type(e).__name__}: {e}")
 
 
 def shared_state(item) -> bool:
@@ -38,7 +53,10 @@ def pytest_runtest_protocol(item, nextitem):
     if not ACTIVE:
         yield
         return
-    recorder.set_test(item.path.relative_to(item.config.rootpath).as_posix() if shared_state(item) else item.nodeid)
+    try:
+        recorder.set_test(item.path.relative_to(item.config.rootpath).as_posix() if shared_state(item) else item.nodeid)
+    except Exception:
+        pass
     try:
         yield
     finally:

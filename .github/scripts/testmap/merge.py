@@ -30,11 +30,22 @@ def build(raw: Path, root: Path) -> dict:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from recorder import unescape
     funcs: dict[str, set[str]] = {}
+    uses: dict[str, set[str]] = {}  # template -> the tests that used it
     for p in sorted(raw.glob("*.tsv")):
         for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split("\t")
-            if len(parts) == 3:
+            if len(parts) != 3:
+                continue
+            if parts[1] == "@template":
+                uses.setdefault(parts[2], set()).add(unescape(parts[0]))
+            else:
                 funcs.setdefault(f"{parts[1]}::{parts[2]}", set()).add(unescape(parts[0]))
+    for key, ts in list(funcs.items()):  # what a template's build ran counts for every test that used the template
+        for tid in [x for x in ts if x.startswith("template:")]:
+            ts.discard(tid)
+            ts |= uses.get(tid[len("template:"):], set())
+        if not ts:
+            del funcs[key]
     if not funcs:
         raise SystemExit(f"nothing recorded in {raw}")
     ids = sorted({t for ts in funcs.values() for t in ts})

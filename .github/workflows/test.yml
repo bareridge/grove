@@ -78,7 +78,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_BRANCH: ${{ github.base_ref }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: uv run python .github/scripts/select_tests.py "origin/$BASE_BRANCH" --event "$EVENT" --base-branch "$BASE_BRANCH" --labels "$LABELS" --map testmap.json --github-output "$GITHUB_OUTPUT"
+        run: uv run python .github/scripts/select_tests.py "origin/$BASE_BRANCH" --event "$EVENT" --base-branch "$BASE_BRANCH" --labels "$LABELS" --map testmap.json --args-file "$RUNNER_TEMP/pytest-args.txt" --github-output "$GITHUB_OUTPUT"
       # The engine's tests run against the fixture pack in tests/pack (conftest lays it beside each sandbox's grove.py).
       - name: the rest of the tests
         if: ${{ steps.select.outputs.mode != 'none' }}
@@ -86,17 +86,18 @@ jobs:
         shell: bash
         env:
           MODE: ${{ steps.select.outputs.mode }}
-          FILES: ${{ steps.select.outputs.files }}
+          ARGS_FILE: ${{ runner.temp }}/pytest-args.txt
           RECORD: ${{ github.event_name != 'pull_request' }}
         run: |
           if [ "$MODE" = subset ]; then
-            uv run pytest $FILES -o faulthandler_timeout=240
-          elif [ "$RECORD" = true ]; then
-            # the recorder rides along on PYTHONPATH (sitecustomize.py), so every grove subprocess records too
-            export TESTMAP_DIR="$RUNNER_TEMP/testmap-raw" TESTMAP_ROOT="$GITHUB_WORKSPACE" PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/testmap"
-            uv run pytest -p pytest_testmap --ignore=tests/contract -o faulthandler_timeout=240
-            unset PYTHONPATH
-            uv run python .github/scripts/testmap/merge.py "$TESTMAP_DIR" testmap.json
+            uv run pytest "@$ARGS_FILE" -o faulthandler_timeout=240  # whole files and single test ids, a file: Windows limits a command line
+          elif [ "$RECORD" = true ] && PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/testmap" uv run python -c "import pytest_testmap"; then
+            # The map is an extra: a recorder that cannot load runs the plain suite, a Python without sys.monitoring
+            # records nothing (a warning), and a merge that fails warns; only a failing TEST fails the job.
+            # The recorder rides along on PYTHONPATH (sitecustomize.py), so every grove subprocess records too.
+            TESTMAP_DIR="$RUNNER_TEMP/testmap-raw" TESTMAP_ROOT="$GITHUB_WORKSPACE" PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/testmap" \
+              uv run pytest -p pytest_testmap --ignore=tests/contract -o faulthandler_timeout=240
+            uv run python .github/scripts/testmap/merge.py "$RUNNER_TEMP/testmap-raw" testmap.json || echo "::warning::no execution map was saved: the merge failed"
           else
             uv run pytest --ignore=tests/contract -o faulthandler_timeout=240
           fi

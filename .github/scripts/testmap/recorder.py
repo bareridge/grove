@@ -18,6 +18,7 @@ A line is `<test>\t<module file>\t<qualname>` (tabs and newlines in a test id es
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 
@@ -91,3 +92,23 @@ def set_test(name: str | None) -> None:
         os.environ.pop("TESTMAP_TEST", None)
     else:
         os.environ["TESTMAP_TEST"] = name
+
+
+def use_template(name: str) -> None:
+    """This test uses the template `name` (built once per process, copied into every sandbox that asks): it gets
+    whatever functions the build ran, recorded once under template_build, whichever test happened to build it."""
+    if _fd >= 0 and test is not None and (test, "@template", name) not in _seen:
+        _seen.add((test, "@template", name))
+        os.write(_fd, f"{escape(test)}\t@template\t{name}\n".encode())
+
+
+@contextlib.contextmanager
+def template_build(name: str):
+    """Around the build of template `name`: what runs, in this process and in the subprocesses it starts, is
+    recorded for the template, not for the test that is building it."""
+    saved = test
+    set_test(f"template:{name}")
+    try:
+        yield
+    finally:
+        set_test(saved)
