@@ -111,8 +111,25 @@ def test_changed_constant_reaches_the_functions_that_use_it(tmp_path):
 
 
 def test_a_constant_used_when_the_module_loads_is_full(tmp_path):
-    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("LIMIT = 3", "LIMIT = 4") + "\nDOUBLE = LIMIT * 2\n"})
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("LIMIT = 3", "LIMIT = 4") + "\nprint(LIMIT)\n"})
     assert r["mode"] == "full" and "runs when the module loads" in r["why"][0]
+
+
+def test_a_constant_built_from_a_changed_one_passes_the_change_on(tmp_path):
+    base = BASE["lib.py"] + "\nDOUBLE = LIMIT * 2\n\n\ndef twice():\n    return DOUBLE\n"
+    BASE["lib.py"], saved = base, BASE["lib.py"]
+    try:
+        m = dict(MAP, funcs={**MAP["funcs"], "lib.py::twice": [2]})
+        r = pick(tmp_path, {"lib.py": base.replace("LIMIT = 3", "LIMIT = 4")}, testmap=m, neighbors=False)
+    finally:
+        BASE["lib.py"] = saved
+    sub(r, "tests/test_app.py", "tests/test_lib.py", "tests/test_other.py")  # helper uses LIMIT; twice uses DOUBLE
+
+
+def test_a_variable_named_like_a_function_is_no_neighbour(tmp_path):
+    src = BASE["app.py"].replace("def unrelated():\n    return 5", "def unrelated():\n    helper = 5\n    return helper")
+    r = pick(tmp_path, {"app.py": src})
+    assert "tests/test_lib.py" not in r["files"]  # `helper` there is a local, not a call of lib.helper
 
 
 def test_a_changed_function_no_test_executes_is_full(tmp_path):

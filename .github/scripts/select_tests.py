@@ -216,64 +216,74 @@ def repo_modules(root: Path, names) -> dict[str, tuple[ast.Module, list[Unit]]]:
 
 
 def call_targets(node: ast.AST, stems: set[str]) -> set[str]:
-    """Names a piece of code calls or uses as `name`, `self.name`, `cls.name` or `<module>.name`."""
+    """Names a piece of code CALLS as `name(...)`, `self.name(...)`, `cls.name(...)` or `<module>.name(...)`."""
     out = set()
     for n in ast.walk(node):
-        if isinstance(n, ast.Name):
-            out.add(n.id)
-        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and (n.value.id in ("self", "cls") or n.value.id in stems):
-            out.add(n.attr)
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name):
+                out.add(f.id)
+            elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and (f.value.id in ("self", "cls") or f.value.id in stems):
+                out.add(f.attr)
     return out
 
 
 def neighbors_of(keys: set[str], mods: dict) -> dict[str, str]:
-    """{caller or callee key: the changed key it neighbours}, for the functions whose simple name is defined once
-    in the repo (a name defined twice cannot say which one a call means; the map already holds every test that
-    ran the changed function itself)."""
+    """{caller or callee key: the changed key it neighbours}, for the top-level functions and methods whose simple
+    name is defined once in the repo (a name defined twice cannot say which one a call means; the map already
+    holds every test that ran the changed function itself). A nested function is no neighbour: its parent is."""
     by_name: dict[str, list[str]] = {}
-    node_of: dict[str, tuple[ast.AST, str]] = {}
+    node_of: dict[str, ast.AST] = {}
     for rel, (tree, us) in mods.items():
         for u in us:
             if u.kind == "func":
                 k = f"{rel}::{u.qualname}"
                 by_name.setdefault(u.name, []).append(k)
-                node_of[k] = (u.node, rel)
+                node_of[k] = u.node
     stems = {Path(r).stem for r in mods}
     out: dict[str, str] = {}
     for key in sorted(keys):
         if key not in node_of:
             continue
-        node, rel = node_of[key]
-        name = key.rsplit(".", 1)[-1]
-        for callee in sorted(call_targets(node, stems)):  # callees
+        name = node_of[key].name  # type: ignore[attr-defined]
+        for callee in sorted(call_targets(node_of[key], stems)):  # callees
             hit = by_name.get(callee, [])
-            if len(hit) == 1 and hit[0] != key:
+            if len(hit) == 1 and hit[0] != key and "<locals>" not in hit[0]:
                 out.setdefault(hit[0], key)
         if len(by_name.get(name, [])) == 1:  # callers
-            for k, (n2, _) in node_of.items():
-                if k != key and name in call_targets(n2, stems | {Path(rel).stem}):
+            for k, n2 in node_of.items():
+                if k != key and "<locals>" not in k and name in call_targets(n2, stems):
                     out.setdefault(k, key)
     return out
 
 
-def constant_users(consts: set[str], mods: dict) -> tuple[set[str], str | None]:
-    """(function keys that use any of the names, a reason when one is used while a module loads)."""
+def constant_users(consts: set[str], mods: dict) -> tuple[set[str], set[str], str | None]:
+    """(function keys that use any of the names, the names with those derived from them, a reason when one is used
+    by code that runs while a module loads). A module-level assignment built from a changed name changes that
+    name's value too (`ORDER = [SECTIONS...]`): its own users follow."""
+    names = set(consts)
+    grown = True
+    while grown:
+        grown = False
+        for rel, (tree, us) in mods.items():
+            scopes = [tree.body] + [u.node.body for u in us if u.kind == "class"]
+            for body in scopes:
+                for s in body:
+                    if isinstance(s, (*FUNC, ast.ClassDef, ast.Import, ast.ImportFrom)):
+                        continue
+                    bound = bound_names(s)
+                    used = names & refs(getattr(s, "value", None) or s)
+                    if bound and used and not bound <= names:
+                        names |= bound
+                        grown = True
+                    elif used and not bound:
+                        return set(), names, f"{', '.join(sorted(used))} is used by {rel}:{s.lineno}, which runs when the module loads"
     users: set[str] = set()
     for rel, (tree, us) in mods.items():
         for u in us:
-            if u.kind == "func" and consts & refs(u.node):
+            if u.kind == "func" and names & refs(u.node):
                 users.add(f"{rel}::{u.qualname}")
-        scopes = [(tree.body, None)] + [(u.node.body, u) for u in us if u.kind == "class"]
-        for body, owner in scopes:
-            for s in body:
-                if isinstance(s, (*FUNC, ast.ClassDef)):
-                    continue
-                if bound_names(s) and consts & bound_names(s) and not consts & refs(getattr(s, "value", s) or s):
-                    continue  # the statement that defines it
-                hit = consts & refs(s)
-                if hit and not isinstance(s, (ast.Import, ast.ImportFrom)):
-                    return users, f"{', '.join(sorted(hit))} is used by {rel}:{s.lineno}, which runs when the module loads"
-    return users, None
+    return users, names, None
 
 
 # ---- the selection ---------------------------------------------------------------------------------------------
@@ -437,7 +447,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     for k, why in sorted(keys.items()):
         add(k, f"executes {k} ({why})")
     if names:
-        users, loads = constant_users(names, mods)
+        users, names, loads = constant_users(names, mods)
         if loads:
             return full(loads)
         tests = tests or test_texts(root)
