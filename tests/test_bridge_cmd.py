@@ -602,5 +602,5 @@ def test_logs_prints_the_last_20000_bytes_from_a_whole_line(tmp_path, monkeypatc
     log.write_text("first\n" + "x" * 25000 + "\nlast line\n", encoding="utf-8")  # the cut falls inside the long line
     monkeypatch.setattr(gb, "LOG", log)
     gb.logs(None, SimpleNamespace(follow=False))
-    assert capsys.readouterr().out == "last line\n"
+    assert capsys.readouterr().out.splitlines() == ["last line"]  # print ends a line with \r\n on Windows
 
