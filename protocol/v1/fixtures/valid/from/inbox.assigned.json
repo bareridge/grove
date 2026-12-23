@@ -1,0 +1,14 @@
+{
+  "t": "inbox.assigned",
+  "id": 42,
+  "file": "20261213093000-1a2b-report.pdf",
+  "grove": "local",
+  "repo": "demo",
+  "folder": "quick-Thing",
+  "path": "/home/me/dev/demo/quick-Thing/.grove/attachments/20261213093001-9f3c-report.pdf",
+  "relative": ".grove/attachments/20261213093001-9f3c-report.pdf",
+  "name": "20261213093001-9f3c-report.pdf",
+  "bytes": 48211,
+  "type": "application/pdf",
+  "image": false
+}

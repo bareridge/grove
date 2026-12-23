@@ -8,7 +8,7 @@ It is a contract like grove's JSON: the bridge and its clients change independen
 
 Where this file and the code disagree, the code is right and this file has a bug.
 
-Contents: [Connecting](#connecting) · [Messages](#messages) · [The bridge itself](#the-bridge-itself) · [Sessions and panes](#sessions-and-panes) · [The live pane view](#the-live-pane-view) · [Keys and text](#keys-and-text) · [Attachments](#attachments) · [Chat](#chat) · [Spaces](#spaces) · [The Grove board](#the-grove-board) · [Grove actions](#grove-actions) · [Epics](#epics) · [Tickets and repos](#tickets-and-repos) · [Notifications](#notifications) · [Secrets](#secrets) · [The vault](#the-vault) · [Schedules](#schedules) · [MCP](#mcp) · [Share links](#share-links) · [Updates](#updates) · [Replies and errors](#replies-and-errors) · [HTTP endpoints](#http-endpoints) · [Versioning](#versioning) · [Errors and edge cases](#errors-and-edge-cases) · [Building a client](#building-a-client)
+Contents: [Connecting](#connecting) · [Messages](#messages) · [The bridge itself](#the-bridge-itself) · [Sessions and panes](#sessions-and-panes) · [The live pane view](#the-live-pane-view) · [Keys and text](#keys-and-text) · [Attachments](#attachments) · [Chat](#chat) · [Spaces](#spaces) · [The Grove board](#the-grove-board) · [Grove actions](#grove-actions) · [Epics](#epics) · [Tickets and repos](#tickets-and-repos) · [Inbox](#inbox) · [Notifications](#notifications) · [Secrets](#secrets) · [The vault](#the-vault) · [Schedules](#schedules) · [MCP](#mcp) · [Share links](#share-links) · [Updates](#updates) · [Replies and errors](#replies-and-errors) · [HTTP endpoints](#http-endpoints) · [Versioning](#versioning) · [Errors and edge cases](#errors-and-edge-cases) · [Building a client](#building-a-client)
 
 ## Connecting
 
@@ -1220,6 +1220,80 @@ It fails safe. A grove without `grove schedule` is asked again only every 30 min
 ### `schedules.approve` (to the bridge)
 
 `id?`, `grove?: string` (required when the bridge serves more than one grove), `run: number`, `decision?: "approve" | "deny"` (default `approve`). Runs `grove schedule approve|deny <run>`; an approval carries on with the run's next steps (which may start an agent, so it can take a while). Answered by `ok`, or `error` with grove's reason (`Run #7 is not waiting for an answer.`).
+
+## Inbox
+
+*The `inbox` extension.* Files shared from the phone to this machine through Tailscale's own file sending (Taildrop: the Android share sheet's Tailscale target, or `tailscale file cp` from another device). The bridge receives them into one folder, tells the phones what arrived, and the user, in a client, picks the agent a file is for: only then is it copied into that worktree as an [attachment](#attachments). Sending the other way is `grove send` (a command of grove's, not a message here).
+
+**Off unless the machine turns it on.** Without `GM_INBOX=1` (grove's `config.json`: `"bridge": {"inbox": true}`) the extension isn't loaded, `bridge.extensions` doesn't list `inbox`, the messages below are `unknown message`, and Taildrop is left entirely to whoever uses it. Taildrop has one inbox per machine, so turning this on takes it over: the bridge runs `tailscale file get --wait --loop` into a folder of its own, and what that command takes out of Tailscale's inbox is the bridge's from then on. Turning it off (and restarting the bridge) gives the inbox back; what is not yet fetched stays in Tailscale's inbox for whatever uses it next. Needs Tailscale's command line, and the user to be the Tailscale operator (`sudo tailscale set --operator=$USER`, once).
+
+**Where, and what a file becomes.** `GM_INBOX_DIR` (default `~/.grove/inbox`, mode `0700`). Tailscale writes into `.incoming/` there; the bridge takes a file out of it only once it has stopped growing, and moves it into the folder under a name of its own making: `<yyyymmddHHMMSS>-<4 random characters>-<name>`, where `<name>` is the sent name made safe (only letters, digits, `.`, `_` and `-` are kept; never a leading dot; at most 100 characters; a name that is nothing but that becomes `file`). Nothing is ever overwritten and a name never reaches outside the folder. The file is mode `0600` (never executable), and only a regular file is taken: a link, a folder or a device is deleted from `.incoming/`.
+
+**Data from outside.** A file that arrives is never opened, run, rendered or given to an agent by the bridge. Not by MCP, not by a notification, not because of its name or type. The only way it reaches an agent is `inbox.assign`, which a client sends when the user picks a worktree for it, and which copies it as an attachment (so an attachment's rules apply: images, PDFs and text, up to 10 MB; anything else is refused and stays here).
+
+**Limits.** `GM_INBOX_MAX_FILE_MB` (default 100) for one file and `GM_INBOX_MAX_MB` (default 1000) for the folder. A file over either is deleted at once instead of kept (the sender still has it), and the phone is told so. Files older than `GM_INBOX_DAYS` (default 14) are deleted while the inbox is on; turning it off deletes nothing. When the disk's free space is under `GM_INBOX_MIN_FREE_MB` (default 500), or Tailscale fails writing (a full disk), the bridge stops receiving and says so in `state` (`low-disk`): files then wait in Tailscale's own inbox, not lost, and it tries again every minute.
+
+**Several bridges on one machine.** Only one receives: `.lock` in the inbox folder names the bridge process that does. Another bridge reports `state: "other-bridge"` and looks again every minute (a lock whose process is gone is taken over). **Grove or the bridge not running:** files wait in Tailscale's inbox and are fetched when the bridge starts. **A bridge stopped while a file arrives:** what was in `.incoming/` is finished (or deleted, when it is not a file the bridge takes) at the next start; nothing half-written is ever listed.
+
+**Told to phones.** Each file that is taken is an agent message to the paired phones (the [mobile extension's](#agent-messages), `kind: "agent"`): title `File received: <name>`, body its size, tag `inbox:<file>`. No contents ever.
+
+`InboxFile`: `file: string` (its name in the folder, and its id in every message below), `name: string` (the name as sent, made safe), `bytes: number`, `type: string` (what the bytes are by sniffing, never by name: `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `application/pdf`, `text/plain`, else `application/octet-stream`), `image: boolean`, `at: number` (ms since the epoch, when it was taken).
+
+### `inbox.watch` (to the bridge)
+
+`id?`. Answered by `inbox`, and the connection gets a new `inbox` whenever the folder or `state` changes, until `inbox.unwatch` or it closes.
+
+```json
+{"t":"inbox.watch","id":40}
+```
+
+### `inbox.unwatch` (to the bridge)
+
+`id?`. Stops the updates. Answered by `ok`.
+
+```json
+{"t":"inbox.unwatch","id":41}
+```
+
+### `inbox` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any?` | The `inbox.watch`'s, on its answer only |
+| `state` | `string` | `receiving`, `other-bridge` (another bridge on this machine has the inbox), `low-disk` (waiting for space), or `error` (`reason` says why: no Tailscale, not the operator) |
+| `reason` | `string?` | Why, when `state` is not `receiving` |
+| `files` | `InboxFile[]` | Newest first |
+| `bytes` | `number` | Their total size |
+| `limit` | `number` | The folder's limit in bytes (`GM_INBOX_MAX_MB`) |
+| `maxFile` | `number` | The limit for one file, in bytes |
+
+```json
+{"t":"inbox","id":40,"state":"receiving","files":[{"file":"20261213093000-1a2b-report.pdf","name":"report.pdf","bytes":48211,"type":"application/pdf","image":false,"at":1797154200000}],"bytes":48211,"limit":1048576000,"maxFile":104857600}
+```
+
+### `inbox.assign` (to the bridge)
+
+`id?`, `file: string` (an `InboxFile`'s `file`), `grove?: string` (required when the bridge serves more than one), `repo: string`, `folder: string` (the worktree, as [`files.upload`](#filesupload-to-the-bridge) names it). The user's choice, never the bridge's: copies the file as an attachment in that worktree (the inbox keeps its own copy until `inbox.remove`). Answered by `inbox.assigned`, or `error`: `No such file in the inbox.`, `That worktree isn't on the board.`, `Which grove? This bridge serves more than one.`, and `files.upload`'s refusals for the file's type, size and the worktree's folder.
+
+```json
+{"t":"inbox.assign","id":42,"file":"20261213093000-1a2b-report.pdf","grove":"local","repo":"demo","folder":"quick-Thing"}
+```
+
+### `inbox.assigned` (from the bridge)
+
+`id?`, `file: string`, and [`files.uploaded`](#filesuploaded-from-the-bridge)'s fields (`grove`, `repo`, `folder`, `path`, `relative`, `name`, `bytes`, `type`, `image`).
+
+```json
+{"t":"inbox.assigned","id":42,"file":"20261213093000-1a2b-report.pdf","grove":"local","repo":"demo","folder":"quick-Thing","path":"/home/me/dev/demo/quick-Thing/.grove/attachments/20261213093001-9f3c-report.pdf","relative":".grove/attachments/20261213093001-9f3c-report.pdf","name":"20261213093001-9f3c-report.pdf","bytes":48211,"type":"application/pdf","image":false}
+```
+
+### `inbox.remove` (to the bridge)
+
+`id?`, `file: string`. Deletes the file from the inbox. Answered by `ok` (also when it was already gone); `error` `No such file in the inbox.` only for a name that is not a file name.
+
+```json
+{"t":"inbox.remove","id":43,"file":"20261213093000-1a2b-report.pdf"}
+```
 
 ## Previews
 

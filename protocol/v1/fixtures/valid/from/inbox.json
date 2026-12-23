@@ -1,0 +1,18 @@
+{
+  "t": "inbox",
+  "id": 40,
+  "state": "receiving",
+  "files": [
+    {
+      "file": "20261213093000-1a2b-report.pdf",
+      "name": "report.pdf",
+      "bytes": 48211,
+      "type": "application/pdf",
+      "image": false,
+      "at": 1797154200000
+    }
+  ],
+  "bytes": 48211,
+  "limit": 1048576000,
+  "maxFile": 104857600
+}

@@ -3,7 +3,7 @@
     grove bridge setup --allow you@example.com   check Bun and herdr, bun install, write the settings, install and start the service
     grove bridge status | logs [-f] | restart | uninstall
 
-The settings are a "bridge" section of config.json (allow, name, port, previews,
+The settings are a "bridge" section of config.json (allow, name, port, previews, inbox,
 vault, channel, groves); a GM_* variable in the environment wins over it. The service runs
 `grove bridge run`, which turns the section into variables and keeps `bun bridge/main.ts`
 going: it starts it again when it exits, and when grove's checkout moves (a pull, an
@@ -31,7 +31,7 @@ NAME = "grove-bridge"
 PORT = 7341
 # config.json's "bridge" key -> the bridge's variable. A bool is "1"/"0"; a list is joined with commas,
 # except "groves" which is serialized as JSON.
-SETTINGS = {"allow": "GM_ALLOW_USERS", "name": "GM_NAME", "port": "GM_PORT", "previews": "GM_PREVIEW",
+SETTINGS = {"allow": "GM_ALLOW_USERS", "name": "GM_NAME", "port": "GM_PORT", "previews": "GM_PREVIEW", "inbox": "GM_INBOX",
             "vault": "GM_VAULT", "channel": "GM_UPDATE_CHANNEL", "groves": "GM_GROVES"}
 GROVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$")
 LOG = Path.home() / ".grove" / "bridge.log"
