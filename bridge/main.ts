@@ -22,7 +22,7 @@ let announce: ((n: any) => void) | undefined;
 let announceMcp: ((n: any) => void) | undefined;
 if (withMobile) {
   const m = await import("./mobile");
-  const make = m.mobile(m.mobileConfigFromEnv(env));
+  const make = m.mobile(m.mobileConfigFromEnv(env, cfg.channel));
   extensions.push((host) => {
     const x = make(host);
     announce = (n) => (x as unknown as { notifier: { announce(n: unknown): void } }).notifier.announce(n);
