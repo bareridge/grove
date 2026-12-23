@@ -10,8 +10,8 @@ The device is --to, else config.json's "send": {"device": "<name>"}, else the on
 the tailnet. With several candidates grove asks for one and never guesses. Only devices of
 the same Tailscale user are ever offered or accepted.
 
-An agent may send a build, a report or a log. grove refuses (always) files that look like
-secrets, and (unless the user runs it by hand, at a terminal) links that leave the worktree
+An agent may send a build, a report or a log. grove refuses files that look like
+secrets (an agent never gets past that; by hand the user may confirm a suspicious name), and (unless the user runs it by hand, at a terminal) links that leave the worktree
 and anything outside it. A file over "send": {"maxMB": 50} asks for a yes first (grove approve).
 
 This is a guard against mistakes, not a wall: a program running as the user can call `tailscale` itself.
@@ -101,11 +101,11 @@ def check_file(arg: str, cwd: Path, by_hand: bool, roots: list[Path] | None = No
             pass
     except OSError as e:
         raise SendError(f"{arg} cannot be read here ({e.strerror or type(e).__name__}); nothing was sent.") from None
-    for p in (given, real):
+    for p in dict.fromkeys((given, real)):  # a link and its target are each asked about
         why = looks_secret(p)
         if why:
             if by_hand and confirm is not None and confirm(f"{why}. Send it anyway?"):
-                break
+                continue
             raise SendError(f"Not sent: {why}. Secrets go through grove secret, never as a file."
                             + (" Only the user may send it, by hand." if not by_hand else ""), EXIT_REFUSED)
     if not by_hand:
@@ -233,7 +233,8 @@ def send_file(arg: str, config: dict, to: str = "", note: str = "", approve=None
         if say:
             say(f"{real.name} is {human(size)}, over the {human(limit)} limit: waiting for your approval.")
         # The file's name stays in the detail: the title has a length limit and a name can be long.
-        approve(f"Send a {human(size)} file to {name}", f"{real.name}: tailscale file cp {real} {name}:", say=say)
+        detail = f"{real.name}: tailscale file cp {real} {name}:"
+        approve(f"Send a {human(size)} file to {name}", detail if len(detail) <= 500 else detail[:499] + "…", say=say)
     if say:
         say(f"Sending {real.name} ({human(size)}) to {name}...")
     out = tailscale(["file", "cp", str(real), f"{device.get('DNSName') or name}:"])

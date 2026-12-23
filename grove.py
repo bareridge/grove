@@ -13267,7 +13267,7 @@ def cmd_notify(a) -> None:
 
 def send_roots() -> list[Path]:
     """The worktrees an agent's `grove send` may send from: the one this herdr pane was opened in, when grove
-    knows it (the pane's workspace is that worktree's own); otherwise every worktree grove made (a base clone's
+    knows it (the pane's workspace is that worktree's own); otherwise (outside herdr) every worktree grove made (a base clone's
     main folder, and a repo grove does not know, are never among them)."""
     trees = [(r, p) for r, p, _ in board_trees(board_repos())]
     if os.environ.get("HERDR_ENV") == "1" and os.environ.get("HERDR_PANE_ID"):
@@ -13280,6 +13280,7 @@ def send_roots() -> list[Path]:
                 return mine
         except (HerdrError, KeyError, TypeError, ValueError):
             pass
+        return []  # in a pane grove cannot place: no worktree is allowed, never another agent's
     return [p for _, p in trees]
 
 

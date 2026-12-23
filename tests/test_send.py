@@ -269,7 +269,7 @@ def test_roots_are_the_panes_own_worktree_when_known(grove_mod, monkeypatch, tmp
     monkeypatch.setenv("HERDR_PANE_ID", "p1")
     assert grove_mod.send_roots() == [b]  # not the other agent's worktree
     monkeypatch.setenv("HERDR_PANE_ID", "unknown")
-    assert grove_mod.send_roots() == [a, b]  # pane not found: every worktree grove made
+    assert grove_mod.send_roots() == []  # in a pane grove cannot place: nothing is allowed
     monkeypatch.delenv("HERDR_ENV")
     assert grove_mod.send_roots() == [a, b]  # never the base clone's main folder or an unknown repo
 
@@ -291,3 +291,33 @@ def test_a_refused_approval_is_one_line_and_its_exit_code(grove_mod, fake, tree,
     assert e.value.code == 20
     assert "Denied on the phone." in capsys.readouterr().err
     assert fake["calls"]() == []
+
+
+def test_by_hand_a_link_and_its_target_are_each_asked_about(fake, tree):
+    if WIN:
+        pytest.skip("symlinks need a privilege on Windows")
+    (tree / "vault-notes.md").write_text("x")
+    (tree / "notes.md").symlink_to(tree / "vault-notes.md")
+    (tree / "plain.md").write_text("x")
+    (tree / "vault-link.md").symlink_to(tree / "plain.md")
+    asked = []
+    assert run(fake, tree, "notes.md", by_hand=True, confirm=lambda q: asked.append(q) or True) == "Phone"
+    assert len(asked) == 1  # only the target looks suspicious
+    asked.clear()
+    (tree / "vault-a.md").write_text("x")
+    (tree / "vault-b.md").symlink_to(tree / "vault-a.md")
+    run(fake, tree, "vault-b.md", by_hand=True, confirm=lambda q: asked.append(q) or True)
+    assert len(asked) == 2
+
+
+def test_long_path_keeps_the_approval_detail_short(fake, tree):
+    deep = tree
+    for _ in range(12):
+        deep = deep / ("d" * 45)
+    deep.mkdir(parents=True) if not WIN else None
+    if WIN:
+        pytest.skip("long paths are limited on Windows")
+    (deep / "big.bin").write_bytes(b"x" * 2048)
+    got = []
+    run(fake, tree, str(deep / "big.bin"), config={"maxMB": 0}, approve=lambda w, d, say=None: got.append(d))
+    assert len(got[0]) <= 500
