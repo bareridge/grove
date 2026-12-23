@@ -174,7 +174,7 @@ def main(argv=None) -> int:
                 verdict = "a selected test FAILED" if r.returncode else "NO selected test failed"
                 hit = re.match(r"(?:FAILED|ERROR) (tests/[^:\s]+)", failed[0]) if failed else None
                 via = next((w.split(": ", 1)[1] for w in res["why"] if hit and w.startswith(hit.group(1) + ":")), "")
-                via = "selected because: " + (via if via.startswith("executes") else via + " (not by the map)") if via else ""
+                via = ("by the map" if "executes" in via else "only as a changed test") + ": " + via if via else ""
                 print(f"   break {k}: {verdict} {failed[0] if failed else ''} [{via}]")
                 broke.append((n, k, bool(r.returncode), f"{failed[0] if failed else ''} [{via}]"))
     print("\nPR    state   mode: files / tests  (with callers+callees)         | changed functions only")

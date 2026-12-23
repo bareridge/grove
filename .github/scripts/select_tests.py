@@ -348,7 +348,12 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         def old_source(rel):
             return None
     lines_of = diff_lines(diff)
-    picked: dict[str, str] = {}
+    picked: dict[str, list[str]] = {}
+
+    def note(test: str, why: str) -> None:
+        if why not in picked.setdefault(test, []):
+            picked[test].append(why)
+
     keys: dict[str, str] = {}  # changed function key -> why it changed
     consts: dict[str, set[str]] = {}  # rel -> constant names changed
     tests = None
@@ -363,7 +368,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             tests = tests or test_texts(root)
             for t, (_, tree) in tests.items():
                 if reads_file(checkout_reads(tree)[0], rel):
-                    picked.setdefault(t, f"reads {rel} (changed)")
+                    note(t, f"reads {rel} (changed)")
             touched = True
             continue
         if matches(rel, INFRA):
@@ -375,18 +380,18 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             if not named:
                 return full(f"{rel} is not Python and no test reads it")
             for t in named:
-                picked.setdefault(t, f"reads {rel} (changed)")
+                note(t, f"reads {rel} (changed)")
             touched = True
             continue
         if TESTS.match(rel):  # a test module others import (fixtures, helpers): its importers run too, gone or not
             stem = Path(rel).stem
             if path.is_file():
-                picked[rel] = "changed itself"
+                note(rel, "changed itself")
             for t in sorted(root.joinpath("tests").glob("test_*.py")):
                 tr = t.relative_to(root).as_posix()
                 tt = parse(t.read_text(encoding="utf-8", errors="replace"))
                 if tr != rel and tt is not None and stem in imports(tt):
-                    picked.setdefault(tr, f"imports {stem} (changed)")
+                    note(tr, f"imports {stem} (changed)")
             continue
         if rel.startswith("tests/"):
             return full(f"{rel} is test support code")
@@ -394,7 +399,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         tests = tests or test_texts(root)
         for tn, (_, ttree) in tests.items():
             if reads_file(checkout_reads(ttree)[0], rel):
-                picked.setdefault(tn, f"reads {rel} (changed)")
+                note(tn, f"reads {rel} (changed)")
         if testmap is None:
             return full(map_problem or "there is no execution map")
         old = old_source(rel)
@@ -442,7 +447,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         for i in funcs.get(key, []):
             t = files[i]
             if (root / t).is_file():
-                picked.setdefault(t, why)
+                note(t, why)
 
     for k, why in sorted(keys.items()):
         add(k, f"executes {k} ({why})")
@@ -459,7 +464,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         for t, (text, tree) in tests.items():
             if tree is not None and names & refs(tree):
                 found = True
-                picked.setdefault(t, f"uses {', '.join(sorted(names & refs(tree)))} (changed)")
+                note(t, f"uses {', '.join(sorted(names & refs(tree)))} (changed)")
         if not found:
             return full(f"{', '.join(sorted(names))} (changed) is used by no executed function and no test")
     if neighbors and keys:
@@ -470,13 +475,13 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         tests = tests or test_texts(root)
         for tn, (_, ttree) in tests.items():
             if checkout_reads(ttree)[1]:
-                picked.setdefault(tn, "scans every file of the checkout")
+                note(tn, "scans every file of the checkout")
     for t in unknown:
         if (root / t).is_file():
-            picked.setdefault(t, "not in the execution map, or changed since it was recorded")
+            note(t, "not in the execution map, or changed since it was recorded")
     if not picked:
         return {"mode": "none", "files": [], "why": ["no changed code needs tests beyond tests/contract"], "changed": sorted(keys)}
-    return {"mode": "subset", "files": sorted(picked), "why": [f"{t}: {w}" for t, w in sorted(picked.items())], "changed": sorted(keys)}
+    return {"mode": "subset", "files": sorted(picked), "why": [f"{t}: {'; '.join(w[:3])}" for t, w in sorted(picked.items())], "changed": sorted(keys)}
 
 
 def refs_of(mods: dict, key: str) -> set[str]:
