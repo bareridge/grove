@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -559,3 +560,27 @@ def test_bridge_logs_follow_restarts_after_a_rotation(monkeypatch, tmp_path, cap
     with pytest.raises(KeyboardInterrupt):
         gb.logs(None, type("A", (), {"follow": True})())
     assert "fresh" in capsys.readouterr().out
+
+
+def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
+    """The writer is a child that got the log as stdout, as the bridge and the runners do: after
+    rotation its next line lands at the new end of the file, not at its old offset (no NULs)."""
+    import grove
+    log = tmp_path / "bridge.log"
+    script = ("import sys,time\n"
+              "for i in range(60):\n"
+              "    print('line', i, 'x' * 40, flush=True)\n"
+              "    time.sleep(0.05)\n")
+    with grove.open_log_append(log) as out:
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=out, stderr=out)
+        rotated = 0
+        while child.poll() is None:
+            rotated += grove.rotate_log(log, cap=600, keep=2)
+            time.sleep(0.1)
+        child.wait()
+    assert rotated >= 2
+    for name in ("bridge.log", "bridge.log.1", "bridge.log.2"):
+        data = (tmp_path / name).read_bytes()
+        assert b"\x00" not in data, name
+    assert log.stat().st_size <= 600 + 100
+    assert b"line 59" in log.read_bytes()

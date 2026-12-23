@@ -446,7 +446,7 @@ def run_bridge(g, a) -> None:
     while True:
         at = head()
         g.rotate_log(LOG)
-        with LOG.open("ab") as out:
+        with g.open_log_append(LOG) as out:
             subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=HERE, stdout=out, stderr=out)
             p = subprocess.Popen(["bun", "bridge/main.ts"], cwd=HERE, env=env, stdout=out, stderr=out)
             while p.poll() is None and head() == at:

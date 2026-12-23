@@ -6304,7 +6304,9 @@ LOG_KEEP = 2               # rotated copies kept beside the current file: name.l
 
 def rotate_log(path, cap: int = LOG_CAP, keep: int = LOG_KEEP) -> bool:
     """Size-capped rotation by copy and truncate, so a process that holds the file open in append mode
-    (a detached runner, the bridge) keeps writing to it and nothing is reopened. True if it rotated."""
+    (a detached runner, the bridge) keeps writing to it and nothing is reopened. True if it rotated.
+    Lines written between the copy and the truncate are lost. The writer's file must be one that
+    always appends (open_log_append): a plain Windows handle keeps its old offset after the truncate."""
     path = Path(path)
     try:
         if path.stat().st_size <= cap:
@@ -6320,6 +6322,32 @@ def rotate_log(path, cap: int = LOG_CAP, keep: int = LOG_KEEP) -> bool:
         return True
     except OSError:  # a log is never worth failing over
         return False
+
+
+def open_log_append(path):
+    """A binary file object on a log, every write of which goes to the file's current end, for the
+    process that writes it and for a child that gets it as stdout/stderr. On Linux and macOS that is
+    append mode, which a child inherits. On Windows a child does not inherit Python's append flag
+    and would keep its old offset after rotate_log truncates the file (NULs fill the gap), so the
+    handle is opened with FILE_APPEND_DATA and without FILE_WRITE_DATA: Windows then appends
+    whatever the offset. Shared for read, write and delete, so rotate_log can copy and truncate."""
+    path = str(path)
+    if os.name != "nt":
+        return open(path, "ab")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    FILE_APPEND_DATA, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x7, 4, 0x80
+    h = k32.CreateFileW(path, FILE_APPEND_DATA, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_APPEND | os.O_BINARY if hasattr(os, "O_BINARY") else os.O_APPEND), "ab")
+
+
 # The reaper's clocks; GROVE_REAP_POLL / GROVE_REAP_SETTLE shorten them (the tests do).
 REAP_POLL = float(os.environ.get("GROVE_REAP_POLL") or 1.0)  # seconds between holder checks; 5x after the first ten minutes
 REAP_HERDR_SETTLE = float(os.environ.get("GROVE_REAP_SETTLE") or 5.0)  # herdr: at least this long, and two idle reads in a row, before closing
@@ -6451,7 +6479,7 @@ def remove_on_close(repo: str, base: Path, path: Path, plan: dict, step_label: s
     log.parent.mkdir(parents=True, exist_ok=True)
     args = [sys.executable, os.path.abspath(__file__), "_reap", json.dumps(job)]
     rotate_log(log)
-    with open(log, "a", encoding="utf-8") as out:
+    with open_log_append(log) as out:
         kw = dict(cwd=base, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
             p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
@@ -9060,7 +9088,7 @@ def queue_ensure_runner() -> None:
     log.parent.mkdir(parents=True, exist_ok=True)
     rotate_log(log)
     args = [sys.executable, os.path.abspath(__file__), "queue", "run", "--watch"]
-    with open(log, "a", encoding="utf-8") as out:
+    with open_log_append(log) as out:
         kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
             p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
