@@ -26,7 +26,7 @@ const exchange = (path: string, req: string, slow = false) =>
     const got: Buffer[] = [];
     c.on("connect", () => c.write(req));
     c.on("data", (d) => {
-      got.push(d);
+      got.push(d as Buffer);
       if (slow) (c.pause(), setTimeout(() => c.resume(), 1));
     });
     c.on("end", () => resolve({ text: Buffer.concat(got).toString("utf8"), closed: true }));

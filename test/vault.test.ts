@@ -359,7 +359,7 @@ const slowAsk = (path: string, msg: unknown) =>
     const c = connect(path);
     const got: Buffer[] = [];
     c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
-    c.on("data", (d) => (got.push(d), c.pause(), setTimeout(() => c.resume(), 1)));
+    c.on("data", (d) => (got.push(d as Buffer), c.pause(), setTimeout(() => c.resume(), 1)));
     c.on("end", () => resolve(JSON.parse(Buffer.concat(got).toString("utf8"))));
     c.on("error", reject);
   });

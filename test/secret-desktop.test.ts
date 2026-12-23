@@ -231,7 +231,7 @@ const slowRead = (path: string, msg: unknown, onLine?: (l: any) => void) =>
     let seen = "";
     c.on("connect", () => c.write(JSON.stringify(msg) + "\n"));
     c.on("data", (d) => {
-      got.push(d);
+      got.push(d as Buffer);
       if (onLine && d.length < 1000) {
         seen += d;
         let i;
