@@ -406,8 +406,11 @@ def test_progress_without_a_newline_is_not_silence(tmp_path, sent):
     try:
         now = time.time()
         gs.console_look(None, s, c, st, now)
+        # Start both clocks at 0.0, not at `now`: where the clock ticks coarsely (Windows) the progress can be stamped
+        # with the very same time as `now`, and "later than now" would then never hold.
+        c.last = st["last"] = 0.0
         append(log, "....")
-        assert wait_for(lambda: c.last > now)
+        assert wait_for(lambda: c.last > 0.0)
         assert gs.console_look(None, s, c, st, c.last + 200) == []
         assert len(gs.console_look(None, s, c, st, c.last + 400)) == 1
     finally:
