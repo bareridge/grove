@@ -1,28 +1,34 @@
 """CI's test selector: which tests/test_*.py a pull request needs (test.yml).
 
-For a pull request targeting `edge`, the diff against the base is mapped the way
-grove_review.build_context maps it: the changed files and the symbols
-(functions, classes, module-level constants) inside them, then one degree out:
+For a pull request targeting `edge`, the tests are picked by what they EXECUTE, not by what words they
+mention. An edge run records an execution map (.github/scripts/testmap/): for every function of the top-level
+modules, the test files that ran it, the `grove` subprocesses the tests start included. A pull request then
+runs:
 
-  - callers and callees: repo functions that mention a changed symbol, and the
-    repo-defined names a changed function mentions;
-  - importing modules: repo modules that import a changed module;
-  - tests: every tests/test_*.py that imports one of those modules, names one
-    of those symbols, or names one of those modules' files (`grove_review.py`).
+  - every test file that executed a function the diff changes or removes (`grove.py::Grove.run`);
+  - the tests that executed a direct caller or callee of one, when the name resolves to one function only;
+  - for a changed module-level constant (or import), the tests that executed a function using the name, or use
+    it themselves;
+  - every test file the pull request changes, and every test file the map has not seen, or saw at another
+    version (a test added to edge after the map was recorded);
+  - for a changed non-Python file, the tests that name the file (`install.sh` -> tests/test_install_scripts.py).
 
 tests/contract always runs, on its own, and is never part of the selection.
 
-It falls back to the FULL suite (mode=full) when
-  - the event is not a pull request to `edge` (a push, a release PR to main,
-    workflow_call from release.yml),
+The FULL suite runs (mode=full) when the selector cannot tell, and says why:
+  - the event is not a pull request to `edge` (a push, a release PR to main, workflow_call),
   - the PR carries the `full-ci` label,
+  - there is no execution map, or the map does not line up with the PR's base (a top-level module differs
+    from the version the map was recorded at, another OS or map format),
   - shared test or build infrastructure changed (INFRA),
-  - a changed file is not Python (and not Markdown/docs), or is gone,
-  - a changed Python line cannot be tied to a symbol, or
-  - a changed source file matches no test at all.
+  - a changed file is Markdown the skills pin, or a non-Python file no test names, or a Python file the map
+    does not cover (not a top-level module), or gone,
+  - a changed line is module-level or class-level code that is not a constant or an import, or a constant
+    used when the module loads,
+  - a changed function existed at the base and no test executes it.
 
     python .github/scripts/select_tests.py <base-ref> --event pull_request --base-branch edge --labels "a,b"
-        [--github-output FILE]
+        [--map testmap.json] [--github-output FILE] [--json FILE]
 
 prints why each test file was picked (or why the suite is full), and writes
 `mode=full|subset|none` and `files=<space separated>` to --github-output.
@@ -32,20 +38,21 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import json
+import platform
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-from grove_review import changed_lines, python_symbols  # noqa: E402  (the review bot's own diff reading)
 
+MAP_VERSION = 1
 INFRA = ["tests/conftest.py", "pyproject.toml", "uv.lock", ".github/workflows/test.yml", ".github/scripts/select_tests.py",
-         "constraints.txt", "tests/fake_board.py", "tests/pack/*", "tests/userspace.py"]
+         ".github/scripts/testmap/*", "constraints.txt", "tests/fake_board.py", "tests/pack/*", "tests/userspace.py"]
 IGNORED = ["docs/*", "tests/contract/*"]  # docs pin nothing; the contract always runs
-SKIP_DIRS = {".venv", "node_modules", ".git", "__pycache__"}
 TESTS = re.compile(r"^tests/test_[^/]*\.py$")
+FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def matches(path: str, patterns: list[str]) -> bool:
@@ -59,8 +66,15 @@ def git(*args: str) -> str:
     return r.stdout
 
 
+def parse(text: str) -> ast.Module | None:
+    try:
+        return ast.parse(text)
+    except SyntaxError:
+        return None
+
+
 def refs(node: ast.AST) -> set[str]:
-    """Every name a piece of code mentions: variables, attributes, called functions."""
+    """Every name a piece of code mentions: variables and attributes."""
     out = set()
     for n in ast.walk(node):
         if isinstance(n, ast.Name):
@@ -80,25 +94,63 @@ def imports(tree: ast.AST) -> set[str]:
     return out
 
 
-def parse(text: str) -> ast.Module | None:
-    try:
-        return ast.parse(text)
-    except SyntaxError:
-        return None
+# ---- reading a diff -------------------------------------------------------------------------------------------
 
-
-def removed_names(diff: str) -> dict[str, set[str]]:
-    """{path: names} of the functions, classes and top-level constants a diff removes or rewrites: gone from
-    the new side, so only the diff still has them."""
-    out: dict[str, set[str]] = {}
-    path = None
+def diff_lines(diff: str) -> dict[str, dict[str, set[int]]]:
+    """{path: {"new": added line numbers, "old": removed line numbers}} from a -U0 diff; a path is the new side's
+    (the old side's for a deleted file)."""
+    out: dict[str, dict[str, set[int]]] = {}
+    old_path = path = None
+    o = n = 0
     for line in diff.splitlines():
-        if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+        if line.startswith("--- "):
+            old_path = line[6:] if line.startswith("--- a/") else None
+        elif line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else old_path
+            if path:
+                out.setdefault(path, {"new": set(), "old": set()})
+        elif line.startswith("@@") and path:
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            o, n = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        elif path and line.startswith("+") and not line.startswith("+++"):
+            out[path]["new"].add(n)
+            n += 1
         elif path and line.startswith("-") and not line.startswith("---"):
-            m = re.match(r"-\s*(?:async\s+)?(?:def|class)\s+(\w+)", line) or re.match(r"-([A-Za-z_]\w*)\s*(?::[^=]*)?=[^=]", line)
-            if m:
-                out.setdefault(path, set()).add(m.group(1))
+            out[path]["old"].add(o)
+            o += 1
+    return out
+
+
+# ---- the functions of a module ----------------------------------------------------------------------------------
+
+class Unit:
+    """A function (or a class) of a module: its qualified name as Python reports it (co_qualname), and its span."""
+
+    def __init__(self, node: ast.AST, qualname: str, kind: str):
+        self.node, self.qualname, self.kind = node, qualname, kind
+        decorators = [d.lineno for d in getattr(node, "decorator_list", [])]
+        self.start = min([node.lineno] + decorators)  # type: ignore[attr-defined]
+        self.end = node.end_lineno or node.lineno  # type: ignore[attr-defined]
+        self.name = node.name  # type: ignore[attr-defined]
+
+
+def units(tree: ast.Module) -> list[Unit]:
+    out: list[Unit] = []
+
+    def walk(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, FUNC):
+                u = Unit(child, prefix + child.name, "func")
+                out.append(u)
+                walk(child, u.qualname + ".<locals>.")
+            elif isinstance(child, ast.ClassDef):
+                u = Unit(child, prefix + child.name, "class")
+                out.append(u)
+                walk(child, u.qualname + ".")
+            elif not isinstance(child, ast.Lambda):
+                walk(child, prefix)
+
+    walk(tree, "")
     return out
 
 
@@ -106,98 +158,122 @@ class Unmappable(Exception):
     pass
 
 
-def changed_names(rel: str, text: str, lines: set[int]) -> set[str]:
-    """The symbols of one changed source file the changed lines touch; Unmappable when a line is in none."""
-    tree = parse(text)
-    if tree is None:
-        raise Unmappable(f"{rel} does not parse")
-    names: set[str] = set()
+def bound_names(stmt: ast.stmt) -> set[str] | None:
+    """The names a constant-like statement defines (an assignment or an import), or None for any other statement."""
+    if isinstance(stmt, ast.Assign):
+        return {n.id for t in stmt.targets for n in ast.walk(t) if isinstance(n, ast.Name)}
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return {stmt.target.id}
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return {(a.asname or a.name).split(".")[0] for a in stmt.names}
+    return None
+
+
+def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple[set[str], set[str]]:
+    """(function qualnames, constant names) the given lines of one module touch. Unmappable for a line in code
+    that is neither: module-level or class-level code other than a constant or an import."""
+    funcs: set[str] = set()
+    consts: set[str] = set()
     for n in sorted(lines):
-        hit = [s for s in python_symbols(text) if s["start"] <= n <= s["end"]]
-        if hit:  # the innermost symbol, and every enclosing class/function (a method changes its class's behaviour)
-            names.update(s["name"] for s in hit)
+        inside = [u for u in us if u.start <= n <= u.end]
+        fn = [u for u in inside if u.kind == "func"]
+        if fn:
+            funcs.add(max(fn, key=lambda u: u.start).qualname)  # the innermost
             continue
-        top = [s for s in tree.body if s.lineno <= n <= (s.end_lineno or s.lineno)]
-        if not top:
-            continue  # a comment or blank line between statements
-        s = top[0]
-        if isinstance(s, ast.Assign):
-            names.update(t.id for t in s.targets if isinstance(t, ast.Name))
-        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
-            names.add(s.target.id)
-        elif isinstance(s, (ast.Import, ast.ImportFrom)):
-            names.update((a.asname or a.name).split(".")[0] for a in s.names)
-        elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
-            continue  # a module docstring
-        else:
-            raise Unmappable(f"{rel}:{n} is module-level code ({type(s).__name__}), not a symbol")
-    return names
+        # a class body, or the module itself: the statement directly in it that holds the line
+        scope = max(inside, key=lambda u: u.start).node if inside else tree
+        stmt = next((s for s in getattr(scope, "body", []) if s.lineno <= n <= (s.end_lineno or s.lineno)), None)
+        if stmt is None:
+            if inside and n < min(s.lineno for s in scope.body):  # type: ignore[attr-defined]
+                raise Unmappable(f"{rel}:{n} is a class header")
+            continue  # a comment or a blank line between statements
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue  # a docstring
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue  # its own span was found above; a class's blank lines
+        names = bound_names(stmt)
+        if names is None:
+            raise Unmappable(f"{rel}:{n} is module-level code ({type(stmt).__name__}), not a function or a constant")
+        consts |= names
+    return funcs, consts
 
 
-def repo_sources(root: Path) -> dict[str, tuple[str, ast.Module]]:
+# ---- the repo's functions, for callers, callees and constants ------------------------------------------------
+
+def repo_modules(root: Path, names) -> dict[str, tuple[ast.Module, list[Unit]]]:
     out = {}
-    for p in sorted(root.rglob("*.py")):
-        rel = p.relative_to(root).as_posix()
-        if SKIP_DIRS & set(p.relative_to(root).parts) or rel.startswith("tests/"):
+    for rel in sorted(names):
+        p = root / rel
+        if not p.is_file():
             continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        tree = parse(text)
+        tree = parse(p.read_text(encoding="utf-8", errors="replace"))
         if tree is not None:
-            out[rel] = (text, tree)
+            out[rel] = (tree, units(tree))
     return out
 
 
-def defined(tree: ast.Module) -> set[str]:
-    return {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+def call_targets(node: ast.AST, stems: set[str]) -> set[str]:
+    """Names a piece of code calls or uses as `name`, `self.name`, `cls.name` or `<module>.name`."""
+    out = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and (n.value.id in ("self", "cls") or n.value.id in stems):
+            out.add(n.attr)
+    return out
 
 
-def one_degree(rel: str, names: set[str], sources: dict) -> tuple[set[str], set[str]]:
-    """(names, modules) one degree out of a changed file's changed names."""
-    stem = Path(rel).stem
-    all_names, modules = set(names), {stem}
-    text, tree = sources[rel]
-    # callees: repo-defined names a changed function mentions
-    repo_defined = set().union(*(defined(t) for _, t in sources.values()))
-    for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in names:
-            all_names |= refs(n) & repo_defined
-    for other, (otext, otree) in sources.items():
-        if other == rel:
+def neighbors_of(keys: set[str], mods: dict) -> dict[str, str]:
+    """{caller or callee key: the changed key it neighbours}, for the functions whose simple name is defined once
+    in the repo (a name defined twice cannot say which one a call means; the map already holds every test that
+    ran the changed function itself)."""
+    by_name: dict[str, list[str]] = {}
+    node_of: dict[str, tuple[ast.AST, str]] = {}
+    for rel, (tree, us) in mods.items():
+        for u in us:
+            if u.kind == "func":
+                k = f"{rel}::{u.qualname}"
+                by_name.setdefault(u.name, []).append(k)
+                node_of[k] = (u.node, rel)
+    stems = {Path(r).stem for r in mods}
+    out: dict[str, str] = {}
+    for key in sorted(keys):
+        if key not in node_of:
             continue
-        if stem in imports(otree):
-            modules.add(Path(other).stem)  # importing modules
-        for n in ast.walk(otree):  # callers: a function that mentions a changed name
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and names & refs(n):
-                all_names.add(n.name)
-                modules.add(Path(other).stem)
-    for n in ast.walk(tree):  # callers in the same file
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name not in names and names & refs(n):
-            all_names.add(n.name)
-    return all_names, modules
+        node, rel = node_of[key]
+        name = key.rsplit(".", 1)[-1]
+        for callee in sorted(call_targets(node, stems)):  # callees
+            hit = by_name.get(callee, [])
+            if len(hit) == 1 and hit[0] != key:
+                out.setdefault(hit[0], key)
+        if len(by_name.get(name, [])) == 1:  # callers
+            for k, (n2, _) in node_of.items():
+                if k != key and name in call_targets(n2, stems | {Path(rel).stem}):
+                    out.setdefault(k, key)
+    return out
 
 
-def test_matches(tests: dict[str, tuple[str, ast.Module | None]], names: set[str], modules: set[str]) -> dict[str, str]:
-    """{test file: why} for the tests that import one of the modules or name one of the names."""
-    found = {}
-    for rel, (text, tree) in tests.items():
-        why = None
-        imp = imports(tree) & modules if tree else set()
-        if imp:
-            why = f"imports {', '.join(sorted(imp))}"
-        else:
-            files = [m for m in sorted(modules) if f"{m}.py" in text]
-            word = [n for n in sorted(names) if re.search(rf"\b{re.escape(n)}\b", text)]
-            if files:
-                why = f"names {files[0]}.py"
-            elif word:
-                why = "names " + ", ".join(word[:4]) + (", ..." if len(word) > 4 else "")
-        if why:
-            found[rel] = why
-    return found
+def constant_users(consts: set[str], mods: dict) -> tuple[set[str], str | None]:
+    """(function keys that use any of the names, a reason when one is used while a module loads)."""
+    users: set[str] = set()
+    for rel, (tree, us) in mods.items():
+        for u in us:
+            if u.kind == "func" and consts & refs(u.node):
+                users.add(f"{rel}::{u.qualname}")
+        scopes = [(tree.body, None)] + [(u.node.body, u) for u in us if u.kind == "class"]
+        for body, owner in scopes:
+            for s in body:
+                if isinstance(s, (*FUNC, ast.ClassDef)):
+                    continue
+                if bound_names(s) and consts & bound_names(s) and not consts & refs(getattr(s, "value", s) or s):
+                    continue  # the statement that defines it
+                hit = consts & refs(s)
+                if hit and not isinstance(s, (ast.Import, ast.ImportFrom)):
+                    return users, f"{', '.join(sorted(hit))} is used by {rel}:{s.lineno}, which runs when the module loads"
+    return users, None
 
+
+# ---- the selection ---------------------------------------------------------------------------------------------
 
 def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
     out = {}
@@ -208,10 +284,12 @@ def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
 
 
 def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_request", base_branch: str = "edge",
-           labels: tuple[str, ...] = ()) -> dict:
-    """{"mode": full|subset|none, "files": [...], "why": [lines]}."""
+           labels: tuple[str, ...] = (), testmap: dict | None = None, map_problem: str | None = None,
+           unknown: tuple[str, ...] = (), old_source=None, neighbors: bool = True) -> dict:
+    """{"mode": full|subset|none, "files": [...], "why": [lines], "changed": [function keys]}.
+    old_source(rel) is the base's text of a file (None: it did not exist)."""
     def full(reason: str) -> dict:
-        return {"mode": "full", "files": [], "why": [f"full suite: {reason}"]}
+        return {"mode": "full", "files": [], "why": [f"full suite: {reason}"], "changed": []}
 
     root = Path(root)
     if event != "pull_request":
@@ -220,19 +298,21 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         return full(f"the pull request targets {base_branch}, not edge")
     if "full-ci" in labels:
         return full("the full-ci label")
-    lines_of = changed_lines(diff)
-    gone = removed_names(diff)
+    if old_source is None:
+        def old_source(rel):
+            return None
+    lines_of = diff_lines(diff)
     picked: dict[str, str] = {}
-    sources = None
+    keys: dict[str, str] = {}  # changed function key -> why it changed
+    consts: dict[str, set[str]] = {}  # rel -> constant names changed
     tests = None
     for rel in changed:
         if matches(rel, IGNORED):
             continue
         if rel.endswith(".md") and rel.startswith(("dev/", "claude/")):  # the skills and dev/CLAUDE.md pin grove calls, read by many tests
             return full(f"{rel} is pinned Markdown (the skills and dev/ are part of the contract)")
-        if rel.endswith(".md"):  # Markdown some test reads (README.md, dev/CLAUDE.md): the tests naming the file run
-            if tests is None:
-                tests = test_texts(root)
+        if rel.endswith(".md"):  # Markdown some test reads (README.md): the tests naming the file run
+            tests = tests or test_texts(root)
             base = Path(rel).name
             for t, (text, _) in tests.items():
                 if base in text:
@@ -241,8 +321,15 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         if matches(rel, INFRA):
             return full(f"{rel} is shared test/build infrastructure")
         path = root / rel
-        if not rel.endswith(".py"):
-            return full(f"{rel} is not Python")
+        if not rel.endswith(".py"):  # a file a test names (install.sh); none does: the suite
+            tests = tests or test_texts(root)
+            base = Path(rel).name
+            named = [t for t, (text, _) in tests.items() if base in text]
+            if not named:
+                return full(f"{rel} is not Python and no test names it")
+            for t in named:
+                picked.setdefault(t, f"names {base} (changed)")
+            continue
         if TESTS.match(rel):  # a test module others import (fixtures, helpers): its importers run too, gone or not
             stem = Path(rel).stem
             if path.is_file():
@@ -253,31 +340,119 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
                 if tr != rel and tt is not None and stem in imports(tt):
                     picked.setdefault(tr, f"imports {stem} (changed)")
             continue
-        if not path.is_file():
-            return full(f"{rel} is gone, its dependents cannot be mapped")
         if rel.startswith("tests/"):
             return full(f"{rel} is test support code")
-        if sources is None:
-            sources = repo_sources(root)
-            tests = tests or test_texts(root)
-        if rel not in sources:
+        # a source module: looked up in the execution map
+        if testmap is None:
+            return full(map_problem or "there is no execution map")
+        old = old_source(rel)
+        gone = not path.is_file()
+        if "/" in rel or rel not in testmap["modules"]:
+            if old is None and not gone:
+                continue  # a brand-new module: only changed tests and changed callers can run it, and they are picked
+            return full(f"{rel} is not a module the execution map covers")
+        if gone:  # every function it had, from the map
+            ks = [k for k in testmap["funcs"] if k.startswith(rel + "::")]
+            if not ks:
+                return full(f"{rel} is gone and no test executed it")
+            for k in ks:
+                keys[k] = "removed with its module"
+            continue
+        new_tree = parse(path.read_text(encoding="utf-8", errors="replace"))
+        old_tree = parse(old) if old is not None else None
+        if new_tree is None or (old is not None and old_tree is None):
             return full(f"{rel} does not parse")
-        if not lines_of.get(rel):
+        lines = lines_of.get(rel)
+        if not lines or not (lines["new"] or lines["old"]):
             return full(f"the diff has no readable changed lines for {rel}")
         try:
-            names = changed_names(rel, sources[rel][0], lines_of[rel]) | gone.get(rel, set())
+            new_f, new_c = locate(rel, new_tree, units(new_tree), lines["new"])
+            old_f, old_c = locate(rel, old_tree, units(old_tree), lines["old"]) if old_tree else (set(), set())
         except Unmappable as e:
             return full(str(e))
-        all_names, modules = one_degree(rel, names, sources)
-        found = test_matches(tests, all_names, modules)
-        found.pop(rel, None)
+        existing = {u.qualname for u in units(old_tree)} if old_tree else set()
+        for q in sorted(new_f | old_f):
+            keys[f"{rel}::{q}"] = "changed" if q in new_f else "removed"
+        consts.setdefault(rel, set()).update(new_c | old_c)
+        for q in sorted(new_f | old_f):  # a changed function that existed and that no test executes
+            k = f"{rel}::{q}"
+            if q in existing and k not in testmap["funcs"]:
+                return full(f"{k} is executed by no test")
+    names = set().union(*consts.values()) if consts else set()
+    if keys or names:
+        if testmap is None:
+            return full(map_problem or "there is no execution map")
+        mods = repo_modules(root, testmap["modules"])
+    funcs = testmap["funcs"] if testmap else {}
+    files = testmap["test_files"] if testmap else []
+
+    def add(key: str, why: str) -> None:
+        for i in funcs.get(key, []):
+            t = files[i]
+            if (root / t).is_file():
+                picked.setdefault(t, why)
+
+    for k, why in sorted(keys.items()):
+        add(k, f"executes {k} ({why})")
+    if names:
+        users, loads = constant_users(names, mods)
+        if loads:
+            return full(loads)
+        tests = tests or test_texts(root)
+        found = False
+        for k in sorted(users):
+            if k in funcs:
+                found = True
+                add(k, f"executes {k}, which uses {', '.join(sorted(names & refs_of(mods, k)))}")
+        for t, (text, tree) in tests.items():
+            if tree is not None and names & refs(tree):
+                found = True
+                picked.setdefault(t, f"uses {', '.join(sorted(names & refs(tree)))} (changed)")
         if not found:
-            return full(f"no test matches {rel} ({', '.join(sorted(names)) or 'no symbols'})")
-        for t, why in found.items():
-            picked.setdefault(t, f"{why} (via {rel})")
+            return full(f"{', '.join(sorted(names))} (changed) is used by no executed function and no test")
+    if neighbors and keys:
+        for k, of in sorted(neighbors_of(set(keys), mods).items()):
+            add(k, f"executes {k}, which calls or is called by {of} (changed)")
+    for t in unknown:
+        if (root / t).is_file():
+            picked.setdefault(t, "not in the execution map, or changed since it was recorded")
     if not picked:
-        return {"mode": "none", "files": [], "why": ["no changed code needs tests beyond tests/contract"]}
-    return {"mode": "subset", "files": sorted(picked), "why": [f"{t}: {w}" for t, w in sorted(picked.items())]}
+        return {"mode": "none", "files": [], "why": ["no changed code needs tests beyond tests/contract"], "changed": sorted(keys)}
+    return {"mode": "subset", "files": sorted(picked), "why": [f"{t}: {w}" for t, w in sorted(picked.items())], "changed": sorted(keys)}
+
+
+def refs_of(mods: dict, key: str) -> set[str]:
+    rel, q = key.split("::", 1)
+    for u in mods[rel][1]:
+        if u.qualname == q:
+            return refs(u.node)
+    return set()
+
+
+# ---- does the map line up with the PR's base? ---------------------------------------------------------------
+
+def check_map(testmap: dict, tree: dict[str, str]) -> tuple[str | None, list[str]]:
+    """(why the map cannot be used, the test files to run for being unknown to it), given {path: blob} of the base:
+    the top-level modules must be exactly what the map was recorded at; a test file the map has not seen at this
+    version is not mapped, so it runs."""
+    if testmap.get("version") != MAP_VERSION:
+        return f"the execution map has format {testmap.get('version')}, not {MAP_VERSION}", []
+    if testmap.get("os") != platform.system():
+        return f"the execution map is from {testmap.get('os')}, this is {platform.system()}", []
+    mods = {p: b for p, b in tree.items() if "/" not in p and p.endswith(".py")}
+    for p in sorted(set(mods) | set(testmap["modules"])):
+        if mods.get(p) != testmap["modules"].get(p):
+            return f"{p} at the PR's base is not the version the execution map (commit {testmap['commit'][:9]}) was recorded at", []
+    unknown = sorted(p for p, b in tree.items() if TESTS.match(p) and testmap["test_blobs"].get(p) != b)
+    return None, unknown
+
+
+def base_tree(base_commit: str) -> dict[str, str]:
+    out = {}
+    for line in git("ls-tree", "-r", base_commit).splitlines():
+        meta, path = line.split("\t", 1)
+        out[path] = meta.split()[2]
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -286,21 +461,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--event", default="pull_request")
     ap.add_argument("--base-branch", default="edge")
     ap.add_argument("--labels", default="")
+    ap.add_argument("--map", help="the execution map (testmap/merge.py), when there is one")
+    ap.add_argument("--no-neighbors", action="store_true", help="only the functions the diff changes, not their callers and callees")
     ap.add_argument("--github-output")
+    ap.add_argument("--json", help="write the whole result here")
     a = ap.parse_args(argv)
     labels = tuple(x.strip() for x in a.labels.split(",") if x.strip())
     try:
         changed = git("diff", "--name-only", "--no-renames", f"{a.base}...HEAD").splitlines()
         diff = git("diff", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", f"{a.base}...HEAD")
-        r = select(ROOT, changed, diff, event=a.event, base_branch=a.base_branch, labels=labels)
+        testmap, problem, unknown, old_source = None, "there is no execution map for this run", [], None
+        if a.map and Path(a.map).is_file():
+            try:
+                testmap = json.loads(Path(a.map).read_text(encoding="utf-8"))
+                merge_base = git("merge-base", a.base, "HEAD").strip()
+                problem, unknown = check_map(testmap, base_tree(merge_base))
+                if problem:
+                    testmap = None
+
+                def old_source(rel, _b=merge_base):
+                    try:
+                        return git("show", f"{_b}:{rel}")
+                    except RuntimeError:
+                        return None
+            except (ValueError, KeyError, OSError) as e:
+                testmap, problem = None, f"the execution map is unreadable ({type(e).__name__}: {e})"
+        r = select(ROOT, changed, diff, event=a.event, base_branch=a.base_branch, labels=labels, testmap=testmap,
+                   map_problem=problem, unknown=tuple(unknown), old_source=old_source, neighbors=not a.no_neighbors)
     except Exception as e:  # cannot be mapped safely: the whole suite
-        r = {"mode": "full", "files": [], "why": [f"full suite: selector failed ({type(e).__name__}: {e})"]}
+        r = {"mode": "full", "files": [], "why": [f"full suite: selector failed ({type(e).__name__}: {e})"], "changed": []}
     print(f"test selection: {r['mode']}")
     for line in r["why"]:
         print("  " + line)
     if a.github_output:
         with open(a.github_output, "a", encoding="utf-8") as f:
             f.write(f"mode={r['mode']}\nfiles={' '.join(r['files'])}\n")
+    if a.json:
+        Path(a.json).write_text(json.dumps(r, indent=1), encoding="utf-8")
     return 0
 
 

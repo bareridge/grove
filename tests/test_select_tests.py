@@ -1,5 +1,5 @@
-"""CI's test selector (.github/scripts/select_tests.py): a pull request to edge runs the tests its diff
-reaches, one degree out, and the whole suite when it cannot tell."""
+"""CI's test selector (.github/scripts/select_tests.py): a pull request to edge runs the tests that EXECUTE what its
+diff changes (an execution map recorded on a full run), and the whole suite when it cannot tell."""
 from __future__ import annotations
 
 import importlib.util
@@ -13,8 +13,8 @@ st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 
 BASE = {
-    "lib.py": "LIMIT = 3\n\n\ndef helper(x):\n    return x + LIMIT\n\n\ndef other():\n    return 1\n",
-    "app.py": "import lib\n\n\ndef run():\n    return lib.helper(1)\n\n\ndef unrelated():\n    return 5\n",
+    "lib.py": "LIMIT = 3\n\n\ndef helper(x):\n    return x + LIMIT\n\n\ndef other():\n    return 1\n\n\nclass Box:\n    size = 2\n\n    def grow(self):\n        return self.size + 1\n",
+    "app.py": "import lib\n\n\ndef run():\n    return lib.helper(1)\n\n\ndef unrelated():\n    return 5\n\n\ndef loop():\n    return run() + unrelated()\n",
     "tests/test_lib.py": "import lib\n\n\ndef test_helper():\n    assert lib.helper(1) == 4\n",
     "tests/test_app.py": "import app\n\n\ndef test_run():\n    assert app.run() == 4\n",
     "tests/test_other.py": "def test_x():\n    assert 1\n",
@@ -48,31 +48,114 @@ def repo(tmp_path: Path, change: dict[str, str | None]):
     return tmp_path, changed, git("diff", "--cached", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/")
 
 
-def pick(tmp_path, change, **kw):
+TESTS_ = ["tests/test_app.py", "tests/test_lib.py", "tests/test_other.py"]
+# what the recorder saw: test_lib runs helper and Box.grow; test_app runs run (which calls helper) and unrelated; nothing runs other()
+MAP = {"version": 1, "commit": "c" * 40, "os": __import__("platform").system(), "modules": {"lib.py": "x", "app.py": "y"},
+       "test_blobs": {}, "test_files": TESTS_,
+       "funcs": {"lib.py::helper": [0, 1], "lib.py::Box.grow": [1], "app.py::run": [0], "app.py::unrelated": [0], "app.py::loop": [0]}}
+
+
+def pick(tmp_path, change, testmap=MAP, **kw):
     root, changed, diff = repo(tmp_path, change)
-    return st.select(root, changed, diff, **kw)
+
+    def old(rel):
+        r = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=root, capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else None
+    kw.setdefault("old_source", old)
+    return st.select(root, changed, diff, testmap=testmap, **kw)
 
 
-def test_changed_function_selects_its_tests_and_callers_tests(tmp_path):
-    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")})
-    assert r["mode"] == "subset"
-    assert r["files"] == ["tests/test_app.py", "tests/test_lib.py"]  # lib's own, and app (imports lib, calls helper)
-    assert all("lib.py" in w for w in r["why"])
+def sub(r, *files):
+    assert r["mode"] == "subset", r
+    assert r["files"] == sorted(files), r
 
 
-def test_unrelated_change_keeps_unrelated_tests_out(tmp_path):
-    r = pick(tmp_path, {"app.py": BASE["app.py"].replace("return 5", "return 6")})
-    assert r["mode"] == "subset" and r["files"] == ["tests/test_app.py"]
+def test_changed_function_selects_the_tests_that_executed_it(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")}, neighbors=False)
+    sub(r, "tests/test_app.py", "tests/test_lib.py")  # both ran helper
+    assert r["changed"] == ["lib.py::helper"] and "lib.py::helper" in r["why"][0]
 
 
-def test_changed_constant_reaches_its_users(tmp_path):
+def test_a_test_that_only_mentions_the_name_is_not_selected(tmp_path):
+    BASE["tests/test_words.py"] = "def test_w():\n    helper = 'helper words: lib.helper run'\n"
+    try:
+        r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("x + LIMIT", "x + LIMIT + 1")})
+    finally:
+        BASE.pop("tests/test_words.py")
+    assert "tests/test_words.py" not in r["files"]
+
+
+def test_only_the_function_that_changed_counts(tmp_path):
+    r = pick(tmp_path, {"app.py": BASE["app.py"].replace("return 5", "return 6")}, neighbors=False)
+    sub(r, "tests/test_app.py")
+
+
+def test_a_method_is_found_by_its_qualified_name(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("self.size + 1", "self.size + 2")})
+    sub(r, "tests/test_lib.py")
+    assert r["changed"] == ["lib.py::Box.grow"]
+
+
+def test_callers_and_callees_with_one_definition_are_neighbours(tmp_path):
+    r = pick(tmp_path, {"app.py": BASE["app.py"].replace("lib.helper(1)", "lib.helper(2)")})  # run changed
+    assert "tests/test_app.py" in r["files"]
+    assert "tests/test_lib.py" in r["files"]  # run calls lib.helper, which test_lib executes
+    assert any("calls or is called by" in w for w in r["why"])
+    r = pick(tmp_path / "n", {"app.py": BASE["app.py"].replace("lib.helper(1)", "lib.helper(2)")}, neighbors=False)
+    sub(r, "tests/test_app.py")
+
+
+def test_changed_constant_reaches_the_functions_that_use_it(tmp_path):
     r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("LIMIT = 3", "LIMIT = 4")})
-    assert r["mode"] == "subset" and "tests/test_lib.py" in r["files"] and "tests/test_other.py" not in r["files"]
+    sub(r, "tests/test_app.py", "tests/test_lib.py")  # helper uses LIMIT
+
+
+def test_a_constant_used_when_the_module_loads_is_full(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("LIMIT = 3", "LIMIT = 4") + "\nDOUBLE = LIMIT * 2\n"})
+    assert r["mode"] == "full" and "runs when the module loads" in r["why"][0]
+
+
+def test_a_changed_function_no_test_executes_is_full(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("return 1", "return 2")})
+    assert r["mode"] == "full" and "lib.py::other is executed by no test" in r["why"][0]
+
+
+def test_a_deleted_function_selects_the_tests_that_ran_it(tmp_path):
+    src = BASE["app.py"].replace("def unrelated():\n    return 5\n\n\n", "").replace("unrelated()", "5")
+    r = pick(tmp_path, {"app.py": src}, neighbors=False)
+    assert r["mode"] == "subset" and "tests/test_app.py" in r["files"]
+    assert "app.py::unrelated" in r["changed"]
+
+
+def test_a_line_removed_at_the_end_of_a_function_belongs_to_that_function(tmp_path):
+    src = BASE["lib.py"].replace("        return self.size + 1\n", "        pass\n")
+    r = pick(tmp_path, {"lib.py": src}, neighbors=False)
+    assert r["changed"] == ["lib.py::Box.grow"]
+
+
+def test_a_new_function_needs_no_map_entry(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"] + "\n\ndef fresh():\n    return 9\n"})
+    assert r["mode"] == "none"  # nothing calls it yet; a test that did would be a changed test
+
+
+def test_a_brand_new_module_is_fine(tmp_path):
+    assert pick(tmp_path, {"newmod.py": "def brand_new():\n    return 1\n"})["mode"] == "none"
 
 
 def test_changed_test_runs_itself(tmp_path):
     r = pick(tmp_path, {"tests/test_other.py": "def test_x():\n    assert 2\n"})
-    assert r == {"mode": "subset", "files": ["tests/test_other.py"], "why": ["tests/test_other.py: changed itself"]}
+    assert r == {"mode": "subset", "files": ["tests/test_other.py"], "why": ["tests/test_other.py: changed itself"], "changed": []}
+
+
+def test_a_test_the_map_has_not_seen_runs(tmp_path):
+    r = pick(tmp_path, {"app.py": BASE["app.py"].replace("return 5", "return 6")}, unknown=("tests/test_other.py",), neighbors=False)
+    sub(r, "tests/test_app.py", "tests/test_other.py")
+
+
+def test_no_map_is_full_when_code_changed_but_not_for_docs(tmp_path):
+    r = pick(tmp_path / "a", {"app.py": BASE["app.py"].replace("return 5", "return 6")}, testmap=None, map_problem="x differs")
+    assert r["mode"] == "full" and "x differs" in r["why"][0]
+    assert pick(tmp_path / "b", {"docs/x.md": "y\n"}, testmap=None)["mode"] == "none"
 
 
 def test_docs_only_needs_nothing_beyond_the_contract(tmp_path):
@@ -89,22 +172,28 @@ def test_markdown_a_test_reads_runs_that_test(tmp_path):
     assert r["mode"] == "subset" and r["files"] == ["tests/test_ref.py"]
 
 
+def test_a_non_python_file_runs_the_tests_that_name_it(tmp_path):
+    BASE["tests/test_sh.py"] = "def test_s():\n    open('install.sh')\n"
+    try:
+        sub(pick(tmp_path / "a", {"install.sh": "echo hi\n"}), "tests/test_sh.py")
+        assert pick(tmp_path / "b", {"other.sh": "echo hi\n"})["mode"] == "full"  # no test names it
+    finally:
+        BASE.pop("tests/test_sh.py")
+
+
 def test_pinned_markdown_is_full(tmp_path):
     assert pick(tmp_path / "a", {"dev/CLAUDE.md": "x\n"})["mode"] == "full"
     assert pick(tmp_path / "b", {"claude/skills/s/SKILL.md": "x\n"})["mode"] == "full"
 
 
 def test_infrastructure_is_full(tmp_path):
-    for rel in ("tests/conftest.py", "pyproject.toml", ".github/workflows/test.yml", "uv.lock"):
+    for rel in ("tests/conftest.py", "pyproject.toml", ".github/workflows/test.yml", "uv.lock", ".github/scripts/testmap/merge.py"):
         assert pick(tmp_path / rel.replace("/", "_"), {rel: "changed\n"})["mode"] == "full", rel
 
 
-def test_non_python_file_is_full(tmp_path):
-    assert pick(tmp_path, {"claude/skills/x.txt": "hi\n"})["mode"] == "full"
-
-
-def test_deleted_source_file_is_full(tmp_path):
-    assert pick(tmp_path, {"lib.py": None})["mode"] == "full"
+def test_deleted_source_file_selects_what_ran_it(tmp_path):
+    r = pick(tmp_path, {"lib.py": None})
+    assert r["mode"] == "subset" and "tests/test_lib.py" in r["files"]
 
 
 def test_deleted_test_is_fine(tmp_path):
@@ -116,9 +205,18 @@ def test_module_level_code_is_full(tmp_path):
     assert r["mode"] == "full" and "module-level" in r["why"][0]
 
 
-def test_source_no_test_reaches_is_full(tmp_path):
-    r = pick(tmp_path, {"newmod.py": "def brand_new():\n    return 1\n"})
-    assert r["mode"] == "full" and "no test matches newmod.py" in r["why"][0]
+def test_a_class_header_is_full(tmp_path):
+    r = pick(tmp_path, {"lib.py": BASE["lib.py"].replace("class Box:", "class Box(object):")})
+    assert r["mode"] == "full" and "class header" in r["why"][0]
+
+
+def test_a_python_file_the_map_does_not_cover_is_full(tmp_path):
+    BASE["tools/x.py"] = "def t():\n    return 1\n"
+    try:
+        r = pick(tmp_path, {"tools/x.py": "def t():\n    return 2\n"})
+    finally:
+        BASE.pop("tools/x.py")
+    assert r["mode"] == "full" and "not a module the execution map covers" in r["why"][0]
 
 
 def test_events_branches_and_labels_are_full(tmp_path):
@@ -152,16 +250,19 @@ def test_shared_test_module_runs_its_importers(tmp_path):
             BASE.pop(k)
 
 
-def test_deleted_function_still_selects_its_tests(tmp_path):
-    src = BASE["lib.py"].replace("def other():\n    return 1\n", "")
-    r = pick(tmp_path, {"lib.py": src.rstrip("\n") + "\n"})
-    assert r["mode"] == "subset"
-    # `other` is named by no test: nothing is lost, but the removed name is looked for
-    assert st.removed_names("+++ b/lib.py\n-def other():\n-    return 1\n-LIMIT = 3\n") == {"lib.py": {"other", "LIMIT"}}
+# ---- does the map line up with the base? ----
+
+def test_a_map_that_lines_up_lists_the_tests_it_has_not_seen():
+    m = dict(MAP, modules={"lib.py": "a"}, test_blobs={"tests/test_a.py": "1", "tests/test_b.py": "2"})
+    tree = {"lib.py": "a", "tests/test_a.py": "1", "tests/test_b.py": "changed", "tests/test_new.py": "3", "README.md": "z"}
+    assert st.check_map(m, tree) == (None, ["tests/test_b.py", "tests/test_new.py"])
 
 
-def test_deleted_function_named_by_a_test_selects_that_test(tmp_path):
-    root, changed, diff = repo(tmp_path, {"lib.py": BASE["lib.py"].replace("def other():\n    return 1\n", "")})
-    (root / "tests" / "test_named.py").write_text("def test_n():\n    other = 1  # about other\n")
-    r = st.select(root, changed, diff)
-    assert "tests/test_named.py" in r["files"]
+def test_a_map_recorded_at_another_module_version_does_not_line_up():
+    m = dict(MAP, modules={"lib.py": "a"})
+    problem, _ = st.check_map(m, {"lib.py": "b"})
+    assert "lib.py" in problem and "recorded at" in problem
+    assert st.check_map(m, {"lib.py": "a", "new.py": "q"})[0]  # a module the map never saw
+    assert st.check_map(m, {})[0]  # a module gone from the base
+    assert st.check_map(dict(m, version=99), {"lib.py": "a"})[0]
+    assert st.check_map(dict(m, os="Plan9"), {"lib.py": "a"})[0]
