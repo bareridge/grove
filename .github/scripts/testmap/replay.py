@@ -147,9 +147,52 @@ def break_function(sel, path: Path, qualname: str) -> bool:
     return True
 
 
+# Edits a framework or a name lookup turns into behaviour with no call in the diff: (what, file, old text, new text).
+KINDS = [
+    ("a class constant Textual reads (WrapUp.BINDINGS: no space binding)", "grove_tui.py", 'Binding("space", "tick", "tick"), ', ""),
+    ("a new method of an existing class (WrapUp.on_key)", "grove_tui.py",
+     "    def on_mount(self) -> None:\n        table = self.query_one(DataTable)\n        for label, key in ((\"\", \"tick\"), (\"WHAT\"",
+     "    def on_key(self, event) -> None:\n        raise RuntimeError(\"testmap: a new method\")\n\n    def on_mount(self) -> None:\n        table = self.query_one(DataTable)\n        for label, key in ((\"\", \"tick\"), (\"WHAT\""),
+    ("two constants, one used and one used by nothing (CACHE_NAME, DEFAULT_MAX_AGE)", "grove_update.py", None, None),
+]
+
+
+def kinds(run: Runner, work: Path) -> int:
+    """Edit the current commit in the three ways the selector once missed, select as CI does, run the selection."""
+    base = sh("git", "rev-parse", "HEAD").stdout.strip()
+    map_file = record_map(run, work, base)
+    bad = 0
+    for what, rel, old, new in KINDS:
+        wt = work / f"kinds-{base[:9]}"
+        if wt.exists():
+            sh("git", "worktree", "remove", "--force", wt)
+        worktree(wt, base)
+        path = wt / rel
+        text = path.read_text(encoding="utf-8")
+        if old is None:
+            text = text.replace('CACHE_NAME = "engine-update.json"', 'CACHE_NAME = "engine-update2.json"').replace("DEFAULT_MAX_AGE = 3600", "DEFAULT_MAX_AGE = 3601")
+        else:
+            assert text.count(old) == 1, (what, text.count(old))
+            text = text.replace(old, new)
+        path.write_text(text, encoding="utf-8")
+        sh("git", "-c", "user.name=replay", "-c", "user.email=replay@example.invalid", "commit", "-qam", what, cwd=wt)
+        shutil.copy2(REPO / ".github" / "scripts" / "select_tests.py", wt / ".github" / "scripts" / "select_tests.py")
+        r = select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file, "test")
+        print(f"\n{what}\n  selection: {r['mode']}, {len(r['files'])} whole files, {len(r['ids'])} single tests; {r['why'][0][:160]}")
+        if r["mode"] == "subset":
+            res = run.pytest(wt, [f"@{r['args']}", "-x", "-o", "faulthandler_timeout=240"])
+            failed = [l for l in res.stdout.splitlines() if l.startswith(("FAILED", "ERROR"))][:1]
+            print(f"  run: {'a selected test FAILED' if res.returncode else 'NO selected test failed'} {failed[0][:150] if failed else ''}")
+            bad += not res.returncode
+        else:
+            print("  the full suite would run")
+    return 1 if bad else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("prs", nargs="+", type=int)
+    ap.add_argument("prs", nargs="*", type=int)
+    ap.add_argument("--kinds", action="store_true", help="instead of PRs: edit the current commit in the three ways a framework or a name lookup reaches code without a call (a class constant, a new method, two constants)")
     ap.add_argument("--work", default=str(Path.home() / ".cache" / "grove-testmap-replay"))
     ap.add_argument("--python", default=str(REPO / ".venv" / "bin" / "python"), help="a Python 3.12+ with pytest and pytest-xdist")
     ap.add_argument("--jobs", type=int, default=4)
@@ -162,6 +205,8 @@ def main(argv=None) -> int:
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
     run = Runner(a.python, a.jobs, a.lock)
+    if a.kinds:
+        return kinds(run, work)
     sel = load_selector()
     rows, broke = [], []
     total_cache: dict[str, int] = {}
