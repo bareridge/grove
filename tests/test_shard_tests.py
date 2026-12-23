@@ -110,10 +110,87 @@ def test_junit_seconds_add_up_per_test_file(tmp_path):
 
 
 def test_a_new_file_is_weighed_by_its_count_against_the_recorded_ones():
-    d = {f"tests/test_{c}.py": float(n) for c, n in (("a", 90), ("b", 50), ("c", 40), ("d", 20), ("e", 20))}  # 1 s a test
+    d = {f"tests/test_{c}.py": float(n) for c, n in (("a", 90), ("b", 50), ("c", 40), ("d", 20), ("e", 20))}  # 10 s a test on the average
     out = sh.split(IDS + [f"tests/test_new.py::test_{i}" for i in range(30)], 2, d)  # f: no record; new: 30 tests, no record
     assert any("tests/test_new.py" in s for s in out) and any("tests/test_f.py" in s for s in out)
     # the median recorded file takes 10 s a test, so the new file's 30 tests weigh 300 s: it stands nearly alone
     new_shard = next(s for s in out if "tests/test_new.py" in s)
     assert "tests/test_a.py" not in new_shard
     assert out == sh.split(IDS + [f"tests/test_new.py::test_{i}" for i in range(30)], 2, d)  # stable
+
+
+def test_a_recorded_zero_is_a_record_not_a_missing_one():
+    # test_a is skipped whole on this system (0.0 s recorded): it must weigh nothing, not its count times the median
+    d = {"tests/test_a.py": 0.0, "tests/test_b.py": 10.0, "tests/test_c.py": 8.0, "tests/test_d.py": 4.0, "tests/test_e.py": 4.0, "tests/test_f.py": 2.0}
+    out = sh.split(IDS, 2, d)
+    loads = [sum(d[f] for f in s) for s in out]
+    assert abs(loads[0] - loads[1]) <= 2  # 28 s dealt out as 14 and 14; test_a's 9 tests do not count
+    assert any("tests/test_a.py" in s for s in out)  # and it is still placed
+
+
+@pytest.mark.parametrize("text", ["[]", "3", "null", '{"linux": []}', '{"linux": 5}', '{"linux": {"tests/test_a.py": "slow", "tests/test_b.py": true, "tests/test_c.py": 2}}'])
+def test_durations_of_the_wrong_shape_fall_back_instead_of_failing(tmp_path, text):
+    f = tmp_path / "d.json"
+    f.write_text(text, encoding="utf-8")
+    got = sh.load_durations(f, "linux")
+    assert got in ({}, {"tests/test_c.py": 2.0})
+
+
+def junit(*cases: tuple[str, float]) -> str:
+    return "<testsuites><testsuite>" + "".join(f'<testcase classname="{c}" name="t" time="{t}"/>' for c, t in cases) + "</testsuite></testsuites>"
+
+
+def refresh_world(tmp_path, monkeypatch, reports: dict[str, str], old: dict | None = None):
+    """A scratch repo (tests/test_a.py, test_b.py) and a gh that 'downloads' the given artifacts: name -> junit text."""
+    import json
+    (tmp_path / "tests").mkdir()
+    (tmp_path / ".github").mkdir()
+    for n in ("a", "b"):
+        (tmp_path / "tests" / f"test_{n}.py").write_text("", encoding="utf-8")
+    dur = tmp_path / ".github" / "test-durations.json"
+    if old is not None:
+        dur.write_text(json.dumps(old), encoding="utf-8")
+
+    def fake_run(cmd, **kw):
+        out = Path(cmd[cmd.index("-D") + 1])
+        for name, text in reports.items():
+            (out / name).mkdir()
+            (out / name / "junit.xml").write_text(text, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(sh.subprocess, "run", fake_run)
+    return dur
+
+
+def test_refresh_rewrites_the_systems_it_covers_and_keeps_the_others(tmp_path, monkeypatch):
+    import json
+    old = {"macos": {"tests/test_a.py": 99.0}, "linux": {"tests/test_a.py": 1.0, "tests/test_gone.py": 5.0}}
+    dur = refresh_world(tmp_path, monkeypatch, {
+        "junit-ubuntu-latest-1": junit(("tests.test_a", 1.5), ("tests.test_a.TestK", 0.5)),
+        "junit-ubuntu-latest-2": junit(("tests.test_b", 3.0)),
+    }, old)
+    assert sh.refresh("1", None, dur) == 0
+    data = json.loads(dur.read_text(encoding="utf-8"))
+    assert data["linux"] == {"tests/test_a.py": 2.0, "tests/test_b.py": 3.0}  # summed per file, the vanished file dropped
+    assert data["macos"] == {"tests/test_a.py": 99.0}  # not in this run: the old numbers stay
+
+
+def test_refresh_keeps_a_skipped_file_as_zero(tmp_path, monkeypatch):
+    import json
+    dur = refresh_world(tmp_path, monkeypatch, {"junit-windows-latest-1": junit(("tests.test_a", 0.0), ("tests.test_b", 2.0))})
+    assert sh.refresh("1", None, dur) == 0
+    assert json.loads(dur.read_text(encoding="utf-8"))["windows"] == {"tests/test_a.py": 0.0, "tests/test_b.py": 2.0}
+
+
+@pytest.mark.parametrize("reports", [
+    {"junit-windows-latest-1": junit(("tests.test_a", 1.0)), "junit-windows-latest-3": junit(("tests.test_b", 1.0))},  # shard 2 missing
+    {"junit-windows-latest-1": junit(("tests.test_a", 1.0))},  # the shard that ran test_b never reported
+    {},  # no reports at all
+])
+def test_refresh_refuses_an_incomplete_set_and_leaves_the_file_alone(tmp_path, monkeypatch, reports):
+    import json
+    old = {"windows": {"tests/test_a.py": 7.0, "tests/test_b.py": 8.0}}
+    dur = refresh_world(tmp_path, monkeypatch, reports, old)
+    with pytest.raises(SystemExit):
+        sh.refresh("1", None, dur)
+    assert json.loads(dur.read_text(encoding="utf-8")) == old

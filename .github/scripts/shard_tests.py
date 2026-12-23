@@ -49,9 +49,9 @@ def split(ids: list[str], shards: int, durations: dict[str, float]) -> list[list
     for tid in ids:
         f = tid.split("::", 1)[0]
         files[f] = files.get(f, 0) + 1
-    per_test = [durations[f] / n for f, n in files.items() if durations.get(f)]
+    per_test = [durations[f] / n for f, n in files.items() if durations.get(f)]  # a file skipped whole (0.0) says nothing about a test's cost
     guess = statistics.median(per_test) if per_test else 1.0
-    weight = {f: durations.get(f) or n * guess for f, n in files.items()}
+    weight = {f: durations[f] if f in durations else n * guess for f, n in files.items()}  # a recorded 0.0 is a record: that file is skipped here
     out: list[list[str]] = [[] for _ in range(shards)]
     load = [0.0] * shards
     for f in sorted(files, key=lambda f: (-weight[f], f)):
@@ -76,7 +76,10 @@ def load_durations(path: str | Path | None, system: str | None = None) -> dict[s
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except ValueError:
         return {}
-    return {f: float(x) for f, x in (data.get(system or system_name()) or {}).items() if isinstance(x, (int, float))}
+    table = data.get(system or system_name()) if isinstance(data, dict) else None
+    if not isinstance(table, dict):
+        return {}
+    return {f: float(x) for f, x in table.items() if isinstance(x, (int, float)) and not isinstance(x, bool)}
 
 
 def junit_seconds(xml_files: list[Path], root: Path) -> dict[str, float]:
@@ -101,14 +104,32 @@ def refresh(run_id: str, repo: str | None, path: Path = DURATIONS) -> int:
         if r.returncode:
             sys.exit(f"gh run download failed: {r.stderr.strip()}")
         by_system: dict[str, list[Path]] = {}
+        shards: dict[str, list[int]] = {}
         for d in sorted(Path(tmp).glob("junit-*")):
-            by_system.setdefault(system_name(d.name.split("-", 1)[1]), []).extend(d.glob("*.xml"))
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        for system, files in by_system.items():
-            data[system] = junit_seconds(files, root)
-            print(f"{system}: {len(data[system])} files, {sum(data[system].values()):.0f} s of test time from {len(files)} shard reports")
+            runner, _, n = d.name[len("junit-"):].rpartition("-")
+            system = system_name(runner)
+            by_system.setdefault(system, []).extend(d.glob("*.xml"))
+            shards.setdefault(system, []).append(int(n) if n.isdigit() else 0)
         if not by_system:
             sys.exit("that run left no junit reports (artifacts junit-*)")
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        have = {p.relative_to(root).as_posix() for p in (root / "tests").glob("test_*.py")}
+        new_tables: dict[str, dict[str, float]] = {}
+        for system, files in by_system.items():
+            table = junit_seconds(files, root)
+            ids = sorted(shards[system])
+            if ids != list(range(1, len(ids) + 1)):
+                sys.exit(f"{system}: shard reports {ids} are not 1..{len(ids)}: a shard's report is missing, refusing to replace its numbers")
+            if len(files) < len(ids):
+                sys.exit(f"{system}: {len(ids)} shards but {len(files)} junit files: a report is empty or missing, refusing")
+            if have - set(table):  # a shard that never reported leaves its files uncovered (a skipped file still reports, as 0)
+                sys.exit(f"{system}: no record for {sorted(have - set(table))[:5]}: the run was cut short, refusing to replace the numbers")
+            new_tables[system] = table
+        for system, table in new_tables.items():
+            data[system] = table
+            print(f"{system}: {len(table)} files, {sum(table.values()):.0f} s of test time from {len(by_system[system])} shard reports")
     path.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 
