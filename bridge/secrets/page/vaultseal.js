@@ -174,7 +174,7 @@ export async function finishAnswer(req, step, unsealKey, value, file) {
   // Hybrid (grove-vault-v2) when the request offered `vaultKey2` and this browser has ML-KEM; otherwise exactly as before.
   const kem = req.vaultKey2 && canSealV2() ? req.vaultKey2 : undefined;
   const parts = { key: await sealTo(enc.encode(unsealKey), req.vaultKey, req.id, req.nonce, kem) };
-  // A value is text, or (with `file`: { filename }) the bytes of a file of at most 64 KiB.
+  // A value is text, or (with `file`: { filename }) the bytes of a file of at most 5 MiB.
   if (value !== undefined) parts.value = await sealTo(typeof value === "string" ? enc.encode(value) : value, req.vaultKey, req.id, req.nonce, kem);
   if (step.back) parts.recipient = step.recipient;
   const recipient2 = step.back && step.recipient2 ? step.recipient2 : "";

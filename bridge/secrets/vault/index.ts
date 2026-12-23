@@ -23,7 +23,7 @@ import { fileMeta, hashOf as inputHash, INPUT_VERSION_V2, inputText, NAME, seale
 import { parsePublicKey, verifySignature } from "../keys";
 import { challengeOf, PASSKEY_REFUSED, verifyAssertion } from "../passkey";
 import { Bao, defaultVaultDir, VaultError } from "./bao";
-import { fingerprintOf, hashOf, newVaultKey, openSealed, openSealedV2, passkeyVaultText, rawKem, rawKey, sealedBytes, sealTo, sealToV2, togetherText, VAULT_VERSION_V2, vaultText, type VaultKey, type VaultOp } from "./seal";
+import { fingerprintOf, hashOf, newVaultKey, openSealed, openSealedV2, passkeyVaultText, rawKem, rawKey, sealedBytes, sealTo, sealToV2, togetherText, VAULT_MAX_FILE, VAULT_VERSION_V2, vaultText, type VaultKey, type VaultOp } from "./seal";
 
 export interface VaultConfig {
   /** The vault folder (GM_VAULT_DIR). */
@@ -410,7 +410,7 @@ export function vault(cfg: VaultConfig = {}): VaultFactory {
     const part: VaultPart = {
       messages: {
         "vault.status": (conn, m) => {
-          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true, reveal: true, files: true });
+          conn.send({ t: "vault.status", id: m.id, installed: bao.isInstalled, setup: bao.isSetUp, together: true, reveal: true, files: true, vaultFileMax: VAULT_MAX_FILE });
         },
 
         "vault.request": async (conn, m) => {

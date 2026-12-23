@@ -536,11 +536,11 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
     }
   });
 
-  test("a file: stored as bytes, read back by an agent and revealed to the phone byte for byte, 64 KiB at most", async () => {
+  test("a file: stored as bytes, read back by an agent and revealed to the phone byte for byte, 5 MiB at most", async () => {
     const h = await bridgeWith();
     try {
-      expect(await h.call({ t: "vault.status" })).toMatchObject({ files: true });
-      expect((await h.next((m) => m.t === "secrets.pending")).files).toBe(true);
+      expect(await h.call({ t: "vault.status" })).toMatchObject({ files: true, vaultFileMax: 5 * 1024 * 1024 });
+      expect(await h.next((m) => m.t === "secrets.pending")).toMatchObject({ files: true, fileMax: 5 * 1024 * 1024 });
       const key = await setUp(h);
       const FILE = Buffer.concat([Buffer.from("-----BEGIN KEY-----\n"), Buffer.from([0, 1, 2, 255, 254]), Buffer.from("\n-----END KEY-----\n")]);
       const file = { kind: "file" as const, filename: "app-key.pem" };
@@ -548,7 +548,7 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
 
       // Over the limit (and a file's name that isn't a base name) is refused, and nothing is stored.
       let r = await store();
-      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(65537, 1), file }) })).toMatchObject({ t: "error", message: expect.stringContaining("value") });
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(5 * 1024 * 1024 + 1, 1), file }) })).toMatchObject({ t: "error", message: expect.stringContaining("value") });
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file: { kind: "file", filename: "a/b" } }) })).toMatchObject({ t: "error", message: expect.stringContaining("base name") });
       // The kind and name are signed: stripped or renamed is refused.
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file }), filename: "x.pem" })).toMatchObject({ t: "error", message: expect.stringContaining("signature") });
@@ -560,7 +560,7 @@ describe.skipIf(!FAKE_RUNS)("the vault through the bridge", () => {
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: "x".repeat(4097) }) })).toMatchObject({ t: "error" });
       expect(await ask(h.socketPath, { op: "vault-has", name: "APP_KEY", pid: 1 })).toMatchObject({ remembered: false });
 
-      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(65536, 9), file }) })).toMatchObject({ ok: true, op: "store" });
+      expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: Buffer.alloc(5 * 1024 * 1024, 9), file }) })).toMatchObject({ ok: true, op: "store" });
       r = await store();
       expect(await h.call({ t: "vault.unseal", ...h.p.unseal(r, { key, value: FILE, file }) })).toMatchObject({ ok: true, op: "store", name: "APP_KEY" });
 
@@ -787,6 +787,11 @@ describe.skipIf(!REAL || process.platform === "win32")("the real bao", () => {
     const key = await bao.setup();
     expect(key).toMatch(/^[A-Za-z0-9+/]{43}=$/);
     await bao.with(key, (a) => a.put("API_TOKEN", VALUE));
+    // The vault's own limit (GH-195): a file at 5 MiB is stored and read back whole (it is base64 in the request, so ~7 MB).
+    const big = Buffer.alloc(5 * 1024 * 1024, 3).toString("base64");
+    await bao.with(key, (a) => a.put("BIG_FILE", big, { kind: "file", filename: "keystore.p12" }));
+    expect(await bao.with(key, (a) => a.entry("BIG_FILE"))).toEqual({ value: big, kind: "file", filename: "keystore.p12" });
+    await bao.with(key, (a) => a.forget("BIG_FILE"));
     expect(await bao.with(key, async (a) => [await a.get("API_TOKEN"), await a.list()])).toEqual([VALUE, ["API_TOKEN"]]);
     await bao.with(key, (a) => a.forget("API_TOKEN"));
     expect(await bao.with(key, (a) => a.list())).toEqual([]);
