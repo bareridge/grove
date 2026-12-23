@@ -11,7 +11,9 @@ runs:
     it themselves;
   - every test file the pull request changes, and every test file the map has not seen, or saw at another
     version (a test added to edge after the map was recorded);
-  - for a changed non-Python file, the tests that name the file (`install.sh` -> tests/test_install_scripts.py).
+  - for a changed non-Python file or Markdown, the tests that read it from the checkout
+    (`CHECKOUT / "install.sh"` in tests/test_install_scripts.py), and, for any changed file that is not a test, the
+    tests that scan the whole checkout (the private-identifier scan in tests/test_pack.py).
 
 tests/contract always runs, on its own, and is never part of the selection.
 
@@ -21,7 +23,7 @@ The FULL suite runs (mode=full) when the selector cannot tell, and says why:
   - there is no execution map, or the map does not line up with the PR's base (a top-level module differs
     from the version the map was recorded at, another OS or map format),
   - shared test or build infrastructure changed (INFRA),
-  - a changed file is Markdown the skills pin, or a non-Python file no test names, or a Python file the map
+  - a changed file is Markdown the skills pin, or a non-Python file no test reads, or a Python file the map
     does not cover (not a top-level module), or gone,
   - a changed line is module-level or class-level code that is not a constant or an import, or a constant
     used when the module loads,
@@ -48,6 +50,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 MAP_VERSION = 1
+NEIGHBOR_SHARE, NEIGHBOR_MIN = 0.1, 5  # a caller or callee that more than a tenth of the test files (at least 5) execute is left out
 INFRA = ["tests/conftest.py", "pyproject.toml", "uv.lock", ".github/workflows/test.yml", ".github/scripts/select_tests.py",
          ".github/scripts/testmap/*", "constraints.txt", "tests/fake_board.py", "tests/pack/*", "tests/userspace.py"]
 IGNORED = ["docs/*", "tests/contract/*"]  # docs pin nothing; the contract always runs
@@ -275,6 +278,39 @@ def constant_users(consts: set[str], mods: dict) -> tuple[set[str], str | None]:
 
 # ---- the selection ---------------------------------------------------------------------------------------------
 
+def checkout_reads(tree: ast.Module | None) -> tuple[list[tuple[str, ...]], bool]:
+    """What a test reads of the checkout itself: the path prefixes of every `CHECKOUT / "dir" / "file"` it builds
+    (`("claude", "skills")`), and whether it walks the whole tree (`CHECKOUT.rglob(...)`, a repo-wide scan)."""
+    prefixes, wide = [], False
+    if tree is None:
+        return prefixes, wide
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "CHECKOUT" \
+                and n.attr in ("rglob", "glob", "iterdir", "walk"):
+            wide = wide or n.attr != "glob"  # CHECKOUT.glob("*") is one level; `CHECKOUT / "x" / ...` chains are handled below
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            parts, cur = [], n
+            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                parts.append(cur.right)
+                cur = cur.left
+            if isinstance(cur, ast.Name) and cur.id == "CHECKOUT":
+                consts = tuple(p.value for p in reversed(parts) if isinstance(p, ast.Constant) and isinstance(p.value, str))
+                pre = []
+                for p in reversed(parts):  # the leading constant parts only: a variable ends what is known
+                    if isinstance(p, ast.Constant) and isinstance(p.value, str):
+                        pre.extend(x for x in p.value.split("/") if x)
+                    else:
+                        break
+                if consts or pre:
+                    prefixes.append(tuple(pre))
+    return prefixes, wide
+
+
+def reads_file(prefixes: list[tuple[str, ...]], rel: str) -> bool:
+    parts = tuple(rel.split("/"))
+    return any(pre and parts[:len(pre)] == pre for pre in prefixes)
+
+
 def test_texts(root: Path) -> dict[str, tuple[str, ast.Module | None]]:
     out = {}
     for p in sorted((root / "tests").glob("test_*.py")):
@@ -306,29 +342,31 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     keys: dict[str, str] = {}  # changed function key -> why it changed
     consts: dict[str, set[str]] = {}  # rel -> constant names changed
     tests = None
+    touched = False  # a file other than a test or a doc changed
     for rel in changed:
         if matches(rel, IGNORED):
             continue
+        touched = touched or not TESTS.match(rel)
         if rel.endswith(".md") and rel.startswith(("dev/", "claude/")):  # the skills and dev/CLAUDE.md pin grove calls, read by many tests
             return full(f"{rel} is pinned Markdown (the skills and dev/ are part of the contract)")
-        if rel.endswith(".md"):  # Markdown some test reads (README.md): the tests naming the file run
+        if rel.endswith(".md"):  # Markdown some test reads (README.md): the tests that read it run
             tests = tests or test_texts(root)
-            base = Path(rel).name
-            for t, (text, _) in tests.items():
-                if base in text:
-                    picked.setdefault(t, f"names {base} (changed)")
+            for t, (_, tree) in tests.items():
+                if reads_file(checkout_reads(tree)[0], rel):
+                    picked.setdefault(t, f"reads {rel} (changed)")
+            touched = True
             continue
         if matches(rel, INFRA):
             return full(f"{rel} is shared test/build infrastructure")
         path = root / rel
-        if not rel.endswith(".py"):  # a file a test names (install.sh); none does: the suite
+        if not rel.endswith(".py"):  # a file a test reads from the checkout (install.sh); none does: the suite
             tests = tests or test_texts(root)
-            base = Path(rel).name
-            named = [t for t, (text, _) in tests.items() if base in text]
+            named = [t for t, (_, tree) in tests.items() if reads_file(checkout_reads(tree)[0], rel)]
             if not named:
-                return full(f"{rel} is not Python and no test names it")
+                return full(f"{rel} is not Python and no test reads it")
             for t in named:
-                picked.setdefault(t, f"names {base} (changed)")
+                picked.setdefault(t, f"reads {rel} (changed)")
+            touched = True
             continue
         if TESTS.match(rel):  # a test module others import (fixtures, helpers): its importers run too, gone or not
             stem = Path(rel).stem
@@ -342,7 +380,11 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             continue
         if rel.startswith("tests/"):
             return full(f"{rel} is test support code")
-        # a source module: looked up in the execution map
+        # a source module: looked up in the execution map; a test that reads the file itself runs too
+        tests = tests or test_texts(root)
+        for tn, (_, ttree) in tests.items():
+            if reads_file(checkout_reads(ttree)[0], rel):
+                picked.setdefault(tn, f"reads {rel} (changed)")
         if testmap is None:
             return full(map_problem or "there is no execution map")
         old = old_source(rel)
@@ -412,7 +454,13 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             return full(f"{', '.join(sorted(names))} (changed) is used by no executed function and no test")
     if neighbors and keys:
         for k, of in sorted(neighbors_of(set(keys), mods).items()):
-            add(k, f"executes {k}, which calls or is called by {of} (changed)")
+            if len(funcs.get(k, [])) <= max(NEIGHBOR_MIN, NEIGHBOR_SHARE * len(files)):  # `ok` or `dim`, which most tests run, says nothing about this change
+                add(k, f"executes {k}, which calls or is called by {of} (changed)")
+    if touched:  # a test that scans the whole checkout (the private-identifier scan) sees every file
+        tests = tests or test_texts(root)
+        for tn, (_, ttree) in tests.items():
+            if checkout_reads(ttree)[1]:
+                picked.setdefault(tn, "scans every file of the checkout")
     for t in unknown:
         if (root / t).is_file():
             picked.setdefault(t, "not in the execution map, or changed since it was recorded")

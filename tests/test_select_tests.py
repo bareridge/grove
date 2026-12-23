@@ -164,7 +164,7 @@ def test_docs_only_needs_nothing_beyond_the_contract(tmp_path):
 
 
 def test_markdown_a_test_reads_runs_that_test(tmp_path):
-    BASE["tests/test_ref.py"] = "def test_r():\n    open('README.md')\n"
+    BASE["tests/test_ref.py"] = "def test_r():\n    (CHECKOUT / 'README.md').read_text()\n"
     try:
         r = pick(tmp_path, {"README.md": "new\n"})
     finally:
@@ -173,12 +173,34 @@ def test_markdown_a_test_reads_runs_that_test(tmp_path):
 
 
 def test_a_non_python_file_runs_the_tests_that_name_it(tmp_path):
-    BASE["tests/test_sh.py"] = "def test_s():\n    open('install.sh')\n"
+    BASE["tests/test_sh.py"] = "def test_s():\n    (CHECKOUT / 'install.sh').read_text()\n"
     try:
         sub(pick(tmp_path / "a", {"install.sh": "echo hi\n"}), "tests/test_sh.py")
         assert pick(tmp_path / "b", {"other.sh": "echo hi\n"})["mode"] == "full"  # no test names it
     finally:
         BASE.pop("tests/test_sh.py")
+
+
+def test_a_test_that_scans_the_checkout_runs_for_any_changed_file(tmp_path):
+    BASE["tests/test_scan.py"] = "def test_s():\n    list(CHECKOUT.rglob('*'))\n"
+    try:
+        r = pick(tmp_path, {"app.py": BASE["app.py"].replace("return 5", "return 6")}, neighbors=False)
+        sub(r, "tests/test_app.py", "tests/test_scan.py")
+        assert pick(tmp_path / "t", {"tests/test_other.py": "def test_x():\n    assert 3\n"})["files"] == ["tests/test_other.py"]
+    finally:
+        BASE.pop("tests/test_scan.py")
+
+
+def test_a_neighbour_most_tests_execute_is_left_out(tmp_path):
+    many = dict(MAP, test_files=[f"tests/test_{i}.py" for i in range(20)] , funcs={**MAP["funcs"], "app.py::unrelated": list(range(20))})
+    for i in range(20):
+        BASE[f"tests/test_{i}.py"] = "def test_x():\n    assert 1\n"
+    try:
+        r = pick(tmp_path, {"app.py": BASE["app.py"].replace("return run() + unrelated()", "return run() + unrelated() + 1")}, testmap=many)
+    finally:
+        for i in range(20):
+            BASE.pop(f"tests/test_{i}.py")
+    assert r["mode"] == "subset" and len(r["files"]) <= 2  # `loop` itself, not the twenty that run `unrelated`
 
 
 def test_pinned_markdown_is_full(tmp_path):
