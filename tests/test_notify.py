@@ -211,6 +211,7 @@ def test_the_notify_line_where_the_socket_is(sb, grove_mod, monkeypatch):
     sock.write_text("", encoding="utf-8")  # stands for the bridge's socket: only its presence is asked
     monkeypatch.setenv("GROVE_NOTIFY_SOCKET", str(sock))
     assert "grove notify" in grove_mod.notify_hint()
+    assert "grove approve" in grove_mod.notify_hint()
 
 
 def test_grove_notify_loads_from_beside_grove_on_an_old_install(sb, grove_mod, monkeypatch):

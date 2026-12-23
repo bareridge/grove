@@ -53,37 +53,106 @@ describe("UnifiedPush delivery", () => {
   });
 });
 
-describe("UnifiedPush over the bridge", () => {
-  test("notify.get advertises it with no secrets; notify.subscribe stores and updates by endpoint", async () => {
-    const { mkdtempSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { startBridge } = await import("../bridge/server");
-    const { mobile } = await import("../bridge/mobile");
-    const { startFakeHerdr } = await import("./fake-herdr");
-    const dir = mkdtempSync(join(tmpdir(), "gm-up-"));
-    const fake = await startFakeHerdr();
-    const b = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify({}), extensions: [mobile({ notifyDir: dir })] });
-    await b.ready;
-    const ws = new WebSocket(`ws://127.0.0.1:${b.server.port}/ws`);
-    const got: any[] = [];
-    ws.onmessage = (e) => got.push(JSON.parse(String(e.data)));
-    await new Promise((r) => (ws.onopen = r));
-    const ask = async (m: any) => {
-      ws.send(JSON.stringify(m));
-      for (let i = 0; i < 100 && !got.some((x) => x.id === m.id); i++) await Bun.sleep(20);
-      return got.find((x) => x.id === m.id);
-    };
-    expect((await ask({ t: "notify.get", id: 1 })).deliveries.unifiedpush).toEqual({});
-    const target = { endpoint: EP };
-    expect((await ask({ t: "notify.get", id: 2, delivery: "unifiedpush", target })).subscription).toBeNull();
-    const sub = await ask({ t: "notify.subscribe", id: 3, delivery: "unifiedpush", target, label: "Pixel" });
-    expect(sub.subscription).toMatchObject({ delivery: "unifiedpush", label: "Pixel" });
-    expect(JSON.stringify(sub)).not.toContain("ntfy.example.test");
-    expect((await ask({ t: "notify.get", id: 4, delivery: "unifiedpush", target })).subscription.id).toBe(sub.subscription.id);
-    expect((await ask({ t: "notify.subscribe", id: 5, delivery: "unifiedpush", target: { endpoint: "https://127.0.0.1/x" } })).t).toBe("error");
+async function withBridge<T>(o: { channel?: "stable" | "edge"; env?: Record<string, string>; dir?: string; log?: (l: string) => void }, fn: (ask: (m: any) => Promise<any>, dir: string) => Promise<T>): Promise<T> {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { startBridge } = await import("../bridge/server");
+  const { mobile, mobileConfigFromEnv } = await import("../bridge/mobile");
+  const { startFakeHerdr } = await import("./fake-herdr");
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), "gm-up-"));
+  const fake = await startFakeHerdr();
+  // As main.ts builds it: the channel is read first and goes into the config.
+  const cfg = { ...mobileConfigFromEnv(o.env ?? {}, o.channel), notifyDir: dir, notifyLocalMs: 0, notifyBatchMs: 20, notifySocket: undefined };
+  const b = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify({}), channel: o.channel, extensions: [mobile(cfg)] });
+  await b.ready;
+  const ws = new WebSocket(`ws://127.0.0.1:${b.server.port}/ws`);
+  const got: any[] = [];
+  let n = 100;
+  ws.onmessage = (e) => got.push(JSON.parse(String(e.data)));
+  await new Promise((r) => (ws.onopen = r));
+  const ask = async (m: any) => {
+    m.id = ++n;
+    ws.send(JSON.stringify(m));
+    for (let i = 0; i < 100 && !got.some((x) => x.id === m.id); i++) await Bun.sleep(20);
+    return got.find((x) => x.id === m.id);
+  };
+  try {
+    return await fn(ask, dir);
+  } finally {
     ws.close();
     b.stop();
     fake.close();
+  }
+}
+
+describe("UnifiedPush over the bridge", () => {
+  test("on edge: notify.get advertises it with no secrets; notify.subscribe stores and updates by endpoint", async () => {
+    await withBridge({ channel: "edge" }, async (ask) => {
+      expect((await ask({ t: "notify.get" })).deliveries.unifiedpush).toEqual({});
+      const target = { endpoint: EP };
+      expect((await ask({ t: "notify.get", delivery: "unifiedpush", target })).subscription).toBeNull();
+      const sub = await ask({ t: "notify.subscribe", delivery: "unifiedpush", target, label: "Pixel" });
+      expect(sub.subscription).toMatchObject({ delivery: "unifiedpush", label: "Pixel" });
+      expect(JSON.stringify(sub)).not.toContain("ntfy.example.test");
+      expect((await ask({ t: "notify.get", delivery: "unifiedpush", target })).subscription.id).toBe(sub.subscription.id);
+      expect((await ask({ t: "notify.subscribe", delivery: "unifiedpush", target: { endpoint: "https://127.0.0.1/x" } })).t).toBe("error");
+    });
+  });
+
+  test("on stable: not listed, and a new subscription is a clear error", async () => {
+    await withBridge({ channel: "stable" }, async (ask) => {
+      const got = await ask({ t: "notify.get" });
+      expect(got.deliveries).not.toHaveProperty("unifiedpush");
+      expect(got.deliveries.webpush).toBeDefined();
+      const r = await ask({ t: "notify.subscribe", delivery: "unifiedpush", target: { endpoint: EP } });
+      expect(r.t).toBe("error");
+      expect(JSON.stringify(r)).toContain("can't deliver by unifiedpush");
+    });
+  });
+
+  test("with no channel given at all the bridge counts as stable", async () => {
+    await withBridge({}, async (ask) => expect((await ask({ t: "notify.get" })).deliveries).not.toHaveProperty("unifiedpush"));
+  });
+
+  test("GM_UNIFIEDPUSH overrides the channel both ways", async () => {
+    await withBridge({ channel: "stable", env: { GM_UNIFIEDPUSH: "on" } }, async (ask) => expect((await ask({ t: "notify.get" })).deliveries.unifiedpush).toEqual({}));
+    await withBridge({ channel: "edge", env: { GM_UNIFIEDPUSH: "off" } }, async (ask) => expect((await ask({ t: "notify.get" })).deliveries).not.toHaveProperty("unifiedpush"));
+    await withBridge({ channel: "edge", env: { GM_UNIFIEDPUSH: "" } }, async (ask) => expect((await ask({ t: "notify.get" })).deliveries.unifiedpush).toEqual({}));
+  });
+
+  test("mobileConfigFromEnv sees the channel and the setting", async () => {
+    const { mobileConfigFromEnv } = await import("../bridge/mobile");
+    expect(mobileConfigFromEnv({}, "edge").unifiedPush).toBe(true);
+    expect(mobileConfigFromEnv({}, "stable").unifiedPush).toBe(false);
+    expect(mobileConfigFromEnv({ GM_UNIFIEDPUSH: "1" }, "stable").unifiedPush).toBe(true);
+    expect(mobileConfigFromEnv({ GM_UNIFIEDPUSH: "0" }, "edge").unifiedPush).toBe(false);
+    expect(mobileConfigFromEnv({}).unifiedPush).toBeUndefined();
+  });
+
+  test("an old unifiedpush subscription survives on stable: kept, skipped, logged once", async () => {
+    const { mkdtempSync, writeFileSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { Notifier } = await import("../bridge/mobile/notify");
+    const dir = mkdtempSync(join(tmpdir(), "gm-up-old-"));
+    const old = { id: "s1", delivery: "unifiedpush", target: { endpoint: EP }, user: "local", label: "Pixel", prefs: {}, created: 1 };
+    writeFileSync(join(dir, "subscriptions.json"), JSON.stringify([old]));
+    const logs: string[] = [];
+    const n = new Notifier({ dir, groves: { entries: [], nameOf: () => "", watch: () => () => {} } as any, herdrs: { view: { panes: [] }, onChange: () => () => {} } as any, deliveries: {}, fullMs: 60000, localMs: 0, batchMs: 5, log: (l) => logs.push(l) });
+    await n.start();
+    for (let i = 0; i < 3; i++) {
+      n.announce({ title: "t", body: "b", tag: `agent:g:${i}`, open: "/", count: 1, kind: "waiting", at: Date.now() } as any);
+      await Bun.sleep(60);
+    }
+    n.stop?.();
+    expect(logs.filter((l) => l.includes("unifiedpush"))).toHaveLength(1);
+    expect(n.subs.list.map((s) => s.id)).toEqual(["s1"]);
+    expect(JSON.parse(readFileSync(join(dir, "subscriptions.json"), "utf8"))).toHaveLength(1);
+    // Back on edge, the same subscription is a normal one again.
+    await withBridge({ channel: "edge", dir }, async (ask) => {
+      const r = await ask({ t: "notify.get", delivery: "unifiedpush", target: { endpoint: EP } });
+      expect(r.subscription?.id).toBe("s1");
+    });
   });
 });

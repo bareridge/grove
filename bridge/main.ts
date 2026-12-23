@@ -22,7 +22,7 @@ let announce: ((n: any) => void) | undefined;
 let announceMcp: ((n: any) => void) | undefined;
 if (withMobile) {
   const m = await import("./mobile");
-  const make = m.mobile(m.mobileConfigFromEnv(env));
+  const make = m.mobile(m.mobileConfigFromEnv(env, cfg.channel));
   extensions.push((host) => {
     const x = make(host);
     announce = (n) => (x as unknown as { notifier: { announce(n: unknown): void } }).notifier.announce(n);
@@ -91,6 +91,8 @@ cfg.extensions = extensions;
 
 const b = startBridge(cfg);
 await b.ready;
+// A stop from the supervisor or a Ctrl-C still saves the usage counts the debounce was holding.
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { b.stop(); process.exit(0); });
 const onUpdated = (r: Extract<Awaited<ReturnType<typeof checkForUpdate>>, { updated: true }>) => {
   console.log(`updated ${r.from} -> ${r.to} (${r.files.length} files)${r.restart ? ", restarting" : ""}`);
   b.setVersion(r.to);

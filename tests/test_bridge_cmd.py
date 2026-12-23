@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -504,3 +505,82 @@ def test_setup_skips_wsl_detection_when_groves_already_set(monkeypatch):
     )
     assert detect_calls == []
     assert section["groves"] == existing
+
+# --- log rotation: bridge.log and the logs/ files stop growing -----------------------------------
+
+def test_rotate_log_caps_bridge_log_and_keeps_two_copies(tmp_path):
+    import grove
+    log = tmp_path / "bridge.log"
+    for n in range(4):
+        log.write_bytes(f"gen{n}\n".encode() + b"x" * 100)
+        assert grove.rotate_log(log, cap=50, keep=2)
+        assert log.stat().st_size == 0
+    assert log.with_name("bridge.log.1").read_text().startswith("gen3")
+    assert log.with_name("bridge.log.2").read_text().startswith("gen2")
+    assert not log.with_name("bridge.log.3").exists()
+
+
+def test_rotate_log_leaves_a_small_or_missing_file_alone(tmp_path):
+    import grove
+    log = tmp_path / "queue.log"
+    assert not grove.rotate_log(log, cap=50)
+    log.write_text("small")
+    assert not grove.rotate_log(log, cap=50)
+    assert log.read_text() == "small" and not log.with_name("queue.log.1").exists()
+
+
+def test_a_writer_holding_a_logs_file_keeps_writing_after_rotation(tmp_path):
+    import grove
+    log = tmp_path / "logs" / "schedule.log"
+    log.parent.mkdir()
+    with open(log, "a", encoding="utf-8") as out:  # as the detached runner holds it
+        out.write("a" * 100 + "\n")
+        out.flush()
+        assert grove.rotate_log(log, cap=50)
+        out.write("after\n")
+        out.flush()
+    assert log.read_text() == "after\n"
+    assert log.with_name("schedule.log.1").read_text().endswith("a" * 100 + "\n")
+
+
+def test_bridge_logs_follow_restarts_after_a_rotation(monkeypatch, tmp_path, capsys):
+    import grove
+    log = tmp_path / "bridge.log"
+    log.write_text("old line\n" * 20)
+    monkeypatch.setattr(gb, "LOG", log)
+
+    def sleep(_):
+        if grove.rotate_log(log, cap=10):
+            with open(log, "a") as f:
+                f.write("fresh\n")
+        else:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(gb.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        gb.logs(None, type("A", (), {"follow": True})())
+    assert "fresh" in capsys.readouterr().out
+
+
+def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
+    """The writer is a child that got the log as stdout, as the bridge and the runners do: after
+    rotation its next line lands at the new end of the file, not at its old offset (no NULs)."""
+    import grove
+    log = tmp_path / "bridge.log"
+    script = ("import sys,time\n"
+              "for i in range(60):\n"
+              "    print('line', i, 'x' * 40, flush=True)\n"
+              "    time.sleep(0.05)\n")
+    with grove.open_log_append(log) as out:
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=out, stderr=out)
+        rotated = 0
+        while child.poll() is None:
+            rotated += grove.rotate_log(log, cap=600, keep=2)
+            time.sleep(0.1)
+        child.wait()
+    assert rotated >= 2
+    for name in ("bridge.log", "bridge.log.1", "bridge.log.2"):
+        data = (tmp_path / name).read_bytes()
+        assert b"\x00" not in data, name
+    assert log.stat().st_size <= 600 + 100
+    assert b"line 59" in log.read_bytes()

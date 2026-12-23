@@ -698,6 +698,7 @@ export function startBridge(cfg: BridgeConfig) {
       }
       for (const x of extensions) x.stop?.();
       herdrs.stop();
+      usage.flushSync();
       server.stop(true);
     },
   };
