@@ -331,6 +331,44 @@ describe("BigUploads", () => {
     await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
   });
 
+  test("cancelling an idle upload whose removal fails answers 500, keeps the upload, and works once the files can go", async () => {
+    const { u, uploads } = make();
+    const s = await u.start("me", { name: "x", size: 100 });
+    const real = (u as any).remove.bind(u);
+    (u as any).remove = async () => {
+      throw new Error("locked");
+    };
+    await expect(u.cancel("me", s.id)).rejects.toMatchObject({ status: 500, message: expect.stringContaining("locked") });
+    (u as any).remove = real;
+    expect((await u.status("me", s.id)).size).toBe(100); // still there, and still counted
+    await u.cancel("me", s.id);
+    await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
+    expect(readdirSync(join(uploads, ".big"))).toEqual([]);
+  });
+
+  test("finish calls that arrive together all get the first one's answer, and place the file once", async () => {
+    const uploads = join(tmp(), "up");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let placed = 0;
+    const u = new BigUploads(uploads, LIMITS, { check: async () => {}, place: async ({ name, size, src }) => (placed++, await gate, placeInUploads(uploads, name, size, src)) });
+    const s = await u.start("me", { name: "x", size: 5 });
+    await u.chunk("me", s.id, 0, 5, body(bytes(5)));
+    const calls = [u.finish("me", s.id), u.finish("me", s.id), u.finish("me", s.id)];
+    await Bun.sleep(20);
+    calls.push(u.finish("me", s.id));
+    release();
+    const all = await Promise.all(calls);
+    expect(all.every((r) => r.path === all[0].path)).toBe(true);
+    expect(placed).toBe(1);
+    // A failing finish fails for all of them, and nothing is left unhandled.
+    const v = await u.start("me", { name: "y", size: 5, sha256: sha(bytes(5, 9)) });
+    await u.chunk("me", v.id, 0, 5, body(bytes(5, 1)));
+    const bad = await Promise.allSettled([u.finish("me", v.id), u.finish("me", v.id)]);
+    expect(bad.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect((bad[0] as PromiseRejectedResult).reason).toMatchObject({ status: 422 });
+  });
+
   test("pairs of overlapping calls: chunk/chunk, chunk/finish, finish/chunk, status, prune and a cancel", async () => {
     let now = 1_000_000;
     const uploads = join(tmp(), "up");

@@ -117,7 +117,7 @@ const defaultFree = async (dir: string) => {
  *
  *   idle ──begin──▶ chunk (writing, then saving the record) ──end──▶ idle
  *   idle ──begin──▶ finish (hashing, placing)               ──end──▶ idle
- *   idle ──begin──▶ remove (a cancel, a prune)              ──end──▶ removed
+ *   idle ──begin──▶ remove (a cancel, a prune that found it expired) ──end──▶ removed
  *   chunk | finish ──cancel──▶ cancelled ──end──▶ removed   (end removes the files, then answers the cancels)
  *
  * A second call while one runs is refused (a chunk, a cancel waits instead), except a repeated
@@ -127,10 +127,13 @@ const defaultFree = async (dir: string) => {
 interface Run {
   kind: "chunk" | "finish" | "remove";
   cancelled: boolean;
+  /** end() removes the files: a cancel, or a prune of an expired upload. */
+  drop: boolean;
   /** The chunk's reader: a cancel stops it at once, even while it waits for the client's bytes. */
   reader: ReadableStreamDefaultReader<Uint8Array> | null;
   /** A finish's result, for a repeated finish to join. */
   result: Promise<Placed> | null;
+  settle: { resolve: (p: Placed) => void; reject: (e: unknown) => void } | null;
   /** The cancels waiting for this run to end. */
   waiters: Array<(err?: Error) => void>;
 }
@@ -207,13 +210,7 @@ export class BigUploads {
    */
   private async begin(user: string, id: string, kind: Run["kind"]): Promise<{ run: Run; m: Meta }> {
     await this.load(id, user);
-    const busy = this.runs.get(id);
-    if (busy) {
-      if (busy.cancelled) throw new BigError(404, NOT_FOUND);
-      throw new BigError(409, busy.kind === "finish" ? "That upload is being finished." : "Another chunk of this upload is still being written.", await this.offsetOf(id));
-    }
-    const run: Run = { kind, cancelled: false, reader: null, result: null, waiters: [] };
-    this.runs.set(id, run);
+    const run = this.enter(id, kind);
     try {
       return { run, m: await this.load(id, user) };
     } catch (e) {
@@ -222,19 +219,36 @@ export class BigUploads {
     }
   }
 
-  /** Ends the run on `id`: removes the files if it was cancelled, then answers the cancels waiting, whatever happened. */
-  private async end(id: string) {
+  /** The one place a run is made: refused (404 when it is being cancelled, else 409) if one is on `id`. A finish's result exists from the start, for a repeated finish to join. */
+  private enter(id: string, kind: Run["kind"]): Run {
+    const busy = this.runs.get(id);
+    if (busy) {
+      if (busy.cancelled) throw new BigError(404, NOT_FOUND);
+      throw new BigError(409, busy.kind === "finish" ? "That upload is being finished." : "Another chunk of this upload is still being written.");
+    }
+    const run: Run = { kind, cancelled: false, drop: false, reader: null, result: null, settle: null, waiters: [] };
+    if (kind === "finish") {
+      run.result = new Promise<Placed>((resolve, reject) => (run.settle = { resolve, reject }));
+      run.result.catch(() => {});
+    }
+    this.runs.set(id, run);
+    return run;
+  }
+
+  /** Ends the run on `id`: removes the files if it was cancelled or dropped, then answers the cancels waiting, whatever happened. Answers what went wrong in removing, if anything. */
+  private async end(id: string): Promise<Error | undefined> {
     const run = this.runs.get(id);
     if (!run) return;
     let err: Error | undefined;
     try {
-      if (run.cancelled || run.kind === "remove") await this.remove(id);
+      if (run.cancelled || run.drop) await this.remove(id);
     } catch (e: any) {
       err = e instanceof Error ? e : new Error(String(e));
     } finally {
       this.runs.delete(id);
       for (const w of run.waiters) w(err);
     }
+    return err;
   }
 
   private state(m: Meta, offset: number): State {
@@ -298,7 +312,9 @@ export class BigUploads {
    * The record is saved while the run is still held, so a cancel can't land between.
    */
   async chunk(user: string, id: string, offset: number, length: number, body: ReadableStream<Uint8Array> | null): Promise<{ offset: number }> {
-    const { run, m } = await this.begin(user, id, "chunk");
+    const { run, m } = await this.begin(user, id, "chunk").catch(async (e) => {
+      throw e instanceof BigError && e.status === 409 ? new BigError(409, e.message, await this.offsetOf(id)) : e;
+    });
     let written = 0;
     try {
       if (m.result) throw new BigError(410, "That upload is finished.");
@@ -350,15 +366,33 @@ export class BigUploads {
   async finish(user: string, id: string): Promise<Placed> {
     const m0 = await this.load(id, user);
     if (m0.result) return m0.result;
-    const running = this.runs.get(id);
-    if (running?.kind === "finish" && !running.cancelled && running.result) return running.result;
-    const { run, m } = await this.begin(user, id, "finish");
+    const join = () => {
+      const running = this.runs.get(id);
+      return running?.kind === "finish" && !running.cancelled ? running.result : null;
+    };
+    const joined = join();
+    if (joined) return joined;
+    let started: { run: Run; m: Meta };
+    try {
+      started = await this.begin(user, id, "finish");
+    } catch (e) {
+      // Another finish got in between the check above and here: its answer is ours.
+      const again = join();
+      if (again) return again;
+      if (e instanceof BigError && e.status === 409) throw new BigError(409, e.message, await this.offsetOf(id));
+      throw e;
+    }
+    const { run, m } = started;
     if (m.result) {
       await this.end(id);
+      run.settle!.resolve(m.result);
       return m.result;
     }
-    run.result = this.doFinish(m, run).finally(() => this.end(id));
-    return run.result;
+    this.doFinish(m, run).then(
+      (r) => this.end(id).then(() => run.settle!.resolve(r)),
+      (e) => this.end(id).then(() => run.settle!.reject(e)),
+    );
+    return run.result!;
   }
 
   private async doFinish(m: Meta, run: Run): Promise<Placed> {
@@ -403,13 +437,15 @@ export class BigUploads {
       return;
     }
     try {
-      await this.begin(user, id, "remove");
+      const { run: r } = await this.begin(user, id, "remove");
+      r.drop = true;
     } catch (e) {
       // Another call got in first: it is cancelled now, if it still runs.
       if (e instanceof BigError && e.status === 409) return this.cancel(user, id);
       return;
     }
-    await this.end(id);
+    const err = await this.end(id);
+    if (err) throw new BigError(500, "The upload couldn't be removed: " + err.message);
   }
 
   private async remove(id: string) {
@@ -438,23 +474,30 @@ export class BigUploads {
       if (ID.test(id)) ids.add(id);
     }
     for (const id of ids) {
-      if (this.runs.has(id)) continue;
+      // Through a run, like every other change: a call that begins meanwhile is refused, and one that runs is left alone.
+      let run: Run;
       try {
-        const m: Meta = JSON.parse(await readFile(this.meta(id), "utf8"));
-        if (m.expires < this.now() && !this.runs.has(id)) {
-          await this.remove(id);
-          n++;
-        }
+        run = this.enter(id, "remove");
       } catch {
-        // No readable record: what is left of it is removed once a day old.
-        for (const p of [this.part(id), this.meta(id) + ".tmp", this.meta(id)]) {
-          try {
-            if (!this.runs.has(id) && this.now() - (await stat(p)).mtimeMs > DAY) {
-              await rm(p, { force: true });
-              n++;
-            }
-          } catch {}
+        continue;
+      }
+      try {
+        let old: boolean;
+        try {
+          old = (JSON.parse(await readFile(this.meta(id), "utf8")) as Meta).expires < this.now();
+        } catch {
+          // No readable record: what is left of it goes once a day old.
+          old = false;
+          for (const p of [this.part(id), this.meta(id) + ".tmp", this.meta(id)]) {
+            try {
+              if (this.now() - (await stat(p)).mtimeMs > DAY) old = true;
+            } catch {}
+          }
         }
+        run.drop = old;
+      } finally {
+        const err = await this.end(id);
+        if (run.drop && !err) n++;
       }
     }
     return n;
