@@ -6,6 +6,7 @@
 // Which worktrees exist and where they are is grove's to say: the bridge only writes into a
 // worktree on a grove's board (groves.ts, Groves.worktree), at the path the board gives.
 import { spawn } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { safeName } from "./uploads";
@@ -65,7 +66,8 @@ export function attachmentName(raw: string, s: Sniffed, stamp = new Date()) {
 export type WriteAttachment = (worktree: string, name: string, bytes: Uint8Array) => Promise<void>;
 
 /** On this machine's own file system. */
-export const writeLocal: WriteAttachment = async (worktree, name, bytes) => {
+/** Makes <worktree>/.grove/attachments and its .gitignore ready, refusing a worktree or .grove that isn't a plain folder. */
+export async function prepareLocal(worktree: string) {
   const st = await lstat(worktree).catch(() => null);
   if (!st?.isDirectory()) throw new Error("That worktree's folder isn't there.");
   const grove = join(worktree, ".grove");
@@ -76,7 +78,11 @@ export const writeLocal: WriteAttachment = async (worktree, name, bytes) => {
   await writeFile(join(grove, ".gitignore"), "*\n", { flag: "wx" }).catch((e) => {
     if (e?.code !== "EEXIST") throw e;
   });
-  await writeFile(join(grove, "attachments", name), bytes, { mode: 0o600, flag: "wx" });
+  return join(grove, "attachments");
+}
+
+export const writeLocal: WriteAttachment = async (worktree, name, bytes) => {
+  await writeFile(join(await prepareLocal(worktree), name), bytes, { mode: 0o600, flag: "wx" });
 };
 
 // The same steps in sh, for a worktree inside WSL: $1 the worktree, $2 the name, the bytes on stdin.
@@ -139,4 +145,26 @@ export async function saveAttachment(o: { worktree: string; wsl: boolean; write:
   const name = attachmentName(typeof o.name === "string" ? o.name : "file", s);
   await o.write(o.worktree, name, bytes);
   return { path: attachmentPath(o.worktree, name, o.wsl, o.platform), relative: `${ATTACH_DIR}/${name}`, name, bytes: bytes.byteLength, type: s.type, image: s.image };
+}
+
+// A big file, already on this machine's disk, into a WSL worktree: streamed through wsl.exe into
+// a temporary name and renamed when it is all there, so the name never holds half a file.
+const WSL_FILE_SCRIPT = WSL_SCRIPT.replace(
+  'cat > "$1/.grove/attachments/$2"',
+  't="$1/.grove/attachments/.$2.tmp"; trap \'rm -f "$t"\' EXIT; cat > "$t"; [ ! -e "$1/.grove/attachments/$2" ]; mv "$t" "$1/.grove/attachments/$2"; trap - EXIT',
+);
+
+/** Streams the file at `src` into a WSL worktree's .grove/attachments/<name>. */
+export function writeWslFile(distro: string, run = spawn) {
+  return (worktree: string, name: string, src: string) =>
+    new Promise<void>((resolve, reject) => {
+      const args = [...(distro ? ["-d", distro] : []), "-e", "sh", "-c", WSL_FILE_SCRIPT, "sh", worktree, name];
+      const child = run("wsl.exe", args, { stdio: ["pipe", "ignore", "pipe"], windowsHide: true });
+      let err = "";
+      child.stderr?.on("data", (d) => (err += d));
+      child.on("error", reject);
+      child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err.trim().split("\n").pop() || `wsl.exe exited ${code}`))));
+      child.stdin?.on("error", () => {});
+      createReadStream(src).on("error", reject).pipe(child.stdin!);
+    });
 }

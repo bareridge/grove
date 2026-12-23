@@ -72,8 +72,8 @@ export function corsHeaders(req: Request, trusted: readonly string[]): Record<st
   if (!origin || !trusted.includes(origin.toLowerCase())) return {};
   return {
     "access-control-allow-origin": origin,
-    "access-control-allow-methods": "POST",
-    "access-control-allow-headers": "content-type, x-filename",
+    "access-control-allow-methods": "GET, POST, PUT, DELETE",
+    "access-control-allow-headers": "content-type, x-filename, upload-offset",
     "access-control-max-age": "600",
     vary: "origin",
   };

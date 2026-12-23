@@ -29,7 +29,8 @@ import { hostname } from "node:os";
 import { corsHeaders, originAllowed, trustedOriginsFromEnv } from "./origins";
 import { OnceKeys } from "./once";
 import { MAX_UPLOAD, pruneUploads, saveUpload, uploadDir } from "./uploads";
-import { saveAttachment, writeLocal, writeWsl } from "./attachments";
+import { ATTACH_DIR, attachmentPath, prepareLocal, saveAttachment, writeLocal, writeWsl, writeWslFile } from "./attachments";
+import { BigError, BigUploads, bigName, limitsFromEnv, moveNoClobber, placeInUploads, type BigLimits, type Placed, type Target } from "./bigupload";
 import type { BridgeExtension, Conn, ExtensionFactory } from "./extension";
 
 export interface BridgeConfig {
@@ -47,6 +48,8 @@ export interface BridgeConfig {
   env?: Record<string, string | undefined>;
   /** Where phone uploads are saved (default ~/.cache/grove-mobile/uploads). */
   uploadDir?: string;
+  /** Limits of big uploads; unset, from GM_BIG_UPLOAD_MAX, GM_BIG_UPLOAD_TOTAL and GM_BIG_UPLOAD_RESERVE. */
+  bigUploads?: BigLimits;
   /** The groves this bridge serves (GM_GROVES; unset, the one local `grove`, or GM_GROVE). */
   groves?: GroveSpec[];
   /** Why GM_GROVES was ignored, if it was. */
@@ -145,6 +148,8 @@ export interface BridgeInfo {
   groves: GroveInfo[];
   /** The optional parts it runs (like "mobile"): a client asks for an extension's messages only if it is listed. */
   extensions: string[];
+  /** Present when it takes big uploads (POST /upload/big): the largest file and the largest chunk, in bytes. */
+  bigUploads?: { max: number; chunk: number };
 }
 
 const KEY = /^((ctrl|alt|shift)\+)*([a-z0-9]|enter|esc|tab|up|down|left|right|backspace|delete|pageup|pagedown|home|end|space|f[0-9]{1,2})$/;
@@ -227,11 +232,42 @@ export function startBridge(cfg: BridgeConfig) {
     herdr: { connected: herdrs.own.state.view.connected, version: herdrs.own.state.view.version ?? "", error: herdrs.own.state.view.error ?? "" },
     groves: groves.info(),
     extensions: extensions.map((x) => x.name),
+    ...(big.enabled ? { bigUploads: { max: big.limits.max, chunk: big.limits.chunk } } : {}),
   });
 
   const env = cfg.env ?? process.env;
   const uploads = cfg.uploadDir ?? uploadDir(env);
   void pruneUploads(uploads);
+
+  /** The worktree a big upload is for, as files.upload finds it: by pane or by row. */
+  const bigWorktree = async (t: Target) => {
+    if (t.pane !== undefined) {
+      const found = herdrs.pane(t.pane)?.pane;
+      if (!found) throw new BigError(400, "no such pane");
+    }
+    const wt = await groves.worktree(t.pane !== undefined ? { workspace: herdrs.pane(t.pane)!.pane.workspace_id } : t);
+    if (typeof wt === "string") throw new BigError(400, wt);
+    return wt;
+  };
+  const big = new BigUploads(uploads, cfg.bigUploads ?? limitsFromEnv(cfg.env ?? process.env), {
+    check: async (t) => {
+      if (t) await bigWorktree(t);
+    },
+    place: async ({ name, size, target, src }): Promise<Placed> => {
+      if (!target) return placeInUploads(uploads, name, size, src);
+      const wt = await bigWorktree(target);
+      const saved = bigName(name);
+      const wsl = wt.spec.wsl !== null;
+      try {
+        if (wsl) await writeWslFile(wt.spec.wsl!)(wt.path, saved, src);
+        else await moveNoClobber(src, join(await prepareLocal(wt.path), saved));
+      } catch (e: any) {
+        throw new BigError(400, e?.message ?? "That file couldn't be saved.");
+      }
+      return { path: attachmentPath(wt.path, saved, wsl), relative: `${ATTACH_DIR}/${saved}`, name: saved, bytes: size, image: /\.(png|jpe?g|gif|webp|bmp)$/i.test(name), grove: wt.spec.id, repo: wt.repo, folder: wt.folder };
+    },
+  });
+  if (big.enabled) void big.prune();
   const usage = new Usage({ env });
   const extensions: BridgeExtension[] = (cfg.extensions ?? []).map((make) =>
     make({ name, groves, herdrs, env, allowLocal: cfg.allowLocal, authorize: (req) => authorize(req, cfg), channel: cfg.channel ?? "stable", uploadDir: uploads, runGh: cfg.runGh, http: cfg.http, log: (l) => console.log(l) }),
@@ -590,6 +626,46 @@ export function startBridge(cfg: BridgeConfig) {
     }
   }
 
+  /** POST/GET/PUT/DELETE /upload/big and POST /upload/big/finish (bigupload.ts): the login, origin and CORS checks were made by the caller. */
+  async function bigRoute(req: Request, url: URL, user: string, cors: Record<string, string>): Promise<Response> {
+    const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: cors });
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const id = url.searchParams.get("id") ?? "";
+    try {
+      if (url.pathname === "/upload/big/finish") {
+        if (req.method !== "POST") return reply({ error: "Use POST." }, 405);
+        return reply(await big.finish(user, id));
+      }
+      if (req.method === "POST") {
+        if (Number(req.headers.get("content-length") ?? 0) > 4096) return reply({ error: "That isn't a JSON object." }, 400);
+        let body: unknown;
+        try {
+          body = JSON.parse(await req.text());
+        } catch {
+          return reply({ error: "That isn't a JSON object." }, 400);
+        }
+        return reply(await big.start(user, body));
+      }
+      if (req.method === "GET") return reply(await big.status(user, id));
+      if (req.method === "DELETE") {
+        await big.cancel(user, id);
+        return reply({ ok: true });
+      }
+      if (req.method === "PUT") {
+        const raw = req.headers.get("upload-offset") ?? "";
+        const offset = /^\d{1,15}$/.test(raw) ? Number(raw) : NaN;
+        if (!Number.isSafeInteger(offset)) return reply({ error: "Upload-Offset is a whole number of bytes." }, 400);
+        const cl = req.headers.get("content-length");
+        if (cl === null || !/^\d{1,15}$/.test(cl)) return reply({ error: "Content-Length is needed." }, 411);
+        return reply(await big.chunk(user, id, offset, Number(cl), req.body));
+      }
+      return reply({ error: "Use GET, PUT, POST or DELETE." }, 405);
+    } catch (e: any) {
+      if (e instanceof BigError) return reply({ error: e.message, ...(e.offset !== undefined ? { offset: e.offset } : {}) }, e.status);
+      return reply({ error: e?.message ?? "Upload failed." }, 400);
+    }
+  }
+
   const server = Bun.serve<WsData, {}>({
     hostname: cfg.host,
     port: cfg.port,
@@ -633,6 +709,7 @@ export function startBridge(cfg: BridgeConfig) {
           return Response.json({ error: e?.message ?? "Upload failed." }, { status: 400, headers: cors });
         }
       }
+      if (big.enabled && (url.pathname === "/upload/big" || url.pathname === "/upload/big/finish")) return bigRoute(req, url, auth.user, cors);
       if (url.pathname === "/healthz") return Response.json({ ok: true, herdr: herdrs.own.state.view.connected });
       if (url.pathname === "/info") return Response.json(info());
       const extRoute = extHttp.get(url.pathname) ?? (CORE_PATHS.has(url.pathname) ? undefined : extPrefix.find(([p]) => url.pathname.startsWith(p))?.[1]);
