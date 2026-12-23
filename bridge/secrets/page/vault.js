@@ -2,7 +2,7 @@
 // the passkey's WebAuthn PRF output, kept in IndexedDB), and answers vault requests with that passkey. The unseal key and
 // any value are held in this page's memory only while one request is made and are never sent as they are: only boxes sealed
 // to the request's one-time key leave. Errors are fixed messages.
-import { b64url, unb64 } from "./seal.js";
+import { b64url, MAX_FILE, unb64 } from "./seal.js";
 import { beginAnswer, challengeOf, enrollText, finishAnswer, matchCode, newBoxKey, openBox, PRF_SALT, unwrap, wrap } from "./vaultseal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -42,7 +42,7 @@ const copyIds = () => tx("readonly", (s) => s.getAllKeys());
 const api = async (path, body) => {
   const r = await fetch(path, body === undefined ? { cache: "no-store" } : { method: "POST", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || "refused");
+  if (!r.ok) throw Object.assign(new Error(j.error || "refused"), { say: r.status === 413 || r.status === 429 });
   return j;
 };
 
@@ -207,8 +207,9 @@ async function run(op, name, value, file) {
     else if (op === "reveal") show(res.value);
     else if (op === "list") show(res.names.length ? res.names.join(", ") : "Nothing is remembered yet.");
     say(op === "store" ? `Remembered ${name}.` : op === "forget" ? `Forgot ${name}.` : "Done.");
-  } catch {
-    say("That didn't go through. Nothing was changed.", true);
+  } catch (e) {
+    // The bridge's own words for "too big" and "busy" (no value in them); anything else stays one fixed line.
+    say(e?.say ? e.message : e?.message === "size" ? "That is bigger than the vault takes (a file up to 5 MiB, a text up to 4096 bytes). Nothing was changed." : "That didn't go through. Nothing was changed.", true);
   }
   await load();
 }
@@ -221,6 +222,8 @@ $("store").addEventListener("submit", async (e) => {
   let value = $("value").value;
   let file;
   if (picked) {
+    // Too big is said before it is read into memory, not after a passkey prompt and an upload.
+    if (picked.size > MAX_FILE) return say("That file is bigger than 5 MiB, the most the vault remembers. Nothing was changed.", true);
     // A file: read into memory only, sealed as its raw bytes, its name signed with it.
     value = new Uint8Array(await picked.arrayBuffer());
     file = { filename: picked.name.split(/[\\/]/).pop() };

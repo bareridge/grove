@@ -6,7 +6,7 @@ const enc = new TextEncoder();
 export const VERSION = "grove-input-v1";
 export const VERSION_V2 = "grove-input-v2";
 export const MAX_VALUE = 4096;
-export const MAX_FILE = 64 * 1024;
+export const MAX_FILE = 5 * 1024 * 1024;
 
 export function b64(bytes) {
   let s = "";
@@ -30,7 +30,7 @@ const sha256 = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-2
 
 /**
  * Seals `value` to the request's key: base64 of epk || iv || encrypted || tag. Text is at most 4096 bytes of UTF-8;
- * a file (`value` is the Uint8Array of its bytes) is 1 to 65536 bytes.
+ * a file (`value` is the Uint8Array of its bytes) is 1 to 5242880 bytes (5 MiB).
  */
 export async function seal(value, pubkeyB64, requestId, nonce) {
   const plain = typeof value === "string" ? enc.encode(value) : value;

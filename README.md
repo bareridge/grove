@@ -2,6 +2,32 @@
 
 The worktree workflow engine: working tickets (Jira, or a repo's own GitHub Issues) and quick changes in parallel with git worktrees and Claude Code, one command for Windows, WSL / Linux and macOS.
 
+## Install
+
+One command installs `grove` and the tools it needs, and sets it up.
+
+**Linux, WSL, macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | bash -s -- <owner>/<pack repo>
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <owner>/<pack repo>
+```
+
+`<owner>/<pack repo>` is your [pack](#packs): the repo with your settings and list of repos. No pack yet? Copy the example first: [Start your own pack](#start-your-own-pack).
+
+It installs git, the GitHub CLI, uv, Claude Code and `grove` where they are missing, signs you in to GitHub, and clones your pack and repos. It is safe to run again. Then open a new terminal and run `grove tui`.
+
+- **See what it would do first:** add `--dry-run` (`-DryRun` on Windows).
+- **Use it from your phone:** install [Grove Mobile](https://github.com/bareridge/grove-mobile) and set up the bridge, which the script does not do yet ([how](bridge/README.md)).
+- **Options, and every step by hand:** [Setting up a new machine](#setting-up-a-new-machine).
+
+## How it works
+
 **This repo is the engine, and holds no environment's details.** It is `grove.py` (the `grove` command), `grove_tui.py` (`grove tui`), the tracker-neutral Claude Code skills, the generic practice text installed as `<dev>/CLAUDE.md` and `<desk>/CLAUDE.md`, and its tests. What is one team's or one person's (their repos, Jira site and statuses, conventions, worktree profiles, tasks, logo) is a **pack**: a repo of their own whose `pack.json` declares which engine release it follows (normally the `stable` channel: `grove/` is a gitignored clone updated in place with `grove update`; holding at a tag or pinning as a git submodule are also supported). Every grove runs the same engine.
 
 One change = one branch = one worktree = one agent session:
@@ -224,17 +250,7 @@ Any other agent (Cursor, Kiro, Grok, an Agent Client Protocol agent) is defined 
 
 ## Setting up a new machine
 
-**The short way.** One script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and points to [Grove Mobile](https://github.com/bareridge/grove-mobile) (a QR code on Linux, WSL and macOS; on Windows the link). It is safe to run again, and `--dry-run` (`-DryRun` in PowerShell) shows what it would do. The engine is the newest `vX.Y.Z` release, unless the pack's `pack.json` has an `"engine"` (a held `tag`, or `"channel": "edge"`), which wins:
-
-```bash
-# Linux, WSL, macOS
-curl -fsSL https://raw.githubusercontent.com/bareridge/grove/main/install.sh | bash -s -- <owner>/<pack repo>
-```
-
-```powershell
-# Windows (uses winget)
-irm https://raw.githubusercontent.com/bareridge/grove/main/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1 <owner>/<pack repo>
-```
+**The short way** is the one command under [Install](#install). The script installs what is missing (git, gh, uv, Claude Code), signs in to GitHub, clones your pack, installs `grove`, runs `grove setup install`, then explains how to use it and points to [Grove Mobile](https://github.com/bareridge/grove-mobile) (a QR code on Linux, WSL and macOS; on Windows the link). It is safe to run again, and `--dry-run` (`-DryRun` in PowerShell) shows what it would do. The engine is the newest `vX.Y.Z` release, unless the pack's `pack.json` has an `"engine"` (a held `tag`, or `"channel": "edge"`), which wins.
 
 Options: `--dev <folder>` (`-Dev`), `--no-claude` (`-NoClaude`), `--engine-url` (`-EngineUrl`). The rest of this section is what the script does, step by step.
 
@@ -857,7 +873,7 @@ Actions: `run`, `get`, `list`, `forget`, `keep`, `kept`, `drop`, `backup`, `pair
 
 **Typing at a desktop.** `run` and `get` send `"link": true` with the ask. A bridge that has an address (`GM_PUBLIC_URL`, `tailscale serve`'s name, or the machine's tailnet name) then first answers `{"pending": true, "id", "url"}`, and grove prints the link on stderr beside the fingerprint (only if it is an `https://<host>/secret/<id>` address; anything else is never printed). The page on the bridge seals the typed value in the browser to the same key and a passkey approves it; whichever answers first, the phone's card or the page, wins, and a bridge without the page answers as before. `grove secret pair-browser` prints a one-time code (5 minutes, once) and the page where a passkey is registered with it; `grove secret passkeys` lists the registered passkeys (id and name) and `grove secret unpair-browser ID` removes one. A passkey approves typed input only, never a 1Password read or the vault. `grove tui` pins a waiting request at the top of the board, and Enter opens its page in the browser. With the bridges linked for it (`GM_SECRETS_LINKS`, and `GM_SECRETS_TRUST` on the machine that asked), a request waiting on a linked machine is pinned and opened the same way, on this machine's bridge, with the passkey registered there; `grove secret passkeys` also lists the passkeys this machine's phone approved for linked bridges (`linked <origin>`).
 
-**Files as secrets.** Some secrets are files: a GitHub App's private key (`.pem`), a service-account JSON, a `.p12` or keystore, an SSH key. A bridge that says it takes files (`files: true`) lets the phone (or the desktop page, or the vault) send one of up to **64 KiB**, sealed as its raw bytes exactly like a typed value, with its name beside it (the name is shown and never used as a path). `grove secret get NAME --file --to-file <path>` writes the file's exact bytes (mode 0600, as for any value); `--file` only tells the phone a file is wanted, so it leads with "choose a file", and a phone may still send text. `grove secret run --env NAME [--file]` puts a **text** file in the environment as it does a value, and refuses a binary one (a NUL byte, or not UTF-8) before anything runs, saying to use `get --to-file`. A file remembered in the vault is read back the same way. Nothing changes for a bridge, phone or asker that doesn't use it: a text value is still at most 4096 bytes. The wire fields, the capability flag and a test vector are in `docs/bridge-protocol.md` ("Files as secrets").
+**Files as secrets.** Some secrets are files: a GitHub App's private key (`.pem`), a service-account JSON, a `.p12` or keystore, an SSH key. A bridge that says it takes files (`files: true`) lets the phone (or the desktop page, or the vault) send one: up to **5 MiB** in a one-off request (the bridge tells the phone the limit as `fileMax`; the vault's limit, `vaultFileMax`, is its own and is also 5 MiB: measured against the vault's own build, which takes 8 MiB), sealed as its raw bytes exactly like a typed value, with its name beside it (the name is shown and never used as a path). `grove secret get NAME --file --to-file <path>` writes the file's exact bytes (mode 0600, as for any value); `--file` only tells the phone a file is wanted, so it leads with "choose a file", and a phone may still send text. `grove secret run --env NAME [--file]` puts a **text** file in the environment as it does a value, and refuses a binary one (a NUL byte, or not UTF-8) or one over 64 KiB before anything runs, saying to use `get --to-file`. A file remembered in the vault is read back the same way. Nothing changes for a bridge, phone or asker that doesn't use it: a text value is still at most 4096 bytes. The wire fields, the capability flag and a test vector are in `docs/bridge-protocol.md` ("Files as secrets").
 
 **The Grove vault (opt-in).** Where the bridge runs its sealed vault (`GM_VAULT=on`, set up from the phone), a secret the user let the phone remember is read back instead of asked for again. grove finds the vault's index of remembered names (`names.json` in the vault folder: `GROVE_VAULT_DIR`, else `GM_VAULT_DIR`, else `~/.local/share/grove-bridge/vault`, with `USERPROFILE` where there is no `HOME`; names only, never a value). When `run --env NAME` or `get NAME` names one of them, grove sends the bridge `{"op": "vault-read", "name", "reason", "pid", "cwd"}`: still a phone approval (the bridge unseals for that one read), and the value comes back to this process only. A denial, an expiry, an unreachable bridge or secrets switched off end the command as for any request, with no second ask; any other vault failure prints one line and asks for the value to be typed, as before. `--no-stored` always asks. With no index (no vault on this machine, an unreadable or damaged one) nothing differs from before: no extra request is made. `grove secret list` prints the remembered names (from the index, so a name remembered on the phone since the bridge last refreshed it may be missing). `grove secret forget NAME` sends `{"op": "vault-forget", "name"}`; a bridge without that op says to forget it in the app. `grove secret backup --to-1password [--vault Private] [--title <text>] [--allow-vault-host]` asks the phone for the vault's unseal key as typed input (`GROVE_VAULT_KEY`, sealed to this process) and saves it as one 1Password item through the desktop `op` (its own approval; `GROVE_OP` names the binary), the item JSON going to `op item create` on stdin, never argv. It refuses where the vault itself lives (the key belongs on another machine) unless `--allow-vault-host`, refuses an item that already exists, checks the answer looks like a key, and never prints the key, not even from `op`'s own errors. No 1Password service account is needed for it.
 

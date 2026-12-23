@@ -34,7 +34,14 @@ const subtle = crypto.subtle as any;
 export const MAX_SEALED_VALUE = 4096;
 const MIN_SEALED = 32 + 12 + 16;
 const MAX_SEALED = 32 + 12 + MAX_SEALED_VALUE + 16;
-const MAX_SEALED_FILE = 32 + 12 + 64 * 1024 + 16;
+/**
+ * The longest file (bytes) the vault remembers: 5 MiB, told to the phone as `vaultFileMax`. Measured on the vault's own
+ * build (PebbleDB, KV v2, this config) it stores and reads back 8 MiB with no limit hit (its request limit is 32 MiB, and
+ * a file is base64 in the request), so this has room to spare. It is its own constant: the vault's limit may be lower than a
+ * one-off file's, never assumed equal.
+ */
+export const VAULT_MAX_FILE = 5 * 1024 * 1024;
+const MAX_SEALED_FILE = 32 + 12 + VAULT_MAX_FILE + 16;
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 // The DER prefixes of an X25519 SubjectPublicKeyInfo and PKCS#8 private key; the raw key follows.

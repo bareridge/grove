@@ -185,7 +185,7 @@ export class LinkPeer {
   }
 
   /** Sends one message to the peer, as a client does (`id` first: it isn't one this bridge sends its own clients), and waits for its answer (`ok`, `error` or the message's own reply). Never throws: a failure is an `error` reply. */
-  ask(t: string, fields: Record<string, unknown>): Promise<PeerReply> {
+  ask(t: string, fields: Record<string, unknown>, slowMs?: number): Promise<PeerReply> {
     return new Promise((resolve) => {
       const ws = this.ws;
       if (!ws || ws.readyState !== 1) return resolve({ t: "error", message: "The link to that bridge is down." });
@@ -193,7 +193,7 @@ export class LinkPeer {
       const timer = setTimeout(() => {
         this.wait.delete(id);
         resolve({ t: "error", id, message: "That bridge didn't answer." });
-      }, this.o.timeoutMs ?? 10000);
+      }, this.o.timeoutMs ?? slowMs ?? 10000);
       this.wait.set(id, (m) => (clearTimeout(timer), resolve(m)));
       try {
         ws.send(JSON.stringify({ id, t, ...fields }));

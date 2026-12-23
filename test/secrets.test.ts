@@ -446,10 +446,10 @@ describe("files as secrets", () => {
     expect(await t.r.done).not.toHaveProperty("kind");
   });
 
-  test("the 64 KiB limit: a file at the limit is taken, one byte over is refused; a text value stays at 4096", async () => {
+  test("the 5 MiB limit: a file at the limit is taken, one byte over is refused; a text value stays at 4096", async () => {
     const s = await input();
-    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(65537, 7), { file: meta }) })).toMatch(/at most 64 KiB/);
-    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(65536, 7), { file: meta }) })).toBeNull();
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(5 * 1024 * 1024 + 1, 7), { file: meta }) })).toMatch(/at most 5 MiB/);
+    expect(s.broker.provide({ device: "pixel", ...provide(s.p, s.req, Buffer.alloc(5 * 1024 * 1024, 7), { file: meta }) })).toBeNull();
     const t = await input();
     expect(t.broker.provide({ device: "pixel", ...provide(t.p, t.req, "x".repeat(4097)) })).toMatch(/isn't a sealed value/);
     expect(t.broker.provide({ device: "pixel", ...provide(t.p, t.req, "x".repeat(4096)) })).toBeNull();

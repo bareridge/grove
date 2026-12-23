@@ -29,8 +29,8 @@ export const KEM_KEY = 1184;
 export const KEM_CT = 1088;
 /** The longest value (bytes) that may be sealed. */
 export const MAX_VALUE = 4096;
-/** The longest file (bytes) that may be sealed as a value of `kind: "file"`. */
-export const MAX_FILE = 64 * 1024;
+/** The longest file (bytes) that may be sealed as a value of `kind: "file"` in a one-off request (5 MiB). It is told to the phone as `fileMax`. */
+export const MAX_FILE = 5 * 1024 * 1024;
 const MIN_SEALED = 32 + 12 + 16;
 const MAX_SEALED = 32 + 12 + MAX_VALUE + 16;
 const MAX_SEALED_FILE = 32 + 12 + MAX_FILE + 16;

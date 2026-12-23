@@ -161,32 +161,54 @@ export function listenLines(o: LineSocketOptions): { stop(): void } {
   mkdirSync(dirname(o.path), { recursive: true, mode: 0o700 });
   chmodSync(dirname(o.path), 0o700);
   if (existsSync(o.path)) unlinkSync(o.path);
-  const server = Bun.listen<{ buf: string; cancel?: () => void }>({
+  /** What a socket still has to write, in order: Bun's `write` takes only what the kernel will, and says how much. */
+  type Out = { buf: string; cancel?: () => void; out: Buffer[]; endAfter: boolean };
+  const flush = (s: { write(b: Buffer): number; end(): void; data: Out }) => {
+    const d = s.data;
+    while (d.out.length) {
+      const head = d.out[0];
+      const n = s.write(head);
+      if (n < head.length) {
+        d.out[0] = head.subarray(Math.max(n, 0)); // the rest goes on in `drain`
+        return;
+      }
+      d.out.shift();
+    }
+    if (d.endAfter) s.end();
+  };
+  const send = (s: Parameters<typeof flush>[0], line: string, end = false) => {
+    s.data.out.push(Buffer.from(line));
+    if (end) s.data.endAfter = true;
+    flush(s);
+  };
+  const server = Bun.listen<Out>({
     unix: o.path,
     socket: {
       open(s) {
-        s.data = { buf: "" };
+        s.data = { buf: "", out: [], endAfter: false };
       },
       data(s, chunk) {
         s.data.buf += chunk.toString();
         if (s.data.buf.length > max) {
-          s.write(JSON.stringify({ ok: false, error: "That line is too long." }) + "\n");
-          return void s.end();
+          return void send(s, JSON.stringify({ ok: false, error: "That line is too long." }) + "\n", true);
         }
         const nl = s.data.buf.indexOf("\n");
         if (nl < 0) return;
         const line = s.data.buf.slice(0, nl);
         s.data.buf = "";
         void o
-          .handle(line, (fn) => (s.data.cancel = fn), (m) => void s.write(JSON.stringify(m) + "\n"))
+          .handle(line, (fn) => (s.data.cancel = fn), (m) => void send(s, JSON.stringify(m) + "\n"))
           .catch((e: any) => ({ ok: false, error: String(e?.message ?? e) }))
           .then((out) => {
-            s.write(JSON.stringify(out) + "\n");
-            s.end();
+            send(s, JSON.stringify(out) + "\n", true);
           });
+      },
+      drain(s) {
+        flush(s);
       },
       close(s) {
         s.data?.cancel?.(); // the asker went away: drop its request
+        if (s.data) s.data.out = [];
       },
       error(_s, e) {
         o.log?.(`${o.name}: socket error: ${e.message}`);
