@@ -5555,7 +5555,7 @@
     },
     "BigUploadState": {
       "type": "object",
-      "description": "The answer of POST /upload/big, and of GET /upload/big (which adds done).",
+      "description": "The answer of POST /upload/big and of GET /upload/big: done is false until the upload was finished.",
       "properties": {
         "id": {
           "type": "string",
@@ -5590,7 +5590,8 @@
         "size",
         "offset",
         "chunk",
-        "expires"
+        "expires",
+        "done"
       ]
     },
     "BigUploadChunk": {

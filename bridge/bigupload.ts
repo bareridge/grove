@@ -88,7 +88,7 @@ export interface State {
   offset: number;
   chunk: number;
   expires: number;
-  done?: boolean;
+  done: boolean;
 }
 
 export const human = (n: number) => (n % GiB === 0 ? `${n / GiB} GiB` : n % MiB === 0 ? `${n / MiB} MiB` : `${n} bytes`);
@@ -114,6 +114,11 @@ export class BigUploads {
   /** The staging folder: <uploads>/.big */
   readonly dir: string;
   private busy = new Set<string>();
+  /** Uploads whose cancel came while a chunk or a finish was running: removed when it ends. */
+  private cancelled = new Set<string>();
+  /** Finishes running now: a repeated finish waits for the same one. */
+  private finishing = new Map<string, Promise<Placed>>();
+  private timer: ReturnType<typeof setInterval> | null = null;
   private gate: Promise<unknown> = Promise.resolve();
   private now: () => number;
   private free: (dir: string) => Promise<number>;
@@ -126,6 +131,17 @@ export class BigUploads {
     this.dir = join(uploads, ".big");
     this.now = deps.now ?? Date.now;
     this.free = deps.free ?? defaultFree;
+  }
+
+  /** Removes what expired every hour, for a bridge that runs for weeks. */
+  startTimer() {
+    this.timer ??= setInterval(() => void this.prune().catch(() => {}), 3600 * 1000);
+    this.timer.unref?.();
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
   }
 
   get enabled() {
@@ -163,7 +179,7 @@ export class BigUploads {
   }
 
   private state(m: Meta, offset: number): State {
-    return { id: m.id, name: m.name, size: m.size, offset, chunk: this.limits.chunk, expires: m.expires, ...(m.result ? { done: true } : {}) };
+    return { id: m.id, name: m.name, size: m.size, offset, chunk: this.limits.chunk, expires: m.expires, done: !!m.result };
   }
 
   /** Runs one start at a time: the limits are read from what exists, and two starts must not both fit in the same room. */
@@ -192,6 +208,7 @@ export class BigUploads {
     const size = b.size;
     return this.serial(async () => {
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
+      await this.prune();
       const open_ = await this.unfinished();
       const held = open_.reduce((n, u) => n + u.size, 0);
       if (held + size > this.limits.total) throw new BigError(429, "Too many unfinished uploads: finish or cancel one.");
@@ -222,8 +239,10 @@ export class BigUploads {
   async chunk(user: string, id: string, offset: number, length: number, body: ReadableStream<Uint8Array> | null): Promise<{ offset: number }> {
     const m = await this.load(id, user);
     if (m.result) throw new BigError(410, "That upload is finished.");
+    if (this.finishing.has(id)) throw new BigError(409, "That upload is being finished.", await this.offsetOf(id));
     if (this.busy.has(id)) throw new BigError(409, "Another chunk of this upload is still being written.", await this.offsetOf(id));
     this.busy.add(id);
+    let written = 0;
     try {
       const at = await this.offsetOf(id);
       if (offset !== at) throw new BigError(409, "That chunk doesn't start where the upload is.", at);
@@ -231,10 +250,13 @@ export class BigUploads {
       if (at + length > m.size) throw new BigError(413, "That chunk goes past the end of the file.");
       if (!body || length === 0) return { offset: at };
       const fh = await open(this.part(id), "r+");
-      let written = 0;
       try {
         const reader = body.getReader();
         for (;;) {
+          if (this.cancelled.has(id)) {
+            await reader.cancel().catch(() => {});
+            throw new BigError(404, NOT_FOUND);
+          }
           const { done, value } = await reader.read();
           if (done) break;
           if (written + value.byteLength > length) {
@@ -247,36 +269,50 @@ export class BigUploads {
       } finally {
         await fh.close();
       }
-      m.expires = this.now() + DAY;
-      await this.save(m);
       return { offset: at + written };
     } finally {
       this.busy.delete(id);
+      if (this.cancelled.delete(id)) await this.remove(id);
+      // Bytes that arrived keep the upload alive, even when the chunk was cut short.
+      else if (written > 0) {
+        m.expires = this.now() + DAY;
+        await this.save(m).catch(() => {});
+      }
     }
   }
 
   async finish(user: string, id: string): Promise<Placed> {
     const m = await this.load(id, user);
     if (m.result) return m.result;
+    const running = this.finishing.get(id);
+    if (running) return running;
     if (this.busy.has(id)) throw new BigError(409, "Another chunk of this upload is still being written.", await this.offsetOf(id));
     this.busy.add(id);
-    try {
-      const at = await this.offsetOf(id);
-      if (at !== m.size) throw new BigError(409, "That upload isn't all there yet.", at);
-      if (m.sha256 && (await sha256File(this.part(id))) !== m.sha256) {
-        await this.remove(id);
-        throw new BigError(422, "That file's SHA-256 isn't the one it was started with.");
-      }
-      await this.deps.check(m.target);
-      const placed = await this.deps.place({ name: m.name, size: m.size, target: m.target, src: this.part(id) });
-      await rm(this.part(id), { force: true });
-      m.result = placed;
-      m.expires = this.now() + DAY;
-      await this.save(m);
-      return placed;
-    } finally {
+    const run = this.doFinish(m).finally(async () => {
+      this.finishing.delete(id);
       this.busy.delete(id);
+      if (this.cancelled.delete(id)) await this.remove(id);
+    });
+    this.finishing.set(id, run);
+    return run;
+  }
+
+  private async doFinish(m: Meta): Promise<Placed> {
+    const id = m.id;
+    const at = await this.offsetOf(id);
+    if (at !== m.size) throw new BigError(409, "That upload isn't all there yet.", at);
+    if (m.sha256 && (await sha256File(this.part(id))) !== m.sha256) {
+      await this.remove(id);
+      throw new BigError(422, "That file's SHA-256 isn't the one it was started with.");
     }
+    if (this.cancelled.has(id)) throw new BigError(404, NOT_FOUND);
+    await this.deps.check(m.target);
+    const placed = await this.deps.place({ name: m.name, size: m.size, target: m.target, src: this.part(id) });
+    await rm(this.part(id), { force: true });
+    m.result = placed;
+    m.expires = this.now() + DAY;
+    await this.save(m);
+    return placed;
   }
 
   async cancel(user: string, id: string): Promise<void> {
@@ -286,7 +322,11 @@ export class BigUploads {
     } catch {
       return;
     }
-    if (this.busy.has(id)) return;
+    // A chunk or a finish is running: it stops (a chunk between two reads) and removes the files as it ends.
+    if (this.busy.has(id)) {
+      this.cancelled.add(id);
+      return;
+    }
     await this.remove(m.id);
   }
 
@@ -359,8 +399,9 @@ export async function moveNoClobber(src: string, dest: string) {
     if (e?.code === "EEXIST") throw e;
     try {
       await copyFile(src, dest, 1 /* COPYFILE_EXCL */);
-    } catch (err) {
-      await unlink(dest).catch(() => {});
+    } catch (err: any) {
+      // Never remove a file this call didn't make.
+      if (err?.code !== "EEXIST") await unlink(dest).catch(() => {});
       throw err;
     }
   }

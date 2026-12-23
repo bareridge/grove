@@ -1494,7 +1494,7 @@ Body: JSON (`content-type: application/json`), at most 4096 bytes.
 
 With none of `pane`, `grove`, `repo` and `folder`, the file goes in the bridge's upload folder, like `POST /upload`. The destination is checked here, and again at `finish` (a worktree removed in between is refused then). Only a worktree on a grove's board can be written to, as for `files.upload`; a WSL grove's file is written inside WSL. A worktree on another machine is that machine's bridge's: a client starts the upload there.
 
-`200`: `{"id": string, "name": string, "size": number, "offset": 0, "chunk": number, "expires": number}`. `id` is 32 hex characters that only this bridge and this client know, and only the login that started the upload can use it (another login gets `404`). `chunk` is the most bytes one `PUT` may carry. `expires` is when (milliseconds since 1970) an unfinished upload is removed; every chunk moves it a day on.
+`200`: `{"id": string, "name": string, "size": number, "offset": 0, "chunk": number, "expires": number, "done": false}`. `id` is 32 hex characters that only this bridge and this client know, and only the login that started the upload can use it (another login gets `404`). `chunk` is the most bytes one `PUT` may carry. `expires` is when (milliseconds since 1970) an unfinished upload is removed; every chunk that brings bytes moves it a day on, even one cut short. The bridge also removes expired uploads on its own (when it starts, every hour, and before it accepts a new one), so an abandoned upload stops counting against the total.
 
 Refusals, each `{"error": string}`:
 
@@ -1508,7 +1508,7 @@ Refusals, each `{"error": string}`:
 
 ### `GET /upload/big`
 
-`?id=<id>`. How far an upload got: `200`, `{"id": string, "name": string, "size": number, "offset": number, "chunk": number, "expires": number, "done": boolean}`. `offset` is the number of bytes the bridge has, read from the file on disk, so it is right after a restart. `done` is true for an upload that was finished (`finish` answers again, see below). `404`: `No such upload (it may have expired).`
+`?id=<id>`. How far an upload got: `200`, `{"id": string, "name": string, "size": number, "offset": number, "chunk": number, "expires": number, "done": boolean}`. `offset` is the number of bytes the bridge has, read from the file on disk, so it is right after a restart. `done` is false until the upload was finished, then true (`finish` answers again, see below). `404`: `No such upload (it may have expired).`
 
 ### `PUT /upload/big`
 
@@ -1521,7 +1521,7 @@ Refusals, each `{"error": string}`:
 | `400` | `Upload-Offset is a whole number of bytes.` |
 | `403` | an `Origin` the bridge doesn't trust |
 | `404` | `No such upload (it may have expired).` (also an id that isn't 32 hex characters, and another login's upload) |
-| `409` | `That chunk doesn't start where the upload is.` or `Another chunk of this upload is still being written.`, with `offset`: the bridge's current offset; resend from there. |
+| `409` | `That chunk doesn't start where the upload is.` `Another chunk of this upload is still being written.` or `That upload is being finished.`, with `offset`: the bridge's current offset; resend from there. |
 | `410` | `That upload is finished.` |
 | `411` | `Content-Length is needed.` |
 | `413` | `That chunk is over <chunk> bytes.`, or `That chunk goes past the end of the file.` |
@@ -1532,13 +1532,13 @@ A connection that drops in a chunk keeps the bytes that arrived; ask `GET /uploa
 
 `?id=<id>`, no body. Checks that the upload has all `size` bytes and, when `sha256` was given, that it matches; then puts the file under its name (never over an existing file; mode `0600`, never executable) and removes the upload's staging files.
 
-`200`: `{"path": string, "name": string, "bytes": number, "image": boolean}` as for `POST /upload`, and for a worktree also `relative` (`.grove/attachments/<name>`), `grove`, `repo` and `folder` as in [`files.uploaded`](#files-uploaded-from-the-bridge). `path` is where it is, as the agent's machine names it: put `@<path>` in a [`send`](#send-to-the-bridge). The same answer is given again if `finish` is repeated within a day (a lost answer is not a lost file).
+`200`: `{"path": string, "name": string, "bytes": number, "image": boolean}` as for `POST /upload`, and for a worktree also `relative` (`.grove/attachments/<name>`), `grove`, `repo` and `folder` as in [`files.uploaded`](#files-uploaded-from-the-bridge). `path` is where it is, as the agent's machine names it: put `@<path>` in a [`send`](#send-to-the-bridge). The same answer is given again if `finish` is repeated within a day (a lost answer is not a lost file), and a `finish` repeated while the first still runs waits for it and gets its answer. `finish` of a big file can take a while (it hashes the file and moves it, perhaps through `wsl.exe`): the bridge doesn't cut the request off, so a client waits for it.
 
 Refusals, each `{"error": string}`: `403` (as above); `404` (as above); `409` `That upload isn't all there yet.` with `offset`; `422` `That file's SHA-256 isn't the one it was started with.` (the upload is removed: start again); `400` the destination's refusals, as for `files.upload` (`That worktree's folder isn't there.`, `This worktree's .grove isn't a folder: nothing was saved.`); the upload is kept: a client finishes again once the destination is there, or cancels it.
 
 ### `DELETE /upload/big`
 
-`?id=<id>`. Cancels an upload and removes its bytes: `200`, `{"ok": true}` (also for an upload that is already gone). A finished upload's file is not touched.
+`?id=<id>`. Cancels an upload and removes its bytes: `200`, `{"ok": true}` (also for an upload that is already gone). Cancelling while a chunk or a `finish` is running stops it (a chunk between two reads) and the bridge removes the bytes as it ends; that chunk's request gets `404`. A finished upload's file is not touched.
 
 **Limits** (the bridge's settings, `bridge/README.md`): per file `bridge.bigUploads.max` (default 1 GiB; `GM_BIG_UPLOAD_MAX`, `0` turns big uploads off); all unfinished uploads together (default 4 GiB); a reserve of free disk space that an upload may not use (default 1 GiB). Unfinished uploads are removed a day after their last chunk; finished files follow the 7-day rule of the upload folder. From a page on a trusted origin the answers carry the CORS headers of `POST /upload`, and on these paths only also the methods `GET`, `PUT` and `DELETE` and the header `upload-offset`; every other endpoint keeps the methods and headers it had. Staging files are never served by [`GET /file`](#get-file), whatever their name or the link or `..` that leads to them.
 

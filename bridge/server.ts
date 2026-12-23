@@ -267,7 +267,10 @@ export function startBridge(cfg: BridgeConfig) {
       return { path: attachmentPath(wt.path, saved, wsl), relative: `${ATTACH_DIR}/${saved}`, name: saved, bytes: size, image: /\.(png|jpe?g|gif|webp|bmp)$/i.test(name), grove: wt.spec.id, repo: wt.repo, folder: wt.folder };
     },
   });
-  if (big.enabled) void big.prune();
+  if (big.enabled) {
+    void big.prune().catch(() => {});
+    big.startTimer();
+  }
   const usage = new Usage({ env });
   const extensions: BridgeExtension[] = (cfg.extensions ?? []).map((make) =>
     make({ name, groves, herdrs, env, allowLocal: cfg.allowLocal, authorize: (req) => authorize(req, cfg), channel: cfg.channel ?? "stable", uploadDir: uploads, runGh: cfg.runGh, http: cfg.http, log: (l) => console.log(l) }),
@@ -634,13 +637,17 @@ export function startBridge(cfg: BridgeConfig) {
     try {
       if (url.pathname === "/upload/big/finish") {
         if (req.method !== "POST") return reply({ error: "Use POST." }, 405);
+        // Hashing and moving a big file sends nothing for a while: Bun's idle timeout (10 s) must not cut it off.
+        server.timeout(req, 0);
         return reply(await big.finish(user, id));
       }
       if (req.method === "POST") {
         if (Number(req.headers.get("content-length") ?? 0) > 4096) return reply({ error: "That isn't a JSON object." }, 400);
         let body: unknown;
         try {
-          body = JSON.parse(await req.text());
+          const text = await req.text();
+          if (text.length > 4096) throw new Error("too long");
+          body = JSON.parse(text);
         } catch {
           return reply({ error: "That isn't a JSON object." }, 400);
         }
@@ -775,6 +782,7 @@ export function startBridge(cfg: BridgeConfig) {
       }
       for (const x of extensions) x.stop?.();
       herdrs.stop();
+      big.stop();
       usage.flushSync();
       server.stop(true);
     },

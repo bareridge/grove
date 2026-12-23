@@ -165,6 +165,12 @@ export function writeWslFile(distro: string, run = spawn) {
       child.on("error", reject);
       child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err.trim().split("\n").pop() || `wsl.exe exited ${code}`))));
       child.stdin?.on("error", () => {});
-      createReadStream(src).on("error", reject).pipe(child.stdin!);
+      // If src can't be read, wsl.exe is stopped and told why, not left waiting for bytes.
+      createReadStream(src)
+        .on("error", (e) => {
+          child.kill();
+          reject(e);
+        })
+        .pipe(child.stdin!);
     });
 }

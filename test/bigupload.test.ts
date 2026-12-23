@@ -201,6 +201,85 @@ describe("BigUploads", () => {
     expect(readdirSync(join(uploads, ".big"))).toEqual([]);
   });
 
+  test("a later start removes what expired, so it stops counting against the total", async () => {
+    let now = 1_000_000;
+    const uploads = join(tmp(), "up");
+    const u = new BigUploads(uploads, LIMITS, { now: () => now, check: async () => {}, place: ({ name, size, src }) => placeInUploads(uploads, name, size, src) });
+    const a = await u.start("me", { name: "a", size: 1000 });
+    await u.chunk("me", a.id, 0, 400, body(bytes(400)));
+    expect(readdirSync(join(uploads, ".big")).some((f) => f.endsWith(".part"))).toBe(true);
+    await expect(u.start("me", { name: "b", size: 1000 })).rejects.toMatchObject({ status: 429 });
+    now += 25 * 3600 * 1000;
+    await u.start("me", { name: "b", size: 1000 }); // no prune() called by hand
+    expect(readdirSync(join(uploads, ".big")).filter((f) => f.endsWith(".part")).length).toBe(1);
+    await expect(u.status("me", a.id)).rejects.toMatchObject({ status: 404 });
+    u.startTimer();
+    u.stop();
+  });
+
+  test("a cancel during a slow chunk stops it and removes the upload; the chunk's request is told", async () => {
+    const { u, uploads } = make();
+    const s = await u.start("me", { name: "x", size: 400 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let step = 0;
+    const slow = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (step++ === 0) c.enqueue(bytes(100));
+        else if (step === 2) {
+          await gate;
+          c.enqueue(bytes(100));
+        } else c.close();
+      },
+    });
+    const running = u.chunk("me", s.id, 0, 200, slow);
+    const outcome = running.then(() => "done", (e) => e);
+    await Bun.sleep(20);
+    await u.cancel("me", s.id);
+    release();
+    expect(await outcome).toMatchObject({ status: 404 });
+    await expect(u.status("me", s.id)).rejects.toMatchObject({ status: 404 });
+    expect(readdirSync(join(uploads, ".big"))).toEqual([]);
+    // The bytes no longer count: room again for a whole file.
+    await u.start("me", { name: "y", size: 1000 });
+  });
+
+  test("a finish that is running: a repeat gets its answer, a chunk is told, a cancel removes the bytes after", async () => {
+    const uploads = join(tmp(), "up");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let placed = 0;
+    const u = new BigUploads(uploads, LIMITS, { check: async () => {}, place: async ({ name, size, src }) => (placed++, await gate, placeInUploads(uploads, name, size, src)) });
+    const s = await u.start("me", { name: "x", size: 5 });
+    await u.chunk("me", s.id, 0, 5, body(bytes(5)));
+    const first = u.finish("me", s.id);
+    await Bun.sleep(10);
+    const second = u.finish("me", s.id);
+    await expect(u.chunk("me", s.id, 5, 1, body(bytes(1)))).rejects.toMatchObject({ status: 409, message: "That upload is being finished." });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(b).toEqual(a);
+    expect(placed).toBe(1);
+  });
+
+  test("bytes that arrived in a chunk that was cut short keep the upload alive", async () => {
+    let now = 1_000_000;
+    const uploads = join(tmp(), "up");
+    const u = new BigUploads(uploads, LIMITS, { now: () => now, check: async () => {}, place: ({ name, size, src }) => placeInUploads(uploads, name, size, src) });
+    const s = await u.start("me", { name: "x", size: 300 });
+    now += 20 * 3600 * 1000;
+    let pulls = 0;
+    const cut = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (pulls++ === 0) c.enqueue(bytes(50));
+        else c.error(new Error("dropped"));
+      },
+    });
+    await expect(u.chunk("me", s.id, 0, 200, cut)).rejects.toThrow();
+    now += 20 * 3600 * 1000; // 40 h after the start, 20 after the cut chunk
+    expect((await u.status("me", s.id)).offset).toBe(50);
+  });
+
   test("limits from the environment; 0 turns it off", () => {
     expect(limitsFromEnv({})).toMatchObject({ max: 1024 ** 3 });
     expect(limitsFromEnv({ GM_BIG_UPLOAD_MAX: "5000", GM_BIG_UPLOAD_TOTAL: "9000" })).toMatchObject({ max: 5000, total: 9000 });
@@ -305,7 +384,7 @@ describe("a real bridge", () => {
 });
 
 // GET /file and the CORS headers: what the staging folder and the old endpoints must keep.
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mobile } from "../bridge/mobile";
 
 describe("staging files are never served; old endpoints keep their CORS", () => {
@@ -371,6 +450,15 @@ describe("staging files are never served; old endpoints keep their CORS", () => 
     await fetch(`${base}/upload/big?id=${(await r.json()).id}`, { method: "DELETE" });
     const o = await fetch(`${base}/upload`, { method: "POST", headers: { origin: trusted, "x-filename": "a.txt" }, body: "hi" });
     expect(o.headers.get("access-control-allow-methods")).toBe("POST");
+  });
+
+  test("a start body over 4096 characters is refused even without a Content-Length; an untrusted origin's preflight gets no CORS headers", async () => {
+    const big = JSON.stringify({ name: "a".repeat(5000), size: 5 });
+    const r = await fetch(`${base}/upload/big`, { method: "POST", body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } }), duplex: "half" } as RequestInit);
+    expect(r.status).toBe(400);
+    const pre = await fetch(`${base}/upload/big`, { method: "OPTIONS", headers: { origin: "https://evil.example" } });
+    expect(pre.status).toBe(403);
+    expect(pre.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   test("by pane and by row, into the worktree's .grove/attachments: the board, the answer, the files", async () => {
@@ -472,6 +560,12 @@ posixOnlyDescribe("big upload into a WSL grove, through a stand-in wsl.exe", () 
     expect(readdirSync(join(wt, ".grove", "attachments")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
     expect(statSync(done.path).mode & 0o777).toBe(0o600);
     expect(readFileSync(log, "utf8")).toStartWith("-d Ubuntu -e sh -c");
+  });
+
+  test("a file that can't be read ends the wsl.exe child and rejects", async () => {
+    const { writeWslFile } = await import("../bridge/attachments");
+    await expect(writeWslFile("Ubuntu")(wt, "nofile.bin", join(tmp(), "missing"))).rejects.toThrow();
+    expect(existsSync(join(wt, ".grove", "attachments", "nofile.bin"))).toBe(false);
   });
 
   test("a name that already exists isn't replaced, and no half file is left", async () => {
