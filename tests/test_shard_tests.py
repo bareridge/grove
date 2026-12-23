@@ -76,3 +76,44 @@ def test_plan_writes_this_shards_files(tmp_path):
     b = set((tmp_path / "b.txt").read_text(encoding="utf-8").split())
     assert a and b and not a & b
     assert all(f.startswith("tests/") and "contract" not in f for f in a | b)
+
+
+def test_durations_are_read_per_system_and_a_missing_or_broken_file_means_none(tmp_path):
+    f = tmp_path / "d.json"
+    f.write_text('{"windows": {"tests/test_a.py": 30.5}, "linux": {"tests/test_a.py": 4}}', encoding="utf-8")
+    assert sh.load_durations(f, "windows") == {"tests/test_a.py": 30.5}
+    assert sh.load_durations(f, "linux") == {"tests/test_a.py": 4.0}
+    assert sh.load_durations(f, "macos") == {}  # a system with no record: weigh by count
+    assert sh.load_durations(tmp_path / "none.json", "linux") == {}
+    f.write_text("{not json", encoding="utf-8")
+    assert sh.load_durations(f, "linux") == {}
+
+
+@pytest.mark.parametrize("name, system", [("ubuntu-latest", "linux"), ("windows-latest", "windows"), ("macos-latest", "macos"),
+                                          ("Darwin", "macos"), ("Linux", "linux")])
+def test_runner_names_map_to_systems(name, system):
+    assert sh.system_name(name) == system
+
+
+def test_junit_seconds_add_up_per_test_file(tmp_path):
+    (tmp_path / "tests").mkdir()
+    for n in ("test_a", "test_b"):
+        (tmp_path / "tests" / f"{n}.py").write_text("", encoding="utf-8")
+    x = tmp_path / "junit.xml"
+    x.write_text('<testsuites><testsuite>'
+                 '<testcase classname="tests.test_a" name="t1" time="1.25"/>'
+                 '<testcase classname="tests.test_a.TestK" name="t2" time="2.0"/>'  # a class in the file
+                 '<testcase classname="tests.test_b" name="t1[x]" time="0.5"/>'
+                 '<testcase classname="tests.test_gone" name="t" time="9"/>'  # no such file: ignored
+                 '</testsuite></testsuites>', encoding="utf-8")
+    assert sh.junit_seconds([x], tmp_path) == {"tests/test_a.py": 3.2, "tests/test_b.py": 0.5}
+
+
+def test_a_new_file_is_weighed_by_its_count_against_the_recorded_ones():
+    d = {f"tests/test_{c}.py": float(n) for c, n in (("a", 90), ("b", 50), ("c", 40), ("d", 20), ("e", 20))}  # 1 s a test
+    out = sh.split(IDS + [f"tests/test_new.py::test_{i}" for i in range(30)], 2, d)  # f: no record; new: 30 tests, no record
+    assert any("tests/test_new.py" in s for s in out) and any("tests/test_f.py" in s for s in out)
+    # the median recorded file takes 10 s a test, so the new file's 30 tests weigh 300 s: it stands nearly alone
+    new_shard = next(s for s in out if "tests/test_new.py" in s)
+    assert "tests/test_a.py" not in new_shard
+    assert out == sh.split(IDS + [f"tests/test_new.py::test_{i}" for i in range(30)], 2, d)  # stable
