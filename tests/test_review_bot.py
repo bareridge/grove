@@ -2011,3 +2011,63 @@ def test_a_refused_check_run_never_stops_the_skip_note(tiers, pr, app):
     app.checks_status = 403
     r = tiers.grove("review", "demo", "12", "--post")
     assert "Posted a skip note" in r.out and "checks: write" in r.err + r.out
+
+
+def test_a_result_line_without_a_sha_or_with_the_placeholder_takes_the_runs_sha():
+    head = "999002d7a17d" + "0" * 28
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    for line in ("Result: approve", "Result: approve at <sha>"):
+        p = gr.parse_review(line + body, head)
+        assert p["verdict"] == "MERGE" and p["sha"] == head
+    with pytest.raises(ValueError):
+        gr.parse_review("Result: approve" + body)  # no run sha to take: still refused
+    with pytest.raises(gr.StaleReview):
+        gr.parse_review("Result: approve at abc1234" + body, head)
+    assert "Result: approve|changes at 999002d7a17d\n" in gr.restate_brief("r", "e", None, head)
+
+
+HEAD40 = "999002d7a17d" + "0" * 28
+
+
+@pytest.mark.parametrize("line", ["**Result: approve at `{}`**", "Result: approve at `{}`", "**Result:** changes at **{}**", "Result: approve at {}."])
+def test_restate_sha_refuses_a_badly_formatted_result_for_another_commit(line):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(line.format("abc1234") + "\nFix before merging:\n1. nothing\n", HEAD40)
+    assert gr.restate_sha(line.format(HEAD40[:12]) + "\nbody\n", HEAD40) == ""  # the right commit: restated, as the agent named it
+    assert gr.restate_sha(line.format(HEAD40[:12].upper()) + "\nbody\n", HEAD40) == ""
+
+
+def test_restate_sha_names_the_head_only_when_the_reply_names_no_commit():
+    assert gr.restate_sha("Result: approve\nbody", HEAD40) == HEAD40
+    assert gr.restate_sha("Looks fine to me", HEAD40) == HEAD40
+    assert gr.restate_sha("Result: approve at <sha>", HEAD40) == HEAD40
+
+
+def test_the_placeholder_is_accepted_in_any_case():
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    assert gr.parse_review("Result: approve at <SHA>" + body, HEAD40)["sha"] == HEAD40
+    assert gr.parse_review("Result: approve at " + HEAD40[:12].upper() + body, HEAD40)["verdict"] == "MERGE"
+    assert "it.  Every" not in gr.restate_brief("r", "e", None, HEAD40) and "review.  Every" not in gr.restate_brief("r", "e", None, HEAD40)
+
+
+def test_a_bold_result_for_another_commit_is_not_restated(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    stale = sb.root / "bold_agent.py"
+    stale.write_text("import sys\nsys.stdin.read()\nprint('**Result: approve at `1234567`**\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {stale}"
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not restated
+
+
+@pytest.mark.parametrize("text", ["**Verdict:** approve at `{}`\nbody", "Verdict: changes at {}\nbody", "## Result\n**approve at `{}`**\nbody", "## Result\napprove at {}\nbody", "Approved at {}", "Verdict: approve (`{}`)", "Final verdict: approve at {}", "Verdict: approve at commit {}.", "**Final verdict:** changes requested at `{}`"])
+def test_restate_sha_checks_any_verdict_line(text):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(text.format("abc1234"), HEAD40)
+    assert gr.restate_sha(text.format(HEAD40[:12]), HEAD40) == ""
+
+
+def test_restate_sha_is_not_tripped_by_prose_that_mentions_a_commit():
+    for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean.", "Changes at abc1234 are small.", "Approved at abc1234 by nobody yet, see below.", "Verdict: see abc1234 for the earlier review"):
+        assert gr.restate_sha(prose + "\nbody", HEAD40) == HEAD40
