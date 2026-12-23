@@ -532,7 +532,7 @@ posixOnlyDescribe("big upload into a WSL grove, through a stand-in wsl.exe", () 
   const path = process.env.PATH;
   let base = "";
   beforeAll(async () => {
-    writeFileSync(join(bin, "wsl.exe"), `#!/bin/sh\necho "$@" | cut -c1-20 >> "${log}"\nwhile [ "$1" != "-e" ]; do shift; done\nshift\nexec "$@"\n`);
+    writeFileSync(join(bin, "wsl.exe"), `#!/bin/sh\necho "$@" | cut -c1-20 >> "${log}"\n[ -e "${join(bin, "slow")}" ] && sleep 12\nwhile [ "$1" != "-e" ]; do shift; done\nshift\nexec "$@"\n`);
     chmodSync(join(bin, "wsl.exe"), 0o755);
     process.env.PATH = `${bin}:${path}`;
     fake = await startFakeHerdr();
@@ -564,6 +564,27 @@ posixOnlyDescribe("big upload into a WSL grove, through a stand-in wsl.exe", () 
     expect(statSync(done.path).mode & 0o777).toBe(0o600);
     expect(readFileSync(log, "utf8")).toStartWith("-d Ubuntu -e sh -c");
   });
+
+  // The real thing: a finish that takes longer than Bun's 10 s idle timeout (here, a slow copy
+  // through wsl.exe) isn't cut off, and a repeated finish meanwhile gets the same answer.
+  test("a finish that takes 12 s is not cut off by the idle timeout; a retry meanwhile waits for it", async () => {
+    const data = bytes(12, 6);
+    const s = await (await fetch(`${base}/upload/big`, { method: "POST", body: JSON.stringify({ name: "slow.bin", size: 12, grove: "wsl", repo: "demo", folder: "quick-Thing" }) })).json();
+    await fetch(`${base}/upload/big?id=${s.id}`, { method: "PUT", headers: { "upload-offset": "0" }, body: data });
+    writeFileSync(join(bin, "slow"), "");
+    try {
+      const first = fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" });
+      await Bun.sleep(1000);
+      const retry = fetch(`${base}/upload/big/finish?id=${s.id}`, { method: "POST" });
+      const [a, b] = await Promise.all([first, retry]);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      const [da, db] = [await a.json(), await b.json()];
+      expect(db).toEqual(da);
+      expect(new Uint8Array(readFileSync(da.path))).toEqual(data);
+    } finally {
+      rmSync(join(bin, "slow"), { force: true });
+    }
+  }, 40000);
 
   test("a file that can't be read ends the wsl.exe child and rejects", async () => {
     const { writeWslFile } = await import("../bridge/attachments");
