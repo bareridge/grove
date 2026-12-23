@@ -6,8 +6,8 @@
 For each pull request (a number in this repo's GitHub, merged or open) it
   1. checks out the PR's base in a scratch worktree and records the execution map there with a full run
      (cached by base commit in --work, so a second run of the same PR is quick),
-  2. checks out the PR's head, runs the selector as CI does (`select_tests.py <base> --map ...`), and prints
-     the numbers: test files and tests selected, against the whole suite, with and without callers and callees,
+  2. checks out the PR's head, runs the selector as CI does (`select_tests.py <base> --map ...`), whole files and
+     single tests both, runs each selection (it must pass on the unbroken head) and prints files, tests and seconds,
   3. with --break, for up to --break-max of the functions the PR changed: inserts `raise RuntimeError` as the
      function's first statement, runs the SELECTED tests, and says whether one failed (it must), then restores it.
 
@@ -82,14 +82,49 @@ def pr_range(n: int) -> tuple[str, str, str]:
     return sh("git", "merge-base", f"origin/{j['baseRefName']}", head).stdout.strip(), head, "open"
 
 
+WHOLE_FILE = '''@contextlib.contextmanager
+def whole_file():
+    rec = sys.modules.get("recorder")
+    saved = getattr(rec, "test", None)
+    if not saved or "::" not in saved:
+        yield
+        return
+    rec.set_test(saved.split("::")[0])
+    try:
+        yield
+    finally:
+        rec.set_test(saved)
+
+
+'''
+
+
+def patch_conftest(wt: Path) -> None:
+    """An older base has no whole_file() in its tests/conftest.py (what a template built once per process runs counts
+    for every test of the file, not the one that built it): lay the same two edits over it."""
+    c = wt / "tests" / "conftest.py"
+    text = c.read_text(encoding="utf-8")
+    if "def whole_file" in text:
+        return
+    if "        if tpl is None:\n            build()\n" not in text:
+        print("  warning: tests/conftest.py has no world() build to mark; worlds count for the first test only")
+        return
+    text = text.replace("        if tpl is None:\n            build()\n", "        if tpl is None:\n            with whole_file():\n                build()\n")
+    text = text.replace("def template(kind: str, key)", WHOLE_FILE + "def template(kind: str, key)", 1)
+    if "import contextlib" not in text:
+        text = text.replace("import atexit\n", "import atexit\nimport contextlib\n", 1)
+    c.write_text(text, encoding="utf-8")
+
+
 def record_map(run: Runner, work: Path, base: str) -> Path:
-    out = work / f"map-{base[:9]}.json"
+    out = work / f"map2-{base[:9]}.json"
     if out.exists():
         return out
     wt = worktree(work / f"base-{base[:9]}", base)
     raw = work / f"raw-{base[:9]}"
     shutil.rmtree(raw, ignore_errors=True)
     shutil.copytree(HERE, wt / ".github" / "scripts" / "testmap", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    patch_conftest(wt)
     env = {"TESTMAP_DIR": str(raw), "TESTMAP_ROOT": str(wt), "PYTHONPATH": str(wt / ".github" / "scripts" / "testmap")}
     t = time.time()
     r = run.pytest(wt, ["-p", "pytest_testmap", "--ignore=tests/contract", "-o", "faulthandler_timeout=240"], env)
@@ -99,10 +134,14 @@ def record_map(run: Runner, work: Path, base: str) -> Path:
     return out
 
 
-def select(sel_path: Path, wt: Path, base: str, map_file: Path, extra=()) -> dict:
-    out = wt / "selection.json"
-    sh(sys.executable, sel_path, base, "--event", "pull_request", "--base-branch", "edge", "--map", map_file, "--json", out, *extra, cwd=wt)
-    return json.loads(out.read_text())
+def select(sel_path: Path, wt: Path, base: str, map_file: Path, granularity: str) -> dict:
+    out = wt / f"selection-{granularity}.json"
+    args = wt / f"args-{granularity}.txt"
+    sh(sys.executable, sel_path, base, "--event", "pull_request", "--base-branch", "edge", "--map", map_file, "--json", out,
+       "--granularity", granularity, "--args-file", args, cwd=wt)
+    r = json.loads(out.read_text())
+    r["args"] = args
+    return r
 
 
 def break_function(sel, path: Path, qualname: str) -> bool:
@@ -130,6 +169,7 @@ def main(argv=None) -> int:
     ap.add_argument("--python", default=str(REPO / ".venv" / "bin" / "python"), help="a Python 3.12+ with pytest and pytest-xdist")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--lock", default="~/.cache/grove-test.lock")
+    ap.add_argument("--granularity", choices=("test", "file"), default="test", help="which selection the breaks run")
     ap.add_argument("--break", dest="brk", action="store_true")
     ap.add_argument("--break-max", type=int, default=2)
     ap.add_argument("--keep", action="store_true")
@@ -147,16 +187,24 @@ def main(argv=None) -> int:
         wt = worktree(work / f"head-{head[:9]}", head)
         shutil.copy2(REPO / ".github" / "scripts" / "select_tests.py", wt / ".github" / "scripts" / "select_tests.py")
         total = total_cache.setdefault(base, run.count(wt, ["tests", "--ignore=tests/contract"]))
-        res = select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file)
-        bare = select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file, ("--no-neighbors",))
         all_files = len(list((wt / "tests").glob("test_*.py")))
-        counts = {}
-        for name, r in (("with callers/callees", res), ("changed functions only", bare)):
-            n_tests = total if r["mode"] == "full" else run.count(wt, r["files"]) if r["files"] else 0
-            counts[name] = (r["mode"], len(r["files"]) if r["mode"] == "subset" else all_files, n_tests)
-        rows.append((n, state, counts, all_files, total))
-        for line in res["why"][:40]:
+        sels = {g: select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file, g) for g in ("file", "test")}
+        row = {}
+        for g, r in sels.items():
+            if r["mode"] != "subset":
+                row[g] = (r["mode"], all_files, total, None, True)
+                continue
+            n_tests = run.count(wt, r["files"]) + len(r["ids"]) if r["files"] else len(r["ids"])
+            # unbroken, the selection must pass; pytest's own time (collection and tests, no lock wait)
+            res = run.pytest(wt, [f"@{r['args']}", "-o", "faulthandler_timeout=240"])
+            m = re.search(r" in ([\d.]+)s", res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "")
+            row[g] = ("subset", len(r["files"]) + len({i.split("::")[0] for i in r["ids"]} - set(r["files"])), n_tests, float(m.group(1)) if m else None, res.returncode == 0)
+            if res.returncode:
+                print(f"   !! the {g} selection FAILS on the unbroken head:\n" + "\n".join(res.stdout.splitlines()[-8:]))
+        rows.append((n, state, row, all_files, total))
+        for line in sels[a.granularity]["why"][:30]:
             print("   " + line)
+        res = sels[a.granularity]
         if a.brk and res["mode"] == "subset":
             todo = [k for k in res["changed"] if k.split("::", 1)[0].endswith(".py")][: max(a.break_max * 3, 6)]
             done = 0
@@ -168,26 +216,27 @@ def main(argv=None) -> int:
                 if not p.is_file() or not break_function(sel, p, q):
                     continue
                 done += 1
-                r = run.pytest(wt, [*res["files"], "-x", "-o", "faulthandler_timeout=240"])
+                r = run.pytest(wt, [f"@{res['args']}", "-x", "-o", "faulthandler_timeout=240"])
                 failed = [l for l in r.stdout.splitlines() if l.startswith(("FAILED", "ERROR"))][:2]
                 sh("git", "checkout", "--", rel, cwd=wt)
                 verdict = "a selected test FAILED" if r.returncode else "NO selected test failed"
                 hit = re.match(r"(?:FAILED|ERROR) (tests/[^:\s]+)", failed[0]) if failed else None
-                via = next((w.split(": ", 1)[1] for w in res["why"] if hit and w.startswith(hit.group(1) + ":")), "")
-                via = ("by the map" if "executes" in via else "only as a changed test") + ": " + via if via else ""
+                tid = failed[0].split(" ")[1].split(" - ")[0] if failed else ""
+                alone = tid in res["ids"] or (hit and hit.group(1) in res["files"])
+                via = f"selected as {'itself' if tid in res['ids'] else 'its whole file'}" if alone else ""
                 print(f"   break {k}: {verdict} {failed[0] if failed else ''} [{via}]")
                 broke.append((n, k, bool(r.returncode), f"{failed[0] if failed else ''} [{via}]"))
-    print("\nPR    state   mode: files / tests  (with callers+callees)         | changed functions only")
-    for n, state, c, all_files, total in rows:
+    print("\nPR     state   whole files                                       | single tests   (files, tests, seconds, passes unbroken)")
+    for n, state, row, all_files, total in rows:
         cells = []
-        for name in ("with callers/callees", "changed functions only"):
-            mode, files, tests = c[name]
-            cells.append(f"{mode:6} {files:2}/{all_files} files {tests:4}/{total} tests")
-        print(f"#{n:<4} {state:7} " + " | ".join(cells))
+        for g in ("file", "test"):
+            mode, files, tests, secs, ok = row[g]
+            cells.append(f"{mode:6} {files:2}/{all_files} files {tests:4}/{total} tests {('%5.0fs' % secs) if secs else '   n/a'} {'ok' if ok else 'FAILS'}")
+        print(f"#{n:<5} {state:7} " + " | ".join(cells))
     if broke:
         print("\nbroken on purpose:")
         for n, k, failed, why in broke:
-            print(f"#{n:<4} {k:55} {'fails' if failed else 'PASSES (not caught)'}  {why}")
+            print(f"#{n:<5} {k:55} {'fails' if failed else 'PASSES (not caught)'}  {why}")
     if not a.keep:
         for p in work.glob("head-*"):
             sh("git", "worktree", "remove", "--force", p, check=False)
