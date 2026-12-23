@@ -7600,7 +7600,11 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             raise Fail(f"The agent's reply is not a review of this commit ({e}); nothing is posted. Saved in {raw}.")
         except ValueError as e:
             warn(f"The agent's reply is not in the review format ({e}); asking it once to restate it. The reply is saved in {raw}.")
-            reply2, raw2 = ask(gr.restate_brief(reply, str(e), expected, head), "restated")
+            try:
+                named_sha = gr.restate_sha(reply, head)  # a Result line naming another commit is not restated
+            except gr.StaleReview as e3:
+                raise Fail(f"The agent's reply is not a review of this commit ({e3}); nothing is posted. Saved in {raw}.")
+            reply2, raw2 = ask(gr.restate_brief(reply, str(e), expected, named_sha), "restated")
             try:
                 parsed = gr.parse_review(reply2, head, expected, unknown_earlier)
             except ValueError as e2:

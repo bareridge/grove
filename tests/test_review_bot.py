@@ -2024,3 +2024,38 @@ def test_a_result_line_without_a_sha_or_with_the_placeholder_takes_the_runs_sha(
     with pytest.raises(gr.StaleReview):
         gr.parse_review("Result: approve at abc1234" + body, head)
     assert "Result: approve|changes at 999002d7a17d\n" in gr.restate_brief("r", "e", None, head)
+
+
+HEAD40 = "999002d7a17d" + "0" * 28
+
+
+@pytest.mark.parametrize("line", ["**Result: approve at `{}`**", "Result: approve at `{}`", "**Result:** changes at **{}**", "Result: approve at {}."])
+def test_restate_sha_refuses_a_badly_formatted_result_for_another_commit(line):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(line.format("abc1234") + "\nFix before merging:\n1. nothing\n", HEAD40)
+    assert gr.restate_sha(line.format(HEAD40[:12]) + "\nbody\n", HEAD40) == ""  # the right commit: restated, as the agent named it
+    assert gr.restate_sha(line.format(HEAD40[:12].upper()) + "\nbody\n", HEAD40) == ""
+
+
+def test_restate_sha_names_the_head_only_when_the_reply_names_no_commit():
+    assert gr.restate_sha("Result: approve\nbody", HEAD40) == HEAD40
+    assert gr.restate_sha("Looks fine to me", HEAD40) == HEAD40
+    assert gr.restate_sha("Result: approve at <sha>", HEAD40) == HEAD40
+
+
+def test_the_placeholder_is_accepted_in_any_case():
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    assert gr.parse_review("Result: approve at <SHA>" + body, HEAD40)["sha"] == HEAD40
+    assert gr.parse_review("Result: approve at " + HEAD40[:12].upper() + body, HEAD40)["verdict"] == "MERGE"
+    assert "it.  Every" not in gr.restate_brief("r", "e", None, HEAD40) and "review.  Every" not in gr.restate_brief("r", "e", None, HEAD40)
+
+
+def test_a_bold_result_for_another_commit_is_not_restated(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    stale = sb.root / "bold_agent.py"
+    stale.write_text("import sys\nsys.stdin.read()\nprint('**Result: approve at `1234567`**\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {stale}"
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not restated
