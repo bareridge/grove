@@ -45,7 +45,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/herdr*.ts`, `state.ts`, `stream.ts`, `relay.ts`, `wsl-relay.py` | herdr: the client, the session view, the live view, WSL's herdr through a relay |
 | `bridge/grove*.ts`, `epic.ts`, `plugins.ts` | grove: boards, actions, epics, plugins |
 | `bridge/chat/` | The chat view: Claude Code, agy and OpenCode transcripts |
-| `bridge/uploads.ts`, `attachments.ts` | Files from the phone: `POST /upload`'s folder, and `files.upload`'s, in the agent's worktree |
+| `bridge/uploads.ts`, `attachments.ts`, `bigupload.ts` | Files from the phone: `POST /upload`'s folder, `files.upload`'s, in the agent's worktree, and chunked, resumable big uploads (`POST /upload/big`) |
 | `bridge/usage.ts`, `usage-prices.ts` | Usage: tokens, cache hits and estimated cost read from those transcripts |
 | `docs/bridge-protocol.md` | The protocol, the contract every client is built against |
 | `docs/vault.md` | The Grove vault: why OpenBao, the bareridge/openbao fork, how the bridge runs it sealed |
@@ -99,6 +99,9 @@ The bridge serves a web app only when told where it is: `GM_WEB_ROOT=/path/to/gr
 | `GM_WEB_ROOT` | none: the API only | A web app to serve at `/` ([above](#serving-the-web-app)) |
 | `GM_SERVE_WEB` | on | `0` doesn't serve `GM_WEB_ROOT` even when set |
 | `GM_UPLOAD_DIR` | `~/.cache/grove-mobile/uploads` | Where uploaded files are kept (7 days) |
+| `GM_BIG_UPLOAD_MAX` | `1073741824` (1 GiB) | The largest big upload (`POST /upload/big`), in bytes; `0` turns big uploads off |
+| `GM_BIG_UPLOAD_TOTAL` | `4294967296` (4 GiB) | All unfinished big uploads together; they are staged in `<GM_UPLOAD_DIR>/.big` and removed a day after their last chunk |
+| `GM_BIG_UPLOAD_RESERVE` | `1073741824` (1 GiB) | Free disk space an upload may not use: a start that would leave less is refused |
 | `JIRA_SITE`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira's API, for Jira tickets on the Tickets page |
 | `GM_UPDATE_CHANNEL` | the checkout's branch: `edge` on `edge`, else `stable` | Which branch the bridge [updates itself](#automatic-updates) from |
 | `GM_AUTO_UPDATE`, `GM_UPDATE_MINUTES`, `GM_UPDATE_REQUIRE_CHECKS`, `GM_SUPERVISED` | on, `30`, off, off | [Automatic updates](#automatic-updates) |
@@ -176,7 +179,7 @@ One bridge answers for its own machine; a client with several bridges adds them 
 
 `files.upload` saves a file or photo from the phone in the worktree of the agent it is for, so the agent opens it by a path in its own folder: `<worktree>/.grove/attachments/`. The bridge writes `.grove/.gitignore` (`*`) there, so git never sees the files, the worktree's `git status` stays clean, and `grove remove` takes them away with the worktree; nothing else cleans them up. Only a worktree on a grove's board can be written to, at the path grove gives (for a WSL grove, through `wsl.exe`). Up to 10 MB, and only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text, told by their bytes, not their name. The message is in [docs/bridge-protocol.md](../docs/bridge-protocol.md#attachments).
 
-`POST /upload` is still there, for any file up to 25 MB, kept for 7 days in `GM_UPLOAD_DIR`, outside every worktree.
+`POST /upload` is still there, for any file up to 25 MB (bigger ones go in chunks through `POST /upload/big`, see the protocol doc), kept for 7 days in `GM_UPLOAD_DIR`, outside every worktree.
 
 ## More than one grove
 

@@ -73,6 +73,7 @@ Who the bridge is and how it is. Always the **first message** on a new connectio
 | `bridge.herdr` | `{connected: boolean, version: string, error: string}` | Its own herdr: answering now, herdr's version, and why not (`""` when it answers) |
 | `bridge.groves` | `GroveInfo[]` | Every grove it serves, as `grove`'s `groves` ([GroveInfo](#grove-from-the-bridge)) |
 | `bridge.extensions` | `string[]` | The [extensions](#extensions) it runs, like `"mobile"`. A client sends an extension's messages only to a bridge that lists it. A bridge from before extensions doesn't send it: treat it as `["mobile"]` |
+| `bridge.bigUploads` | `{max: number, chunk: number}?` | Present when the bridge takes [big uploads](#post-uploadbig): `max` the largest file in bytes, `chunk` the most bytes one chunk may carry. Absent: it doesn't, and `POST /upload` (25 MB) is the way |
 
 A grove's board is read only while some connection watches the board (`grove.watch`), so a grove can say `read: false` here before that; the `grove` messages that follow carry the same `GroveInfo`s, kept current. A client showing several bridges' health keeps each one's `bridge`, and marks a bridge offline (with when it last heard from it) while its connection is down.
 
@@ -1551,6 +1552,72 @@ A file or photo from the phone, saved on the bridge's machine so the agent can r
 
 Uploads are kept for 7 days in `~/.cache/grove-mobile/uploads` (`GM_UPLOAD_DIR`; the folder keeps its name from before the bridge had its own repository).
 
+### `POST /upload/big`
+
+Starts a **big upload**: a file too large for `POST /upload` (25 MB) or `files.upload` (10 MB), sent in chunks that can stop and continue (a screen recording, a log bundle, a build). Additive: `POST /upload` and `files.upload` are unchanged. A bridge that takes big uploads says so in `bridge.bigUploads` (`{max, chunk}`, see [`bridge`](#bridge-from-the-bridge)); with no `bigUploads` the paths below answer `404`, and a client uses `POST /upload` for files up to 25 MB.
+
+The steps: `POST /upload/big` (start) → `PUT /upload/big?id=` for each chunk, at its offset → `POST /upload/big/finish?id=`. After a dropped connection, a client asks [`GET /upload/big?id=`](#get-uploadbig) how far the bridge got and sends on from there; the same after the bridge restarted. Nothing is held in memory: chunks are written straight to disk in a staging folder (`.big/` inside the upload folder), and the file appears under its name only at `finish`, after its size (and its hash, when the client gave one) were checked.
+
+Body: JSON (`content-type: application/json`), at most 4096 bytes.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | `string` | The file's name. The bridge keeps letters, digits, `.`, `_` and `-` of it and puts a timestamp and 4 random characters in front; it never sets or changes the extension and never looks at the bytes |
+| `size` | `number` | The file's size in bytes: a whole number from 1 to `bridge.bigUploads.max` |
+| `sha256` | `string?` | The file's SHA-256, 64 hex characters, when the client knows it: `finish` refuses a file that doesn't match |
+| `pane` | `string?` | Where the file goes: the agent's worktree, as for [`files.upload`](#files-upload-to-the-bridge) (`.grove/attachments/`) |
+| `grove`, `repo`, `folder` | `string?` | Instead of `pane`, a worktree as [`grove.do`](#grove-actions) names its row |
+
+With none of `pane`, `grove`, `repo` and `folder`, the file goes in the bridge's upload folder, like `POST /upload`. The destination is checked here, and again at `finish` (a worktree removed in between is refused then). Only a worktree on a grove's board can be written to, as for `files.upload`; a WSL grove's file is written inside WSL. A worktree on another machine is that machine's bridge's: a client starts the upload there.
+
+`200`: `{"id": string, "name": string, "size": number, "offset": 0, "chunk": number, "expires": number, "done": false}`. `id` is 32 hex characters that only this bridge and this client know, and only the login that started the upload can use it (another login gets `404`). `chunk` is the most bytes one `PUT` may carry. `expires` is when (milliseconds since 1970) an unfinished upload is removed; every chunk that brings bytes moves it a day on, even one cut short. The bridge also removes expired uploads on its own (when it starts, every hour, and before it accepts a new one), so an abandoned upload stops counting against the total.
+
+Refusals, each `{"error": string}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `That isn't a JSON object.`, `name is a text.`, `size is a whole number of bytes, at least 1.`, `sha256 is 64 hex characters.`, the destination's, as for `files.upload`: `no such pane`, `That pane isn't in a worktree on the board.`, `That worktree isn't on the board.`, `Which grove? This bridge serves more than one.` |
+| `403` | an `Origin` the bridge doesn't trust |
+| `413` | `That file is over <max>.` (`<max>` like `1 GiB`) |
+| `429` | `Too many unfinished uploads: finish or cancel one.` (the unfinished uploads' sizes together, with this one, are over the bridge's total) |
+| `507` | `Not enough free disk space for that file.` (the disk would be left with less than the bridge's reserve; nothing is written) |
+
+### `GET /upload/big`
+
+`?id=<id>`. How far an upload got: `200`, `{"id": string, "name": string, "size": number, "offset": number, "chunk": number, "expires": number, "done": boolean}`. `offset` is the number of bytes the bridge has, read from the file on disk, so it is right after a restart. `done` is false until the upload was finished, then true (`finish` answers again, see below). `404`: `No such upload (it may have expired).`
+
+### `PUT /upload/big`
+
+`?id=<id>`: one chunk. The body is the bytes as they are (not multipart); `Content-Length` is needed; header `Upload-Offset: <n>` says where the chunk starts and must be the upload's current `offset`: a chunk is never written anywhere else, so a repeated or reordered chunk can't damage the file.
+
+`200`: `{"offset": number}`, the new offset. Refusals, each `{"error": string}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `Upload-Offset is a whole number of bytes.` |
+| `403` | an `Origin` the bridge doesn't trust |
+| `404` | `No such upload (it may have expired).` (also an id that isn't 32 hex characters, and another login's upload) |
+| `409` | `That chunk doesn't start where the upload is.` `Another chunk of this upload is still being written.` or `That upload is being finished.`, with `offset`: the bridge's current offset; resend from there. |
+| `410` | `That upload is finished.` |
+| `411` | `Content-Length is needed.` |
+| `413` | `That chunk is over <chunk> bytes.`, or `That chunk goes past the end of the file.` |
+
+A connection that drops in a chunk keeps the bytes that arrived; ask `GET /upload/big` and continue from `offset`.
+
+### `POST /upload/big/finish`
+
+`?id=<id>`, no body. Checks that the upload has all `size` bytes and, when `sha256` was given, that it matches; then puts the file under its name (never over an existing file; mode `0600`, never executable) and removes the upload's staging files.
+
+`200`: `{"path": string, "name": string, "bytes": number, "image": boolean}` as for `POST /upload`, and for a worktree also `relative` (`.grove/attachments/<name>`), `grove`, `repo` and `folder` as in [`files.uploaded`](#files-uploaded-from-the-bridge). `path` is where it is, as the agent's machine names it: put `@<path>` in a [`send`](#send-to-the-bridge). The same answer is given again if `finish` is repeated within a day (a lost answer is not a lost file), and a `finish` repeated while the first still runs waits for it and gets its answer. `finish` of a big file can take a while (it hashes the file and moves it, perhaps through `wsl.exe`): the bridge doesn't cut the request off, so a client waits for it.
+
+Refusals, each `{"error": string}`: `403` (as above); `404` (as above); `409` `That upload isn't all there yet.` with `offset`; `422` `That file's SHA-256 isn't the one it was started with.` (the upload is removed: start again); `400` the destination's refusals, as for `files.upload` (`That worktree's folder isn't there.`, `This worktree's .grove isn't a folder: nothing was saved.`); the upload is kept: a client finishes again once the destination is there, or cancels it.
+
+### `DELETE /upload/big`
+
+`?id=<id>`. Cancels an upload and removes its bytes: `200`, `{"ok": true}` (also for an upload that is already gone). Cancelling while a chunk or a `finish` is running stops it (a chunk at once, even while it waits for the client's bytes; a `finish` between hashing and placing) and the bridge removes the bytes as it ends; that chunk's request gets `404`. The answer comes only when the bytes are gone, so a `DELETE` during a long `finish` waits for it (the bridge sets no idle timeout on it): a client sets its own timeout to match. A `finish` that had already placed the file keeps it. `500` `The upload couldn't be removed: <why>`: the files are still there, and are removed a day after the last chunk. A finished upload's file is not touched.
+
+**Limits** (the bridge's settings, `bridge/README.md`): per file `bridge.bigUploads.max` (default 1 GiB; `GM_BIG_UPLOAD_MAX`, `0` turns big uploads off); all unfinished uploads together (default 4 GiB); a reserve of free disk space that an upload may not use (default 1 GiB). Unfinished uploads are removed a day after their last chunk; finished files follow the 7-day rule of the upload folder. From a page on a trusted origin the answers carry the CORS headers of `POST /upload`, and on these paths only also the methods `GET`, `PUT` and `DELETE` and the header `upload-offset`; every other endpoint keeps the methods and headers it had. Staging files are never served by [`GET /file`](#get-file), whatever their name or the link or `..` that leads to them.
+
 ### `GET /healthz`
 
 `200`, `{"ok": true, "herdr": boolean}`: the bridge is up, and whether its own herdr answers. Cheap; a client can poll it to show a bridge's health without opening a WebSocket.
@@ -1642,7 +1709,7 @@ A web app's files, from the folder `GM_WEB_ROOT` names (`/` is `/index.html`), s
 - **herdr unavailable.** For the bridge's own herdr, `session` comes with `connected: false`, `error`, and its last known panes; typing into one then fails with herdr's error. A grove's own herdr that can't be reached (no WSL, no `python3` in it, herdr not running there) takes its panes out of `session`, shows `connected: false` and `error` in `herdrs`, and its grove's `herdrError` says why; its rows stay on the board. The bridge keeps trying (the relay every few seconds) and sends `session` again when a herdr is back.
 - **A grove unavailable.** Its `GroveInfo.error` says why, and the others' rows keep coming. An `unsupported` grove is answering, in a contract this bridge doesn't read: updating the bridge or grove fixes it, not retrying. With every grove failing, `grove` has `board: null` and `error`. Ticket and repo reads report each grove's failure in `errors` / `error`.
 - **A pane that goes away.** A watched pane ends with `closed`; an open chat with `chat.unavailable` (`The pane closed.`); `send`, `keys` and `choose` answer `no such pane`.
-- **Limits.** `send` text up to 65,536 characters; `keys` 1 to 32; space names 1 to 80 characters; uploads 25 MB (`POST /upload`), attachments 10 MB (`files.upload`); a chat opens with at most its last 400 items; a tool's detail and result are cut at 6,000 characters; `grove.result`'s `out` at the last 1,500. There are no rate limits, but every `grove.do` runs a real command and every forced read asks GitHub and Jira: don't send them in loops.
+- **Limits.** `send` text up to 65,536 characters; `keys` 1 to 32; space names 1 to 80 characters; uploads 25 MB (`POST /upload`), attachments 10 MB (`files.upload`), big uploads `bridge.bigUploads.max` (1 GiB by default); a chat opens with at most its last 400 items; a tool's detail and result are cut at 6,000 characters; `grove.result`'s `out` at the last 1,500. There are no rate limits, but every `grove.do` runs a real command and every forced read asks GitHub and Jira: don't send them in loops.
 - **Slow answers.** grove actions can take minutes; the bridge gives up on a grove command after 45 s by default, and up to 5 minutes for those that clone or install (`add-repo`, starting work). Reads (`tickets.list`, `repos.list`, `epic.get`) can take several seconds.
 - **Several clients.** Two phones, or a phone and a desktop browser, each have their own connection and see the same session and board. Actions from either run in the same grove; there are no locks, as there are none at the desktop.
 
