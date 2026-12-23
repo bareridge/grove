@@ -326,3 +326,59 @@ def test_a_map_recorded_at_another_module_version_does_not_line_up():
     assert st.check_map(m, {})[0]  # a module gone from the base
     assert st.check_map(dict(m, version=99), {"lib.py": "a"})[0]
     assert st.check_map(dict(m, os="Plan9"), {"lib.py": "a"})[0]
+
+
+# ---- what a framework or a name lookup reaches without a call in the diff ----
+
+CLASSY = BASE["lib.py"].replace("    size = 2\n", "    size = 2\n    BINDINGS = ['a']\n") + "\n\nclass Crate(Box):\n    def pack(self):\n        return 1\n"
+CLASSY_MAP = dict(MAP, funcs={**MAP["funcs"], "lib.py::Crate.pack": [0]})  # test_app ran Crate.pack, test_lib ran Box.grow
+
+
+def classy(tmp_path, new_text, testmap=CLASSY_MAP, **kw):
+    saved = BASE["lib.py"]
+    BASE["lib.py"] = CLASSY
+    try:
+        return pick(tmp_path, {"lib.py": new_text}, testmap=testmap, **kw)
+    finally:
+        BASE["lib.py"] = saved
+
+
+def test_a_changed_class_constant_runs_every_test_that_ran_the_class_or_a_subclass(tmp_path):
+    r = classy(tmp_path, CLASSY.replace("BINDINGS = ['a']", "BINDINGS = []"))
+    sub(r, "tests/test_app.py", "tests/test_lib.py")  # Box.grow, and Crate(Box).pack; no function names BINDINGS
+    assert any("method of a class changed" in w for w in r["why"])
+
+
+def test_a_changed_class_constant_of_a_class_no_test_ran_is_full(tmp_path):
+    m = dict(CLASSY_MAP, funcs={k: v for k, v in CLASSY_MAP["funcs"].items() if "Box" not in k and "Crate" not in k})
+    r = classy(tmp_path, CLASSY.replace("BINDINGS = ['a']", "BINDINGS = []"), testmap=m)
+    assert r["mode"] == "full" and "no test executed a method of Box or a subclass" in r["why"][0]
+
+
+def test_every_changed_name_needs_a_user_not_just_one(tmp_path):
+    base = BASE["lib.py"] + "\nSPARE = 1\n"
+    saved = BASE["lib.py"]
+    BASE["lib.py"] = base
+    try:
+        both = base.replace("LIMIT = 3", "LIMIT = 4").replace("SPARE = 1", "SPARE = 2")
+        r = pick(tmp_path / "a", {"lib.py": both})
+        assert r["mode"] == "full" and "SPARE (changed) is used by no executed function and no test" in r["why"][0]
+        assert pick(tmp_path / "b", {"lib.py": base.replace("LIMIT = 3", "LIMIT = 4")})["mode"] == "subset"
+    finally:
+        BASE["lib.py"] = saved
+
+
+def test_a_new_method_of_an_existing_class_runs_the_tests_that_ran_the_class(tmp_path):
+    r = classy(tmp_path, CLASSY.replace("    def grow(self):", "    def on_key(self):\n        return 0\n\n    def grow(self):"))
+    sub(r, "tests/test_app.py", "tests/test_lib.py")
+    assert any("on_key is a new method of Box" in w for w in r["why"])
+
+
+def test_a_new_method_of_a_class_no_test_ran_is_full(tmp_path):
+    m = dict(CLASSY_MAP, funcs={k: v for k, v in CLASSY_MAP["funcs"].items() if "Box" not in k and "Crate" not in k})
+    r = classy(tmp_path, CLASSY.replace("    def grow(self):", "    def on_key(self):\n        return 0\n\n    def grow(self):"), testmap=m)
+    assert r["mode"] == "full" and "on_key is a new method of Box" in r["why"][0]
+
+
+def test_a_new_plain_function_still_needs_nothing(tmp_path):
+    assert classy(tmp_path, CLASSY + "\n\ndef fresh():\n    return 1\n")["mode"] == "none"

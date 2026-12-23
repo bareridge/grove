@@ -174,11 +174,13 @@ def bound_names(stmt: ast.stmt) -> set[str] | None:
     return None
 
 
-def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple[set[str], set[str]]:
-    """(function qualnames, constant names) the given lines of one module touch. Unmappable for a line in code
-    that is neither: module-level or class-level code other than a constant or an import."""
+def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple[set[str], set[str], set[str]]:
+    """(function qualnames, constant names, classes whose body constants changed) the given lines of one module
+    touch. Unmappable for a line in code that is none of them: module-level or class-level code other than a
+    constant or an import."""
     funcs: set[str] = set()
     consts: set[str] = set()
+    classes: set[str] = set()
     for n in sorted(lines):
         inside = [u for u in us if u.start <= n <= u.end]
         fn = [u for u in inside if u.kind == "func"]
@@ -186,7 +188,8 @@ def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple
             funcs.add(max(fn, key=lambda u: u.start).qualname)  # the innermost
             continue
         # a class body, or the module itself: the statement directly in it that holds the line
-        scope = max(inside, key=lambda u: u.start).node if inside else tree
+        owner = max(inside, key=lambda u: u.start) if inside else None
+        scope = owner.node if owner else tree
         stmt = next((s for s in getattr(scope, "body", []) if s.lineno <= n <= (s.end_lineno or s.lineno)), None)
         if stmt is None:
             if inside and n < min(s.lineno for s in scope.body):  # type: ignore[attr-defined]
@@ -200,7 +203,31 @@ def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple
         if names is None:
             raise Unmappable(f"{rel}:{n} is module-level code ({type(stmt).__name__}), not a function or a constant")
         consts |= names
-    return funcs, consts
+        if owner is not None:  # a constant in a class body: a framework may read it (Textual's BINDINGS, CSS)
+            classes.add(owner.qualname)
+    return funcs, consts, classes
+
+
+def class_family(classes: set[tuple[str, str]], mods: dict) -> list[str]:
+    """Key prefixes (`grove_tui.py::WrapUp.`) of the given (module, class qualname) classes and of every class in
+    the repo that inherits from one of them, by name, however far down."""
+    info = []  # (rel, qualname, simple name, base names)
+    for rel, (tree, us) in mods.items():
+        for u in us:
+            if u.kind == "class":
+                bases = {b.id if isinstance(b, ast.Name) else b.attr for b in u.node.bases if isinstance(b, (ast.Name, ast.Attribute))}
+                info.append((rel, u.qualname, u.name, bases))
+    family = {(rel, q) for rel, q in classes}
+    names = {q.rsplit(".", 1)[-1] for _, q in classes}
+    grown = True
+    while grown:
+        grown = False
+        for rel, q, name, bases in info:
+            if (rel, q) not in family and bases & names:
+                family.add((rel, q))
+                names.add(name)
+                grown = True
+    return sorted(f"{rel}::{q}." for rel, q in family)
 
 
 # ---- the repo's functions, for callers, callees and constants ------------------------------------------------
@@ -365,6 +392,8 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
 
     keys: dict[str, str] = {}  # changed function key -> why it changed
     consts: dict[str, set[str]] = {}  # rel -> constant names changed
+    class_marks: dict[tuple[str, str], str] = {}  # (module, class) -> why every test that ran its methods should run
+    class_names: set[str] = set()  # constants changed in a class body
     tests = None
     touched = False  # a file other than a test or a doc changed
     for rel in changed:
@@ -432,11 +461,19 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         if not lines or not (lines["new"] or lines["old"]):
             return full(f"the diff has no readable changed lines for {rel}")
         try:
-            new_f, new_c = locate(rel, new_tree, units(new_tree), lines["new"])
-            old_f, old_c = locate(rel, old_tree, units(old_tree), lines["old"]) if old_tree else (set(), set())
+            new_f, new_c, new_k = locate(rel, new_tree, units(new_tree), lines["new"])
+            old_f, old_c, old_k = locate(rel, old_tree, units(old_tree), lines["old"]) if old_tree else (set(), set(), set())
         except Unmappable as e:
             return full(str(e))
         existing = {u.qualname for u in units(old_tree)} if old_tree else set()
+        old_classes = {u.qualname for u in units(old_tree) if u.kind == "class"} if old_tree else set()
+        for c in sorted(new_k | old_k):  # a framework reads class constants itself: whatever ran the class (or a subclass) runs
+            class_marks[(rel, c)] = f"a constant in the body of {c} changed"
+        if new_k | old_k:
+            class_names |= new_c | old_c
+        for q in sorted(new_f):  # a new method has no map entry and no caller in the diff (on_key, on_mount, an override)
+            if q not in existing and "." in q and q.rsplit(".", 1)[0] in old_classes:
+                class_marks[(rel, q.rsplit(".", 1)[0])] = f"{q.rsplit('.', 1)[1]} is a new method of {q.rsplit('.', 1)[0]}"
         for q in sorted(new_f | old_f):
             keys[f"{rel}::{q}"] = "changed" if q in new_f else "removed"
         consts.setdefault(rel, set()).update(new_c | old_c)
@@ -445,7 +482,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             if q in existing and k not in testmap["funcs"]:
                 return full(f"{k} is executed by no test")
     names = set().union(*consts.values()) if consts else set()
-    if keys or names:
+    if keys or names or class_marks:
         if testmap is None:
             return full(map_problem or "there is no execution map")
         mods = repo_modules(root, testmap["modules"])
@@ -466,22 +503,30 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
 
     for k, why in sorted(keys.items()):
         add(k, f"executes {k} ({why})")
-    if names:
-        users, names, loads = constant_users(names, mods)
+    if class_marks:
+        prefixes = class_family(set(class_marks), mods)
+        ks = [k for k in funcs if k.startswith(tuple(prefixes))]
+        for (rel, c), why in sorted(class_marks.items()):
+            if not any(k.startswith(tuple(class_family({(rel, c)}, mods))) for k in funcs):
+                return full(f"{why}, and no test executed a method of {c} or a subclass")
+        for k in sorted(ks):
+            add(k, f"executes {k}, a method of a class changed in the diff or of a subclass ({'; '.join(sorted(set(class_marks.values())))[:80]})")
+    tests = tests or test_texts(root)
+    for nm in sorted(names):  # each changed name on its own: one used constant does not vouch for an unused one
+        users, derived, loads = constant_users({nm}, mods)
         if loads:
             return full(loads)
-        tests = tests or test_texts(root)
-        found = False
+        found = nm in class_names  # a class constant: the class's tests were picked above, or the suite is full
         for k in sorted(users):
             if k in funcs:
                 found = True
-                add(k, f"executes {k}, which uses {', '.join(sorted(names & refs_of(mods, k)))}")
-        for t, (text, tree) in tests.items():
-            if tree is not None and names & refs(tree):
+                add(k, f"executes {k}, which uses {', '.join(sorted(derived & refs_of(mods, k)))}")
+        for tn, (_, tree) in tests.items():
+            if tree is not None and derived & refs(tree):
                 found = True
-                note(t, f"uses {', '.join(sorted(names & refs(tree)))} (changed)")
+                note(tn, f"uses {', '.join(sorted(derived & refs(tree)))} (changed)")
         if not found:
-            return full(f"{', '.join(sorted(names))} (changed) is used by no executed function and no test")
+            return full(f"{nm} (changed) is used by no executed function and no test")
     if neighbors and keys:
         for k, of in sorted(neighbors_of(set(keys), mods).items()):
             if len({ran[i].split("::")[0] for i in funcs.get(k, [])}) <= max(NEIGHBOR_MIN, NEIGHBOR_SHARE * n_files):  # `ok` or `dim`, which most tests run, says nothing about this change
