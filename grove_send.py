@@ -13,13 +13,15 @@ the same Tailscale user are ever offered or accepted.
 An agent may send a build, a report or a log. grove refuses (always) files that look like
 secrets, and (unless the user runs it by hand, at a terminal) links that leave the worktree
 and anything outside it. A file over "send": {"maxMB": 50} asks for a yes first (grove approve).
+
+This is a guard against mistakes, not a wall: a program running as the user can call `tailscale` itself.
 """
 from __future__ import annotations
 
 import fnmatch
 import json
 import os
-import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -28,12 +30,12 @@ EXIT_FAIL, EXIT_REFUSED = 1, 24
 DEFAULT_MAX_MB = 50
 PHONE_OS = {"android", "ios"}
 NOTE_MAX = 300
-# Names that look like secrets or a credential store. Matched on the file's name and on every folder above it.
+# Names that look like secrets or a credential store: matched on the file's name; SECRET_DIRS on every folder above it.
 SECRET_NAMES = (".env", ".env.*", "*.env", ".envrc", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*.pem", "*.key", "*.p12", "*.pfx",
                 "*.kdbx", "*.keystore", "*.jks", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".git-credentials", ".htpasswd",
-                "credentials", "credentials.json", "secrets", "secrets.*", "*.secret", "*.secrets", "token", "tokens.json",
-                "auth.json", "vault*", "keyring*", "login.keychain*", "*.gpg", "*.asc")
-SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".grove", ".password-store", ".config/gcloud", ".azure")
+                "credentials", "credentials.*", "secrets", "secrets.*", "*.secret", "*.secrets", "token", "token.*", "tokens.*",
+                "service-account*.json", "*serviceaccount*.json", "auth.json", "vault*", "keyring*", "login.keychain*", "*.gpg", "*.asc")
+SECRET_DIRS = ("secrets", "credentials", ".secrets", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".grove", ".password-store", ".config/gcloud", ".azure")
 
 
 class SendError(Exception):
@@ -66,6 +68,7 @@ def is_by_hand() -> bool:
 
 
 def worktree_root(cwd: Path) -> Path:
+    """The git top level of cwd, else cwd itself (only for naming the worktree in a note)."""
     try:
         out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, timeout=10)
         if out.returncode == 0 and out.stdout.strip():
@@ -75,8 +78,17 @@ def worktree_root(cwd: Path) -> Path:
     return cwd.resolve()
 
 
-def check_file(arg: str, cwd: Path, by_hand: bool) -> tuple[Path, int]:
-    """The file to send (its real path) and its size, or a SendError for what grove will not send."""
+def inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def check_file(arg: str, cwd: Path, by_hand: bool, roots: list[Path] | None = None, confirm=None) -> tuple[Path, int]:
+    """The file to send (its real path) and its size, or a SendError for what grove will not send.
+
+    Unless the user runs it by hand, the file must be inside one of `roots`: the worktrees the caller allows
+    (the one this agent's pane was opened in, else worktrees grove made). Where the shell happens to be
+    (cd into another repo, or a folder with no git) decides nothing. By hand, a suspicious name is
+    refused unless `confirm(question)` says yes; an agent never gets that choice."""
     given = Path(arg).expanduser()
     given = given if given.is_absolute() else cwd / given
     if not given.exists():
@@ -84,15 +96,26 @@ def check_file(arg: str, cwd: Path, by_hand: bool) -> tuple[Path, int]:
     real = given.resolve()
     if not real.is_file():
         raise SendError(f"{arg} is not a regular file. Send one file; zip a folder first.")
-    for p in {given, real}:
+    try:
+        with open(real, "rb"):
+            pass
+    except OSError as e:
+        raise SendError(f"{arg} cannot be read here ({e.strerror or type(e).__name__}); nothing was sent.") from None
+    for p in (given, real):
         why = looks_secret(p)
         if why:
-            raise SendError(f"Not sent: {why}. Secrets go through grove secret, never as a file.", EXIT_REFUSED)
+            if by_hand and confirm is not None and confirm(f"{why}. Send it anyway?"):
+                break
+            raise SendError(f"Not sent: {why}. Secrets go through grove secret, never as a file."
+                            + (" Only the user may send it, by hand." if not by_hand else ""), EXIT_REFUSED)
     if not by_hand:
-        root = worktree_root(cwd)
-        if real != root and root not in real.parents:
-            what = "a link that leaves" if given.is_symlink() or given.resolve() != given.absolute() else "a file outside"
-            raise SendError(f"Not sent: {what} the worktree ({root}). Only the user may send that, by hand.", EXIT_REFUSED)
+        resolved = [r.resolve() for r in (roots or [])]
+        if not any(inside(real, r) for r in resolved):
+            # the path as typed is inside a root, but where it resolves to is not: a link leaving it
+            leaves = any(inside(Path(os.path.abspath(given)), r) for r in resolved)
+            what = "a link that leaves" if leaves else "a file outside"
+            where = f"the worktree ({resolved[0]})" if len(resolved) == 1 else "the worktrees grove made"
+            raise SendError(f"Not sent: {what} {where}. Only the user may send that, by hand.", EXIT_REFUSED)
     return real, real.stat().st_size
 
 
@@ -106,8 +129,11 @@ def human(n: int) -> str:
 
 
 def tailscale(args: list[str], timeout: float = 600) -> subprocess.CompletedProcess:
+    exe = shutil.which("tailscale")  # PATHEXT-aware on Windows (tailscale.exe, a .bat in a test)
+    if not exe:
+        raise SendError("Tailscale is not installed here (no `tailscale` command). grove send uses Taildrop.")
     try:
-        return subprocess.run(["tailscale", *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         raise SendError("Tailscale is not installed here (no `tailscale` command). grove send uses Taildrop.") from None
     except subprocess.TimeoutExpired:
@@ -162,7 +188,7 @@ def pick_device(status: dict, wanted: str = "") -> dict:
 
 def explain(stderr: str, device: str) -> str:
     low = stderr.lower()
-    if "access denied" in low or "operator" in low or "permission" in low:
+    if "access denied" in low or "operator" in low:
         return "Tailscale refused: this user is not the Tailscale operator. Once, as root: sudo tailscale set --operator=$USER"
     if "file sharing" in low or "taildrop" in low and ("disabled" in low or "off" in low or "not enabled" in low):
         return "File sending (Taildrop) is turned off in this tailnet's admin settings."
@@ -181,12 +207,13 @@ def notify(name: str, size: int, device: str, note: str, root: Path) -> None:
         pass
 
 
-def send_file(arg: str, config: dict, to: str = "", note: str = "", approve=None, by_hand: bool | None = None, cwd: Path | None = None, say=None) -> str:
-    """Sends one file; the device's name. `approve(what, detail)` is asked before a file over the size limit."""
+def send_file(arg: str, config: dict, to: str = "", note: str = "", approve=None, by_hand: bool | None = None, cwd: Path | None = None,
+              say=None, roots: list[Path] | None = None, confirm=None) -> str:
+    """Sends one file; the device's name. `approve(what, detail, say=)` is asked before a file over the size limit."""
     cwd = cwd or Path.cwd()
     hand = is_by_hand() if by_hand is None else by_hand
     note = " ".join((note or "").split())[:NOTE_MAX]
-    real, size = check_file(arg, cwd, hand)
+    real, size = check_file(arg, cwd, hand, roots, confirm)
     if not size:
         raise SendError(f"{arg} is empty.")
     status = tailnet_status()
@@ -203,20 +230,24 @@ def send_file(arg: str, config: dict, to: str = "", note: str = "", approve=None
     if size > limit:
         if approve is None:
             raise SendError(f"{real.name} is {human(size)}, over the {human(limit)} limit.", EXIT_REFUSED)
-        approve(f"Send {real.name} ({human(size)}) to {name}", f"tailscale file cp {real} {name}:")
+        if say:
+            say(f"{real.name} is {human(size)}, over the {human(limit)} limit: waiting for your approval.")
+        # The file's name stays in the detail: the title has a length limit and a name can be long.
+        approve(f"Send a {human(size)} file to {name}", f"{real.name}: tailscale file cp {real} {name}:", say=say)
     if say:
         say(f"Sending {real.name} ({human(size)}) to {name}...")
     out = tailscale(["file", "cp", str(real), f"{device.get('DNSName') or name}:"])
     if out.returncode != 0:
         raise SendError(explain(out.stderr or out.stdout or "", name))
-    notify(real.name, size, name, note, worktree_root(cwd))
+    notify(real.name, size, name, note, worktree_root(real.parent))
     return name
 
 
-def main(a, config: dict, approve=None) -> int:
+def main(a, config: dict, approve=None, roots: list[Path] | None = None, confirm=None) -> int:
     say = lambda m: print(m, file=sys.stderr)  # noqa: E731
     try:
-        name = send_file(a.file, config, a.to or "", a.note or "", approve, say=say)
+        name = send_file(a.file, config, a.to or "", a.note or "", approve, say=say, roots=roots, confirm=confirm,
+                         by_hand=roots is None)
     except SendError as e:
         say(f"grove send: {e}")
         return e.code
