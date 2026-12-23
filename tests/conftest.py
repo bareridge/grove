@@ -34,6 +34,7 @@ and grove tui's tests run on a world that is data (fake_board), with no git.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -276,8 +277,12 @@ class Sandbox:
         repo fixture's); fakes and anything in memory are the caller's to set
         up each time, after."""
         tpl = template("world", name)
+        rec = sys.modules.get("recorder")  # the execution map's recorder (.github/scripts/testmap/), only while recording:
+        if rec:  # a world's build is recorded once, for the world, and credited to every test that uses it
+            rec.use_template(f"world:{name}")
         if tpl is None:
-            build()
+            with rec.template_build(f"world:{name}") if rec else contextlib.nullcontext():
+                build()
             keep_template("world", name, {"dev": self.dev, "origin": self.origin, "home": self.home, "tool": self.tool,
                                            "bin": self.bin}, root=self.root)
             return
