@@ -135,6 +135,7 @@ jobs:
           name: ran-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/ran
           if-no-files-found: error
+          overwrite: true  # a rerun of one failed shard replaces its own artifact
       - name: upload this shard's execution map pieces
         if: ${{ github.event_name != 'pull_request' && steps.select.outputs.mode == 'full' }}
         uses: actions/upload-artifact@v4
@@ -142,6 +143,7 @@ jobs:
           name: raw-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/testmap-raw
           if-no-files-found: ignore
+          overwrite: true
       # The example pack a new pack starts from is one grove reads: info and policy work with GROVE_PACK naming
       # it, in a dev folder of its own (nothing cloned there), and its pack.json sets no error.
       - name: the example pack is valid
