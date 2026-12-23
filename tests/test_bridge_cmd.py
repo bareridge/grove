@@ -583,7 +583,10 @@ def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
         data = (tmp_path / name).read_bytes()
         assert b"\x00" not in data, name
     assert log.stat().st_size <= 600 + 100
-    assert b"line 59" in log.read_bytes()
+    # The child may exit slowly enough for one more rotation to follow its last line: that line is then in a kept copy
+    # and bridge.log is empty, which is correct. Look for it across the file and its copies.
+    assert any(b"line 59" in (tmp_path / name).read_bytes()
+               for name in ("bridge.log", "bridge.log.1", "bridge.log.2") if (tmp_path / name).exists())
 
 
 # grove bridge logs: the tail of bridge.log (-f across a rotation is test_bridge_logs_follow_restarts_after_a_rotation).

@@ -1,6 +1,7 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
 # that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed. Doc-only changes skip it.
+# platform-only line cannot land unnoticed (macOS: edge pushes, PRs to main and the release; a PR into edge
+# adds it with the full-ci label). Doc-only changes skip it.
 #
 # The userspace contract (tests/contract/README.md) runs first, as its own
 # step, on every pull request this workflow tests.
@@ -38,7 +39,10 @@ jobs:
     strategy:
       fail-fast: false  # a failure on one OS is the news; see whether the others agree
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS only where it gates a release: a pull request into edge runs ubuntu and windows (macOS arm64
+        # runners are often not free for 15+ minutes, which cancels the job and blocks the PR). Edge pushes, PRs to
+        # main, workflow_call (the release) and the full-ci label keep all three.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22  # the windows runner, one core, takes about 11 and growing
     steps:
