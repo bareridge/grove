@@ -156,8 +156,27 @@ describe("routes", () => {
     const done = (await s.r.done) as any;
     expect(done).toMatchObject({ ok: true, kind: "file", filename: "app-key.pem" });
     expect(Buffer.from(s.a.open(s.req, done.ciphertext), "utf8").length).toBeGreaterThan(0);
-    await expect(seal(new Uint8Array(65537), s.req.pubkey!, s.req.id, s.req.nonce)).rejects.toThrow();
+    await expect(seal(new Uint8Array(5 * 1024 * 1024 + 1), s.req.pubkey!, s.req.id, s.req.nonce)).rejects.toThrow();
     expect((await s.call("GET", `/secret/${s.req.id}/info`)).status).toBe(404); // answered
+  });
+  test("a file of 5 MiB goes through the provide route, byte for byte; a body past the route's room is refused while it is read", async () => {
+    const s = await setup();
+    const BIG = new Uint8Array(5 * 1024 * 1024).fill(7);
+    const file = { kind: "file", filename: "keystore.p12" };
+    const ct = await seal(BIG, s.req.pubkey!, s.req.id, s.req.nonce);
+    const { text } = await challengeFor(s.req, ct, file);
+    const url = `/secret/${s.req.id}/provide`;
+    // Too big, with no Content-Length to say so (a stream): read only until it passes the limit, then refused.
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({ pull(c) { pulled += 1 << 20; c.enqueue(new Uint8Array(1 << 20).fill(65)); if (pulled > 40 << 20) c.close(); } });
+    const long = new Request(`${ORIGIN}${url}`, { method: "POST", body: stream, headers: { origin: ORIGIN }, duplex: "half" } as RequestInit);
+    const refused = await secretWeb({ broker: s.broker, keys: s.keys })(long, { url: new URL(long.url), user: "u", cors: {}, origin: ORIGIN });
+    expect(refused!.status).toBe(400);
+    expect(pulled).toBeLessThan(20 << 20);
+    expect(s.broker.pending()).toHaveLength(1);
+    expect((await s.call("POST", url, { ciphertext: ct, ...file, ...s.auth.assert(text, { counter: 1 }) }, { origin: ORIGIN })).status).toBe(200);
+    const done = (await s.r.done) as any;
+    expect(done).toMatchObject({ ok: true, kind: "file", filename: "keystore.p12" });
   });
   test("nothing the page sends or the bridge answers or audits holds the plain value", async () => {
     const s = await setup();
