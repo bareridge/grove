@@ -63,7 +63,7 @@ grove bridge status                          # also: logs [-f], restart, uninsta
 tailscale serve --bg 7341
 ```
 
-It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
+It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `inbox`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
 
 The manual way, from a clone of this repo:
 
@@ -108,6 +108,7 @@ The bridge serves a web app only when told where it is: `GM_WEB_ROOT=/path/to/gr
 | `GM_MANAGED` | off | `1`: run by `grove bridge`, so no self-update (set by `grove bridge run`) |
 | `GM_MOBILE` | on | `0` runs the bridge without the mobile extension: no notifications or pairing, nothing of `bridge/mobile/` loaded |
 | `GM_PREVIEW` | off | `1` turns on [previews](#previews) of worktrees' dev servers |
+| `GM_INBOX` | off | `1` turns on the [inbox](#inbox): files shared from the phone with Taildrop (grove's `config.json`: `"bridge": {"inbox": true}`) |
 
 The mobile extension's own, read only while it is on:
 
@@ -331,6 +332,12 @@ To expose the watchers panel and `sub` / `unsub` / `list` actions in a grove pac
   ]
 }
 ```
+
+## Inbox
+
+Files shared from the phone to this machine with Taildrop (the Android share sheet's Tailscale target), received into `~/.grove/inbox/` and offered to a client, which lets the user pick the agent a file is for. Off unless `GM_INBOX=1`: Taildrop has one inbox per machine, and turning this on takes it over (`tailscale file get --wait` runs from the bridge, round after round); turning it off gives it back, and what was not yet fetched is still in Tailscale's inbox. Needs the user to be the Tailscale operator (`sudo tailscale set --operator=$USER`, once). Linux first; where Tailscale's command line can't do it, the extension says so in its `state`.
+
+A file that arrives is data from outside: it is named safely, kept `0600`, never opened or run, and reaches an agent only when the user picks a worktree for it (`inbox.assign`, which copies it as an attachment). The protocol, limits, and what happens with a full disk, two bridges, a file still arriving or the bridge off, are in [the protocol](../docs/bridge-protocol.md#inbox). Settings: `GM_INBOX_DIR`, `GM_INBOX_MAX_FILE_MB` (100), `GM_INBOX_MAX_MB` (1000), `GM_INBOX_MIN_FREE_MB` (500), `GM_INBOX_DAYS` (14), `GM_INBOX_TAILSCALE` (the command, for tests). Code: `bridge/inbox/` (`receiver.ts` receives and keeps, `index.ts` is the messages); tests use a fake `tailscale` and never touch a real inbox.
 
 ## Previews
 

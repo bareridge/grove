@@ -30,6 +30,12 @@ def test_settings_become_variables_and_a_variable_wins():
     assert env["GM_MANAGED"] == "1"
 
 
+def test_the_inbox_setting_is_opt_in():
+    assert "GM_INBOX" not in gb.bridge_env({}, {})
+    assert gb.bridge_env({"inbox": True}, {})["GM_INBOX"] == "1"
+    assert gb.bridge_env({"inbox": False}, {})["GM_INBOX"] == "0"
+
+
 def test_no_section_changes_nothing_but_the_managed_flag():
     assert gb.bridge_env({}, {"X": "1"}) == {"X": "1", "GM_MANAGED": "1"}
 

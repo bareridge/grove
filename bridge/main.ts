@@ -71,6 +71,17 @@ if (/^(1|on|true|yes)$/i.test(env.GM_PREVIEW ?? "")) {
   const p = await import("./preview");
   extensions.push(p.preview(p.previewConfigFromEnv(env)));
 }
+// The Taildrop inbox (files shared from the phone) is off unless this machine turns it on (GM_INBOX=1): not loaded otherwise.
+// A file that arrives is told to phones through the mobile extension's notifier.
+// Nothing about it may keep the bridge from starting: a load failure is logged and the inbox is left out.
+if (/^(1|on|true|yes)$/i.test(env.GM_INBOX ?? "")) {
+  try {
+    const i = await import("./inbox");
+    extensions.push(i.inbox({ ...i.inboxConfigFromEnv(env), notify: (n) => announce?.(n) }));
+  } catch (e: any) {
+    console.error(`inbox: not loaded: ${e?.message ?? e}`);
+  }
+}
 // GM_DIFF=off is the kill switch for turn diffs (what an agent's turn changed, read from git): not even loaded.
 if (!/^(off|0|false|no)$/i.test(env.GM_DIFF ?? "")) {
   const d = await import("./diff");

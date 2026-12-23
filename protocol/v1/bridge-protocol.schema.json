@@ -3198,6 +3198,18 @@
         },
         {
           "$ref": "#/$defs/to.task.run"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.watch"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.assign"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.remove"
         }
       ]
     },
@@ -3329,6 +3341,12 @@
         },
         {
           "$ref": "#/$defs/from.task.end"
+        },
+        {
+          "$ref": "#/$defs/from.inbox"
+        },
+        {
+          "$ref": "#/$defs/from.inbox.assigned"
         }
       ]
     },
@@ -5667,6 +5685,219 @@
       "required": [
         "error"
       ]
+    },
+    "InboxFile": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string"
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "name",
+        "bytes",
+        "type",
+        "image",
+        "at"
+      ],
+      "description": "inbox extension. One received file; incomplete: true when it may have been cut short."
+    },
+    "to.inbox.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.watch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "inbox extension. Subscribes to the inbox: answered by inbox, and again on every change."
+    },
+    "to.inbox.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.unwatch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "inbox extension. Stops the updates."
+    },
+    "to.inbox.assign": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.assign"
+        },
+        "id": {},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "file",
+        "repo",
+        "folder"
+      ],
+      "description": "inbox extension. The user's choice of worktree for a received file: copies it there as an attachment."
+    },
+    "to.inbox.remove": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.remove"
+        },
+        "id": {},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        }
+      },
+      "required": [
+        "t",
+        "file"
+      ],
+      "description": "inbox extension. Deletes a received file."
+    },
+    "from.inbox": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox"
+        },
+        "id": {},
+        "state": {
+          "enum": [
+            "receiving",
+            "other-bridge",
+            "low-disk",
+            "error"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InboxFile"
+          }
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxFile": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "t",
+        "state",
+        "files",
+        "bytes",
+        "limit",
+        "maxFile"
+      ],
+      "description": "inbox extension. The inbox: its state and files, newest first."
+    },
+    "from.inbox.assigned": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.assigned"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "relative": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "type": {
+          "type": "string"
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "file",
+        "id",
+        "grove",
+        "repo",
+        "folder",
+        "path",
+        "relative",
+        "name",
+        "bytes",
+        "type",
+        "image"
+      ],
+      "description": "inbox extension. A received file was copied to a worktree as an attachment: files.uploaded's fields, and the inbox file."
     }
   }
 }

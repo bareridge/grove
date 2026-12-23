@@ -17,7 +17,7 @@ All data in the fixtures is made up.
 
 - **Additive.** Every object allows fields it doesn't list: a newer bridge may send more, and a client ignores what it doesn't know. A field the doc marks optional isn't `required` here.
 - **Unknown message types.** `ToBridge` lists only v1's messages, so a client checking what it sends catches a typo. `FromBridge` lists v1's too, but a client must not reject a message whose `t` it doesn't know: skip it.
-- **Extensions.** Some messages belong to an extension, and their descriptions say which: `notify.*`, `notices.*` and `notices` to `mobile`, `secrets.*` to `secrets`, `schedules.*` to `schedules`, `share.*` to `share`. A bridge that doesn't list that extension in `bridge.extensions` answers them `unknown message <t>`.
+- **Extensions.** Some messages belong to an extension, and their descriptions say which: `notify.*`, `notices.*` and `notices` to `mobile`, `secrets.*` to `secrets`, `schedules.*` to `schedules`, `share.*` to `share`, `inbox.*` and `inbox` to `inbox`. A bridge that doesn't list that extension in `bridge.extensions` answers them `unknown message <t>`.
 - **Where they disagree, the bridge's code is right.** `test/schema.test.ts` holds them together: the schema has a definition for exactly the messages `docs/bridge-protocol.md` documents, every fixture and every JSON example in the doc validates, and so does every message a real bridge sends in a test session.
 
 ## Validating
