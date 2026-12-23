@@ -584,3 +584,20 @@ def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
         assert b"\x00" not in data, name
     assert log.stat().st_size <= 600 + 100
     assert b"line 59" in log.read_bytes()
+
+
+# grove bridge logs: the tail of bridge.log (-f across a rotation is test_bridge_logs_follow_restarts_after_a_rotation).
+
+def test_logs_without_a_log_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(gb, "LOG", tmp_path / "bridge.log")
+    with pytest.raises(gb.Problem, match="No log yet"):
+        gb.logs(None, SimpleNamespace(follow=False))
+
+
+def test_logs_prints_the_last_20000_bytes_from_a_whole_line(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "bridge.log"
+    log.write_text("first\n" + "x" * 25000 + "\nlast line\n", encoding="utf-8")  # the cut falls inside the long line
+    monkeypatch.setattr(gb, "LOG", log)
+    gb.logs(None, SimpleNamespace(follow=False))
+    assert capsys.readouterr().out == "last line\n"
+
