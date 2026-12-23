@@ -5,9 +5,10 @@ mention. An edge run records an execution map (.github/scripts/testmap/): for ev
 modules, the tests (node ids) that ran it, the `grove` subprocesses the tests start included. A pull request then
 runs:
 
-  - every test that executed a function the diff changes or removes (`grove.py::Grove.run`), as that test alone
-    (its node id, a parametrized one included), or as its whole file where the map stands a file for the test:
-    one that uses a shared fixture, or work a template built once per process stood in for;
+  - every test file that executed a function the diff changes or removes (`grove.py::Grove.run`): whole files, as
+    CI runs them (`--granularity file`, the default). `--granularity test` is optional: it picks a test alone by
+    its node id (a parametrized one included), and a whole file where the map stands a file for the test (one
+    that uses a shared fixture), with the ids passed in an args file;
   - the tests that executed a direct caller or callee of one, when the name resolves to one function only;
   - for a changed module-level constant (or import), the tests that executed a function using the name, or use
     it themselves;
@@ -174,13 +175,13 @@ def bound_names(stmt: ast.stmt) -> set[str] | None:
     return None
 
 
-def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple[set[str], set[str], set[str]]:
-    """(function qualnames, constant names, classes whose body constants changed) the given lines of one module
+def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    """(function qualnames, module-level constant names, class -> its body constants that changed) the given lines of one module
     touch. Unmappable for a line in code that is none of them: module-level or class-level code other than a
     constant or an import."""
     funcs: set[str] = set()
     consts: set[str] = set()
-    classes: set[str] = set()
+    classes: dict[str, set[str]] = {}  # class qualname -> the constants of its body that changed
     for n in sorted(lines):
         inside = [u for u in us if u.start <= n <= u.end]
         fn = [u for u in inside if u.kind == "func"]
@@ -202,9 +203,10 @@ def locate(rel: str, tree: ast.Module, us: list[Unit], lines: set[int]) -> tuple
         names = bound_names(stmt)
         if names is None:
             raise Unmappable(f"{rel}:{n} is module-level code ({type(stmt).__name__}), not a function or a constant")
-        consts |= names
         if owner is not None:  # a constant in a class body: a framework may read it (Textual's BINDINGS, CSS)
-            classes.add(owner.qualname)
+            classes.setdefault(owner.qualname, set()).update(names)
+        else:
+            consts |= names
     return funcs, consts, classes
 
 
@@ -394,6 +396,7 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
     consts: dict[str, set[str]] = {}  # rel -> constant names changed
     class_marks: dict[tuple[str, str], str] = {}  # (module, class) -> why every test that ran its methods should run
     class_names: set[str] = set()  # constants changed in a class body
+    module_names: set[str] = set()  # constants changed at module level
     tests = None
     touched = False  # a file other than a test or a doc changed
     for rel in changed:
@@ -467,10 +470,12 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
             return full(str(e))
         existing = {u.qualname for u in units(old_tree)} if old_tree else set()
         old_classes = {u.qualname for u in units(old_tree) if u.kind == "class"} if old_tree else set()
-        for c in sorted(new_k | old_k):  # a framework reads class constants itself: whatever ran the class (or a subclass) runs
+        module_names |= new_c | old_c
+        for ks in (*new_k.values(), *old_k.values()):
+            class_names |= ks
+        consts.setdefault(rel, set()).update(*new_k.values(), *old_k.values())  # their users are looked up too
+        for c in sorted(set(new_k) | set(old_k)):  # a framework reads class constants itself: whatever ran the class (or a subclass) runs
             class_marks[(rel, c)] = f"a constant in the body of {c} changed"
-        if new_k | old_k:
-            class_names |= new_c | old_c
         for q in sorted(new_f):  # a new method has no map entry and no caller in the diff (on_key, on_mount, an override)
             if q not in existing and "." in q and q.rsplit(".", 1)[0] in old_classes:
                 class_marks[(rel, q.rsplit(".", 1)[0])] = f"{q.rsplit('.', 1)[1]} is a new method of {q.rsplit('.', 1)[0]}"
@@ -516,7 +521,8 @@ def select(root: Path, changed: list[str], diff: str, *, event: str = "pull_requ
         users, derived, loads = constant_users({nm}, mods)
         if loads:
             return full(loads)
-        found = nm in class_names  # a class constant: the class's tests were picked above, or the suite is full
+        found = nm in class_names and nm not in module_names  # only a class-body name; one changed at module level too needs its own user.
+        # a class-body constant: the class's tests were picked above, or the suite is full
         for k in sorted(users):
             if k in funcs:
                 found = True

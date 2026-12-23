@@ -177,7 +177,7 @@ def kinds(run: Runner, work: Path) -> int:
         path.write_text(text, encoding="utf-8")
         sh("git", "-c", "user.name=replay", "-c", "user.email=replay@example.invalid", "commit", "-qam", what, cwd=wt)
         shutil.copy2(REPO / ".github" / "scripts" / "select_tests.py", wt / ".github" / "scripts" / "select_tests.py")
-        r = select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file, "test")
+        r = select(wt / ".github" / "scripts" / "select_tests.py", wt, base, map_file, "file")
         print(f"\n{what}\n  selection: {r['mode']}, {len(r['files'])} whole files, {len(r['ids'])} single tests; {r['why'][0][:160]}")
         if r["mode"] == "subset":
             res = run.pytest(wt, [f"@{r['args']}", "-x", "-o", "faulthandler_timeout=240"])

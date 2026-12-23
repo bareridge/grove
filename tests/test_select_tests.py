@@ -382,3 +382,16 @@ def test_a_new_method_of_a_class_no_test_ran_is_full(tmp_path):
 
 def test_a_new_plain_function_still_needs_nothing(tmp_path):
     assert classy(tmp_path, CLASSY + "\n\ndef fresh():\n    return 1\n")["mode"] == "none"
+
+
+def test_a_class_constant_does_not_vouch_for_an_unused_module_constant(tmp_path):
+    base = CLASSY + "\nSPARE = 1\n"
+    saved = BASE["lib.py"]
+    BASE["lib.py"] = base
+    try:
+        both = base.replace("BINDINGS = ['a']", "BINDINGS = []").replace("SPARE = 1", "SPARE = 2")
+        r = pick(tmp_path / "a", {"lib.py": both}, testmap=CLASSY_MAP)
+        assert r["mode"] == "full" and "SPARE (changed) is used by no executed function and no test" in r["why"][0]
+        assert pick(tmp_path / "b", {"lib.py": base.replace("BINDINGS = ['a']", "BINDINGS = []")}, testmap=CLASSY_MAP)["mode"] == "subset"
+    finally:
+        BASE["lib.py"] = saved
