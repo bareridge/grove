@@ -426,6 +426,8 @@ def logs(g, a) -> None:
         f.seek(max(0, LOG.stat().st_size - 20000))
         sys.stdout.write(f.read().decode("utf-8", "replace").split("\n", 1)[-1])
         while a.follow:
+            if LOG.stat().st_size < f.tell():  # rotated: the file starts over
+                f.seek(0)
             sys.stdout.write(f.read().decode("utf-8", "replace"))
             sys.stdout.flush()
             time.sleep(1)
@@ -443,11 +445,13 @@ def run_bridge(g, a) -> None:
     LOG.parent.mkdir(parents=True, exist_ok=True)
     while True:
         at = head()
-        with LOG.open("ab") as out:
+        g.rotate_log(LOG)
+        with g.open_log_append(LOG) as out:
             subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=HERE, stdout=out, stderr=out)
             p = subprocess.Popen(["bun", "bridge/main.ts"], cwd=HERE, env=env, stdout=out, stderr=out)
             while p.poll() is None and head() == at:
                 time.sleep(15)
+                g.rotate_log(LOG)
             if p.poll() is None:
                 p.terminate()
                 try:

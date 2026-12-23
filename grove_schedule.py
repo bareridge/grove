@@ -861,7 +861,8 @@ def ensure_runner(g) -> None:
         return
     log = g.STATE_DIR / "logs" / "schedule.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a", encoding="utf-8") as out:
+    g.rotate_log(log)
+    with g.open_log_append(log) as out:
         kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
         try:
             p = subprocess.Popen([sys.executable, g.__file__, "schedule", "tick", "--watch"], creationflags=g.DETACH | g.BREAKAWAY, **kw)
@@ -880,6 +881,7 @@ def watch(g) -> None:
     marks: dict = {}
     last_tick = 0.0
     while True:
+        g.rotate_log(g.STATE_DIR / "logs" / "schedule.log")
         try:
             if time.time() - last_tick >= POLL:
                 last_tick = time.time()
