@@ -104,7 +104,7 @@ jobs:
           OF: ${{ matrix.of }}
           SHARD_RAN: ${{ runner.temp }}/ran/ran-${{ matrix.shard }}.txt
         run: |
-          mkdir -p "$RUNNER_TEMP/ran"
+          mkdir -p "$RUNNER_TEMP/ran" "$RUNNER_TEMP/junit"
           export PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/testmap"
           if [ "$MODE" = subset ]; then
             uv run pytest "@$ARGS_FILE" -o faulthandler_timeout=240  # whole files and single test ids, a file: Windows limits a command line
@@ -117,9 +117,9 @@ jobs:
             # (sitecustomize.py), so every grove subprocess records too. Each shard records its own files; the
             # complete job merges them.
             TESTMAP_DIR="$RUNNER_TEMP/testmap-raw" TESTMAP_ROOT="$GITHUB_WORKSPACE" \
-              uv run pytest -p pytest_testmap -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240
+              uv run pytest -p pytest_testmap -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240 --junitxml="$RUNNER_TEMP/junit/junit.xml"
           else
-            uv run pytest -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240
+            uv run pytest -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240 --junitxml="$RUNNER_TEMP/junit/junit.xml"
           fi
       - name: leave what this shard ran for the complete job
         if: ${{ !cancelled() }}
@@ -136,6 +136,16 @@ jobs:
           path: ${{ runner.temp }}/ran
           if-no-files-found: error
           overwrite: true  # a rerun of one failed shard replaces its own artifact
+      # How long each test file took here, for balancing the shards: `shard_tests.py refresh <run id>` reads these.
+      - name: upload this shard's junit report
+        if: ${{ !cancelled() && steps.select.outputs.mode == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
       - name: upload this shard's execution map pieces
         if: ${{ github.event_name != 'pull_request' && steps.select.outputs.mode == 'full' }}
         uses: actions/upload-artifact@v4
