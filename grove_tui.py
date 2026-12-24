@@ -1640,6 +1640,11 @@ class Confirm(ModalScreen):
         self.dismiss(False)
 
 
+def board_help(classic: bool) -> str:
+    """BOARD_HELP; the classic board binds no S, L or T, so their lines are left out."""
+    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^[SLT]\s{2,}", l)) + "\n" if classic else BOARD_HELP
+
+
 def keys_help(screen_cls) -> str:
     """The KEYS block of ?: every binding of the screen as it is bound, so help cannot drift from the keys."""
     names = {"slash": "/", "question_mark": "?", "full_stop": ".", "escape": "Esc", "enter": "Enter", "space": "space", "tab": "Tab"}
@@ -1665,6 +1670,9 @@ Enter       go to the worktree's herdr workspace, or open one with claude
 o / t       open its PR / its ticket in the browser
 f           finish: /finish-ticket, typed into its idle claude
 m           model: switch its claude's model (/model, typed into it once idle), or the default new claudes start on
+S           switch: carry its session to another agent or account (grove switch; inside herdr)
+L           switch every limited session (agent out of usage) to another agent (grove switch --limited)
+T           timeline: its moves between agents and accounts, in the log
 c           park it: close its herdr workspace while its PR waits on review (in review, its claude idle); Enter reopens it
 u           nudge: a reminder for its PR's reviewers, drafted as a PR comment for you to edit and post (or not)
 x           remove it: merged and clean only (a review: any time); on a removal pending, close what holds it
@@ -1740,6 +1748,9 @@ class BoardScreen(Screen):
         Binding("t", "open_ticket", "ticket", show=False),
         Binding("f", "finish", "finish", show=False),
         Binding("m", "model", "model", show=False),
+        Binding("S", "switch", "switch agent", show=False),
+        Binding("L", "switch_limited", "switch limited", show=False),
+        Binding("T", "timeline", "timeline", show=False),
         Binding("x", "remove", "remove", show=False),
         Binding("X", "wrap_up", "wrap up", show=False),
         Binding("c", "park", "park", show=False),
@@ -2169,6 +2180,9 @@ class BoardScreen(Screen):
                 items.append(("finish", "Finish", "f"))
             if local or row.get("peer"):
                 items.append(("model", "Model", "m"))
+            if local and row["kind"] != "review":
+                items.append(("switch", "Switch to another agent or account", "S"))
+                items.append(("timeline", "Timeline of switches", "T"))
             if work and row["state"] == "in review":
                 items.append(("park", "Park", "c"))
             if row["pr"] and not row.get("peer"):
@@ -2180,7 +2194,8 @@ class BoardScreen(Screen):
             if row["kind"] != "review" and row["branch"] != "(detached)":
                 items.append(("epic", "Epic", "e"))
             items.append(("remove", "Remove", "x"))
-        items += [("wrap_up", "Wrap up everything finished", "X"),
+        items += [("switch_limited", "Switch every limited session to another agent", "L"),
+                  ("wrap_up", "Wrap up everything finished", "X"),
                   ("reviews", "PRs asking for my review", "R"),
                   ("bot_skipped", "PRs the review bot skipped or light-reviewed", "B"),
                   ("mine", "My open PRs", "P"),
@@ -2302,7 +2317,7 @@ class BoardScreen(Screen):
     def action_help(self) -> None:
         nudge = self.tui.g.nudge_days()
         self.app.notify(("" if self.classic else keys_help(type(self)))
-                        + BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)",
+                        + board_help(self.classic).format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)",
                                             done=self.tui.board.done_mode),
                         title="grove tui", timeout=20)
 
@@ -2360,6 +2375,21 @@ class BoardScreen(Screen):
             self.tui.peer_action(row, "model")
         elif row:
             self.tui.model(row)
+
+    def action_switch(self) -> None:
+        row = self.current()
+        if row and not row.get("peer") and row["kind"] != "review" and not row.get("elsewhere"):
+            self.tui.switch(row)
+        elif row:
+            self.app.notify("S switches a worktree of this machine (not a review checkout or a linked machine's).", severity="warning")
+
+    def action_switch_limited(self) -> None:
+        self.tui.switch_limited()
+
+    def action_timeline(self) -> None:
+        row = self.current()
+        if row and not row.get("peer") and row["kind"] != "review":
+            self.tui.timeline(row)
 
     def action_remove(self) -> None:
         row = self.current()
@@ -5329,6 +5359,82 @@ and say so in one line. Nothing else.""")
         code, out = await self.grove(["remove", row["repo"], name, "--close-holders"],
                                      f"grove remove {row['repo']} {name} --close-holders")
         self.after(code, out, f"Removed {name}.", f"grove remove {name} failed")
+
+    def switch(self, row: dict) -> None:
+        """S: carry the worktree's session to another agent or account (grove switch)."""
+        if not in_herdr():
+            self.notify("S switches through herdr: run grove tui inside herdr (grove switch <worktree> --to <agent> from a shell).",
+                        severity="warning", timeout=10)
+            return
+        self.switch_row(row)
+
+    def switch_choices(self) -> tuple[list[tuple[str, str, str]], list[str]]:
+        g = self.g
+        agents = [(k, g.agent_name_of(k), "") for k in g.offered_agents()]
+        try:
+            accounts = list((g.accounts_config() or {}).get("accounts") or {})
+        except g.Fail:
+            accounts = []
+        return agents, accounts
+
+    async def pick_account(self, accounts: list[str]) -> str | None | bool:
+        """None: the repo's own (no --account); False: backed out; else the account's name."""
+        if not accounts:
+            return None
+        pick = await self.ask(Choose("Account", [("", "as grove would choose", "the repo's account, else the default")] +
+                                     [(a, a, "") for a in accounts], start=""))
+        if pick is None:
+            return False
+        return pick or None
+
+    @work(exclusive=True, group="action")
+    async def switch_row(self, row: dict) -> None:
+        agents, accounts = self.switch_choices()
+        pick = await self.ask(Choose(f"Switch {row['folder']} to", agents,
+                                     note="The agent is stopped (its automatic continue cancelled), a handoff note is written, and the new one starts in the same workspace.",
+                                     start=None))
+        if pick is None:
+            return
+        account = await self.pick_account(accounts)
+        if account is False:
+            return
+        what = f"{row['repo']}/{row['path'].name}"
+        args = ["switch", what, "--to", pick] + (["--account", account] if account else [])
+        if not await self.ask(Confirm(f"Switch {row['folder']}", [f"grove {' '.join(args)}"], yes="Switch")):
+            return
+        code, out = await self.grove(args, f"grove {' '.join(args)}")
+        self.after(code, out, f"{row['folder']} now runs {pick}.", "grove switch failed")
+
+    def switch_limited(self) -> None:
+        """L: every session whose agent hit a usage limit, to another agent (grove switch --from --to --limited)."""
+        if not in_herdr():
+            self.notify("L switches through herdr: run grove tui inside herdr.", severity="warning", timeout=10)
+            return
+        self.switch_limited_run()
+
+    @work(exclusive=True, group="action")
+    async def switch_limited_run(self) -> None:
+        agents, accounts = self.switch_choices()
+        frm = await self.ask(Choose("Which agent hit its limit", agents, note="Only sessions whose pane shows a real usage-limit message are switched.",
+                                    start=None))
+        if frm is None:
+            return
+        to = await self.ask(Choose("Switch them to", [a for a in agents if a[0] != frm] or agents, start=None))
+        if to is None:
+            return
+        account = await self.pick_account(accounts)
+        if account is False:
+            return
+        args = ["switch", "--from", frm, "--to", to, "--limited"] + (["--account", account] if account else [])
+        if not await self.ask(Confirm("Switch every limited session", [f"grove {' '.join(args)}"], yes="Switch them")):
+            return
+        code, out = await self.grove(args, f"grove {' '.join(args)}")
+        self.after(code, out, "Limited sessions switched.", "grove switch failed")
+
+    @work(exclusive=True, group="action")
+    async def timeline(self, row: dict) -> None:
+        """T: the worktree's moves between agents and accounts, in the log."""
+        await self.grove(["timeline", f"{row['repo']}/{row['path'].name}"], f"grove timeline {row['repo']}/{row['path'].name}")
 
     def wrap_up(self) -> None:
         """X: everything finished, on one screen (WrapUp); Enter does what is ticked."""

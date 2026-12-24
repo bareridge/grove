@@ -507,6 +507,16 @@ export function startBridge(cfg: BridgeConfig) {
           }
           return;
         }
+        case "switch.get": {
+          const grove = typeof m.grove === "string" ? m.grove : "";
+          try {
+            send(ws, { t: "switch", grove, threads: await groves.timeline(grove) });
+          } catch (e: any) {
+            const why = String(e?.stderr || e?.message || e).trim().split("\n").pop() || "grove timeline failed.";
+            send(ws, { t: "switch", grove, error: why.slice(0, 300) });
+          }
+          return;
+        }
         // An action runs in the grove its row came from (m.grove), and only there.
         case "grove.do": {
           const r = await groves.perform(m);

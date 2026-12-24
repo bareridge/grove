@@ -9,6 +9,7 @@ import { MAX_RUNNING, planTask, spawnGrove, streamTask, type StreamGrove } from 
 import { ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveBotSkipped, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
 import { execGh, GroveActions, type ActionResult, type Fetch, type JiraAuth, type RepoRow, type RunGh, type TicketRow } from "./grove-actions";
 import type { EpicPlan } from "./epic";
+import type { SwitchThread } from "./switch";
 import { scopedId } from "./herdrs";
 import { execPlugin, GrovePlugins, type PluginResult, type PluginView, type RowPlugin, type RunPlugin } from "./plugins";
 
@@ -551,6 +552,14 @@ export class Groves {
     );
     const tickets = parts.flatMap((p) => p.tickets).sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
     return { repos: parts.flatMap((p) => p.repos), tickets, errors: parts.flatMap((p) => p.errors) };
+  }
+
+  /** The moves between agents and accounts, from one grove. A grove without `grove timeline` says so. */
+  async timeline(grove: unknown): Promise<SwitchThread[]> {
+    const e = this.pick(grove);
+    if (typeof e === "string") throw new Error(e);
+    if (this.unsupported(e)) throw new Error((e.latest as { error: string }).error);
+    return e.actions.timeline();
   }
 
   /** An epic's plan, from the grove whose board shows it. */

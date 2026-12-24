@@ -519,3 +519,45 @@ def test_m_switches_the_claudes_model_sets_the_default_or_opens_one_on_a_model(s
     ran = drive(grove_mod, [go])
     assert typed(fakes) == [("p1", "/model opus")]
     assert ran.argv == [["model", "--default", "fable"], ["open", "demo", "quick-Integration", "--model", "haiku"]]
+
+
+# --- switch: one worktree, and every limited session ----------------------------------
+
+def test_S_switches_one_worktree_to_another_agent_and_L_every_limited_session(sb, grove_mod, fakes, herdr_env, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    seen = {}
+
+    async def go(app, pilot):
+        select(app, "PROJ-9-Feature")
+        await pilot.press("S")
+        await pick(app, pilot, "agy")
+        seen["confirm"] = await confirm(app, pilot)
+        await until(pilot, lambda: app.run_blocking.argv, "grove switch")
+        await pilot.press("L")
+        await pick(app, pilot, "claude")   # the agent that hit its limit
+        await pick(app, pilot, "agy")      # where they go
+        seen["bulk"] = await confirm(app, pilot)
+        await until(pilot, lambda: len(app.run_blocking.argv) > 1, "grove switch --limited")
+        await pilot.press("S")             # backing out switches nothing
+        await until(pilot, lambda: isinstance(app.screen, grove_tui.Choose), "the agents")
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+
+    ran = drive(grove_mod, [go])
+    assert "grove switch demo/PROJ-9-Feature --to agy" in seen["confirm"]
+    assert "--from claude --to agy --limited" in seen["bulk"]
+    assert ran.argv == [["switch", "demo/PROJ-9-Feature", "--to", "agy"],
+                        ["switch", "--from", "claude", "--to", "agy", "--limited"]]
+
+
+def test_S_outside_herdr_says_so_and_runs_nothing(sb, grove_mod, fakes, monkeypatch):
+    monkeypatch.delenv("HERDR_ENV", raising=False)
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+
+    async def go(app, pilot):
+        select(app, "PROJ-9-Feature")
+        await pilot.press("S")
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, grove_tui.Choose)
+
+    assert drive(grove_mod, [go]).argv == []

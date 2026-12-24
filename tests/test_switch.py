@@ -116,8 +116,19 @@ def test_switch_from_own_pane_closes_own_pane_last(sb, grove_mod, fakes, worktre
     monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "")
     monkeypatch.chdir(worktree_env)
 
+    # Closing the caller's own pane ends the very process running grove: the timeline line is written before it.
+    real_herdr, at_close = grove_mod.herdr, []
+
+    def herdr(*a, **k):
+        if a[:2] == ("pane", "close") and a[2] == "w1:p1":
+            log = grove_mod.STATE_DIR / grove_mod.FAILOVER_LOG
+            at_close.append(log.read_text(encoding="utf-8") if log.exists() else "")
+        return real_herdr(*a, **k)
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+
     run_switch(grove_mod, "--to", "opencode")
 
+    assert at_close and '"event": "switch"' in at_close[0] and '"to": "opencode"' in at_close[0]
     herdr_ops = [c[1:3] for c in fakes.calls if c[0] == "herdr"]
     assert herdr_ops.index(("agent", "start")) < herdr_ops.index(("pane", "close"))
     assert fakes.calls[-1] == ("herdr", "pane", "close", "w1:p1")
