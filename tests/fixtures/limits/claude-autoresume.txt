@@ -1,4 +1,5 @@
 ● Working on the tests
 
-  You've hit your usage limit · resets in 4m
-  Auto-resume in 4m (Press Esc to cancel)
+∷ Usage limit reached · set to continue automatically in 4m
+  ⚠ Usage limit reached · limit resets in 4m · clau.de/wrap-up
+    Continuing automatically in 4m · esc to cancel · /usage-credits to continue now

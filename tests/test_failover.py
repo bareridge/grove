@@ -237,3 +237,187 @@ def test_the_real_claude_capture_fails_over_and_hand_back_waits_for_the_reset_it
     monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
     assert sweep(grove_mod, now=start + 3600)["handedBack"] == []                 # past handBackAfter, before 2:50am
     assert sweep(grove_mod, now=item["resetsAt"] + 60)["handedBack"] == ["demo/PROJ-5-Thing"]
+
+
+# --- the review of #208 ----------------------------------------------------------------
+
+def failed_over(sb, g, fakes, monkeypatch, rule=None, now=1000.0):
+    """A worktree failed over to agy at `now`; the agy pane is idle and shows nothing special."""
+    configure(sb, failover={"rules": [{**RULE, **(rule or {})}]})
+    limited(monkeypatch, g)
+    assert sweep(g, now=now)["failedOver"] == ["demo/PROJ-5-Thing"]
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(g, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    return new
+
+
+def herdr_down_after(g, monkeypatch, calls):
+    """herdr_panes answers `calls` times, then fails as a restarting herdr does."""
+    real, n = g.herdr_panes, [0]
+
+    def panes():
+        n[0] += 1
+        if n[0] > calls:
+            raise g.HerdrError("down", "herdr is restarting")
+        return real()
+    monkeypatch.setattr(g, "herdr_panes", panes)
+
+
+def test_a_healthy_claude_that_writes_about_limits_is_never_failed_over(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    pane = "● I reworded the usage limit reached message.\n\n  ⚠ is the symbol it prints, then Usage limit reached · and the time\n❯ \n"
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: pane)
+    assert sweep(grove_mod)["failedOver"] == []
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+
+
+def test_another_providers_wording_does_not_fail_over_a_claude_pane(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: fixture("agy"))   # agy's message, in a claude pane
+    assert sweep(grove_mod)["failedOver"] == []
+    fakes.panes[0]["agent_status"] = "working"
+    run = grove_mod.switch_candidates("claude", *(grove_mod.herdr("workspace", "list")["workspaces"], grove_mod.herdr_panes()), limited=True)
+    assert run == []
+
+
+def test_exhausted_expires_with_hand_back_on_too(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 60}]})
+    key = grove_mod.failover_key("worktree", "demo", worktree_env)
+    grove_mod.save_failover_state({key: {"kind": "worktree", "repo": "demo", "path": str(worktree_env), "owner": "claude", "from": "claude",
+                                        "to": "agy", "phase": "exhausted", "at": 1000.0, "exhaustedAt": 1000.0, "after": 60, "handBack": True}})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1000.0 + 30 * 60)
+    assert key in state(grove_mod)                      # inside the window: still held
+    sweep(grove_mod, now=1000.0 + 61 * 60)
+    assert state(grove_mod) == {}                       # past it: failover is on again for this worktree
+
+
+def test_a_herdr_error_is_dont_know_never_gone_for_a_hand_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True, "handBackAfter": 1})
+    herdr_down_after(grove_mod, monkeypatch, 1)
+    res = sweep(grove_mod, now=1000.0 + 3600)
+    assert res["handedBack"] == []
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over"
+    assert "dropped" not in [e["event"] for e in grove_mod.failover_timeline()]
+
+
+def test_a_herdr_error_does_not_settle_or_abandon_a_move_in_flight(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    key = grove_mod.failover_key("worktree", "demo", worktree_env)
+    grove_mod.save_failover_state({key: {"kind": "worktree", "repo": "demo", "path": str(worktree_env), "owner": "claude", "from": "claude",
+                                        "to": "agy", "phase": "switching", "at": 1000.0, "after": 300, "handBack": False}})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    herdr_down_after(grove_mod, monkeypatch, 1)
+    sweep(grove_mod, now=1001.0)
+    assert state(grove_mod)[key]["phase"] == "switching"
+    assert "abandoned" not in [e["event"] for e in grove_mod.failover_timeline()]
+
+
+def test_hand_back_is_crash_safe_and_settled_from_the_panes(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    new = failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True, "handBackAfter": 1})
+    real_switch = grove_mod.switch_one
+
+    def crash(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(grove_mod, "switch_one", crash)
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0 + 3600)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "handing-back" and item["owner"] == "agy"
+    monkeypatch.setattr(grove_mod, "switch_one", real_switch)
+    # it died after the old pane closed and the claude had started: panes say claude has it
+    fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] != new["pane_id"]] + [
+        {"pane_id": "w1:p8", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": str(worktree_env)}]
+    sweep(grove_mod, now=1000.0 + 3700)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "returned" and item["owner"] == "claude"
+    assert "settled" in [e["event"] for e in grove_mod.failover_timeline()]
+
+
+def test_hand_back_that_left_no_agent_is_said_once_and_not_retried(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    new = failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True, "handBackAfter": 1})
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0 + 3600)
+    monkeypatch.undo() if False else None
+    fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] not in (new["pane_id"], "w1:p1")]   # neither agent is there
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not switch again"))
+    sweep(grove_mod, now=1000.0 + 3700)
+    sweep(grove_mod, now=1000.0 + 3800)
+    assert len(sent) == 1
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "returned" and item["owner"] is None
+
+
+def test_watch_goes_on_after_a_herdr_error(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.herdr
+    calls = {"sweeps": 0}
+
+    def herdr(*a, **k):
+        if calls["sweeps"] == 0 and a[:2] == ("workspace", "list"):
+            raise grove_mod.HerdrError("down", "herdr is restarting")
+        return real(*a, **k)
+
+    def nap(seconds):
+        calls["sweeps"] += 1
+        if calls["sweeps"] >= 2:
+            raise SystemExit  # stop the watch
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    monkeypatch.setattr(grove_mod.time, "sleep", nap)
+    with pytest.raises(SystemExit):
+        grove_mod.cmd_failover(grove_mod.parser().parse_args(["failover", "--watch", "--interval", "5"]))
+    assert "herdr is restarting" in capsys.readouterr().err
+    assert kind(started(fakes)) == "agy"   # the second sweep did its work
+
+
+def test_a_failover_survives_a_herdr_restart_between_sweeps(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    herdr_down_after(grove_mod, monkeypatch, 0)
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        sweep(grove_mod)
+    assert state(grove_mod) == {}
+
+
+def test_a_limit_message_left_after_its_reset_does_not_fail_over(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod, "claude-real")
+    after = _t.mktime((2026, 12, 24, 3, 30, 0, 0, 0, -1))   # the capture said 2:50am
+    assert sweep(grove_mod, now=after)["failedOver"] == []
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+
+
+@pytest.mark.parametrize("after_escape", ["", "raise"])
+def test_an_unreadable_screen_is_not_confirmed_stopped(sb, grove_mod, fakes, worktree_env, monkeypatch, after_escape):
+    configure(sb, failover={"rules": [RULE]})
+
+    def screen(pane, lines=300):
+        if ("herdr", "pane", "send-keys", pane, "Escape") in fakes.calls:
+            if after_escape == "raise":
+                raise grove_mod.HerdrError("gone", "cannot read the pane")
+            return ""
+        return fixture("claude")
+    monkeypatch.setattr(grove_mod, "herdr_screen", screen)
+    monkeypatch.setattr(grove_mod, "SWITCH_CONFIRM_TIMEOUT", 0.2)
+    monkeypatch.setattr(grove_mod, "SWITCH_POLL_INTERVAL", 0.05)
+    res = sweep(grove_mod)
+    assert res["failedOver"] == [] and "Could not confirm" in res["errors"][0]
+    assert ("herdr", "pane", "close", "w1:p1") not in fakes.calls
+
+
+def test_the_agent_that_took_over_being_limited_too_sends_the_one_notice(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    new = failed_over(sb, grove_mod, fakes, monkeypatch)        # one rule only: claude -> agy
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append((t, b)))
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: fixture("agy"))
+    first, second = sweep(grove_mod, now=1100.0), sweep(grove_mod, now=1200.0)
+    assert first["stopped"] == ["demo/PROJ-5-Thing"] and second["stopped"] == []
+    assert len(sent) == 1 and "out of usage" in sent[0][0]
+    assert next(iter(state(grove_mod).values()))["phase"] == "exhausted"

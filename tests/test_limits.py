@@ -20,7 +20,7 @@ def fixture(name: str) -> str:
 def test_each_provider_pane_is_a_limit_when_the_agent_stopped(name, agent):
     screen = fixture(name)
     assert gl.limit_hit(screen, "idle", agent)
-    assert gl.limit_hit(screen, "done", None)  # any provider's wording, none named
+    assert not gl.limit_hit(screen, "done", None)  # no agent named: nothing matches
 
 
 def test_a_working_agent_is_not_limited_unless_it_waits_out_the_limit_itself():
@@ -34,8 +34,16 @@ def test_one_providers_wording_does_not_count_for_another():
 
 @pytest.mark.parametrize("line", [ln for ln in fixture("lookalikes").splitlines() if ln.strip()])
 def test_lookalikes_in_code_diffs_and_chat_are_not_limits(line):
-    assert gl.limit_message(line) is None
-    assert not gl.limit_hit("some output\n" + line + "\n> ", "idle")
+    for agent in gl.PROVIDER_PATTERNS:
+        assert gl.limit_message(line, agent) is None
+        assert not gl.limit_hit("some output\n" + line + "\n> ", "idle", agent)
+        assert not gl.limit_hit("some output\n" + line + "\n> ", "working", agent)  # nor a countdown
+
+
+def test_a_healthy_agent_that_writes_about_limits_is_never_limited():
+    pane = "● I reworded the usage limit reached message and the 5-hour limit reached text.\n\n❯ \n"
+    for agent in gl.PROVIDER_PATTERNS:
+        assert not gl.limit_hit(pane, "idle", agent)
 
 
 def test_old_limit_text_scrolled_out_of_the_tail_does_not_count():
@@ -97,3 +105,29 @@ def test_an_unrecognised_message_does_nothing(agent, msg):
 
 def test_only_claudes_wording_is_marked_verified():
     assert gl.VERIFIED == ("claude",)
+
+
+@pytest.mark.parametrize("agent", [None, "", "nope", "customThing"])
+def test_an_unknown_agent_name_matches_nothing(agent):
+    for name in ("claude-real", "agy", "codex", "opencode"):
+        assert gl.limit_message(fixture(name), agent) is None
+        assert not gl.limit_hit(fixture(name), "idle", agent)
+
+
+def test_a_limit_message_left_on_screen_after_its_reset_is_not_a_limit(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    screen = fixture("claude-real")
+    before = time.mktime((2026, 12, 24, 1, 0, 0, 0, 0, -1))   # 1:00 am: resets 2:50am is ahead
+    after = time.mktime((2026, 12, 24, 3, 30, 0, 0, 0, -1))   # 3:30 am: it passed 40 minutes ago
+    later = time.mktime((2026, 12, 24, 11, 0, 0, 0, 0, -1))
+    assert gl.limit_hit(screen, "idle", "claude", now=before)
+    assert not gl.limit_hit(screen, "idle", "claude", now=after)
+    assert not gl.limit_hit(screen, "idle", "claude", now=later)
+    evening = time.mktime((2026, 12, 23, 23, 40, 0, 0, 0, -1))
+    assert gl.limit_hit(screen, "idle", "claude", now=evening)
+
+
+def test_will_reset_at_is_read_too():
+    t = gl.reset_time("⚠ Usage limit reached · will reset at 3pm", time.mktime((2026, 12, 23, 10, 0, 0, 0, 0, -1)))
+    assert time.strftime("%H:%M", time.localtime(t)) == "15:00"

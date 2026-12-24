@@ -1,9 +1,10 @@
 """Usage-limit detection for the agent CLIs grove runs: the one place that says
 whether an agent's pane shows a real limit message.
 
-A real one is a line the CLI itself printed, near the bottom of its pane. The same
-words in code, a diff, a quoted chat line or a list item are not one. grove switch
-and grove failover both ask here; tests/fixtures/limits holds a pane per provider."""
+A real one is a line the CLI itself printed, near the bottom of its pane, in the CLI's own
+shape: it starts the line, after the CLI's mark. The same words in an agent's reply (● ...),
+a prompt (❯ ...), wrapped prose, code, a diff or a quote are not one. grove switch and
+grove failover both ask here; tests/fixtures/limits holds a pane per provider."""
 from __future__ import annotations
 
 import re
@@ -14,73 +15,60 @@ import time
 # message that matches none of them does nothing. Add a capture as a fixture before trusting one.
 VERIFIED = ("claude",)
 
-# What each CLI prints when its subscription or quota runs out (agent kind -> patterns).
+# What each CLI prints when its subscription or quota runs out (agent kind -> patterns). The line
+# starts with the CLI's mark (∷ ⚠ ■ ✖ or "Error:"): Claude Code's is "⚠ Usage limit reached · limit resets 2:50am · ...".
+_MARK = r"^\s*(?:[∷⚠■✖]\s*|error:\s*)"
 PROVIDER_PATTERNS: dict[str, list[str]] = {
-    "claude": [
-        r"claude (?:ai )?usage limit reached",
-        r"(?:you'?ve|you have) hit your (?:\w+ )?limit",
-        r"(?:you'?ve|you have) hit your (?:session|weekly|usage|opus|sonnet)\b",
-        r"\b(?:5-hour|weekly|session) limit reached",
-        r"you'?re out of extra usage",
-        r"credit balance is too low",
-        r"\busage limit reached\b",
-    ],
+    "claude": [r"^\s*[∷⚠]\s*Usage limit reached\s*·"],   # case-sensitive, as printed
+    # UNVERIFIED guesses, in the same shape:
     "agy": [
-        r"you have exhausted your (?:daily )?(?:capacity|quota)",
-        r"quota exceeded for",
-        r"\bresource_exhausted\b",
-        r"rate limit exceeded",
-        r"your quota will reset",
+        _MARK + r"you have exhausted your (?:daily )?(?:capacity|quota)",
+        _MARK + r"quota exceeded for",
+        _MARK + r"resource_exhausted",
+        _MARK + r"rate limit exceeded",
     ],
     "codex": [
-        r"you'?ve hit your usage limit",
-        r"you have hit your usage limit",
-        r"usage limit reached",
-        r"rate limit reached",
+        _MARK + r"you'?ve hit your usage limit",
+        _MARK + r"you have hit your usage limit",
     ],
     "opencode": [
-        r"insufficient_quota",
-        r"you exceeded your current quota",
-        r"rate limit(?:ed)? exceeded|rate_limit_exceeded",
-        r"too many requests",
+        _MARK + r".*insufficient_quota",
+        _MARK + r"you exceeded your current quota",
+        _MARK + r"rate limit(?:ed)? exceeded|rate_limit_exceeded",
     ],
 }
+CASE_SENSITIVE = ("claude",)
 
-# The CLI waiting out the limit by itself ("Auto-resume in 4m"): it will go on unless cancelled.
+# The CLI waiting out the limit by itself, as its own line: it will go on unless cancelled.
 AUTO_RESUME = re.compile(
-    r"auto-?resume in\b|will (?:automatically )?(?:resume|continue) (?:at|in)\b|"
-    r"(?:continu(?:e|ing)|resum(?:e|ing)) automatically (?:at|in)\b|\besc to cancel\b", re.I)
-# "resets 2:50am", "continue automatically at 2:50am": a clock time with no date or zone, the machine's local one.
-_CLOCK = re.compile(r"(?:resets?|automatically at|continuing at)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
+    r"^\s*(?:[∷⚠]\s*Usage limit reached\s*·.*continue automatically (?:at|in)\b|"
+    r"(?:continuing|resuming) automatically (?:at|in)\b|auto-?resume in\b)", re.I)
+# "resets 2:50am", "will reset at 3pm", "continue automatically at 2:50am": a clock time with no date
+# or zone, the machine's local one.
+_CLOCK = re.compile(r"(?:resets?(?:\s+at)?|automatically at|continuing at)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
 
 TAIL_LINES = 12   # non-empty lines from the bottom of the pane that count
 STOPPED = ("idle", "done", "blocked", "unknown", "")
-
-# A line that is code, a diff, a quote or a list item, not the CLI speaking.
-_NOT_THE_CLI = re.compile(
-    r"""^\s*(?:[+\-*>#|]|//|/\*|```|\d+[.)]\s|(?:def|class|import|from|return|raise|if|elif|for|while|assert|print|let|const|var)\b)"""
-    r"""|[={};]|\w\(|\)\s*[:,]|["'`]\s*[,)\]|]""",
-)
-
+STALE_AFTER = 12 * 3600   # a reset time passed this long ago or less: the message is old news
 
 def _lines(screen: str) -> list[str]:
     return [ln for ln in screen.splitlines() if ln.strip()][-TAIL_LINES:]
 
 
-def _compiled(agent: str | None) -> re.Pattern:
-    kinds = [agent] if agent in PROVIDER_PATTERNS else list(PROVIDER_PATTERNS)
-    return re.compile("|".join(p for k in kinds for p in PROVIDER_PATTERNS[k]), re.I)
+def _compiled(agent: str | None) -> re.Pattern | None:
+    """The patterns of one known agent; None for any other name (an unknown agent matches nothing)."""
+    if not isinstance(agent, str) or agent not in PROVIDER_PATTERNS:
+        return None
+    return re.compile("|".join(PROVIDER_PATTERNS[agent]), 0 if agent in CASE_SENSITIVE else re.I)
 
 
 def limit_message(screen: str, agent: str | None = None) -> str | None:
-    """The limit line the CLI printed in the pane's tail, or None. With agent, only that
-    provider's wording counts; without, any provider's."""
-    if not screen:
-        return None
+    """The limit line the CLI printed in the pane's tail, in agent's own wording, or None.
+    An agent grove has no wording for (None, a custom one) matches nothing."""
     pat = _compiled(agent)
+    if not screen or pat is None:
+        return None
     for ln in reversed(_lines(screen)):
-        if _NOT_THE_CLI.search(ln):
-            continue
         if pat.search(ln):
             return ln.strip()
     return None
@@ -88,15 +76,34 @@ def limit_message(screen: str, agent: str | None = None) -> str | None:
 
 def auto_resume_pending(screen: str) -> bool:
     """True while the CLI shows its own countdown to continue (so it is not stopped)."""
-    return any(AUTO_RESUME.search(ln) for ln in _lines(screen) if not _NOT_THE_CLI.search(ln.replace("(", " ").replace(")", " ")))
+    return any(AUTO_RESUME.search(ln) for ln in _lines(screen))
 
 
-def limit_hit(screen: str, status: str = "", agent: str | None = None) -> bool:
-    """A real limit message in the pane of an agent that is not working on: stopped
-    (idle, done, waiting) or waiting out the limit itself (an auto-resume countdown)."""
-    if limit_message(screen, agent) is None:
+def limit_hit(screen: str, status: str = "", agent: str | None = None, now: float | None = None) -> bool:
+    """A real, current limit message in the pane of an agent that is not working on: stopped
+    (idle, done, waiting) or waiting out the limit itself (an auto-resume countdown). A message
+    whose reset time has passed is old news."""
+    msg = limit_message(screen, agent)
+    if msg is None:
+        return False
+    if reset_passed(screen, now):
         return False
     return status in STOPPED or auto_resume_pending(screen)
+
+
+def _clock(screen: str) -> tuple[int, int] | None:
+    for ln in reversed(_lines(screen)):
+        m = _CLOCK.search(ln)
+        if not m:
+            continue
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
+        if 1 <= hour <= 12 and minute <= 59:
+            return hour % 12 + (12 if ampm == "pm" else 0), minute
+    return None
+
+
+def _at(base: time.struct_time, day: int, hour: int, minute: int) -> float:
+    return time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
 
 
 def reset_time(screen: str, now: float | None = None) -> float | None:
@@ -104,19 +111,28 @@ def reset_time(screen: str, now: float | None = None) -> float | None:
     occurrence, after now, of the clock time the message names, read as the machine's local time
     (the CLI prints no zone). None when the pane names none."""
     now = time.time() if now is None else now
-    for ln in reversed(_lines(screen)):
-        if _NOT_THE_CLI.search(ln.replace("(", " ").replace(")", " ")):
-            continue
-        m = _CLOCK.search(ln)
-        if not m:
-            continue
-        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
-        if not 1 <= hour <= 12 or minute > 59:
-            continue
-        hour = hour % 12 + (12 if ampm == "pm" else 0)
-        base = time.localtime(now)
-        for day in (0, 1):
-            t = time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
-            if t > now:
-                return t
+    hm = _clock(screen)
+    if hm is None:
+        return None
+    base = time.localtime(now)
+    for day in (0, 1):
+        t = _at(base, day, *hm)
+        if t > now:
+            return t
     return None
+
+
+def reset_passed(screen: str, now: float | None = None) -> bool:
+    """The message names a clock time that passed within the last 12 hours: it was printed before
+    that, the limit has reset since, and what is on screen is old. (A limit message names a reset
+    within hours ahead, so a time that passed a while ago is never the one still to come.)"""
+    now = time.time() if now is None else now
+    hm = _clock(screen)
+    if hm is None:
+        return False
+    base = time.localtime(now)
+    for day in (0, -1):
+        t = _at(base, day, *hm)
+        if t <= now:
+            return now - t <= STALE_AFTER
+    return False
