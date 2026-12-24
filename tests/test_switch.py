@@ -239,7 +239,7 @@ def test_limit_stopped_pane_switches_immediately_and_sends_escape(sb, grove_mod,
     fakes.panes[0]["agent_status"] = "working"
     monkeypatch.setattr(
         grove_mod, "herdr_screen",
-        lambda pane, lines=300: "You've hit your usage limit · resets in 4m\nAuto-resume in 4m (Press Esc to cancel)",
+        lambda pane, lines=300: "  ⚠ Usage limit reached · limit resets in 4m\n    Continuing automatically in 4m · esc to cancel",
     )
     run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode", "--wait", "30")
     assert ("herdr", "pane", "send-keys", "w1:p1", "Escape") in fakes.calls
@@ -331,7 +331,7 @@ def test_bulk_switch_filters_by_from_scope_repo_and_limited(sb, repo, grove_mod,
     ]
     screens = {
         "w1:p1": "Normal idle prompt",
-        "w2:p1": "Rate limit reached · resets at 3pm · Press Esc to cancel",
+        "w2:p1": "  ⚠ Usage limit reached · limit resets in 4h · clau.de/wrap-up\n    Continuing automatically in 4h · esc to cancel",
         "w3:p1": "agy prompt",
         "wd:p1": "Desk idle",
     }

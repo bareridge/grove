@@ -1,0 +1,5 @@
+● Working on the tests
+
+∷ Usage limit reached · set to continue automatically in 4m
+  ⚠ Usage limit reached · limit resets in 4m · clau.de/wrap-up
+    Continuing automatically in 4m · esc to cancel · /usage-credits to continue now
