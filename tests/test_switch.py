@@ -229,7 +229,7 @@ def test_working_pane_that_never_settles_requires_yes(sb, grove_mod, fakes, work
 
     with pytest.raises(grove_mod.Fail, match="still working"):
         run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode", "--wait", "0")
-    assert not [c for c in fakes.calls if c[:2] == ("pane", "close")]
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "pane", "close")]
 
     run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode", "--wait", "0", "--yes")
     assert kind(started(fakes)) == "opencode"
@@ -357,3 +357,84 @@ def test_bulk_switch_filters_by_from_scope_repo_and_limited(sb, repo, grove_mod,
         run_switch(grove_mod, "desk", "--from", "claude", "--to", "opencode")
     with pytest.raises(grove_mod.Fail, match="require --from"):
         run_switch(grove_mod, "desk", "--to", "opencode", "--limited")
+
+
+def test_bulk_switch_skips_review_checkouts(sb, repo, grove_mod, fakes, monkeypatch):
+    sb.grove("new-quick", "demo", "RealWork")
+    sb.git("push", "-q", "origin", "HEAD:refs/pull/7/head", cwd=repo)
+    sb.set_pr(7, title="Review me", headRefOid=sb.git("rev-parse", "HEAD", cwd=repo))
+    sb.grove("new-review", "demo", "7")
+    wt = sb.dev / "demo" / "quick-RealWork"
+    rev = sb.dev / "demo" / "review-PR7"
+
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    fakes.workspaces = [
+        {"workspace_id": "w1", "label": "quick-RealWork (demo)"},
+        {"workspace_id": "wr", "label": "review-PR7 (demo)"},
+    ]
+    fakes.panes = [
+        {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": str(wt)},
+        {"pane_id": "wr:p1", "workspace_id": "wr", "tab_id": "wr:t1", "agent": "claude", "agent_status": "idle", "cwd": str(rev)},
+    ]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "")
+
+    run_switch(grove_mod, "--from", "claude", "--to", "opencode", "--yes")
+    assert (git_dir_of(sb, wt) / "handoff.md").is_file()
+    assert not (git_dir_of(sb, rev) / "handoff.md").exists()
+    assert next(p for p in fakes.panes if p["workspace_id"] == "wr")["agent"] == "claude"
+
+
+def test_herdr_errors_raise_fail_or_fall_back_cleanly(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    monkeypatch.setattr(grove_mod, "SWITCH_POLL_INTERVAL", 0.0)
+
+    # 1. Unreachable herdr daemon raises Fail (never raw HerdrError) in single worktree, desk, and bulk
+    fakes.herdr_up = False
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode")
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        run_switch(grove_mod, "desk", "--to", "opencode")
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        run_switch(grove_mod, "--from", "claude", "--to", "opencode", "--yes")
+
+    # 2. herdr_screen raising HerdrError falls back to '' during single switch & bulk --limited
+    fakes.herdr_up = True
+    def broken_screen(pane, lines=300):
+        raise grove_mod.HerdrError("cli", "pane closed mid-read")
+
+    monkeypatch.setattr(grove_mod, "herdr_screen", broken_screen)
+    # Bulk --limited treats unreadable screen as not limited (matches nothing, no crash)
+    run_switch(grove_mod, "--from", "claude", "--to", "opencode", "--limited", "--yes")
+    # Single switch proceeds cleanly with empty pane tail
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode")
+    assert kind(started(fakes)) == "opencode"
+
+
+def test_bulk_switch_from_own_pane_defers_closing_own_pane_last(sb, repo, grove_mod, fakes, monkeypatch):
+    sb.grove("new-quick", "demo", "First")
+    sb.grove("new-quick", "demo", "Second")
+    wt1 = sb.dev / "demo" / "quick-First"
+    wt2 = sb.dev / "demo" / "quick-Second"
+
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    fakes.workspaces = [
+        {"workspace_id": "w1", "label": "quick-First (demo)"},
+        {"workspace_id": "w2", "label": "quick-Second (demo)"},
+    ]
+    fakes.panes = [
+        {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "working", "cwd": str(wt1)},
+        {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1", "agent": "claude", "agent_status": "idle", "cwd": str(wt2)},
+    ]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "")
+
+    run_switch(grove_mod, "--from", "claude", "--to", "opencode", "--yes")
+
+    assert (git_dir_of(sb, wt1) / "handoff.md").is_file()
+    assert (git_dir_of(sb, wt2) / "handoff.md").is_file()
+    starts = [i for i, c in enumerate(fakes.calls) if c[:3] == ("herdr", "agent", "start")]
+    own_close_idx = fakes.calls.index(("herdr", "pane", "close", "w1:p1"))
+    assert len(starts) == 2
+    assert all(s < own_close_idx for s in starts)
+    assert fakes.calls[-1] == ("herdr", "pane", "close", "w1:p1")

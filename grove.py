@@ -5448,11 +5448,23 @@ def resolve_switch_target(raw: str | None) -> tuple[str, str | None, Path]:
     raise Fail(f"No worktree '{token}' found (give <repo>/<folder>, a unique folder/key, or 'desk').")
 
 
-def desk_herdr_scan() -> tuple[list[dict], list[dict]]:
-    """Return (workspaces, panes) for the Desk session."""
-    spaces = [w for w in herdr("workspace", "list")["workspaces"]
-              if (w.get("label") or "").strip().lower() == "desk"]
-    return spaces, panes_in(herdr_panes(), DESK_ROOT, spaces)
+def _safe_herdr_screen(pane_id: str, lines: int = SCREEN_LINES) -> str:
+    """Read pane terminal tail, returning '' on HerdrError."""
+    try:
+        return herdr_screen(pane_id, lines=lines)
+    except HerdrError:
+        return ""
+
+
+def desk_herdr_scan() -> tuple[list[dict], list[dict]] | None:
+    """Return (workspaces, panes) for the Desk session, or None (with warning) on HerdrError."""
+    try:
+        spaces = [w for w in herdr("workspace", "list")["workspaces"]
+                  if (w.get("label") or "").strip().lower() == "desk"]
+        return spaces, panes_in(herdr_panes(), DESK_ROOT, spaces)
+    except HerdrError as e:
+        warn(f"herdr: {e}")
+        return None
 
 
 def switch_from_matches(pane: dict, from_kind: str, recorded: str | None) -> bool:
@@ -5685,7 +5697,8 @@ def _start_switched_agent(pane_id: str, name: str, to_kind: str, agent_args: lis
 def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                asked_account: str | None = None, model: str | None = None,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
-               budget: int = SWITCH_BUDGET, expected_from: str | None = None) -> dict:
+               budget: int = SWITCH_BUDGET, expected_from: str | None = None,
+               defer_close_mine: bool = False) -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account)."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
@@ -5707,7 +5720,10 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     if kind == "desk":
         DESK_ROOT.mkdir(parents=True, exist_ok=True)
-        spaces, panes = desk_herdr_scan()
+        scan = desk_herdr_scan()
+        if scan is None:
+            raise Fail("herdr could not inspect Desk.")
+        spaces, panes = scan
         label = "desk"
     else:
         scan = herdr_scan(repo, path)
@@ -5729,19 +5745,19 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         old = agents[-1]
 
     mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
-    screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES) if old else ""
+    screen = _safe_herdr_screen(old["pane_id"], lines=SCREEN_LINES) if old else ""
     if old and not mine and old["status"] in ("working", "blocked") and not pane_is_limited(screen, old["status"]):
         deadline = time.monotonic() + max(0.0, wait)
         while time.monotonic() < deadline:
             time.sleep(SWITCH_POLL_INTERVAL)
-            cur_spaces, cur_panes = desk_herdr_scan() if kind == "desk" else (herdr_scan(repo, path) or (spaces, panes))
+            cur_spaces, cur_panes = (desk_herdr_scan() or (spaces, panes)) if kind == "desk" else (herdr_scan(repo, path) or (spaces, panes))
             cur_ws = {w["workspace_id"] for w in cur_spaces}
             refreshed = next((p for p in cur_panes if p["pane_id"] == old["pane_id"] and p["workspace_id"] in cur_ws), None)
             if refreshed is None:
                 old = None
                 break
             old = refreshed
-            screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES)
+            screen = _safe_herdr_screen(old["pane_id"], lines=SCREEN_LINES)
             if old["status"] not in ("working", "blocked") or pane_is_limited(screen, old["status"]):
                 break
         if old and old["status"] in ("working", "blocked") and not pane_is_limited(screen, old["status"]):
@@ -5763,7 +5779,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         if transcript:
             conv = read_claude_conversation(transcript)
     if old:
-        screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES)
+        screen = _safe_herdr_screen(old["pane_id"], lines=SCREEN_LINES)
         if not mine:
             try:
                 # Cancel any outgoing CLI auto-resume timer so outgoing and incoming never collide.
@@ -5819,14 +5835,18 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
     target_label = f"{repo}/{path.name}" if kind == "worktree" else "desk"
     acct_desc = f" ({acct['name']})" if acct and acct.get("name") else ""
     ok(f"{target_label}: {agent_name_of(from_kind) if from_kind else 'agent'} -> {agent_name_of(to_kind)}{acct_desc} (handoff: {handoff_path}).")
+    close_pane = None
     if mine:
-        sys.stdout.flush()
-        try:
-            herdr("pane", "close", old["pane_id"])
-        except HerdrError as e:
-            warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
+        if defer_close_mine:
+            close_pane = old["pane_id"]
+        else:
+            sys.stdout.flush()
+            try:
+                herdr("pane", "close", old["pane_id"])
+            except HerdrError as e:
+                warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
     return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
-            "account": acct["name"] if acct else None, "handoff": str(handoff_path)}
+            "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
 
 
 def cmd_switch(a) -> None:
@@ -5843,9 +5863,14 @@ def cmd_switch(a) -> None:
         if not (herdr_bin() or herdr_cli()):
             raise Fail("grove switch requires herdr on PATH (or HERDR_BIN_PATH).")
 
-        all_spaces = herdr("workspace", "list")["workspaces"]
-        all_panes = herdr_panes()
-        candidates: list[tuple[str, str | None, Path]] = []
+        try:
+            all_spaces = herdr("workspace", "list")["workspaces"]
+            all_panes = herdr_panes()
+        except HerdrError as e:
+            raise Fail(f"herdr: {e}") from None
+
+        own_pane_id = os.environ.get("HERDR_PANE_ID")
+        candidates: list[tuple[bool, str, str | None, Path]] = []
 
         for r in board_repos(a.repo):
             if a.scope:
@@ -5853,6 +5878,8 @@ def cmd_switch(a) -> None:
                 if not entry or policy(entry)["scope"].lower() != a.scope.lower():
                     continue
             for wt_path, _ in open_worktrees(r):
+                if re.match(r"^review-PR[0-9]+$", wt_path.name, re.I):
+                    continue
                 label = herdr_label(r, wt_path.name)
                 ws_ids = {w["workspace_id"] for w in all_spaces if w.get("label") == label}
                 if not ws_ids:
@@ -5862,35 +5889,50 @@ def cmd_switch(a) -> None:
                 if not matching:
                     continue
                 if a.limited:
-                    if not any(pane_is_limited(herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching):
+                    if not any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching):
                         continue
-                candidates.append(("worktree", r, wt_path))
+                has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
+                candidates.append((has_own, "worktree", r, wt_path))
 
         if not a.repo and not a.scope:
             desk_ws_ids = {w["workspace_id"] for w in all_spaces if (w.get("label") or "").strip().lower() == "desk"}
             if desk_ws_ids:
                 matching = [p for p in all_panes if p["workspace_id"] in desk_ws_ids and switch_from_matches(p, from_kind, None)]
-                if matching and (not a.limited or any(pane_is_limited(herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching)):
-                    candidates.append(("desk", None, DESK_ROOT))
+                if matching and (not a.limited or any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching)):
+                    has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
+                    candidates.append((has_own, "desk", None, DESK_ROOT))
 
         if not candidates:
             note(f"No active {agent_name_of(from_kind)} sessions matched" + (" (--limited)" if a.limited else "") + ".")
             return
 
+        # Switch the caller's own candidate last and defer closing its pane until all others are done.
+        candidates.sort(key=lambda c: c[0])
         switched, cancelled, failed = 0, 0, []
-        for c_kind, c_repo, c_path in candidates:
+        deferred_close: list[str] = []
+        for _, c_kind, c_repo, c_path in candidates:
             try:
                 res = switch_one(c_kind, c_repo, c_path, to_kind, asked_account=a.account, model=a.model,
-                                 yes=a.yes, wait=wait, budget=budget, expected_from=from_kind)
+                                 yes=a.yes, wait=wait, budget=budget, expected_from=from_kind,
+                                 defer_close_mine=True)
                 if res["status"] == "cancelled":
                     cancelled += 1
                 else:
                     switched += 1
+                    if res.get("close_pane"):
+                        deferred_close.append(res["close_pane"])
             except Fail as e:
                 label = f"{c_repo}/{c_path.name}" if c_repo else "desk"
                 warn(f"  {label}: {e}")
                 failed.append((label, str(e)))
         ok(f"Bulk switch complete: {switched} switched, {cancelled} cancelled, {len(failed)} failed.")
+        if deferred_close:
+            sys.stdout.flush()
+            for pid in deferred_close:
+                try:
+                    herdr("pane", "close", pid)
+                except HerdrError as e:
+                    warn(f"herdr: {e}: close pane {pid} yourself.")
         if failed:
             raise Fail("; ".join(f"{lbl}: {msg}" for lbl, msg in failed))
         return
