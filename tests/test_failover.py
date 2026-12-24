@@ -30,7 +30,7 @@ def state(g):
 
 def test_off_by_default_nothing_moves_and_the_command_says_how_to_turn_it_on(sb, grove_mod, fakes, worktree_env, monkeypatch):
     limited(monkeypatch, grove_mod)
-    assert sweep(grove_mod) == {"failedOver": [], "handedBack": [], "stopped": [], "errors": []}
+    assert sweep(grove_mod) == {"failedOver": [], "handedBack": [], "stopped": [], "unclear": [], "errors": []}
     assert not [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
     assert not (grove_mod.STATE_DIR / "failover.json").exists()
     with pytest.raises(grove_mod.Fail, match='no "failover"'):
@@ -341,7 +341,6 @@ def test_hand_back_that_left_no_agent_is_said_once_and_not_retried(sb, grove_mod
     monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         sweep(grove_mod, now=1000.0 + 3600)
-    monkeypatch.undo() if False else None
     fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] not in (new["pane_id"], "w1:p1")]   # neither agent is there
     sent = []
     monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
@@ -421,3 +420,129 @@ def test_the_agent_that_took_over_being_limited_too_sends_the_one_notice(sb, gro
     assert first["stopped"] == ["demo/PROJ-5-Thing"] and second["stopped"] == []
     assert len(sent) == 1 and "out of usage" in sent[0][0]
     assert next(iter(state(grove_mod).values()))["phase"] == "exhausted"
+
+
+# --- the second review of #208 ---------------------------------------------------------
+
+def same_agent_item(g, path, phase, out_pane=("w1:p1",)):
+    key = g.failover_key("worktree", "demo", path)
+    g.save_failover_state({key: {"kind": "worktree", "repo": "demo", "path": str(path), "owner": "claude", "from": "claude", "to": "claude",
+                                "phase": phase, "at": 1000.0, "after": 300, "handBack": True, "outPane": list(out_pane), "account": "default"}})
+    return key
+
+
+@pytest.mark.parametrize("phase", ["switching", "handing-back"])
+def test_a_same_agent_move_settles_by_the_outgoing_pane(sb, grove_mod, fakes, worktree_env, monkeypatch, phase):
+    """Two accounts of one agent: from equals to, so the agent kind cannot say who has the worktree: the old pane can."""
+    configure(sb, failover={"rules": [{"from": "claude", "to": "claude", "account": "default", "handBack": True}]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    others = [p for p in fakes.panes if p["pane_id"] == "w1:p2"]
+    old = [p for p in fakes.panes if p["pane_id"] == "w1:p1"]
+    new = {"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": str(worktree_env)}
+
+    same_agent_item(grove_mod, worktree_env, phase)           # the old pane w1:p1 is still there: the move did not happen
+    sweep(grove_mod, now=1001.0)
+    held = list(state(grove_mod).values())
+    assert [i["phase"] for i in held] == ([] if phase == "switching" else ["failed-over"])
+
+    same_agent_item(grove_mod, worktree_env, phase)           # the old pane is gone and another claude runs: it happened
+    fakes.panes[:] = others + [new]
+    sweep(grove_mod, now=1002.0)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == ("returned" if phase == "handing-back" else "failed-over") and item["owner"] == "claude"
+
+    same_agent_item(grove_mod, worktree_env, phase)           # nothing runs there: said once, never left in limbo
+    fakes.panes[:] = others
+    sweep(grove_mod, now=1003.0)
+    assert "switching" not in [i["phase"] for i in state(grove_mod).values()] and "handing-back" not in [i["phase"] for i in state(grove_mod).values()]
+    assert len(sent) == 1
+    assert old and new
+
+
+def test_a_failover_that_left_no_agent_sends_a_notice_like_a_hand_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    key = grove_mod.failover_key("worktree", "demo", worktree_env)
+    grove_mod.save_failover_state({key: {"kind": "worktree", "repo": "demo", "path": str(worktree_env), "owner": "claude", "from": "claude",
+                                        "to": "agy", "phase": "switching", "at": 1000.0, "after": 300, "handBack": False}})
+    fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] == "w1:p2"]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    sweep(grove_mod, now=1001.0)
+    assert len(sent) == 1
+
+
+def test_dry_run_lists_a_stopped_worktree_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE, {"from": "claude", "to": "codex"}]})
+    limited(monkeypatch, grove_mod)
+    first = sweep(grove_mod, now=1000.0)
+    assert first["failedOver"] == ["demo/PROJ-5-Thing"]
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: fixture("agy"))
+    assert sweep(grove_mod, now=1100.0, dry_run=True)["stopped"].count("demo/PROJ-5-Thing") <= 1
+
+
+def claude_to_claude(sb, **extra):
+    configure(sb, failover={"rules": [{"from": "claude", "to": "claude", "account": "default", **extra}]})
+
+
+def test_a_claude_to_claude_failover_interrupted_before_the_old_pane_closes_is_not_a_move(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    claude_to_claude(sb)
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.switch_one
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "switching" and item["outPane"] == ["w1:p1"]
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("settling does not switch"))
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")   # no longer limited: nothing new starts
+    sweep(grove_mod, now=1001.0)                        # the old pane is still there: nothing happened, nothing held
+    assert state(grove_mod) == {}
+    assert real is not None
+
+
+def test_a_claude_to_claude_failover_interrupted_after_the_old_pane_closed_is_settled(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    claude_to_claude(sb)
+    limited(monkeypatch, grove_mod)
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0)
+    # the old pane closed and the new claude (another pane, another account) started, then it died
+    fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] != "w1:p1"] + [
+        {"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": str(worktree_env)}]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1001.0)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "claude"
+
+
+def test_a_claude_to_claude_hand_back_is_settled_by_the_outgoing_pane_before_and_after_it_closes(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    claude_to_claude(sb, handBack=True, handBackAfter=1)
+    key = same_agent_item(grove_mod, worktree_env, "failed-over", ())
+    item = state(grove_mod)[key]
+    item.update(handBack=True, after=1)
+    grove_mod.save_failover_state({key: item})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda p, lines=300: "ok\n> ")
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0 + 3600)
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "handing-back" and item["outPane"] == ["w1:p1"]       # saved before the move
+    tried = []
+
+    def refuse(*a, **k):
+        tried.append(1)
+        raise grove_mod.Fail("not switching: nothing was touched")
+    monkeypatch.setattr(grove_mod, "switch_one", refuse)
+    sweep(grove_mod, now=1000.0 + 3601)                  # before the close: the pane is there, the hand-back did not happen, so it is tried again
+    assert tried and next(iter(state(grove_mod).values()))["phase"] == "failed-over"
+    grove_mod.save_failover_state({key: {**item}})
+    fakes.panes[:] = [p for p in fakes.panes if p["pane_id"] != "w1:p1"] + [
+        {"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": str(worktree_env)}]
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("settling does not switch"))
+    sweep(grove_mod, now=1000.0 + 3602)                  # after: the old pane is gone and a claude runs
+    assert next(iter(state(grove_mod).values()))["phase"] == "returned"

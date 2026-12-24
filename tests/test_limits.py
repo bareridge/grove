@@ -133,5 +133,67 @@ def test_a_limit_message_left_on_screen_after_its_reset_is_not_a_limit():
 
 
 def test_will_reset_at_is_read_too():
-    t = gl.reset_time("⚠ Usage limit reached · will reset at 3pm", time.mktime((2026, 12, 23, 10, 0, 0, 0, 0, -1)))
+    t = gl.reset_time("⚠ Usage limit reached · will reset at 3pm", time.mktime((2026, 12, 23, 10, 0, 0, 0, 0, -1)), "claude")
     assert time.strftime("%H:%M", time.localtime(t)) == "15:00"
+
+
+def test_the_reset_time_is_the_one_on_the_limit_line_not_other_text_below_it():
+    screen = "  ⚠ Usage limit reached · limit resets 2:50am · clau.de/wrap-up\n● the build finishes at 1am and the cron resets 1am\n"
+    now = time.mktime((2026, 12, 23, 23, 40, 0, 0, 0, -1))
+    assert time.strftime("%H:%M", time.localtime(gl.reset_time(screen, now, "claude"))) == "02:50"
+
+
+# Each pattern's own words, one list per provider: every pattern must be matched by at least one, so a new
+# pattern needs its words here. Fed in as the CLI's line they match; fed in as prose they never do.
+WORDS = {
+    "claude": ["⚠ Usage limit reached · limit resets 2:50am", "∷ Usage limit reached · set to continue"],
+    "agy": ["Error: You have exhausted your capacity on this model", "Error: You have exhausted your quota", "■ Quota exceeded for metric x",
+            "Error: RESOURCE_EXHAUSTED", "■ Rate limit exceeded"],
+    "codex": ["■ You've hit your usage limit.", "■ You have hit your usage limit."],
+    "opencode": ["Error: insufficient_quota", "Error: You exceeded your current quota", "Error: rate limit exceeded", "Error: rate limited exceeded",
+                 "Error: rate_limit_exceeded"],
+}
+
+
+def as_prose(words: str) -> list[str]:
+    bare = words.split(" ", 1)[1] if words.split(" ", 1)[0] in ("⚠", "∷", "■", "Error:") else words
+    return [f"● I renamed the {bare} error", f"❯ {bare}", f"  see {words}", f"the {bare}", f"    if code == '{bare}':", f"- {bare}", f"> {bare}"]
+
+
+@pytest.mark.parametrize("agent", list(WORDS))
+def test_every_pattern_needs_the_clis_own_line_shape(agent):
+    import re
+    patterns = gl.PROVIDER_PATTERNS[agent]
+    flags = 0 if agent in gl.CASE_SENSITIVE else re.I
+    hit = set()
+    for w in WORDS[agent]:
+        assert gl.limit_message(w, agent), w
+        for i, pat in enumerate(patterns):
+            if re.search(pat, w, flags):
+                hit.add(i)
+        for prose in as_prose(w):
+            assert gl.limit_message(prose, agent) is None, prose
+            for pat in patterns:
+                assert not re.search(pat, prose, flags), (pat, prose)
+    assert hit == set(range(len(patterns))), f"patterns without words: {sorted(set(range(len(patterns))) - hit)}"
+
+
+def at(hour, minute=0, day=24):
+    return time.mktime((2026, 12, day, hour, minute, 0, 0, 0, -1))
+
+
+def test_a_reset_time_that_could_be_old_or_far_ahead_is_unclear_not_guessed():
+    screen = fixture("claude-real")             # resets 2:50am
+    assert gl.reset_state(screen, at(1), "claude") == "ahead"
+    assert gl.reset_state(screen, at(3, 30), "claude") == "passed"      # a 5-hour window is over
+    assert gl.reset_state(screen, at(8, 0), "claude") == "passed"       # within the window plus an hour's margin
+    assert gl.reset_state(screen, at(11), "claude") == "unclear"        # old, or a limit more than 12 hours long
+    assert gl.reset_state(screen, at(14, 40), "claude") == "unclear"
+    assert gl.reset_state(screen, at(16), "claude") == "ahead"          # the next 2:50am is under 12 hours away
+    assert gl.reset_state("⚠ Usage limit reached · limit resets in 4h", at(11), "claude") is None
+    # unclear is never a limit, and not "passed" either: the caller can say so
+    assert not gl.limit_hit(screen, "idle", "claude", now=at(11))
+    assert gl.limit_state(screen, "idle", "claude", now=at(11)) == "unclear"
+    assert gl.limit_state(screen, "idle", "claude", now=at(1)) == "limited"
+    assert gl.limit_state(screen, "idle", "claude", now=at(3, 30)) == "not"
+    assert gl.limit_state("● hello\n> ", "idle", "claude", now=at(1)) == "not"

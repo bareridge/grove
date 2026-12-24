@@ -34,7 +34,7 @@ PROVIDER_PATTERNS: dict[str, list[str]] = {
     "opencode": [
         _MARK + r".*insufficient_quota",
         _MARK + r"you exceeded your current quota",
-        _MARK + r"rate limit(?:ed)? exceeded|rate_limit_exceeded",
+        _MARK + r"(?:rate limit(?:ed)? exceeded|rate_limit_exceeded)",
     ],
 }
 CASE_SENSITIVE = ("claude",)
@@ -49,7 +49,7 @@ _CLOCK = re.compile(r"(?:resets?(?:\s+at)?|automatically at|continuing at)\s+(\d
 
 TAIL_LINES = 12   # non-empty lines from the bottom of the pane that count
 STOPPED = ("idle", "done", "blocked", "unknown", "")
-STALE_AFTER = 12 * 3600   # a reset time passed this long ago or less: the message is old news
+PASSED_WITHIN = 6 * 3600   # a reset time passed this long ago or less: the message is old news
 
 def _lines(screen: str) -> list[str]:
     return [ln for ln in screen.splitlines() if ln.strip()][-TAIL_LINES:]
@@ -79,21 +79,31 @@ def auto_resume_pending(screen: str) -> bool:
     return any(AUTO_RESUME.search(ln) for ln in _lines(screen))
 
 
+def limit_state(screen: str, status: str = "", agent: str | None = None, now: float | None = None) -> str:
+    """"limited": a real, current limit message in the pane of an agent that is not working on (stopped, or
+    waiting out the limit itself with a countdown). "unclear": it is one, but the reset time it names could be
+    old news or far ahead: not guessed. "not": anything else."""
+    if limit_message(screen, agent) is None:
+        return "not"
+    when = reset_state(screen, now, agent)
+    if when == "passed":
+        return "not"
+    if not (status in STOPPED or auto_resume_pending(screen)):
+        return "not"
+    return "unclear" if when == "unclear" else "limited"
+
+
 def limit_hit(screen: str, status: str = "", agent: str | None = None, now: float | None = None) -> bool:
-    """A real, current limit message in the pane of an agent that is not working on: stopped
-    (idle, done, waiting) or waiting out the limit itself (an auto-resume countdown). A message
-    whose reset time has passed is old news."""
-    msg = limit_message(screen, agent)
-    if msg is None:
-        return False
-    if reset_passed(screen, now):
-        return False
-    return status in STOPPED or auto_resume_pending(screen)
+    """limit_state is "limited": an unclear one is not a limit (and never moves anything)."""
+    return limit_state(screen, status, agent, now) == "limited"
 
 
-def _clock(screen: str) -> tuple[int, int] | None:
-    for ln in reversed(_lines(screen)):
-        m = _CLOCK.search(ln)
+def _clock(screen: str, agent: str | None = None) -> tuple[int, int] | None:
+    """The clock time the limit line itself names, else the CLI's own countdown line: never other text near it."""
+    lines = [limit_message(screen, agent)] if agent else []
+    lines += [ln for ln in reversed(_lines(screen)) if AUTO_RESUME.search(ln)]
+    for ln in lines:
+        m = _CLOCK.search(ln or "")
         if not m:
             continue
         hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
@@ -106,12 +116,12 @@ def _at(base: time.struct_time, day: int, hour: int, minute: int) -> float:
     return time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
 
 
-def reset_time(screen: str, now: float | None = None) -> float | None:
+def reset_time(screen: str, now: float | None = None, agent: str | None = None) -> float | None:
     """When the limit resets or the CLI continues by itself, as an epoch time: the next
-    occurrence, after now, of the clock time the message names, read as the machine's local time
-    (the CLI prints no zone). None when the pane names none."""
+    occurrence, after now, of the clock time the limit line names, read as the machine's local time
+    (the CLI prints no zone). None when it names none."""
     now = time.time() if now is None else now
-    hm = _clock(screen)
+    hm = _clock(screen, agent)
     if hm is None:
         return None
     base = time.localtime(now)
@@ -122,17 +132,18 @@ def reset_time(screen: str, now: float | None = None) -> float | None:
     return None
 
 
-def reset_passed(screen: str, now: float | None = None) -> bool:
-    """The message names a clock time that passed within the last 12 hours: it was printed before
-    that, the limit has reset since, and what is on screen is old. (A limit message names a reset
-    within hours ahead, so a time that passed a while ago is never the one still to come.)"""
+def reset_state(screen: str, now: float | None = None, agent: str | None = None) -> str | None:
+    """Where the clock time the limit line names is, against now. A bare clock time has no date, so:
+    "passed" when it passed within 6 hours (a 5-hour window plus a margin: the message is old news),
+    "ahead" when it is under 12 hours away, "unclear" in between (an old message, or a limit longer than
+    12 hours: it cannot be told, so it is not guessed). None when the line names no time."""
     now = time.time() if now is None else now
-    hm = _clock(screen)
+    hm = _clock(screen, agent)
     if hm is None:
-        return False
+        return None
     base = time.localtime(now)
-    for day in (0, -1):
-        t = _at(base, day, *hm)
-        if t <= now:
-            return now - t <= STALE_AFTER
-    return False
+    prev = next(_at(base, d, *hm) for d in (0, -1) if _at(base, d, *hm) <= now)
+    elapsed = now - prev
+    if elapsed <= PASSED_WITHIN:
+        return "passed"
+    return "unclear" if elapsed <= 12 * 3600 else "ahead"

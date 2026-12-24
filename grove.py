@@ -5435,6 +5435,11 @@ def pane_is_limited(screen: str, status: str = "", agent: str | None = None, now
     return sibling_module("grove_limits").limit_hit(screen, status, agent, now)
 
 
+def pane_limit_state(screen: str, status: str = "", agent: str | None = None, now: float | None = None) -> str:
+    """grove_limits.limit_state: "limited", "unclear" (a limit message whose reset time could be old or far ahead) or "not"."""
+    return sibling_module("grove_limits").limit_state(screen, status, agent, now)
+
+
 def resolve_switch_target(raw: str | None) -> tuple[str, str | None, Path]:
     """Resolve <worktree|desk> (or omitted cwd) to ('desk', None, DESK_ROOT) or
     ('worktree', repo, path)."""
@@ -5945,7 +5950,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
 
 def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[dict], *, repo: str | None = None,
-                      scope: str | None = None, limited: bool = False, now: float | None = None) -> list[tuple[bool, str, str | None, Path]]:
+                      scope: str | None = None, limited: bool = False, now: float | None = None,
+                      unclear: list[str] | None = None) -> list[tuple[bool, str, str | None, Path]]:
     """The sessions running from_kind that a bulk switch (or a failover) would carry:
     (has_own_pane, 'worktree'|'desk', repo, path), review checkouts left out, optionally
     only those in a repo or scope and only those whose pane shows a usage limit."""
@@ -5968,6 +5974,8 @@ def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[di
             if not matching:
                 continue
             if limited and not any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"], p["agent"], now) for p in matching):
+                if unclear is not None and any(pane_limit_state(_safe_herdr_screen(p["pane_id"], lines=80), p["status"], p["agent"], now) == "unclear" for p in matching):
+                    unclear.append(f"{r}/{wt_path.name}")
                 continue
             has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
             candidates.append((has_own, "worktree", r, wt_path))
@@ -6177,6 +6185,13 @@ def _failover_panes(item: dict) -> list[dict]:
     return [p for p in scan[1] if p.get("agent")]
 
 
+def failover_out_panes(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> list[str]:
+    """The ids of the panes running agent in a worktree's (or the Desk's) workspace: the ones a move closes."""
+    label = herdr_label(repo, path.name) if repo else "desk"
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    return [p["pane_id"] for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None)]
+
+
 def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str:
     """The tail of the panes running agent in a worktree's (or the Desk's) workspace."""
     label = herdr_label(repo, path.name) if repo else "desk"
@@ -6186,11 +6201,11 @@ def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, pat
 
 
 def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
-    """One pass. Returns {"failedOver", "handedBack", "stopped", "errors"}: lists of labels
+    """One pass. Returns {"failedOver", "handedBack", "stopped", "unclear", "errors"}: lists of labels
     (errors: messages). dry_run says what would move and writes nothing."""
     rules = failover_rules()
     now = time.time() if now is None else now
-    res: dict = {"failedOver": [], "handedBack": [], "stopped": [], "errors": []}
+    res: dict = {"failedOver": [], "handedBack": [], "stopped": [], "unclear": [], "errors": []}
     if not rules:
         return res
     if not (herdr_bin() or herdr_cli()):
@@ -6209,28 +6224,44 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             continue
         label = failover_label(item)
         try:
-            running = {p["agent"] for p in _failover_panes(item)}
+            found = _failover_panes(item)
         except HerdrError:
             continue
         back = item["phase"] == "handing-back"
         here, there = (item["from"], item["to"]) if back else (item["to"], item["from"])  # who it moves to, who it leaves
-        if here in running and there not in running:
+        if here == there:
+            # Two accounts of one agent: the kind cannot say who has it, the pane that was to close can.
+            old = set(item.get("outPane") or [])
+            old_alive = any(p["pane_id"] in old for p in found)
+            new_there = any(p["agent"] == here and p["pane_id"] not in old for p in found)
+            moved, stayed = (not old_alive and new_there), (old_alive and not new_there)
+            nobody = not old_alive and not new_there
+            if old_alive and new_there:
+                continue  # both: not for grove to settle
+        else:
+            running = {p["agent"] for p in found}
+            moved, stayed, nobody = (here in running and there not in running), (there in running and here not in running), not running & {here, there}
+        if moved:
             item["phase"], item["owner"] = ("returned", item["from"]) if back else ("failed-over", item["to"])
             item["at"] = now if back else item["at"]
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
-        elif back and there in running and here not in running:
+        elif stayed and back:
             item["phase"], item["owner"] = "failed-over", item["to"]   # the hand-back did not happen: it will be tried again
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
-        elif back and not running & {here, there}:
-            item["phase"], item["owner"], item["at"] = "returned", None, now   # nobody has it: said once, never moved on its own
+        elif stayed:
+            del state[key]   # the failover did not happen: nothing is held, the next limit message starts it again
+            log_it = {"event": "abandoned", "target": label, "owner": item["from"]}
+        elif nobody:
+            # Nobody has it: said once, and a hand-back's worktree never moved on its own again.
+            if back:
+                item["phase"], item["owner"], item["at"] = "returned", None, now
+            else:
+                del state[key]
             log_it = {"event": "abandoned", "target": label, "owner": None}
             if not dry_run:
-                failover_notify(f"{label}: no agent running", "A hand-back was interrupted and no agent is running there now. Start one by hand (grove open).")
-        elif back:
-            continue  # both running: not for grove to settle
+                failover_notify(f"{label}: no agent running", "A switch was interrupted and no agent is running there now. Start one by hand (grove open).")
         else:
-            del state[key]
-            log_it = {"event": "abandoned", "target": label, "owner": sorted(running)[0] if running else None}
+            continue
         if not dry_run:
             failover_log(log_it)
     # Old news goes: a failover nobody hands back after its window, a hand-back after its cooldown, an
@@ -6255,7 +6286,8 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         except HerdrError:
             continue
         if owned and any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"], p["agent"], now) for p in owned):
-            res["stopped"].append(label)
+            if label not in res["stopped"]:
+                res["stopped"].append(label)
             if not dry_run:
                 item["phase"], item["exhaustedAt"] = "exhausted", now
                 persist()
@@ -6267,7 +6299,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
     just: set[str] = set()
     for rule in rules:
         for _, c_kind, c_repo, c_path in sorted(
-                switch_candidates(rule["from"], spaces, panes, repo=rule.get("repo"), scope=rule.get("scope"), limited=True, now=now),
+                switch_candidates(rule["from"], spaces, panes, repo=rule.get("repo"), scope=rule.get("scope"), limited=True, now=now, unclear=res["unclear"]),
                 key=lambda c: c[0]):
             key, label = failover_key(c_kind, c_repo, c_path), f"{c_repo}/{c_path.name}" if c_repo else "desk"
             held = state.get(key)
@@ -6281,8 +6313,9 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                     failover_notify(f"{label}: out of usage everywhere",
                                     f"{agent_name_of(rule['from'])} hit its limit too after the last switch. grove stopped switching it; "
                                     "go on by hand (grove switch) when one has quota again.")
-                    res["stopped"].append(label)
-                elif held["phase"] != "exhausted":
+                    if label not in res["stopped"]:
+                        res["stopped"].append(label)
+                elif held["phase"] != "exhausted" and label not in res["stopped"]:
                     res["stopped"].append(label)
                 continue
             if dry_run:
@@ -6290,10 +6323,11 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                 continue
             account = rule.get("account") or ("default" if accounts_config() else None)
             resets = sibling_module("grove_limits").reset_time(
-                failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now)
+                failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now, rule["from"])
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
                           "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
-                          "handBack": rule["handBack"], "account": account, "resetsAt": resets}
+                          "handBack": rule["handBack"], "account": account, "resetsAt": resets,
+                          "outPane": failover_out_panes(spaces, panes, c_repo, c_path, rule["from"])}
             persist()
             try:
                 r = switch_one(c_kind, c_repo, c_path, rule["to"], asked_account=account, model=rule.get("model"),
@@ -6332,6 +6366,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             res["handedBack"].append(label)
             continue
         item["phase"] = "handing-back"   # written before the move: a crash leaves it for the next sweep to settle
+        item["outPane"] = [p["pane_id"] for p in cur]   # the panes the move closes: how a same-agent hand-back is settled
         persist()
         try:
             switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
@@ -6382,7 +6417,8 @@ def cmd_failover(a) -> None:
         else:
             for key, text in (("failedOver", "would fail over" if a.dry_run else "failed over"),
                               ("handedBack", "would hand back" if a.dry_run else "handed back"),
-                              ("stopped", "limited again, left alone")):
+                              ("stopped", "limited again, left alone"),
+                              ("unclear", "shows a limit whose reset time could be old or far ahead, so not switched")):
                 if res[key]:
                     ok(f"{text}: {', '.join(res[key])}")
             if not any(res.values()):
