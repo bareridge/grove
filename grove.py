@@ -5423,25 +5423,16 @@ def cmd_switch_agent(a) -> None:
 
 SWITCH_POLL_INTERVAL = 0.5
 SWITCH_SETTLE_TIMEOUT = 30.0
-LIMIT_PATTERNS = re.compile(
-    r"usage limit|rate limit|quota exceeded|quota reached|limit reached|hit your limit|"
-    r"out of extra usage|5-hour limit|weekly limit|session limit|spending limit|"
-    r"credit balance is too low|too many requests|\b429\b|resets (?:at|in)\b|"
-    r"auto-resume|press esc to cancel|capacity exhausted|resource_exhausted",
-    re.I,
-)
 
 
 def desk_state_dir() -> Path:
     return STATE_DIR / "desk"
 
 
-def pane_is_limited(screen: str, status: str = "") -> bool:
-    """True when the outgoing pane's recent terminal output shows a rate/usage/quota limit."""
-    if not screen:
-        return False
-    tail = "\n".join([ln for ln in screen.splitlines() if ln.strip()][-30:])
-    return bool(LIMIT_PATTERNS.search(tail))
+def pane_is_limited(screen: str, status: str = "", agent: str | None = None) -> bool:
+    """True when the pane of a stopped agent (or one waiting out its limit itself) shows a real
+    usage/rate/quota limit message: grove_limits decides, for every caller."""
+    return sibling_module("grove_limits").limit_hit(screen, status, agent)
 
 
 def resolve_switch_target(raw: str | None) -> tuple[str, str | None, Path]:
@@ -5748,12 +5739,46 @@ def _start_switched_agent(pane_id: str, name: str, to_kind: str, agent_args: lis
         note(f"  {to_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
 
 
+SWITCH_CONFIRM_TIMEOUT = 6.0
+
+
+def confirm_agent_stopped(pane_id: str, agent: str, label: str, timeout: float | None = None) -> None:
+    """Fail unless the agent in pane_id is stopped and not counting down to continue by itself."""
+    deadline = time.monotonic() + (SWITCH_CONFIRM_TIMEOUT if timeout is None else timeout)
+    lim = sibling_module("grove_limits")
+    while True:
+        try:
+            pane = next((p for p in herdr_panes() if p["pane_id"] == pane_id), None)
+        except HerdrError as e:
+            raise Fail(f"herdr: {e}: could not confirm the {agent} in {label} stopped; not switching.") from None
+        if pane is None:
+            return  # gone
+        if pane["status"] != "working" and not lim.auto_resume_pending(_safe_herdr_screen(pane_id, lines=80)):
+            return
+        if time.monotonic() >= deadline:
+            raise Fail(f"Could not confirm the {agent} in {label} stopped (it is still {pane['status']} or counting down to continue): "
+                       "not switching, so two agents never work in one worktree.")
+        time.sleep(SWITCH_POLL_INTERVAL)
+
+
+def confirm_pane_gone(pane_id: str, label: str) -> None:
+    try:
+        still = any(p["pane_id"] == pane_id for p in herdr_panes())
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}: could not confirm the old agent's pane in {label} closed; not starting the new one.") from None
+    if still:
+        raise Fail(f"The old agent's pane {pane_id} in {label} is still open after closing it: not starting the new one.")
+
+
 def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                asked_account: str | None = None, model: str | None = None,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
-               defer_close_mine: bool = False) -> dict:
-    """Safely switch a single worktree or Desk session to to_kind (and optional account)."""
+               defer_close_mine: bool = False, verify_stopped: bool = False) -> dict:
+    """Safely switch a single worktree or Desk session to to_kind (and optional account).
+    verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
+    continue cancelled, before the new one starts, and its pane checked gone after; when
+    that cannot be confirmed nothing is switched."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5799,6 +5824,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         old = agents[-1]
 
     mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
+    if mine and verify_stopped:
+        raise Fail("The agent to fail over is the one running this command: run grove failover outside it, so it can be confirmed stopped.")
     screen = _safe_herdr_screen(old["pane_id"], lines=SCREEN_LINES) if old else ""
     if old and not mine and old["status"] in ("working", "blocked") and not pane_is_limited(screen, old["status"]):
         deadline = time.monotonic() + max(0.0, wait)
@@ -5838,8 +5865,11 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             try:
                 # Cancel any outgoing CLI auto-resume timer so outgoing and incoming never collide.
                 herdr("pane", "send-keys", old["pane_id"], "Escape")
-            except HerdrError:
-                pass
+            except HerdrError as e:
+                if verify_stopped:
+                    raise Fail(f"herdr: {e}: could not stop the {old['agent']} in {label}; not switching.") from None
+            if verify_stopped:
+                confirm_agent_stopped(old["pane_id"], old["agent"], label)
 
     if kind == "worktree":
         handoff_path = worktree_handoff_path(path)
@@ -5878,6 +5908,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             new_pane = (made.get("pane") or made)["pane_id"]
             if old and not mine:
                 herdr("pane", "close", old["pane_id"])
+                if verify_stopped:
+                    confirm_pane_gone(old["pane_id"], label)
             taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
@@ -5903,6 +5935,44 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
 
 
+def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[dict], *, repo: str | None = None,
+                      scope: str | None = None, limited: bool = False) -> list[tuple[bool, str, str | None, Path]]:
+    """The sessions running from_kind that a bulk switch (or a failover) would carry:
+    (has_own_pane, 'worktree'|'desk', repo, path), review checkouts left out, optionally
+    only those in a repo or scope and only those whose pane shows a usage limit."""
+    own_pane_id = os.environ.get("HERDR_PANE_ID")
+    candidates: list[tuple[bool, str, str | None, Path]] = []
+    for r in board_repos(repo):
+        if scope:
+            entry = find_repo(r)
+            if not entry or policy(entry)["scope"].lower() != scope.lower():
+                continue
+        for wt_path, _ in open_worktrees(r):
+            if re.match(r"^review-PR[0-9]+$", wt_path.name, re.I):
+                continue
+            label = herdr_label(r, wt_path.name)
+            ws_ids = {w["workspace_id"] for w in all_spaces if w.get("label") == label}
+            if not ws_ids:
+                continue
+            rec = recorded_agent(wt_path)
+            matching = [p for p in all_panes if p["workspace_id"] in ws_ids and switch_from_matches(p, from_kind, rec)]
+            if not matching:
+                continue
+            if limited and not any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching):
+                continue
+            has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
+            candidates.append((has_own, "worktree", r, wt_path))
+
+    if not repo and not scope:
+        desk_ws_ids = {w["workspace_id"] for w in all_spaces if (w.get("label") or "").strip().lower() == "desk"}
+        if desk_ws_ids:
+            matching = [p for p in all_panes if p["workspace_id"] in desk_ws_ids and switch_from_matches(p, from_kind, None)]
+            if matching and (not limited or any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching)):
+                has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
+                candidates.append((has_own, "desk", None, DESK_ROOT))
+    return candidates
+
+
 def cmd_switch(a) -> None:
     """grove switch <worktree|desk> --to <agent> [--account <name>] [--yes]
     or grove switch --from <agent> --to <agent> [--scope <scope>] [--repo <repo>] [--limited] [--yes]."""
@@ -5923,38 +5993,7 @@ def cmd_switch(a) -> None:
         except HerdrError as e:
             raise Fail(f"herdr: {e}") from None
 
-        own_pane_id = os.environ.get("HERDR_PANE_ID")
-        candidates: list[tuple[bool, str, str | None, Path]] = []
-
-        for r in board_repos(a.repo):
-            if a.scope:
-                entry = find_repo(r)
-                if not entry or policy(entry)["scope"].lower() != a.scope.lower():
-                    continue
-            for wt_path, _ in open_worktrees(r):
-                if re.match(r"^review-PR[0-9]+$", wt_path.name, re.I):
-                    continue
-                label = herdr_label(r, wt_path.name)
-                ws_ids = {w["workspace_id"] for w in all_spaces if w.get("label") == label}
-                if not ws_ids:
-                    continue
-                rec = recorded_agent(wt_path)
-                matching = [p for p in all_panes if p["workspace_id"] in ws_ids and switch_from_matches(p, from_kind, rec)]
-                if not matching:
-                    continue
-                if a.limited:
-                    if not any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching):
-                        continue
-                has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
-                candidates.append((has_own, "worktree", r, wt_path))
-
-        if not a.repo and not a.scope:
-            desk_ws_ids = {w["workspace_id"] for w in all_spaces if (w.get("label") or "").strip().lower() == "desk"}
-            if desk_ws_ids:
-                matching = [p for p in all_panes if p["workspace_id"] in desk_ws_ids and switch_from_matches(p, from_kind, None)]
-                if matching and (not a.limited or any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching)):
-                    has_own = bool(own_pane_id) and any(p["pane_id"] == own_pane_id for p in matching)
-                    candidates.append((has_own, "desk", None, DESK_ROOT))
+        candidates = switch_candidates(from_kind, all_spaces, all_panes, repo=a.repo, scope=a.scope, limited=a.limited)
 
         if not candidates:
             note(f"No active {agent_name_of(from_kind)} sessions matched" + (" (--limited)" if a.limited else "") + ".")
@@ -5996,6 +6035,282 @@ def cmd_switch(a) -> None:
     c_kind, c_repo, c_path = resolve_switch_target(a.target)
     switch_one(c_kind, c_repo, c_path, a.to_agent, asked_account=a.account, model=a.model,
                yes=a.yes, wait=wait, budget=budget)
+
+
+# --- commands: failover ----------------------------------------------------------
+# Opt-in, and only the owner's own list. config.json's "failover" says, per scope or
+# repo, where a session goes when its agent hits a usage limit, and whether it comes
+# back once the limit has had time to reset:
+#   "failover": {"rules": [{"from": "claude", "to": "agy", "scope": "work", "repo": "demo",
+#                           "account": "other", "model": "m", "handBack": true, "handBackAfter": 300}]}
+# (scope, repo, account, model: optional; handBack off unless true; handBackAfter in
+# minutes, default 300.) Without "failover" nothing here does anything, and no provider
+# or account outside a rule is ever used. grove failover sweeps once, or with --watch
+# every --interval seconds, and moves a session only when grove_limits sees a real limit
+# message in the pane of a stopped agent, as grove switch does, after confirming the old
+# agent stopped. A worktree failed over stays failed over: a limit in the new agent too
+# stops there with one notification, never back and forth. Hand-back waits until the
+# failed-over agent's turn is finished.
+# ~/.grove/failover.json says who has each worktree (written before a move, atomically, so
+# a crash leaves "switching" for the next sweep to settle from the panes);
+# ~/.grove/failover-log.jsonl is the timeline, one line per move.
+
+FAILOVER_STATE = "failover.json"
+FAILOVER_LOG = "failover-log.jsonl"
+FAILOVER_HAND_BACK_AFTER = 300  # minutes: a 5-hour usage window
+FAILOVER_RETURN_COOLDOWN = 60   # minutes after a hand-back before a limit may move the worktree again
+
+
+def failover_rules() -> list[dict]:
+    """config.json's "failover" rules, checked ([] when there is no "failover")."""
+    raw = config_data().get("failover")
+    if raw is None:
+        return []
+    where = f'{CONFIG_PATH}: "failover"'
+    rules = raw.get("rules") if isinstance(raw, dict) else None
+    if not isinstance(rules, list) or not rules:
+        raise Fail(f'{where} must be {{"rules": [{{"from": "claude", "to": "agy"}}, ...]}}.')
+    accounts = (accounts_config() or {}).get("accounts") or {}
+    out = []
+    for i, r in enumerate(rules):
+        here = f"{where}, rule {i + 1}"
+        if not isinstance(r, dict):
+            raise Fail(f"{here}: must be an object.")
+        for k in r:
+            if k not in ("from", "to", "scope", "repo", "account", "model", "handBack", "handBackAfter"):
+                raise Fail(f'{here}: unknown key "{k}".')
+        for k in ("from", "to"):
+            if not isinstance(r.get(k), str):
+                raise Fail(f'{here}: "{k}" is an agent ({", ".join(AGENTS)}).')
+        frm, to = check_agent(r["from"], f'{here} "from"'), check_agent(r["to"], f'{here} "to"')
+        if frm == to and not r.get("account"):
+            raise Fail(f'{here}: "from" and "to" are both {frm}: name an "account" to fail over across accounts.')
+        after = r.get("handBackAfter", FAILOVER_HAND_BACK_AFTER)
+        if isinstance(after, bool) or not isinstance(after, (int, float)) or after < 0:
+            raise Fail(f'{here}: "handBackAfter" is minutes, a number.')
+        for k in ("scope", "repo", "account", "model"):
+            if k in r and not (isinstance(r[k], str) and r[k].strip()):
+                raise Fail(f'{here}: "{k}" must be text.')
+        if r.get("account") and r["account"] != "default" and r["account"] not in accounts:
+            raise Fail(f'{here}: no account "{r["account"]}" in "accounts" ({", ".join(accounts) or "none"}).')
+        if "handBack" in r and not isinstance(r["handBack"], bool):
+            raise Fail(f'{here}: "handBack" is true or false.')
+        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after})
+    return out
+
+
+def failover_key(kind: str, repo: str | None, path: Path | str) -> str:
+    return f"{kind}|{repo or ''}|{path}"
+
+
+def failover_label(item: dict) -> str:
+    return f"{item['repo']}/{Path(item['path']).name}" if item.get("repo") else "desk"
+
+
+def failover_state() -> dict[str, dict]:
+    """Who has each failed-over worktree: {key: {kind, repo, path, owner, from, to, phase, at, ...}}."""
+    p = STATE_DIR / FAILOVER_STATE
+    try:
+        data = read_json(p) if p.exists() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    items = data.get("worktrees") if isinstance(data, dict) else None
+    return {k: v for k, v in items.items() if isinstance(v, dict)} if isinstance(items, dict) else {}
+
+
+def save_failover_state(items: dict[str, dict]) -> None:
+    """Written whole and swapped in, so a crash leaves the old file or the new, never half."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / (FAILOVER_STATE + ".tmp")
+    tmp.write_text(json.dumps({"worktrees": items}, indent=1), encoding="utf-8")
+    os.replace(tmp, STATE_DIR / FAILOVER_STATE)
+
+
+def failover_log(event: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / FAILOVER_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": time.time(), **event}) + "\n")
+
+
+def failover_timeline(limit: int = 50) -> list[dict]:
+    p = STATE_DIR / FAILOVER_LOG
+    out: list[dict] = []
+    if p.exists():
+        for ln in p.read_text(encoding="utf-8").splitlines()[-limit:]:
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+    return out
+
+
+def failover_notify(title: str, body: str) -> None:
+    try:
+        mod = notify_module()
+        mod.send(mod.build_message(title, body))
+    except Exception:  # noqa: BLE001 - a notification never stops a sweep
+        pass
+
+
+def _failover_panes(item: dict) -> list[dict]:
+    path = Path(item["path"])
+    scan = desk_herdr_scan() if item["kind"] == "desk" else herdr_scan(item["repo"], path)
+    return [p for p in (scan[1] if scan else []) if p.get("agent")]
+
+
+def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
+    """One pass. Returns {"failedOver", "handedBack", "stopped", "errors"}: lists of labels
+    (errors: messages). dry_run says what would move and writes nothing."""
+    rules = failover_rules()
+    now = time.time() if now is None else now
+    res: dict = {"failedOver": [], "handedBack": [], "stopped": [], "errors": []}
+    if not rules:
+        return res
+    if not (herdr_bin() or herdr_cli()):
+        raise Fail("grove failover requires herdr on PATH (or HERDR_BIN_PATH).")
+    try:
+        spaces, panes = herdr("workspace", "list")["workspaces"], herdr_panes()
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}") from None
+    state = failover_state()
+    persist = (lambda: None) if dry_run else (lambda: save_failover_state(state))
+
+    # A crash or reboot halfway left "switching": the panes say who has the worktree.
+    for key, item in list(state.items()):
+        if item.get("phase") != "switching":
+            continue
+        try:
+            running = {p["agent"] for p in _failover_panes(item)}
+        except HerdrError:
+            running = set()
+        if item["to"] in running and item["from"] not in running:
+            item["phase"], item["owner"] = "failed-over", item["to"]
+            failover_log({"event": "settled", "target": failover_label(item), "owner": item["to"]}) if not dry_run else None
+        else:
+            del state[key]
+            failover_log({"event": "abandoned", "target": failover_label(item), "owner": sorted(running)[0] if running else None}) if not dry_run else None
+    # Old news goes: a failover nobody hands back after its window, a hand-back after its cooldown.
+    for key, item in list(state.items()):
+        age = (now - item["at"]) / 60
+        if item["phase"] == "returned" and age >= FAILOVER_RETURN_COOLDOWN:
+            del state[key]
+        elif item["phase"] in ("failed-over", "exhausted") and not item.get("handBack") and age >= item.get("after", FAILOVER_HAND_BACK_AFTER):
+            del state[key]
+    persist()
+
+    just: set[str] = set()
+    for rule in rules:
+        for _, c_kind, c_repo, c_path in sorted(
+                switch_candidates(rule["from"], spaces, panes, repo=rule.get("repo"), scope=rule.get("scope"), limited=True),
+                key=lambda c: c[0]):
+            key, label = failover_key(c_kind, c_repo, c_path), f"{c_repo}/{c_path.name}" if c_repo else "desk"
+            held = state.get(key)
+            if held:
+                # The worktree already moved (or came back) and is limited again: stop, say so once.
+                if held["phase"] != "exhausted" and not dry_run:
+                    held["phase"] = "exhausted"
+                    held["notified"] = True
+                    persist()
+                    failover_log({"event": "stopped", "target": label, "agent": rule["from"]})
+                    failover_notify(f"{label}: out of usage everywhere",
+                                    f"{agent_name_of(rule['from'])} hit its limit too after the last switch. grove stopped switching it; "
+                                    "go on by hand (grove switch) when one has quota again.")
+                    res["stopped"].append(label)
+                elif held["phase"] != "exhausted":
+                    res["stopped"].append(label)
+                continue
+            if dry_run:
+                res["failedOver"].append(label)
+                continue
+            account = rule.get("account") or ("default" if accounts_config() else None)
+            state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
+                          "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
+                          "handBack": rule["handBack"], "account": account}
+            persist()
+            try:
+                r = switch_one(c_kind, c_repo, c_path, rule["to"], asked_account=account, model=rule.get("model"),
+                               yes=True, wait=wait, expected_from=rule["from"], verify_stopped=True)
+            except Fail as e:
+                warn(f"  {label}: {e}")
+                res["errors"].append(f"{label}: {e}")
+                failover_log({"event": "refused", "target": label, "why": str(e)})
+                if "not switching" in str(e) or "Could not confirm" in str(e):
+                    del state[key]  # nothing was touched: the next sweep may try again
+                persist()  # else it stays "switching": the next sweep settles it from the panes
+                continue
+            state[key].update(phase="failed-over", owner=rule["to"], at=now)
+            persist()
+            res["failedOver"].append(label)
+            just.add(key)
+            failover_log({"event": "failover", "target": label, "from": rule["from"], "to": rule["to"], "account": r.get("account")})
+
+    for key, item in list(state.items()):
+        if key in just or item["phase"] != "failed-over" or not item.get("handBack") or now < item["at"] + item["after"] * 60:
+            continue
+        label = failover_label(item)
+        try:
+            cur = [p for p in _failover_panes(item) if switch_from_matches(p, item["to"], None)]
+        except HerdrError:
+            continue
+        if not cur:
+            del state[key]  # someone moved it by hand
+            failover_log({"event": "dropped", "target": label, "why": f"no {item['to']} left there"}) if not dry_run else None
+            persist()
+            continue
+        if any(p["status"] != "idle" and p["status"] != "done" for p in cur):
+            continue  # a turn is in progress (or it asks something): wait for the next sweep
+        if dry_run:
+            res["handedBack"].append(label)
+            continue
+        try:
+            switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
+                       expected_from=item["to"], verify_stopped=True)
+        except Fail as e:
+            warn(f"  {label}: {e}")
+            res["errors"].append(f"{label}: {e}")
+            continue
+        item.update(phase="returned", owner=item["from"], at=now)
+        persist()
+        res["handedBack"].append(label)
+        failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"]})
+    persist()
+    return res
+
+
+def cmd_failover(a) -> None:
+    """grove failover [--watch] [--interval S] [--dry-run] [--status] [--json]."""
+    if a.status:
+        state, log = failover_state(), failover_timeline()
+        if a.json:
+            print(json.dumps({"rules": failover_rules(), "worktrees": state, "timeline": log}, indent=1))
+            return
+        if not state and not log:
+            note("No failovers recorded.")
+        for i in state.values():
+            note(f"  {failover_label(i)}: {i['from']} -> {i['to']} ({i['phase']}, held by {i['owner']})")
+        for e in log[-10:]:
+            note(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['at']))} {e['event']} {e.get('target', '')}")
+        return
+    if not failover_rules():
+        raise Fail(f'{CONFIG_PATH} has no "failover": add {{"failover": {{"rules": [{{"from": "claude", "to": "agy"}}]}}}} to turn it on.')
+    interval = max(5.0, a.interval)
+    while True:
+        res = failover_sweep(dry_run=a.dry_run)
+        if a.json:
+            print(json.dumps(res), flush=True)
+        else:
+            for key, text in (("failedOver", "would fail over" if a.dry_run else "failed over"),
+                              ("handedBack", "would hand back" if a.dry_run else "handed back"),
+                              ("stopped", "limited again, left alone")):
+                if res[key]:
+                    ok(f"{text}: {', '.join(res[key])}")
+            if not any(res.values()):
+                note("Nothing limited; nothing to hand back.")
+        if not a.watch:
+            if res["errors"]:
+                raise Fail("; ".join(res["errors"]))
+            return
+        time.sleep(interval)
 
 
 # --- commands: remove ---------------------------------------------------------
@@ -14452,6 +14767,12 @@ def parser() -> argparse.ArgumentParser:
                     help=f"seconds to wait for active edits to settle before switching (default {int(SWITCH_SETTLE_TIMEOUT)})")
     sp.add_argument("--budget", type=int, metavar="<chars>",
                     help=f"maximum characters of session context / pane tail in handoff.md (default {SWITCH_BUDGET})")
+    sp = add("failover", cmd_failover, "opt-in: move sessions whose agent hit a usage limit to the next one in config.json's \"failover\" rules, and back")
+    sp.add_argument("--watch", action="store_true", help="keep sweeping, every --interval seconds")
+    sp.add_argument("--interval", type=float, default=60.0, metavar="<seconds>", help="with --watch: seconds between sweeps (default 60, at least 5)")
+    sp.add_argument("--dry-run", action="store_true", help="say what would move; touch nothing")
+    sp.add_argument("--status", action="store_true", help="the open hand-backs and the last failovers (the timeline)")
+    sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
     sp = add("remove", cmd_remove, "remove a worktree: a ticket's or quick change's after merge, or a review checkout")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder",

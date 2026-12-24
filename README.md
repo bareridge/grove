@@ -522,6 +522,17 @@ Every subcommand of `grove`, with its arguments and flags. This is the reference
 - **Accounts & cross-scope warning**: switching between multiple accounts for a single provider is always allowed. When switching a repo onto an account belonging to a different scope/org, grove shows a dismissible warning (~3s timeout, skipped with `--yes` or non-interactive runs) that also offers to exempt/assign that repo in `config.json`'s `accountFor.repos`.
 - **Bulk filters**: `--from <agent>` switches matching active sessions; `--scope <scope>`, `--repo <repo>`, and `--limited` (only rate/quota-limited panes) narrow the selection.
 
+### `grove failover`
+`grove failover [--watch] [--interval <seconds>] [--dry-run] [--status] [--json]`: opt-in. Moves a session to the next agent when its own hits a usage limit, by the order in `config.json`'s `"failover"`; without it nothing happens, and no agent or account outside your rules is ever used.
+```json
+"failover": {"rules": [{"from": "claude", "to": "agy", "scope": "work", "repo": "demo", "account": "second", "model": "...", "handBack": true, "handBackAfter": 300}]}
+```
+- **A real limit only**: the pane of a *stopped* agent must show the CLI's own limit message (`grove_limits.py`, the one place that decides, with a fixture per provider): the same words in code, a diff or a chat are not one. `scope`, `repo`, `account`, `model` are optional; `from` equal to `to` needs an `account`.
+- **Never two agents in one worktree**: the old agent is sent `Escape`, confirmed stopped (and not counting down to continue) before anything starts, and its pane confirmed closed before the new one starts. If that cannot be confirmed, nothing is switched and the sweep says why.
+- **No ping-pong**: a worktree already failed over (or handed back) whose agent hits a limit again is left alone with one notification (`grove notify`).
+- **Hand-back** is a separate opt-in (`handBack: true`): after `handBackAfter` minutes (default 300) and once the failed-over agent's turn is finished (idle), the session returns to `from`.
+- **Crash-safe**: `~/.grove/failover.json` names who has each worktree, written before a move; a sweep after a crash settles it from the panes. `~/.grove/failover-log.jsonl` is the timeline; `--status --json` prints both.
+
 ### `grove switch-agent`
 `grove switch-agent [[<repo>] <folder>] <agent> [--model <model>] [--budget <chars>] [--force] [--note-only]`: go on with a change in another agent (`claude`, `opencode`, `agy` or `codex`, of those this grove offers), in the same worktree, without the user repeating anything. Inside herdr: it writes a switch note, `~/.grove/briefs/<repo>-<folder>-switch.md`, opens a pane beside the agent in the worktree's workspace, closes the old agent's pane (any other pane there, a server say, stays) and starts the new agent in the new pane with the note as its start prompt; the worktree remembers the new kind, so `grove open` brings it back. Nothing on disk moves: commits and uncommitted changes carry over as they are, and the old session can still be resumed. With no workspace open, it opens one with the new agent. Run by the old agent itself (from its own pane), its pane closes last. Switching to the same kind starts a fresh session with the note. Refused while the agent is working or waiting at a prompt (`--force` switches anyway), for a review checkout, and for an agent the pack does not offer, before anything is touched.
 

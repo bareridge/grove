@@ -1,0 +1,8 @@
++    r"usage limit|rate limit|quota exceeded|hit your limit",
+-    raise RateLimitError("usage limit reached")
+> why does the CLI say you've hit your usage limit when I haven't?
+- handle the usage limit reached case in retry()
+    if "rate limit exceeded" in body:
+        return backoff(429)
+def test_usage_limit_reached():
+# Claude usage limit reached is shown once per session
