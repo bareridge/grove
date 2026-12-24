@@ -7,6 +7,12 @@ and grove failover both ask here; tests/fixtures/limits holds a pane per provide
 from __future__ import annotations
 
 import re
+import time
+
+# Only Claude Code's wording is checked against a real capture (tests/fixtures/limits/claude-real.txt).
+# The others are best guesses at what those CLIs print, UNVERIFIED until a real pane is captured: a
+# message that matches none of them does nothing. Add a capture as a fixture before trusting one.
+VERIFIED = ("claude",)
 
 # What each CLI prints when its subscription or quota runs out (agent kind -> patterns).
 PROVIDER_PATTERNS: dict[str, list[str]] = {
@@ -41,7 +47,11 @@ PROVIDER_PATTERNS: dict[str, list[str]] = {
 }
 
 # The CLI waiting out the limit by itself ("Auto-resume in 4m"): it will go on unless cancelled.
-AUTO_RESUME = re.compile(r"auto-?resume in\b|will (?:automatically )?(?:resume|continue) (?:at|in)\b|press esc to cancel", re.I)
+AUTO_RESUME = re.compile(
+    r"auto-?resume in\b|will (?:automatically )?(?:resume|continue) (?:at|in)\b|"
+    r"(?:continu(?:e|ing)|resum(?:e|ing)) automatically (?:at|in)\b|\besc to cancel\b", re.I)
+# "resets 2:50am", "continue automatically at 2:50am": a clock time with no date or zone, the machine's local one.
+_CLOCK = re.compile(r"(?:resets?|automatically at|continuing at)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
 
 TAIL_LINES = 12   # non-empty lines from the bottom of the pane that count
 STOPPED = ("idle", "done", "blocked", "unknown", "")
@@ -87,3 +97,26 @@ def limit_hit(screen: str, status: str = "", agent: str | None = None) -> bool:
     if limit_message(screen, agent) is None:
         return False
     return status in STOPPED or auto_resume_pending(screen)
+
+
+def reset_time(screen: str, now: float | None = None) -> float | None:
+    """When the limit resets or the CLI continues by itself, as an epoch time: the next
+    occurrence, after now, of the clock time the message names, read as the machine's local time
+    (the CLI prints no zone). None when the pane names none."""
+    now = time.time() if now is None else now
+    for ln in reversed(_lines(screen)):
+        if _NOT_THE_CLI.search(ln.replace("(", " ").replace(")", " ")):
+            continue
+        m = _CLOCK.search(ln)
+        if not m:
+            continue
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
+        if not 1 <= hour <= 12 or minute > 59:
+            continue
+        hour = hour % 12 + (12 if ampm == "pm" else 0)
+        base = time.localtime(now)
+        for day in (0, 1):
+            t = time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
+            if t > now:
+                return t
+    return None

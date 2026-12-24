@@ -1,6 +1,7 @@
 """grove_limits: a real limit message in the pane of a stopped agent, never the same words in code, a diff or a chat."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -44,3 +45,55 @@ def test_old_limit_text_scrolled_out_of_the_tail_does_not_count():
 
 def test_empty_pane():
     assert not gl.limit_hit("", "idle")
+
+
+def test_a_real_claude_capture_is_taken_as_it_is():
+    screen = fixture("claude-real")
+    assert gl.limit_message(screen, "claude") == "⚠ Usage limit reached · limit resets 2:50am · clau.de/wrap-up"
+    assert gl.limit_hit(screen, "idle", "claude")
+    # waiting out the limit by itself ("Continuing automatically ... esc to cancel"): not working on, even if herdr says working
+    assert gl.auto_resume_pending(screen)
+    assert gl.limit_hit(screen, "working", "claude")
+
+
+def test_the_cancel_of_the_automatic_continue_is_recognised_and_its_absence_too():
+    screen = fixture("claude-real")
+    cancelled = "\n".join(ln for ln in screen.splitlines() if "automatically" not in ln)  # both countdown lines go once cancelled
+    assert not gl.auto_resume_pending(cancelled)
+    assert not gl.limit_hit(cancelled, "working", "claude")  # still shown as working, nothing counting down: not stopped
+    assert gl.limit_hit(cancelled, "idle", "claude")
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
+def test_the_reset_time_is_local_time_and_the_next_one(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        screen = fixture("claude-real")
+        evening = time.mktime((2026, 12, 23, 23, 40, 0, 0, 0, -1))   # 11:40 PM local, as in the capture
+        t = gl.reset_time(screen, evening)
+        assert time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) == "2026-12-24 02:50"
+        after_midnight = time.mktime((2026, 12, 24, 1, 0, 0, 0, 0, -1))
+        assert time.strftime("%H:%M", time.localtime(gl.reset_time(screen, after_midnight))) == "02:50"
+        assert gl.reset_time(screen, after_midnight) - after_midnight == 110 * 60
+        monkeypatch.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        assert time.strftime("%H:%M", time.localtime(gl.reset_time(screen, evening))) == "02:50"  # the machine's zone, whatever it is
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_no_clock_time_none():
+    assert gl.reset_time(fixture("agy")) is None
+    assert gl.reset_time("") is None
+
+
+@pytest.mark.parametrize("agent", ["claude", "agy", "codex", "opencode"])
+@pytest.mark.parametrize("msg", ["Something went wrong, please try again later.", "Error: network unreachable", "Your plan renews on the 3rd"])
+def test_an_unrecognised_message_does_nothing(agent, msg):
+    assert not gl.limit_hit(f"working...\n{msg}\n> ", "idle", agent)
+
+
+def test_only_claudes_wording_is_marked_verified():
+    assert gl.VERIFIED == ("claude",)

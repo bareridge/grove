@@ -6158,6 +6158,14 @@ def _failover_panes(item: dict) -> list[dict]:
     return [p for p in (scan[1] if scan else []) if p.get("agent")]
 
 
+def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str:
+    """The tail of the panes running agent in a worktree's (or the Desk's) workspace."""
+    label = herdr_label(repo, path.name) if repo else "desk"
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    return "\n".join(_safe_herdr_screen(p["pane_id"], lines=80) for p in panes
+                     if p["workspace_id"] in ws and switch_from_matches(p, agent, None))
+
+
 def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
     """One pass. Returns {"failedOver", "handedBack", "stopped", "errors"}: lists of labels
     (errors: messages). dry_run says what would move and writes nothing."""
@@ -6223,9 +6231,11 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                 res["failedOver"].append(label)
                 continue
             account = rule.get("account") or ("default" if accounts_config() else None)
+            resets = sibling_module("grove_limits").reset_time(
+                failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now)
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
                           "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
-                          "handBack": rule["handBack"], "account": account}
+                          "handBack": rule["handBack"], "account": account, "resetsAt": resets}
             persist()
             try:
                 r = switch_one(c_kind, c_repo, c_path, rule["to"], asked_account=account, model=rule.get("model"),
@@ -6245,7 +6255,8 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             failover_log({"event": "failover", "target": label, "from": rule["from"], "to": rule["to"], "account": r.get("account")})
 
     for key, item in list(state.items()):
-        if key in just or item["phase"] != "failed-over" or not item.get("handBack") or now < item["at"] + item["after"] * 60:
+        due = max(item["at"] + item["after"] * 60, item.get("resetsAt") or 0)  # never before the reset the CLI named
+        if key in just or item["phase"] != "failed-over" or not item.get("handBack") or now < due:
             continue
         label = failover_label(item)
         try:

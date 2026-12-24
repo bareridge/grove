@@ -221,3 +221,19 @@ def test_status_json_is_the_timeline_for_the_tui_and_bridge(sb, grove_mod, fakes
     doc = json.loads(capsys.readouterr().out)
     assert doc["rules"][0]["to"] == "agy" and doc["timeline"][0]["event"] == "failover"
     assert next(iter(doc["worktrees"].values()))["owner"] == "agy"
+
+
+def test_the_real_claude_capture_fails_over_and_hand_back_waits_for_the_reset_it_names(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1}]})
+    # the countdown goes once Escape cancels it
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> " if ("herdr", "pane", "send-keys", pane, "Escape") in fakes.calls else fixture("claude-real"))
+    start = _t.mktime((2026, 12, 23, 23, 40, 0, 0, 0, -1))
+    assert sweep(grove_mod, now=start)["failedOver"] == ["demo/PROJ-5-Thing"]
+    (item,) = state(grove_mod).values()
+    assert _t.strftime("%H:%M", _t.localtime(item["resetsAt"])) == "02:50" and item["resetsAt"] > start
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    assert sweep(grove_mod, now=start + 3600)["handedBack"] == []                 # past handBackAfter, before 2:50am
+    assert sweep(grove_mod, now=item["resetsAt"] + 60)["handedBack"] == ["demo/PROJ-5-Thing"]
