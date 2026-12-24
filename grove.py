@@ -14335,7 +14335,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true", help="switch even while the agent is working or waiting at a prompt")
     sp.add_argument("--note-only", action="store_true", help="write the switch note and print its prompt; stop and start nothing (works outside herdr)")
     sp = add("switch", cmd_switch, "carry a worktree or Desk session across agent providers or accounts with a handoff brief")
-    sp.add_argument("target", nargs="?", metavar="<worktree|desk>",
+    sp.add_argument("target", nargs="?", metavar="worktree|desk",
                     help="the worktree (<repo>/<folder>, unique folder/ticket key, or path) or 'desk'; omitted in single mode: current worktree or desk")
     sp.add_argument("--from", dest="from_agent", metavar="<agent>",
                     help="bulk mode: switch all active sessions currently running this agent")
