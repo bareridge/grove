@@ -23,14 +23,21 @@ echo "hello $* dev=$GROVE_DEV pack=$GROVE_PACK plugin=$GROVE_PLUGIN"
 """
 
 
-def install_hello(sb, commands=None) -> None:
-    exe = sb.bin / "grove-hello"
+def install_plugin(sb, pid: str, commands: dict[str, str] | None = None, *, append: bool = False) -> None:
+    prog = f"grove-{pid}"
+    exe = sb.bin / prog
     exe.write_text(HELLO, encoding="utf-8")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
     pack = json.loads((sb.tool / "pack.json").read_text(encoding="utf-8"))
-    pack["plugins"] = [{"id": "hello", "name": "Hello", "command": ["grove-hello"], "contract": 1,
-                        "commands": commands or {"hello": "say hello"}}]
+    entry = {"id": pid, "name": pid.capitalize(), "command": [prog], "contract": 1}
+    if commands is not None:
+        entry["commands"] = commands
+    pack["plugins"] = [*(pack.get("plugins", []) if append else []), entry]
     (sb.tool / "pack.json").write_text(json.dumps(pack), encoding="utf-8")
+
+
+def install_hello(sb, commands=None) -> None:
+    install_plugin(sb, "hello", commands or {"hello": "say hello"})
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
@@ -80,11 +87,56 @@ def test_wrong_commands_are_refused_naming_the_key(sb, repo, grove_mod, monkeypa
         grove_mod.pack_plugins()
 
 
-def test_two_plugins_cannot_provide_one_command(sb, repo, grove_mod, monkeypatch):
-    one = {"id": "a", "name": "A", "command": ["a"], "contract": 1, "commands": {"boot": "x"}}
-    monkeypatch.setitem(grove_mod.PACK, "plugins", [one, {**one, "id": "b"}])
-    with pytest.raises(grove_mod.Fail, match='"boot" is already provided by plugin "a"'):
-        grove_mod.pack_plugins()
+def test_plugin_command_resolution_and_warnings(sb, repo, grove_mod, monkeypatch):
+    # Without plugins, even qualified names return None and there are no warnings.
+    assert grove_mod.plugin_command("aurora:boot") is None
+    assert grove_mod.plugin_command_warnings() == []
+
+    aurora = {"id": "aurora", "name": "Aurora", "command": ["a"], "contract": 1,
+              "commands": {"boot": "boot a", "ping": "ping a", "tickets": "shadow"}}
+    lichen = {"id": "lichen", "name": "Lichen", "command": ["l"], "contract": 1,
+              "commands": {"boot": "boot l"}}
+    quiet = {"id": "quiet", "name": "Quiet", "command": ["q"], "contract": 1}
+    monkeypatch.setitem(grove_mod.PACK, "plugins", [aurora, lichen, quiet])
+
+    assert grove_mod.pack_plugins() == [aurora, lichen, quiet]
+
+    # Unique unqualified & qualified resolution.
+    p, cmd = grove_mod.plugin_command("ping")
+    assert p["id"] == "aurora" and cmd == "ping"
+    p, cmd = grove_mod.plugin_command("aurora:ping")
+    assert p["id"] == "aurora" and cmd == "ping"
+
+    # Conflicting command across two plugins: unqualified fails naming both, qualified resolves each.
+    with pytest.raises(grove_mod.Fail, match=r'"aurora".*"lichen".*grove aurora:boot.*grove lichen:boot'):
+        grove_mod.plugin_command("boot")
+    assert grove_mod.plugin_command("aurora:boot") == (aurora, "boot")
+    assert grove_mod.plugin_command("lichen:boot") == (lichen, "boot")
+
+    # Built-in shadow can still be resolved when qualified.
+    assert grove_mod.plugin_command("aurora:tickets") == (aurora, "tickets")
+
+    # Bad qualifications report clear errors.
+    with pytest.raises(grove_mod.Fail, match=r'no plugin "nope" is declared'):
+        grove_mod.plugin_command("nope:boot")
+    with pytest.raises(grove_mod.Fail, match=r'plugin "aurora" has no command "nope"'):
+        grove_mod.plugin_command("aurora:nope")
+    with pytest.raises(grove_mod.Fail, match=r'plugin "quiet" provides no subcommands'):
+        grove_mod.plugin_command("quiet:boot")
+
+    # Warnings for built-in shadows and multi-plugin conflicts.
+    warnings = grove_mod.plugin_command_warnings({"tickets"})
+    assert len(warnings) == 2
+    assert any('"aurora"' in w and '"tickets"' in w and "grove aurora:tickets" in w for w in warnings)
+    assert any('"boot"' in w and '"aurora"' in w and '"lichen"' in w
+               and "grove aurora:boot" in w and "grove lichen:boot" in w for w in warnings)
+
+
+def test_plugin_command_warnings_empty_when_clean(sb, repo, grove_mod, monkeypatch):
+    monkeypatch.setitem(grove_mod.PACK, "plugins", [
+        {"id": "aurora", "name": "Aurora", "command": ["a"], "contract": 1, "commands": {"boot": "boot a"}},
+    ])
+    assert grove_mod.plugin_command_warnings({"tickets"}) == []
 
 
 def test_open_prompt_goes_to_an_idle_agent_or_starts_one(sb, repo, grove_mod, fakes, monkeypatch):
@@ -179,3 +231,81 @@ def test_help_does_not_list_a_plugin_command_grove_already_has(sb, repo):
     install_hello(sb, {"tickets": "mine now", "hello": "say hello"})
     out = sb.grove("--help").out
     assert "say hello" in out and "mine now" not in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_qualified_plugin_command_runs_and_forwards_exit_code(sb, repo):
+    install_hello(sb)
+    run = sb.grove("hello:hello", "world", "--loud")
+    assert run.out.startswith("hello hello world --loud dev=")
+    assert f"dev={sb.dev}" in run.out and "plugin=hello" in run.out
+    refused = sb.grove("hello:hello", "fail", ok=None)
+    assert refused.code == 3 and "hello: refused" in refused.err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_builtin_wins_top_level_but_qualified_reaches_plugin_and_info_warns(sb, repo):
+    install_hello(sb, {"tickets": "plugin tickets", "hello": "say hello"})
+    assert "hello" not in sb.grove("tickets").out  # grove's own built-in wins
+    run = sb.grove("hello:tickets", "--mine")
+    assert run.out.startswith("hello tickets --mine dev=") and "plugin=hello" in run.out
+    info = sb.grove("info")
+    assert 'plugin "hello" declares command "tickets"' in info.err
+    assert "grove hello:tickets" in info.err
+    rows = json.loads(sb.grove("info", "--json").out)["features"]["plugins"]
+    assert rows[0]["available"] and rows[0]["commands"]["tickets"] == "plugin tickets"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_two_plugins_same_command_conflict_handled_cleanly(sb, repo):
+    install_plugin(sb, "aurora", {"boot": "aurora boot", "ping": "aurora ping"})
+    install_plugin(sb, "lichen", {"boot": "lichen boot"}, append=True)
+
+    # Pack loads cleanly and grove info --json publishes both plugins.
+    rows = json.loads(sb.grove("info", "--json").out)["features"]["plugins"]
+    assert [(r["id"], r["available"]) for r in rows] == [("aurora", True), ("lichen", True)]
+
+    # Unqualified conflicting command fails cleanly naming both plugins and qualified forms.
+    conflict = sb.grove("boot", ok=None)
+    assert conflict.code == 1
+    assert "Traceback" not in conflict.err
+    assert '"aurora"' in conflict.err and '"lichen"' in conflict.err
+    assert "grove aurora:boot" in conflict.err and "grove lichen:boot" in conflict.err
+
+    # Both qualified forms route directly to their respective plugin.
+    a_run = sb.grove("aurora:boot", "--fast")
+    assert a_run.out.startswith("hello boot --fast dev=") and "plugin=aurora" in a_run.out
+    l_run = sb.grove("lichen:boot", "--slow")
+    assert l_run.out.startswith("hello boot --slow dev=") and "plugin=lichen" in l_run.out
+
+    # Non-conflicting command still works unqualified.
+    assert sb.grove("ping").out.startswith("hello ping dev=")
+
+    # grove info warns about the conflict, and grove --help qualifies the conflicting commands.
+    info = sb.grove("info")
+    assert 'plugin command "boot" is declared by multiple plugins' in info.err
+    assert "grove aurora:boot" in info.err and "grove lichen:boot" in info.err
+    help_out = sb.grove("--help").out
+    assert "aurora:boot" in help_out and "lichen:boot" in help_out and "ping" in help_out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_two_plugins_shadowing_builtin_both_work_qualified(sb, repo):
+    install_plugin(sb, "aurora", {"tickets": "aurora tickets"})
+    install_plugin(sb, "lichen", {"tickets": "lichen tickets"}, append=True)
+    assert "hello" not in sb.grove("tickets").out
+    assert "plugin=aurora" in sb.grove("aurora:tickets").out
+    assert "plugin=lichen" in sb.grove("lichen:tickets").out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake plugin is a shell script")
+def test_unknown_qualified_plugin_command_fails_without_traceback(sb, repo):
+    install_plugin(sb, "aurora", {"boot": "aurora boot"})
+    bad_plugin = sb.grove("nope:boot", ok=None)
+    assert bad_plugin.code == 1 and "Traceback" not in bad_plugin.err and 'no plugin "nope"' in bad_plugin.err
+    bad_cmd = sb.grove("aurora:nope", ok=None)
+    assert bad_cmd.code == 1 and "Traceback" not in bad_cmd.err and 'has no command "nope"' in bad_cmd.err
+
+
+def test_without_plugins_qualified_name_is_unknown_command(sb, repo):
+    assert sb.grove("foo:bar", ok=None).code == 2

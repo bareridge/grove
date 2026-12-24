@@ -879,7 +879,7 @@ def pack_plugins() -> list[dict]:
     shape = '{"id", "name", "command": [program, args...], "contract": 1}'
     if not isinstance(plugins, list):
         raise Fail(f"{where} is a list of plugins, each {shape}, not {json.dumps(plugins)}.")
-    out, seen, claimed = [], set(), {}
+    out, seen = [], set()
     for i, p in enumerate(plugins):
         at = f"{where}[{i}]"
         if not isinstance(p, dict):
@@ -904,10 +904,6 @@ def pack_plugins() -> list[dict]:
                                                   for c, h in cmds.items())):
             raise Fail(f'{at}: "commands" is the grove subcommands the plugin provides, each a lowercase name and its help '
                        f'(such as {{"boot": "resume work after a reboot"}}), not {json.dumps(cmds)}.')
-        for c in cmds:
-            if c in claimed:
-                raise Fail(f'{at}: "commands" "{c}" is already provided by plugin "{claimed[c]}".')
-            claimed[c] = pid
         steps = p.get("releaseSteps", {})
         if (not isinstance(steps, dict) or not all(k in ("before-tag", "after-publish") and isinstance(h, str) and h.strip()
                                                    for k, h in steps.items())):
@@ -918,27 +914,85 @@ def pack_plugins() -> list[dict]:
     return out
 
 
-def plugin_command(name: str) -> dict | None:
-    """The pack's plugin that provides grove subcommand name, or None."""
+def builtin_commands(p: argparse.ArgumentParser | None = None) -> set[str]:
+    """Top-level subcommand names built into grove."""
+    p = p or parser()
+    return {n for act in p._actions if isinstance(act, argparse._SubParsersAction) for n in act.choices}
+
+
+def plugin_command(name: str) -> tuple[dict, str] | None:
+    """Resolve a grove subcommand name (unqualified or <plugin-id>:<cmd>) to (plugin, cmd), or None."""
     try:
-        return next((p for p in pack_plugins() if name in p.get("commands", {})), None)
+        plugins = pack_plugins()
     except Fail:
         return None
+    if not plugins:
+        return None
+    if ":" in name:
+        pid, cmd = name.split(":", 1)
+        plugin = next((p for p in plugins if p["id"] == pid), None)
+        if not plugin:
+            declared = ", ".join(p["id"] for p in plugins)
+            raise Fail(f'grove {name}: no plugin "{pid}" is declared in {PACK_JSON} (declared: {declared}).')
+        cmds = plugin.get("commands", {})
+        if cmd not in cmds:
+            if cmds:
+                raise Fail(f'grove {name}: plugin "{pid}" has no command "{cmd}" (it provides {", ".join(cmds)}).')
+            raise Fail(f'grove {name}: plugin "{pid}" provides no subcommands.')
+        return plugin, cmd
+    matches = [p for p in plugins if name in p.get("commands", {})]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        ids = ", ".join(f'"{p["id"]}"' for p in matches)
+        qualified = ", ".join(f"grove {p['id']}:{name}" for p in matches)
+        raise Fail(f'grove {name}: command "{name}" is provided by multiple plugins ({ids}); run one of: {qualified}.')
+    return matches[0], name
 
 
-def run_plugin_command(plugin: dict, name: str, args: list[str]) -> int:
+def plugin_command_warnings(builtin: set[str] | None = None) -> list[str]:
+    """Warnings for plugin subcommands that shadow a built-in or collide across plugins."""
+    try:
+        plugins = pack_plugins()
+    except Fail:
+        return []
+    if not plugins:
+        return []
+    own = builtin if builtin is not None else builtin_commands()
+    warnings: list[str] = []
+    providers: dict[str, list[str]] = {}
+    for p in plugins:
+        pid = p["id"]
+        for c in p.get("commands", {}):
+            if c in own:
+                warnings.append(
+                    f'plugin "{pid}" declares command "{c}", which is a built-in grove command '
+                    f"(grove {c} runs grove's; use grove {pid}:{c} for the plugin)"
+                )
+            else:
+                providers.setdefault(c, []).append(pid)
+    for c, pids in providers.items():
+        if len(pids) > 1:
+            names = ", ".join(f'"{pid}"' for pid in pids)
+            qualified = ", ".join(f"grove {pid}:{c}" for pid in pids)
+            warnings.append(f'plugin command "{c}" is declared by multiple plugins ({names}); use {qualified}')
+    return warnings
+
+
+def run_plugin_command(plugin: dict, name: str, args: list[str], invoked: str | None = None) -> int:
     """grove <name> <args...> for a subcommand a plugin provides: runs
     <command> grove-plugin run <name> <args...> with the terminal as it is,
     GROVE_DEV (the dev folder), GROVE_PACK (the pack's folder) and GROVE_PLUGIN set, and returns its exit code."""
+    label = invoked or name
     if plugin["contract"] != CONTRACTS["plugins"]:
-        raise Fail(f"grove {name}: plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
+        raise Fail(f"grove {label}: plugin {plugin['id']} speaks plugin contract {plugin['contract']}; this grove knows {CONTRACTS['plugins']}.")
     if not shutil.which(plugin["command"][0]):
-        raise Fail(f"grove {name}: plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
+        raise Fail(f"grove {label}: plugin {plugin['id']}'s program, {plugin['command'][0]}, is not on PATH.")
     env = {**os.environ, "GROVE_DEV": str(DEV_ROOT), "GROVE_PACK": str(PACK_DIR), "GROVE_PLUGIN": plugin["id"]}
     try:
         code = subprocess.call([*plugin["command"], "grove-plugin", "run", name, *args], env=env)
     except OSError as e:
-        raise Fail(f"grove {name}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
+        raise Fail(f"grove {label}: plugin {plugin['id']} could not start ({plugin['command'][0]}: {e.strerror or e}).") from None
     return 128 - code if code < 0 else code  # killed by a signal: the shell's 128 + signal
 
 
@@ -9659,7 +9713,7 @@ def cmd_info(a) -> None:
     width = max(len(k) for k, _ in rows)
     for k, v in rows:
         print(f"{k:<{width}}  {v}")
-    for why in [*engine_drift(), *([dep_warning] if dep_warning else [])]:
+    for why in [*engine_drift(), *([dep_warning] if dep_warning else []), *plugin_command_warnings()]:
         warn(why)
 
 # --- triage ----------------------------------------------------------------------
@@ -13973,8 +14027,19 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("job")
     try:  # a plugin's subcommands are listed with grove's own, except one named like a grove command (that runs grove's)
         own = set(sub.choices)
-        listed = [f"  {c:<12}{h}  [{pl['id']}]" for pl in pack_plugins() for c, h in pl.get("commands", {}).items() if c not in own]
-        if listed:
+        plugins = pack_plugins()
+        counts: dict[str, int] = {}
+        for pl in plugins:
+            for c in pl.get("commands", {}):
+                if c not in own:
+                    counts[c] = counts.get(c, 0) + 1
+        entries = [
+            (f"{pl['id']}:{c}" if counts[c] > 1 else c, h, pl["id"])
+            for pl in plugins for c, h in pl.get("commands", {}).items() if c not in own
+        ]
+        if entries:
+            width = max(12, max(len(lbl) + 2 for lbl, _, _ in entries))
+            listed = [f"  {lbl:<{width}}{h}  [{pid}]" for lbl, h, pid in entries]
             p.epilog = "\n".join(["plugin commands (grove plugins in the README):", *listed])
     except Fail:
         pass
@@ -13987,11 +14052,13 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     RAW_ARGV[:] = raw
     if raw and not raw[0].startswith("-"):
-        builtin = {n for act in p._actions if isinstance(act, argparse._SubParsersAction) for n in act.choices}
-        plugin = plugin_command(raw[0]) if raw[0] not in builtin else None
-        if plugin:
+        builtin = builtin_commands(p)
+        if raw[0] not in builtin:
             try:
-                return run_plugin_command(plugin, raw[0], raw[1:])
+                match = plugin_command(raw[0])
+                if match:
+                    plugin, cmd = match
+                    return run_plugin_command(plugin, cmd, raw[1:], invoked=raw[0])
             except Fail as e:
                 print(_c("31", str(e)), file=sys.stderr)
                 return 1
