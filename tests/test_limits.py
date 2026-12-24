@@ -120,9 +120,7 @@ def test_an_unknown_agent_name_matches_nothing(agent):
         assert not gl.limit_hit(fixture(name), "idle", agent)
 
 
-def test_a_limit_message_left_on_screen_after_its_reset_is_not_a_limit(monkeypatch):
-    monkeypatch.setenv("TZ", "America/New_York")
-    time.tzset()
+def test_a_limit_message_left_on_screen_after_its_reset_is_not_a_limit():
     screen = fixture("claude-real")
     before = time.mktime((2026, 12, 24, 1, 0, 0, 0, 0, -1))   # 1:00 am: resets 2:50am is ahead
     after = time.mktime((2026, 12, 24, 3, 30, 0, 0, 0, -1))   # 3:30 am: it passed 40 minutes ago
