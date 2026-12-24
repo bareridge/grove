@@ -6451,7 +6451,8 @@ def timeline_threads(only: str | None = None, limit: int = 500) -> list[dict]:
         th = threads.setdefault(failover_label(item), {"target": failover_label(item), "events": []})
         th["owner"], th["phase"] = item.get("owner"), item.get("phase")
     for th in threads.values():
-        last = th["events"][-1] if th["events"] else None
+        # The last MOVE (not the last event: a stop or a refusal after it moves nothing).
+        last = next((e for e in reversed(th["events"]) if e["event"] in ("switch", "failover", "handBack")), None)
         if last and last["event"] == "switch" and last.get("to"):
             # A manual switch after a failover: failover.json does not know it, the newest move does.
             th["owner"], th["phase"] = last["to"], ""

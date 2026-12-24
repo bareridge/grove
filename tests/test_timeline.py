@@ -79,3 +79,28 @@ def test_a_quiet_worktrees_older_moves_are_still_in_its_own_timeline(sb, grove_m
     log.write_text("".join(json.dumps(e) + "\n" for e in old + busy), encoding="utf-8")
     threads = grove_mod.timeline_threads("demo/quiet")
     assert [t["target"] for t in threads] == ["demo/quiet"] and len(threads[0]["events"]) == 1
+
+
+def test_who_has_it_now_follows_the_last_move_not_the_last_event(sb, grove_mod, capsys):
+    """After a manual switch, a stop or a refusal on the thread is not a move: the owner stays the switch's."""
+    log = grove_mod.STATE_DIR / grove_mod.FAILOVER_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    key = grove_mod.failover_key("worktree", "demo", "/x/demo/PROJ-5-Thing")
+    grove_mod.save_failover_state({key: {"kind": "worktree", "repo": "demo", "path": "/x/demo/PROJ-5-Thing", "owner": "agy", "from": "claude",
+                                        "to": "agy", "phase": "failed-over", "at": 1.0, "after": 300, "handBack": False}})
+
+    def thread(events):
+        log.write_text("".join(json.dumps({"target": "demo/PROJ-5-Thing", **e}) + "\n" for e in events), encoding="utf-8")
+        (t,) = timeline(grove_mod, capsys)
+        return t["owner"], t["phase"]
+
+    failover = {"at": 10, "event": "failover", "from": "claude", "to": "agy"}
+    manual = {"at": 20, "event": "switch", "from": "agy", "to": "opencode", "via": "manual"}
+    assert thread([failover]) == ("agy", "failed-over")
+    assert thread([failover, manual]) == ("opencode", "")
+    for after in ({"at": 30, "event": "refused", "why": "x"}, {"at": 30, "event": "stopped", "agent": "opencode"}, {"at": 30, "event": "dropped"},
+                  {"at": 30, "event": "settled", "owner": "opencode"}):
+        assert thread([failover, manual, after]) == ("opencode", "")
+    # a move after the switch wins again: failover's own word
+    assert thread([failover, manual, {"at": 40, "event": "failover", "from": "opencode", "to": "agy"}]) == ("agy", "failed-over")
+    assert thread([failover, manual, {"at": 40, "event": "handBack", "from": "opencode", "to": "claude"}]) == ("agy", "failed-over")
