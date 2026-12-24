@@ -4,6 +4,7 @@
 import { execFile } from "node:child_process";
 import { READS, type GroveBoard, type RunGrove } from "./grove";
 import { slimEpic, type EpicPlan } from "./epic";
+import { slimTimeline, type SwitchThread } from "./switch";
 
 /** Runs gh with the given arguments (tests give their own). */
 export type RunGh = (args: string[]) => Promise<string>;
@@ -146,6 +147,8 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/;
 const FOLDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const MODEL = /^[a-z0-9][a-z0-9.\-]{0,39}$/i;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/;
+const ACCOUNT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/;
+const SCOPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,30}$/;
 const TRACKER = /^(none|github:[\w.-]+\/[\w.-]+|jira:[A-Z][A-Z0-9]+)$/;
 const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,29}$/i;
 const PERMISSION_MODES = ["ask", "edits", "auto", "full"];
@@ -287,6 +290,11 @@ export class GroveActions {
     return plan;
   }
 
+  /** `grove timeline --json`: the moves between agents and accounts, one thread per Desk or worktree. */
+  async timeline(): Promise<SwitchThread[]> {
+    return slimTimeline(JSON.parse(await this.run(["timeline", "--json"])));
+  }
+
   /** The grove arguments for an epic action: the epic must be on the board, the step a row of its plan. */
   private async planEpic(m: any): Promise<Plan | string> {
     const epic = typeof m.epic === "string" ? m.epic : "";
@@ -347,6 +355,23 @@ export class GroveActions {
       if (!(await this.knownRepos()).has(c.repo)) return `${c.repo} isn't a repo of this grove: add it here first (grove add-repo), then continue.`;
       return { args: c.args, env: herdr, timeoutMs: 240000 };
     }
+    if (m.action === "switch-bulk") {
+      // Every session running `from` that hit its limit (or, without `limited`, all of them), carried to `to`.
+      const from = str(m.from), to = str(m.to), account = str(m.account), scope = str(m.scope), only = str(m.repo);
+      if (!AGENT_NAME.test(from) || !AGENT_NAME.test(to)) return "That isn't an agent name.";
+      if (account && !ACCOUNT.test(account)) return "That isn't an account name.";
+      if (scope && !SCOPE.test(scope)) return "That isn't a scope.";
+      if (only && (!REPO.test(only) || !(await this.knownRepos()).has(only))) return "Unknown repo.";
+      return { args: ["switch", "--from", from, "--to", to, ...(m.limited === false ? [] : ["--limited"]), ...(scope ? ["--scope", scope] : []),
+        ...(only ? ["--repo", only] : []), ...(account ? ["--account", account] : [])], env: herdr, timeoutMs: 300000 };
+    }
+    if (m.action === "switch" && m.desk === true) {
+      const to = str(m.to), account = str(m.account), model = str(m.model);
+      if (!AGENT_NAME.test(to)) return "That isn't an agent name.";
+      if (account && !ACCOUNT.test(account)) return "That isn't an account name.";
+      if (model && !MODEL.test(model)) return "That isn't a model name.";
+      return { args: ["switch", "desk", "--to", to, ...(account ? ["--account", account] : []), ...(model ? ["--model", model] : [])], env: herdr, timeoutMs: 180000 };
+    }
     if (!REPO.test(repo) || !(await this.knownRepos()).has(repo)) return "Unknown repo.";
     switch (m.action) {
       case "handoff": {
@@ -395,6 +420,7 @@ export class GroveActions {
       case "remove":
       case "model":
       case "switch-agent":
+      case "switch":
       case "mode": {
         const folder = str(m.folder);
         if (!FOLDER.test(folder) || !this.onBoard(repo, folder)) return "That worktree isn't on the board.";
@@ -408,6 +434,14 @@ export class GroveActions {
           if (!AGENT_NAME.test(str(m.agent))) return "That isn't an agent name.";
           if (model && !MODEL.test(model)) return "That isn't a model name.";
           return { args: ["switch-agent", repo, folder, str(m.agent), ...(model ? ["--model", model] : [])], env: herdr, timeoutMs: 120000 };
+        }
+        if (m.action === "switch") {
+          // Across agents and accounts, with a handoff note: grove stops the old agent first and refuses when it can't tell it stopped.
+          const model = str(m.model), account = str(m.account);
+          if (!AGENT_NAME.test(str(m.to))) return "That isn't an agent name.";
+          if (account && !ACCOUNT.test(account)) return "That isn't an account name.";
+          if (model && !MODEL.test(model)) return "That isn't a model name.";
+          return { args: ["switch", `${repo}/${folder}`, "--to", str(m.to), ...(account ? ["--account", account] : []), ...(model ? ["--model", model] : [])], env: herdr, timeoutMs: 180000 };
         }
         if (m.action === "mode") {
           if (!PERMISSION_MODES.includes(str(m.mode))) return "That isn't a permission mode.";

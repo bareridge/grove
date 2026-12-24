@@ -5779,11 +5779,12 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                asked_account: str | None = None, model: str | None = None,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
-               defer_close_mine: bool = False, verify_stopped: bool = False) -> dict:
+               defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual") -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account).
     verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
     continue cancelled, before the new one starts, and its pane checked gone after; when
-    that cannot be confirmed nothing is switched."""
+    that cannot be confirmed nothing is switched. log: how this move is recorded in the timeline
+    ("manual", or None when the caller records it, as failover does)."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5936,6 +5937,9 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                 herdr("pane", "close", old["pane_id"])
             except HerdrError as e:
                 warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
+    if log:
+        failover_log({"event": "switch", "target": target_label, "from": from_kind, "to": to_kind,
+                      "account": acct["name"] if acct else None, "via": log})
     return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
             "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
 
@@ -6132,8 +6136,16 @@ def save_failover_state(items: dict[str, dict]) -> None:
 
 
 def failover_log(event: dict) -> None:
+    """One line on the timeline (~/.grove/failover-log.jsonl); the file keeps its last 1000 lines."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(STATE_DIR / FAILOVER_LOG, "a", encoding="utf-8") as f:
+    log = STATE_DIR / FAILOVER_LOG
+    try:
+        if log.exists() and log.stat().st_size > 1_000_000:
+            tail = log.read_text(encoding="utf-8").splitlines()[-1000:]
+            log.write_text("\n".join(tail) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({"at": time.time(), **event}) + "\n")
 
 
@@ -6285,7 +6297,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             persist()
             try:
                 r = switch_one(c_kind, c_repo, c_path, rule["to"], asked_account=account, model=rule.get("model"),
-                               yes=True, wait=wait, expected_from=rule["from"], verify_stopped=True)
+                               yes=True, wait=wait, expected_from=rule["from"], verify_stopped=True, log=None)
             except Fail as e:
                 warn(f"  {label}: {e}")
                 res["errors"].append(f"{label}: {e}")
@@ -6323,7 +6335,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         persist()
         try:
             switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
-                       expected_from=item["to"], verify_stopped=True)
+                       expected_from=item["to"], verify_stopped=True, log=None)
         except Fail as e:
             warn(f"  {label}: {e}")
             res["errors"].append(f"{label}: {e}")
@@ -6380,6 +6392,48 @@ def cmd_failover(a) -> None:
                 raise Fail("; ".join(res["errors"]))
             return
         time.sleep(interval)
+
+
+TIMELINE_FIELDS = ("at", "event", "from", "to", "account", "via", "why", "agent", "owner")
+
+
+def timeline_threads(only: str | None = None, limit: int = 500) -> list[dict]:
+    """One thread per Desk or worktree, across providers: every move grove made there, oldest
+    first (a manual switch, a failover, a hand-back, a stop), and who has it now when failover
+    knows. Newest thread first."""
+    threads: dict[str, dict] = {}
+    for e in failover_timeline(limit):
+        t = e.get("target")
+        if not isinstance(t, str) or not t:
+            continue
+        threads.setdefault(t, {"target": t, "events": []})["events"].append({k: e[k] for k in TIMELINE_FIELDS if k in e})
+    for item in failover_state().values():
+        th = threads.setdefault(failover_label(item), {"target": failover_label(item), "events": []})
+        th["owner"], th["phase"] = item.get("owner"), item.get("phase")
+    out = [t for t in threads.values() if only is None or t["target"] == only]
+    out.sort(key=lambda t: t["events"][-1]["at"] if t["events"] else 0, reverse=True)
+    return out
+
+
+def cmd_timeline(a) -> None:
+    """grove timeline [<worktree|desk>] [--json]: the moves between agents and accounts, one thread per Desk or worktree."""
+    only = None
+    if a.target is not None:
+        kind, repo, path = resolve_switch_target(a.target)
+        only = f"{repo}/{path.name}" if kind == "worktree" else "desk"
+    threads = timeline_threads(only)
+    if a.json:
+        print(json.dumps({"timeline": threads}, indent=1))
+        return
+    if not threads:
+        note("No switches recorded.")
+    for th in threads:
+        held = f" (now {th['owner']})" if th.get("owner") else ""
+        note(f"{th['target']}{held}")
+        for e in th["events"]:
+            moved = f" {e['from']} -> {e['to']}" if e.get("from") or e.get("to") else ""
+            note(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['at']))} {e['event']}{moved}"
+                 + (f" ({e['account']})" if e.get("account") else "") + (f": {e['why']}" if e.get("why") else ""))
 
 
 # --- commands: remove ---------------------------------------------------------
@@ -14841,6 +14895,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--interval", type=float, default=60.0, metavar="<seconds>", help="with --watch: seconds between sweeps (default 60, at least 5)")
     sp.add_argument("--dry-run", action="store_true", help="say what would move; touch nothing")
     sp.add_argument("--status", action="store_true", help="the open hand-backs and the last failovers (the timeline)")
+    sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
+    sp = add("timeline", cmd_timeline, "the moves between agents and accounts, one thread per Desk or worktree")
+    sp.add_argument("target", nargs="?", metavar="worktree|desk", help="only this one (<repo>/<folder>, unique folder/key, path or 'desk')")
     sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
     sp = add("remove", cmd_remove, "remove a worktree: a ticket's or quick change's after merge, or a review checkout")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
