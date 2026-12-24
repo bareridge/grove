@@ -3992,6 +3992,28 @@ def env_shim(acct: dict, kind: str) -> Path:
     return write_shim(acct, kind, prefix)
 
 
+def account_env_for_account(acct: dict | None, kind: str, subject: str) -> list[str]:
+    """The KEY=VALUE environment for an explicit account dict and agent kind:
+    [] when acct is None or has no isolation. Raises Fail naming subject when
+    the account cannot start kind or is not signed in."""
+    if not acct or account_isolation(acct) is None:
+        return []
+    refusal = isolation_refusal(acct, kind)
+    if refusal:
+        raise Fail(f"{subject}, but {refusal}.")
+    iso = account_isolation(acct)
+    if iso == "env":  # no value is read here: the shim asks for them as the agent starts
+        return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
+    if iso == "claude-config":
+        link_shared_claude(acct)
+    signed, todo = account_signed_in(acct)
+    if not signed:
+        raise Fail(f"{subject}, and {todo}. No agent was started, and none uses another account.")
+    if iso == "claude-config":
+        return [f"CLAUDE_CONFIG_DIR={account_claude_dir(acct)}"]
+    return [f"PATH={agy_shim(acct)}{os.pathsep}{os.environ.get('PATH', '')}"]
+
+
 def account_env(entry: dict, kind: str) -> list[str]:
     """The KEY=VALUE environment an agent of kind starts with on a repo's account:
     [] without "accounts" or on "default". Raises Fail, naming why and what to do,
@@ -4000,20 +4022,136 @@ def account_env(entry: dict, kind: str) -> list[str]:
     acct = account_for(entry)
     if not acct or account_isolation(acct) is None:
         return []
-    refusal = isolation_refusal(acct, kind)
-    if refusal:
-        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), but {refusal}.")
-    iso = account_isolation(acct)
-    if iso == "env":  # no value is read here: the shim asks for them as the agent starts
-        return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
-    if iso == "claude-config":
-        link_shared_claude(acct)
-    signed, todo = account_signed_in(acct)
-    if not signed:
-        raise Fail(f"{entry['name']} runs on account {acct['name']} ({acct['from']}), and {todo}. No agent was started, and none uses another account.")
-    if iso == "claude-config":
-        return [f"CLAUDE_CONFIG_DIR={account_claude_dir(acct)}"]
-    return [f"PATH={agy_shim(acct)}{os.pathsep}{os.environ.get('PATH', '')}"]
+    return account_env_for_account(acct, kind, f"{entry['name']} runs on account {acct['name']} ({acct['from']})")
+
+
+SWITCH_WARN_TIMEOUT = 3.0
+
+
+def resolve_switch_account(entry: dict | None, to_kind: str, asked_account: str | None) -> tuple[dict | None, dict]:
+    """Resolve the target account for `grove switch`: explicit --account, else
+    the repo's configured account if compatible with to_kind, else default."""
+    cfg = accounts_config()
+    if asked_account is not None:
+        name = asked_account.strip()
+        if name == "default":
+            return {"name": "default", "from": "--account", **cfg.get("accounts", {}).get("default", {})}, cfg
+        if not cfg:
+            raise Fail(f'{CONFIG_PATH} has no "accounts": cannot use --account "{name}".')
+        if name not in cfg["accounts"]:
+            raise Fail(f'No account "{name}" in {CONFIG_PATH} ({", ".join(cfg["accounts"]) or "none"}).')
+        return {"name": name, "from": "--account", **cfg["accounts"][name]}, cfg
+    if not cfg:
+        return None, {}
+    if entry is None:
+        return {"name": "default", "from": "default", **cfg["accounts"].get("default", {})}, cfg
+    acct = account_for(entry, cfg)
+    if acct and isolation_refusal(acct, to_kind) is None:
+        return acct, cfg
+    if acct:
+        note(f"  account {acct['name']} is isolated for another agent; using default {agent_name_of(to_kind)} sign-in (pass --account to choose another).")
+    return {"name": "default", "from": "default", **cfg["accounts"].get("default", {})}, cfg
+
+
+def cross_scope_mismatch(entry: dict | None, acct: dict | None, cfg: dict) -> tuple[str, str] | None:
+    """Return (repo_scope, acct_scope_desc) when switching entry onto acct crosses
+    scopes and entry is not already exempted in accountFor.repos; else None."""
+    if not entry or not acct or not cfg:
+        return None
+    target_name = acct["name"]
+    if cfg["repos"].get(entry["name"].lower()) == target_name:
+        return None
+    repo_scope = policy(entry)["scope"]
+    acct_scopes = [s for s, a in cfg["scopes"].items() if a == target_name]
+    if acct_scopes and repo_scope not in acct_scopes:
+        return repo_scope, ", ".join(acct_scopes)
+    if target_name == "default" and (scoped := cfg["scopes"].get(repo_scope)) and scoped != "default":
+        return repo_scope, f"default (repo scope {repo_scope} uses {scoped})"
+    return None
+
+
+def assign_repo_account(repo_name: str, acct_name: str) -> None:
+    """Persist accountFor.repos[repo_name] = acct_name in config.json."""
+    try:
+        data = read_json(CONFIG_PATH) if CONFIG_PATH.exists() else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    acct_for = data.setdefault("accountFor", {})
+    if not isinstance(acct_for, dict):
+        acct_for = {}
+        data["accountFor"] = acct_for
+    repos_map = acct_for.setdefault("repos", {})
+    if not isinstance(repos_map, dict):
+        repos_map = {}
+        acct_for["repos"] = repos_map
+    repos_map[repo_name] = acct_name
+    write_config(CONFIG_PATH, data)
+
+
+def _read_choice_timeout(timeout: float) -> str | None:
+    """Read a single keypress or line from stdin with timeout seconds; None on timeout."""
+    if timeout <= 0:
+        return None
+    if os.name == "nt":
+        import msvcrt
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                return ch
+            time.sleep(0.05)
+        return None
+    import select
+    fd = None
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None and os.isatty(fd):
+        import termios
+        import tty
+        old_attrs = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                return None
+            return os.read(fd, 1).decode("utf-8", "replace")
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    if not ready:
+        return None
+    return sys.stdin.readline().strip()[:1]
+
+
+def confirm_cross_scope(entry: dict, acct_name: str, repo_scope: str, acct_scope_desc: str,
+                        *, yes: bool = False, timeout: float | None = None) -> str:
+    """Warn on cross-scope account use without hard-blocking; offers to exempt/assign
+    the repo in config.json's accountFor.repos. Returns 'proceed', 'exempt', or 'cancel'."""
+    wait_s = SWITCH_WARN_TIMEOUT if timeout is None else timeout
+    warn(f'{entry["name"]} is scoped "{repo_scope}", but account "{acct_name}" belongs to "{acct_scope_desc}".')
+    if yes:
+        note("  proceeding (--yes).")
+        return "proceed"
+    if not sys.stdin.isatty():
+        note("  non-interactive terminal: proceeding automatically (use --yes to suppress wait).")
+        return "proceed"
+    print(f'  [Enter] continue now  [e] exempt/assign {entry["name"]} to "{acct_name}" in config.json (accountFor.repos)  [q] cancel')
+    print(f"  Continuing in {wait_s:g}s... ", end="", flush=True)
+    ch = _read_choice_timeout(wait_s)
+    print()
+    if ch is None or ch in ("", "\r", "\n", "y", "Y"):
+        return "proceed"
+    if ch.lower() == "e":
+        assign_repo_account(entry["name"], acct_name)
+        ok(f'  assigned {entry["name"]} to account "{acct_name}" in {CONFIG_PATH} (accountFor.repos).')
+        return "exempt"
+    if ch.lower() in ("q", "n", "\x03"):
+        return "cancel"
+    return "proceed"
 
 
 def restart_agent(path: Path, pane: dict, mode: str) -> None:
@@ -5221,6 +5359,547 @@ def cmd_switch_agent(a) -> None:
             herdr("pane", "close", old["pane_id"])
         except HerdrError as e:
             warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
+
+
+# --- commands: switch ------------------------------------------------------------
+# Carry an active worktree or Desk session across unmodified official agent CLIs
+# (claude, agy, opencode, codex, customAgents) and configured accounts with a
+# provider-neutral handoff brief (<worktree_git_dir>/handoff.md for worktrees,
+# ~/.grove/desk/state.md + handoff.md for Desk).
+
+SWITCH_POLL_INTERVAL = 0.5
+SWITCH_SETTLE_TIMEOUT = 30.0
+LIMIT_PATTERNS = re.compile(
+    r"usage limit|rate limit|quota exceeded|quota reached|limit reached|hit your limit|"
+    r"out of extra usage|5-hour limit|weekly limit|session limit|spending limit|"
+    r"credit balance is too low|too many requests|\b429\b|resets (?:at|in)\b|"
+    r"auto-resume|press esc to cancel|capacity exhausted|resource_exhausted",
+    re.I,
+)
+
+
+def desk_state_dir() -> Path:
+    return STATE_DIR / "desk"
+
+
+def pane_is_limited(screen: str, status: str = "") -> bool:
+    """True when the outgoing pane's recent terminal output shows a rate/usage/quota limit."""
+    if not screen:
+        return False
+    tail = "\n".join([ln for ln in screen.splitlines() if ln.strip()][-30:])
+    return bool(LIMIT_PATTERNS.search(tail))
+
+
+def resolve_switch_target(raw: str | None) -> tuple[str, str | None, Path]:
+    """Resolve <worktree|desk> (or omitted cwd) to ('desk', None, DESK_ROOT) or
+    ('worktree', repo, path)."""
+    here = os.path.realpath(os.getcwd())
+    desk_real = os.path.realpath(DESK_ROOT)
+    dev_real = os.path.realpath(DEV_ROOT)
+
+    if raw is None:
+        if here == desk_real or _inside(here, desk_real):
+            return "desk", None, DESK_ROOT
+        repo, target = worktree_args(None, None, "switch")
+        return "worktree", repo, find_worktree(repo, target)
+
+    token = raw.strip()
+    if token.lower() == "desk":
+        return "desk", None, DESK_ROOT
+
+    candidate = Path(token)
+    if candidate.exists():
+        real = os.path.realpath(candidate)
+        if real == desk_real or _inside(real, desk_real):
+            return "desk", None, DESK_ROOT
+        if _inside(real, dev_real):
+            parts = Path(real).relative_to(dev_real).parts
+            if len(parts) >= 2 and parts[1] != "main":
+                return "worktree", parts[0], DEV_ROOT / parts[0] / parts[1]
+            raise Fail(f"{candidate} is not a worktree (main is the base clone).")
+
+    if "/" in token or "\\" in token:
+        repo_part, folder_part = re.split(r"[/\\]", token, maxsplit=1)
+        if repo_part and folder_part:
+            return "worktree", repo_part, find_worktree(repo_part, folder_part)
+
+    if _inside(here, dev_real):
+        parts = Path(here).relative_to(dev_real).parts
+        if parts:
+            try:
+                return "worktree", parts[0], find_worktree(parts[0], token)
+            except Fail:
+                pass
+
+    exact: list[tuple[str, Path]] = []
+    keyed: list[tuple[str, Path]] = []
+    for r in board_repos():
+        for p, _ in open_worktrees(r):
+            if p.name.lower() == token.lower():
+                exact.append((r, p))
+            elif re.match(rf"^{re.escape(token)}[-_]", p.name, re.I):
+                keyed.append((r, p))
+    matches = exact or keyed
+    if len(matches) == 1:
+        return "worktree", matches[0][0], matches[0][1]
+    if len(matches) > 1:
+        listed = ", ".join(f"{r}/{p.name}" for r, p in matches)
+        raise Fail(f"'{token}' matches multiple worktrees ({listed}); pass <repo>/<folder>.")
+    raise Fail(f"No worktree '{token}' found (give <repo>/<folder>, a unique folder/key, or 'desk').")
+
+
+def desk_herdr_scan() -> tuple[list[dict], list[dict]]:
+    """Return (workspaces, panes) for the Desk session."""
+    spaces = [w for w in herdr("workspace", "list")["workspaces"]
+              if (w.get("label") or "").strip().lower() == "desk"]
+    return spaces, panes_in(herdr_panes(), DESK_ROOT, spaces)
+
+
+def switch_from_matches(pane: dict, from_kind: str, recorded: str | None) -> bool:
+    """True if pane is running from_kind (matching either pane['agent'] or herdrStartKind)."""
+    agent = pane.get("agent")
+    if not agent:
+        return False
+    if agent == from_kind:
+        return True
+    hk = herdr_start_kind(from_kind) if from_kind in agent_specs() else None
+    if hk and agent == hk and (recorded in (None, from_kind)):
+        return True
+    return False
+
+
+def claude_transcript_any(path: Path, session: str | None) -> Path | None:
+    """Find a Claude Code transcript for path in its repo's account folder or any
+    other configured Claude Code home."""
+    found = claude_transcript(path, session)
+    if found:
+        return found
+    folder_name = claude_project_folder(str(path))
+    for home in claude_homes():
+        projects = home / "projects"
+        if session and re.match(r"^[0-9a-fA-F-]{36}$", session):
+            hit = next((p for p in projects.glob(f"*/{session}.jsonl") if p.is_file()), None)
+            if hit:
+                return hit
+        folder = projects / folder_name
+        try:
+            files = [p for p in folder.glob("*.jsonl") if p.is_file()]
+        except OSError:
+            files = []
+        if files:
+            return max(files, key=lambda p: p.stat().st_mtime)
+    return None
+
+
+def worktree_issue_pr_state(repo: str, path: Path, branch: str) -> str:
+    """Best-effort issue and PR state for a worktree handoff brief."""
+    lines: list[str] = []
+    entry = find_repo(repo)
+    tracker = entry_tracker(entry) if entry else None
+    m = re.match(r"^([A-Z][A-Z0-9]+-[0-9]+)[-_]", path.name)
+    if path.name.startswith("quick-") or not m or not tracker:
+        lines.append("- Ticket: none (quick change)")
+    else:
+        key = m.group(1)
+        if tracker["type"] == "github":
+            n = issue_number(key)
+            issue, why = gh_json(["issue", "view", n, "-R", tracker["repo"], "--json", "number,title,state,url"])
+            if issue:
+                lines.append(f"- Issue: #{issue.get('number', n)} ({issue.get('state', 'OPEN')}): {issue.get('title', '')} ({issue.get('url', '')})")
+            else:
+                lines.append(f"- Issue: {key} (#{n} of {tracker['repo']}; status unavailable: {why})")
+        else:
+            hdr = jira_headers()
+            if hdr:
+                status, summary = jira_status(key, hdr)
+                lines.append(f"- Ticket: {key} ({status}): {summary}")
+            else:
+                lines.append(f"- Ticket: {key} (Jira credentials not set; read via {jira_mcp()})")
+    if branch != "(detached)":
+        prs, why = repo_prs(repo, [branch])
+        pr = prs.get(branch)
+        if pr:
+            extras = [pr.get("state", "OPEN")]
+            if pr.get("isDraft"):
+                extras.append("draft")
+            if pr.get("reviewDecision"):
+                extras.append(pr["reviewDecision"].lower())
+            lines.append(f"- PR: #{pr.get('number')} ({', '.join(extras)}): {pr.get('title', '')} ({pr.get('url', '')})")
+        elif why:
+            lines.append(f"- PR: status unavailable ({why})")
+        else:
+            lines.append(f"- PR: none open for {branch}")
+    return "\n".join(lines)
+
+
+def worktree_handoff_path(path: Path) -> Path:
+    """<worktree_git_dir>/handoff.md, kept out of git status."""
+    gitdir = git_out("rev-parse", "--absolute-git-dir", cwd=path)
+    if not gitdir:
+        raise Fail(f"{path} is not a git worktree.")
+    return Path(gitdir) / "handoff.md"
+
+
+def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kind: str,
+                            to_acct: dict | None, conv: dict | None, screen: str,
+                            budget: int, transcript: Path | None = None) -> str:
+    """Render provider-neutral handoff.md for a worktree."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    from_name = agent_name_of(from_kind) if from_kind else "previous agent"
+    to_name = agent_name_of(to_kind)
+    branch = git_out("branch", "--show-current", cwd=path) or "(detached)"
+    target = base_branch(ticket_base(repo), branch) if branch != "(detached)" else "main"
+    since = f"origin/{target}" if git_ok("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}", cwd=path) else target
+    count = git_count(f"{since}..HEAD", path)
+    log = git_out("log", "--format=- %h %s (%ar)", "-15", f"{since}..HEAD", cwd=path) if count else ""
+    if not log:
+        recent = git_out("log", "--format=- %h %s (%ar)", "-5", "HEAD", cwd=path)
+        commits_block = f"No commits since {target} yet.\n\nLatest on {branch}:\n{recent}" if recent else f"No commits since {target} yet."
+    else:
+        commits_block = f"{count} commit(s) since {target} (newest first):\n\n{log}" + (f"\n- ... and {count - 15} older" if count > 15 else "")
+
+    dirty = git_out("status", "--porcelain", cwd=path).splitlines()
+    status_block = ("Clean working tree." if not dirty else
+                    "Uncommitted changes (preserved in place):\n\n" +
+                    "\n".join(f"    {l}" for l in dirty[:30]) +
+                    (f"\n    ... and {len(dirty) - 30} more" if len(dirty) > 30 else ""))
+
+    files = (conv or {}).get("files") or []
+    edited_block = ("\nEdited in session: " + ", ".join(edited_relative(files, str(path))[-30:]) + ".") if files else ""
+    acct_line = f"\n- Account: {to_acct['name']}" if to_acct and to_acct.get("name") else ""
+
+    sections = [
+        f"# Handoff: {path.name} ({repo})\n\n"
+        f"- From: {from_name}\n- To: {to_name}{acct_line}\n- Branch: {branch} (base: {target})\n- Updated: {now}",
+        f"## Issue & PR state\n\n{worktree_issue_pr_state(repo, path, branch)}",
+        f"## Git status\n\n{status_block}",
+        f"## Recent commits\n\n{commits_block}{edited_block}",
+    ]
+    if (conv or {}).get("turns"):
+        sections.append(f"## Session context\n\n{conversation_text(conv, '', from_name, budget, transcript)}")
+    if screen.strip():
+        tail = "\n".join(screen.strip().splitlines()[-80:])[-min(budget, 8000):]
+        sections.append(f"## Outgoing pane tail\n\n```\n{tail}\n```")
+    sections.append(
+        "## Carry on\n\n"
+        "1. Commits and uncommitted changes in this worktree are untouched; inspect `git status` / `git diff` / `git log` as needed.\n"
+        "2. Continue directly from where the previous agent left off without asking the user to repeat themselves.\n"
+        "3. Follow the repo's conventions (`CLAUDE.md` / `AGENTS.md`)."
+    )
+    return "\n\n".join(sections).rstrip() + "\n"
+
+
+def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None,
+                       conv: dict | None, screen: str, budget: int,
+                       transcript: Path | None = None) -> tuple[Path, Path]:
+    """Write ~/.grove/desk/state.md and ~/.grove/desk/handoff.md for a Desk session."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ddir = desk_state_dir()
+    ddir.mkdir(parents=True, exist_ok=True)
+    state_path = ddir / "state.md"
+    handoff_path = ddir / "handoff.md"
+
+    existing_notes = ""
+    if state_path.is_file():
+        try:
+            old_text = state_path.read_text(encoding="utf-8", errors="replace")
+            if "## Notes" in old_text:
+                existing_notes = old_text.split("## Notes", 1)[1].strip()
+        except OSError:
+            pass
+
+    notes_dir = DESK_ROOT / "notes"
+    recent_notes: list[str] = []
+    if notes_dir.is_dir():
+        try:
+            files = sorted((p for p in notes_dir.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+            recent_notes = [f"- {p.name}" for p in files[:15]]
+        except OSError:
+            pass
+
+    open_trees: list[str] = []
+    for r in board_repos():
+        for p, b in open_worktrees(r):
+            open_trees.append(f"- {r}/{p.name} ({b})")
+
+    from_name = agent_name_of(from_kind) if from_kind else "previous agent"
+    to_name = agent_name_of(to_kind)
+    acct_name = to_acct["name"] if to_acct and to_acct.get("name") else "default"
+
+    qs = open_questions((conv or {}).get("turns") or [])
+    state_parts = [
+        f"# Desk State\n\n- Updated: {now}\n- Active agent: {to_name} ({to_kind})\n- Account: {acct_name}\n- Desk folder: {DESK_ROOT}",
+        "## Recent desk notes\n\n" + ("\n".join(recent_notes) if recent_notes else "- (none)"),
+        "## Open worktrees\n\n" + ("\n".join(open_trees[:30]) if open_trees else "- (none)"),
+    ]
+    if qs:
+        state_parts.append("## Open questions from last session\n\n" + "\n".join(f"- {q}" for q in qs))
+    if existing_notes:
+        state_parts.append(f"## Notes\n\n{existing_notes}")
+    state_path.write_text("\n\n".join(state_parts).rstrip() + "\n", encoding="utf-8")
+
+    handoff_parts = [
+        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Instructions: {DESK_ROOT / 'CLAUDE.md'}",
+    ]
+    if (conv or {}).get("turns"):
+        handoff_parts.append(f"## Session context\n\n{conversation_text(conv, '', from_name, budget, transcript)}")
+    if screen.strip():
+        tail = "\n".join(screen.strip().splitlines()[-80:])[-min(budget, 8000):]
+        handoff_parts.append(f"## Outgoing pane tail\n\n```\n{tail}\n```")
+    handoff_parts.append(
+        "## Carry on\n\n"
+        f"1. Read `{state_path}` and `{DESK_ROOT / 'CLAUDE.md'}`.\n"
+        "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves."
+    )
+    handoff_path.write_text("\n\n".join(handoff_parts).rstrip() + "\n", encoding="utf-8")
+    try:
+        (ddir / "agent").write_text(to_kind + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return state_path, handoff_path
+
+
+def _start_switched_agent(pane_id: str, name: str, to_kind: str, agent_args: list[str],
+                          wid: str, model: str | None) -> None:
+    """Start the target CLI in pane_id, supporting built-in and customAgents."""
+    spec = agent_specs()[to_kind]
+    if "custom" in spec:
+        command = spec["custom"]["command"]
+        if not spec["custom"]["herdrKind"]:
+            herdr("pane", "run", pane_id, shell_line([*command, *agent_args]))
+            print(f"  {to_kind} started in pane {pane_id} ({' '.join(command)})")
+            return
+        agent_args = [*command[1:], *agent_args]
+    try:
+        herdr("agent", "start", name, "--kind", herdr_start_kind(to_kind), "--pane", pane_id,
+              *(["--", *agent_args] if agent_args else []), timeout=60)
+        print(f"  {to_kind} started in pane {pane_id} (agent {name}" + (f", on {model}" if model else "") + ")")
+    except HerdrError as e:
+        if e.code != "agent_not_ready":
+            raise
+        note(f"  {to_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
+
+
+def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
+               asked_account: str | None = None, model: str | None = None,
+               yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
+               budget: int = SWITCH_BUDGET, expected_from: str | None = None) -> dict:
+    """Safely switch a single worktree or Desk session to to_kind (and optional account)."""
+    to_kind = check_agent(to_kind, "--to")
+    if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
+        raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
+    if not (herdr_bin() or herdr_cli()):
+        raise Fail("grove switch requires herdr on PATH (or HERDR_BIN_PATH).")
+
+    entry = find_repo(repo) if repo else None
+    acct, cfg = resolve_switch_account(entry, to_kind, asked_account)
+    acct_subject = f"{repo or 'desk'} switching to account {acct['name']}" if acct else ""
+    acct_env = account_env_for_account(acct, to_kind, acct_subject)
+
+    mismatch = cross_scope_mismatch(entry, acct, cfg)
+    if mismatch:
+        choice = confirm_cross_scope(entry, acct["name"], mismatch[0], mismatch[1], yes=yes)
+        if choice == "cancel":
+            note(f"  cancelled switching {path.name}.")
+            return {"status": "cancelled", "target": f"{repo}/{path.name}"}
+
+    if kind == "desk":
+        DESK_ROOT.mkdir(parents=True, exist_ok=True)
+        spaces, panes = desk_herdr_scan()
+        label = "desk"
+    else:
+        scan = herdr_scan(repo, path)
+        if scan is None:
+            raise Fail(f"herdr could not inspect {path}.")
+        spaces, panes = scan
+        label = herdr_label(repo, path.name)
+
+    own_ws = {w["workspace_id"] for w in spaces}
+    agents = [p for p in panes if p.get("agent") and p["workspace_id"] in own_ws]
+    old = None
+    if agents:
+        if expected_from:
+            rec = recorded_agent(path) if kind == "worktree" else None
+            matched = [p for p in agents if switch_from_matches(p, expected_from, rec)]
+            if matched:
+                agents = matched
+        agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
+        old = agents[-1]
+
+    mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
+    screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES) if old else ""
+    if old and not mine and old["status"] in ("working", "blocked") and not pane_is_limited(screen, old["status"]):
+        deadline = time.monotonic() + max(0.0, wait)
+        while time.monotonic() < deadline:
+            time.sleep(SWITCH_POLL_INTERVAL)
+            cur_spaces, cur_panes = desk_herdr_scan() if kind == "desk" else (herdr_scan(repo, path) or (spaces, panes))
+            cur_ws = {w["workspace_id"] for w in cur_spaces}
+            refreshed = next((p for p in cur_panes if p["pane_id"] == old["pane_id"] and p["workspace_id"] in cur_ws), None)
+            if refreshed is None:
+                old = None
+                break
+            old = refreshed
+            screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES)
+            if old["status"] not in ("working", "blocked") or pane_is_limited(screen, old["status"]):
+                break
+        if old and old["status"] in ("working", "blocked") and not pane_is_limited(screen, old["status"]):
+            if not yes:
+                raise Fail(f"The {old['agent']} in \"{old.get('workspace') or label}\" is still {old['status']} "
+                           f"after waiting {wait:g}s: let it settle, or pass --yes to switch anyway.")
+            warn(f"  {old['agent']} did not settle within {wait:g}s; proceeding (--yes).")
+
+    if kind == "worktree":
+        from_kind = (old["agent"] if old else None) or recorded_agent(path)
+    else:
+        desk_agent_file = desk_state_dir() / "agent"
+        saved_desk = desk_agent_file.read_text(encoding="utf-8").strip() if desk_agent_file.is_file() else ""
+        from_kind = (old["agent"] if old else None) or (saved_desk or None)
+
+    conv, transcript = None, None
+    if from_kind in (None, "claude"):
+        transcript = claude_transcript_any(path, old.get("session") if old else None)
+        if transcript:
+            conv = read_claude_conversation(transcript)
+    if old:
+        screen = herdr_screen(old["pane_id"], lines=SCREEN_LINES)
+        if not mine:
+            try:
+                # Cancel any outgoing CLI auto-resume timer so outgoing and incoming never collide.
+                herdr("pane", "send-keys", old["pane_id"], "Escape")
+            except HerdrError:
+                pass
+
+    if kind == "worktree":
+        handoff_path = worktree_handoff_path(path)
+        handoff_path.write_text(
+            render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
+            encoding="utf-8",
+        )
+        prompt = f"Read {handoff_path} and continue from where the previous agent left off."
+    else:
+        state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript)
+        prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off."
+
+    target_model = model or (default_model() if to_kind == default_agent() else None)
+    mode = worktree_mode(repo, path) if repo else None
+    trust_folder(path, to_kind, account_claude_dir(acct) if acct else None)
+    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode)
+    full_env = [*acct_env, *agent_env]
+
+    try:
+        if not spaces:
+            made = herdr("workspace", "create", "--cwd", str(path), "--label", label,
+                         *[x for kv in full_env for x in ("--env", kv)])
+            wid, new_pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
+            taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
+            name = agent_name(path.name if kind == "worktree" else "desk", taken)
+            if kind == "worktree":
+                record_agent(path, to_kind)
+            _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
+        else:
+            anchor = old or next((p for p in panes if p["workspace_id"] in own_ws), None)
+            if anchor is None:
+                raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}.")
+            wid = spaces[0]["workspace_id"]
+            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(path), "--no-focus",
+                         *[x for kv in full_env for x in ("--env", kv)])
+            new_pane = (made.get("pane") or made)["pane_id"]
+            if old and not mine:
+                herdr("pane", "close", old["pane_id"])
+            taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
+            name = agent_name(path.name if kind == "worktree" else "desk", taken)
+            if kind == "worktree":
+                record_agent(path, to_kind)
+            _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}. Handoff written to {handoff_path}: start {agent_name_of(to_kind)} in {path} with \"{prompt}\".")
+
+    target_label = f"{repo}/{path.name}" if kind == "worktree" else "desk"
+    acct_desc = f" ({acct['name']})" if acct and acct.get("name") else ""
+    ok(f"{target_label}: {agent_name_of(from_kind) if from_kind else 'agent'} -> {agent_name_of(to_kind)}{acct_desc} (handoff: {handoff_path}).")
+    if mine:
+        sys.stdout.flush()
+        try:
+            herdr("pane", "close", old["pane_id"])
+        except HerdrError as e:
+            warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
+    return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
+            "account": acct["name"] if acct else None, "handoff": str(handoff_path)}
+
+
+def cmd_switch(a) -> None:
+    """grove switch <worktree|desk> --to <agent> [--account <name>] [--yes]
+    or grove switch --from <agent> --to <agent> [--scope <scope>] [--repo <repo>] [--limited] [--yes]."""
+    budget = a.budget if a.budget and a.budget > 0 else SWITCH_BUDGET
+    wait = a.wait if a.wait is not None and a.wait >= 0 else SWITCH_SETTLE_TIMEOUT
+
+    if a.from_agent:
+        if a.target is not None:
+            raise Fail("grove switch: give either <worktree|desk> or --from <agent>, not both.")
+        from_kind = check_agent(a.from_agent, "--from")
+        to_kind = check_agent(a.to_agent, "--to")
+        if not (herdr_bin() or herdr_cli()):
+            raise Fail("grove switch requires herdr on PATH (or HERDR_BIN_PATH).")
+
+        all_spaces = herdr("workspace", "list")["workspaces"]
+        all_panes = herdr_panes()
+        candidates: list[tuple[str, str | None, Path]] = []
+
+        for r in board_repos(a.repo):
+            if a.scope:
+                entry = find_repo(r)
+                if not entry or policy(entry)["scope"].lower() != a.scope.lower():
+                    continue
+            for wt_path, _ in open_worktrees(r):
+                label = herdr_label(r, wt_path.name)
+                ws_ids = {w["workspace_id"] for w in all_spaces if w.get("label") == label}
+                if not ws_ids:
+                    continue
+                rec = recorded_agent(wt_path)
+                matching = [p for p in all_panes if p["workspace_id"] in ws_ids and switch_from_matches(p, from_kind, rec)]
+                if not matching:
+                    continue
+                if a.limited:
+                    if not any(pane_is_limited(herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching):
+                        continue
+                candidates.append(("worktree", r, wt_path))
+
+        if not a.repo and not a.scope:
+            desk_ws_ids = {w["workspace_id"] for w in all_spaces if (w.get("label") or "").strip().lower() == "desk"}
+            if desk_ws_ids:
+                matching = [p for p in all_panes if p["workspace_id"] in desk_ws_ids and switch_from_matches(p, from_kind, None)]
+                if matching and (not a.limited or any(pane_is_limited(herdr_screen(p["pane_id"], lines=80), p["status"]) for p in matching)):
+                    candidates.append(("desk", None, DESK_ROOT))
+
+        if not candidates:
+            note(f"No active {agent_name_of(from_kind)} sessions matched" + (" (--limited)" if a.limited else "") + ".")
+            return
+
+        switched, cancelled, failed = 0, 0, []
+        for c_kind, c_repo, c_path in candidates:
+            try:
+                res = switch_one(c_kind, c_repo, c_path, to_kind, asked_account=a.account, model=a.model,
+                                 yes=a.yes, wait=wait, budget=budget, expected_from=from_kind)
+                if res["status"] == "cancelled":
+                    cancelled += 1
+                else:
+                    switched += 1
+            except Fail as e:
+                label = f"{c_repo}/{c_path.name}" if c_repo else "desk"
+                warn(f"  {label}: {e}")
+                failed.append((label, str(e)))
+        ok(f"Bulk switch complete: {switched} switched, {cancelled} cancelled, {len(failed)} failed.")
+        if failed:
+            raise Fail("; ".join(f"{lbl}: {msg}" for lbl, msg in failed))
+        return
+
+    if a.scope or a.repo or a.limited:
+        raise Fail("grove switch: --scope, --repo, and --limited require --from <agent>.")
+    c_kind, c_repo, c_path = resolve_switch_target(a.target)
+    switch_one(c_kind, c_repo, c_path, a.to_agent, asked_account=a.account, model=a.model,
+               yes=a.yes, wait=wait, budget=budget)
 
 
 # --- commands: remove ---------------------------------------------------------
@@ -13655,6 +14334,28 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--budget", type=int, metavar="<chars>", help=f"the most characters of conversation in the switch note (default {SWITCH_BUDGET})")
     sp.add_argument("--force", action="store_true", help="switch even while the agent is working or waiting at a prompt")
     sp.add_argument("--note-only", action="store_true", help="write the switch note and print its prompt; stop and start nothing (works outside herdr)")
+    sp = add("switch", cmd_switch, "carry a worktree or Desk session across agent providers or accounts with a handoff brief")
+    sp.add_argument("target", nargs="?", metavar="<worktree|desk>",
+                    help="the worktree (<repo>/<folder>, unique folder/ticket key, or path) or 'desk'; omitted in single mode: current worktree or desk")
+    sp.add_argument("--from", dest="from_agent", metavar="<agent>",
+                    help="bulk mode: switch all active sessions currently running this agent")
+    sp.add_argument("--to", dest="to_agent", required=True, metavar="<agent>",
+                    help="target agent provider (claude, agy, opencode, codex, or customAgents)")
+    sp.add_argument("--account", metavar="<name>",
+                    help="target account name from config.json \"accounts\" (or \"default\")")
+    sp.add_argument("--scope", metavar="<scope>",
+                    help="with --from: only repos in this scope (e.g. work, personal)")
+    sp.add_argument("--repo", metavar="<repo>",
+                    help="with --from: only worktrees of this repo")
+    sp.add_argument("--limited", action="store_true",
+                    help="with --from: only sessions whose outgoing pane is rate/quota-limited")
+    sp.add_argument("--yes", "-y", action="store_true",
+                    help="skip cross-scope warning timeout and non-interactive confirmations")
+    sp.add_argument("--model", metavar="<model>", help="target agent's model")
+    sp.add_argument("--wait", type=float, default=SWITCH_SETTLE_TIMEOUT, metavar="<seconds>",
+                    help=f"seconds to wait for active edits to settle before switching (default {int(SWITCH_SETTLE_TIMEOUT)})")
+    sp.add_argument("--budget", type=int, metavar="<chars>",
+                    help=f"maximum characters of session context / pane tail in handoff.md (default {SWITCH_BUDGET})")
     sp = add("remove", cmd_remove, "remove a worktree: a ticket's or quick change's after merge, or a review checkout")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("target", nargs="?", metavar="folder",
