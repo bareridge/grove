@@ -22,7 +22,7 @@ export interface SwitchThread {
   target: string;
   /** The agent that has it now, when failover knows ("" when it doesn't). */
   owner: string;
-  /** failover's state for it: "switching", "failed-over", "returned", "exhausted" or "". */
+  /** failover's state for it: "switching", "failed-over", "handing-back", "returned", "exhausted" or "". */
   phase: string;
   events: SwitchEvent[];
 }

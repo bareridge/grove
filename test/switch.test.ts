@@ -14,7 +14,9 @@ function setup(timeline: unknown = vector.grove) {
   const run: RunGrove = async (args, opts) => {
     if (args[0] === "policy" && args.length === 1) return POLICY;
     if (args[0] === "timeline") return JSON.stringify(timeline);
-    calls.push({ args, env: opts?.env });
+    if (args[0] === "board") return JSON.stringify(GROVE_DOC);
+    // An action is followed by a reread of the board: only what grove was asked to switch is recorded.
+    if (args[0] === "switch") calls.push({ args, env: opts?.env });
     return "done\n";
   };
   const board = new GroveBoard({ run });

@@ -44,3 +44,38 @@ def test_the_log_is_kept_short(sb, grove_mod, monkeypatch):
     log.write_text("".join(json.dumps({"at": i, "event": "switch", "target": "x"}) + "\n" for i in range(30000)), encoding="utf-8")
     grove_mod.failover_log({"event": "switch", "target": "x"})
     assert len(log.read_text().splitlines()) <= 1001
+
+
+def test_a_manual_switch_after_a_failover_is_who_has_it_now(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    configure(sb, failover={"rules": [{"from": "claude", "to": "agy"}]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: fixture("claude"))
+    assert grove_mod.failover_sweep(wait=0)["failedOver"] == ["demo/PROJ-5-Thing"]
+    (thread,) = timeline(grove_mod, capsys)
+    assert thread["owner"] == "agy" and thread["phase"] == "failed-over"
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "> ")
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "opencode")
+    (thread,) = timeline(grove_mod, capsys)
+    assert [e["event"] for e in thread["events"]] == ["failover", "switch"]
+    assert thread["owner"] == "opencode" and thread["phase"] == ""        # the failover's word is not the newest
+
+
+def test_the_log_is_trimmed_to_exactly_its_last_1000_lines_through_a_temp_file(sb, grove_mod):
+    log = grove_mod.STATE_DIR / grove_mod.FAILOVER_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(json.dumps({"at": i, "event": "switch", "target": "x", "pad": "y" * 60}) + "\n" for i in range(30000)), encoding="utf-8")
+    grove_mod.failover_log({"event": "switch", "target": "x"})
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1000 and json.loads(lines[0])["at"] == 29001
+    assert not list(log.parent.glob("failover-log.jsonl.*"))
+
+
+def test_a_quiet_worktrees_older_moves_are_still_in_its_own_timeline(sb, grove_mod, capsys):
+    log = grove_mod.STATE_DIR / grove_mod.FAILOVER_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    busy = [{"at": 100 + i, "event": "switch", "target": "demo/busy", "from": "claude", "to": "agy"} for i in range(900)]
+    old = [{"at": 1, "event": "switch", "target": "demo/quiet", "from": "claude", "to": "agy"}]
+    log.write_text("".join(json.dumps(e) + "\n" for e in old + busy), encoding="utf-8")
+    threads = grove_mod.timeline_threads("demo/quiet")
+    assert [t["target"] for t in threads] == ["demo/quiet"] and len(threads[0]["events"]) == 1

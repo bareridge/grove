@@ -5932,6 +5932,9 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
     target_label = f"{repo}/{path.name}" if kind == "worktree" else "desk"
     acct_desc = f" ({acct['name']})" if acct and acct.get("name") else ""
     ok(f"{target_label}: {agent_name_of(from_kind) if from_kind else 'agent'} -> {agent_name_of(to_kind)}{acct_desc} (handoff: {handoff_path}).")
+    if log:  # before the caller's own pane closes: that ends the process running grove
+        failover_log({"event": "switch", "target": target_label, "from": from_kind, "to": to_kind,
+                      "account": acct["name"] if acct else None, "via": log})
     close_pane = None
     if mine:
         if defer_close_mine:
@@ -5942,9 +5945,6 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                 herdr("pane", "close", old["pane_id"])
             except HerdrError as e:
                 warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
-    if log:
-        failover_log({"event": "switch", "target": target_label, "from": from_kind, "to": to_kind,
-                      "account": acct["name"] if acct else None, "via": log})
     return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
             "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
 
@@ -6148,9 +6148,13 @@ def failover_log(event: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log = STATE_DIR / FAILOVER_LOG
     try:
-        if log.exists() and log.stat().st_size > 1_000_000:
-            tail = log.read_text(encoding="utf-8").splitlines()[-1000:]
-            log.write_text("\n".join(tail) + "\n", encoding="utf-8")
+        if log.exists() and log.stat().st_size > 40_000:   # 1000 lines are never smaller than this
+            lines = log.read_text(encoding="utf-8").splitlines()
+            tail = lines[-999:]   # room for the line about to be written
+            if len(lines) >= 1000:
+                tmp = log.with_name(log.name + ".tmp")
+                tmp.write_text("\n".join(tail) + "\n", encoding="utf-8")
+                os.replace(tmp, log)   # swapped in whole, so a line appended meanwhile by another process is not lost to a half-written file
     except OSError:
         pass
     with open(log, "a", encoding="utf-8") as f:
@@ -6438,7 +6442,7 @@ def timeline_threads(only: str | None = None, limit: int = 500) -> list[dict]:
     first (a manual switch, a failover, a hand-back, a stop), and who has it now when failover
     knows. Newest thread first."""
     threads: dict[str, dict] = {}
-    for e in failover_timeline(limit):
+    for e in failover_timeline(100000 if only else limit):
         t = e.get("target")
         if not isinstance(t, str) or not t:
             continue
@@ -6446,6 +6450,11 @@ def timeline_threads(only: str | None = None, limit: int = 500) -> list[dict]:
     for item in failover_state().values():
         th = threads.setdefault(failover_label(item), {"target": failover_label(item), "events": []})
         th["owner"], th["phase"] = item.get("owner"), item.get("phase")
+    for th in threads.values():
+        last = th["events"][-1] if th["events"] else None
+        if last and last["event"] == "switch" and last.get("to"):
+            # A manual switch after a failover: failover.json does not know it, the newest move does.
+            th["owner"], th["phase"] = last["to"], ""
     out = [t for t in threads.values() if only is None or t["target"] == only]
     out.sort(key=lambda t: t["events"][-1]["at"] if t["events"] else 0, reverse=True)
     return out

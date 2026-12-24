@@ -436,7 +436,7 @@ export class GroveActions {
           return { args: ["switch-agent", repo, folder, str(m.agent), ...(model ? ["--model", model] : [])], env: herdr, timeoutMs: 120000 };
         }
         if (m.action === "switch") {
-          // Across agents and accounts, with a handoff note: grove stops the old agent first and refuses when it can't tell it stopped.
+          // Across agents and accounts, with a handoff note: grove waits for the old agent to settle (refusing when it is still working), then closes it and starts the new one.
           const model = str(m.model), account = str(m.account);
           if (!AGENT_NAME.test(str(m.to))) return "That isn't an agent name.";
           if (account && !ACCOUNT.test(account)) return "That isn't an account name.";

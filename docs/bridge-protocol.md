@@ -524,7 +524,7 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `remove` | `repo`, `folder`, `closeHolders?: true` | `grove remove <repo> <folder> [--close-holders]` |
 | `model` | `repo`, `folder`, `model` | `grove model <model> <repo> <folder>` |
 | `switch-agent` | `repo`, `folder`, `agent` (an agent kind: letters, digits, hyphens, up to 30), `model?` | `grove switch-agent <repo> <folder> <agent> [--model <model>]`: grove stops the worktree's agent and starts `agent` with a note of what was done (never `--force`, never `--note-only`). Up to 120 s. Which agents exist, and whether this one can switch now (busy, a review checkout, no herdr), is grove's to say: its refusal comes back as it is |
-| `switch` | `repo`, `folder` (or `desk: true` for the Desk), `to` (an agent kind), `account?` (an account name from the grove's `config.json`), `model?` | `grove switch <repo>/<folder> --to <to> [--account <account>] [--model <model>]` (`grove switch desk --to ...`): carries the session across agents or accounts with a handoff note. grove stops the old agent first and refuses when it can't tell it stopped. Never `--yes`. Up to 180 s |
+| `switch` | `repo`, `folder` (or `desk: true` for the Desk), `to` (an agent kind), `account?` (an account name from the grove's `config.json`), `model?` | `grove switch <repo>/<folder> --to <to> [--account <account>] [--model <model>]` (`grove switch desk --to ...`): carries the session across agents or accounts with a handoff note. grove waits for the old agent to settle (refusing when it is still working or waiting at a prompt after the wait, unless it shows a usage limit), sends it Escape to cancel an automatic continue, then closes its pane and starts the new agent. Only `grove failover` goes further and confirms the old agent stopped before starting the new one. Never `--yes`. Up to 180 s |
 | `switch-bulk` | `from`, `to` (agent kinds), `limited?` (default true: only sessions whose agent shows a real usage limit; `false` for all), `scope?`, `repo?`, `account?` | `grove switch --from <from> --to <to> [--limited] [--scope <scope>] [--repo <repo>] [--account <account>]`. Not tied to a worktree: no `folder`. Up to 300 s |
 | `mode` | `repo`, `folder`, `mode` (`ask`, `edits`, `auto` or `full`) | `grove mode <repo> <folder> <mode>`: the worktree's agent in that permission mode. Whether this agent can take it (the nearest safer one, a restart it can't do on Windows) is grove's to say |
 | `nudge` | `repo`, `number`, `message` (1–2,000) | `grove nudge <repo> <number> --message <message>`: a comment on the PR |
@@ -764,7 +764,7 @@ Steps are changed through `grove.do` (`epic-add`, `epic-start`, `epic-merge`, `e
 
 `SwitchEvent`: `at: number` (epoch seconds), `event: string` (`switch`, `failover`, `handBack`, `stopped`, `refused`, `settled`, `abandoned`, `dropped`; show one you don't know as its name), `from`, `to`, `account`, `via` (`manual` for a `switch`), `why`, `agent`, `owner`: all `string`, `""` when grove gave none. Show `why` as it is: it is grove's own reason.
 
-Switching is changed through `grove.do` (`switch`, `switch-bulk`); a switch that grove refuses (an agent that can't be confirmed stopped, no herdr) comes back as `grove.result` with `ok: false`.
+Switching is changed through `grove.do` (`switch`, `switch-bulk`); a switch that grove refuses (an agent still working after the wait, no herdr, an unknown account) comes back as `grove.result` with `ok: false`.
 
 ## Tickets and repos
 
