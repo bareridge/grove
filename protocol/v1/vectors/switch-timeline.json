@@ -1,0 +1,103 @@
+{
+  "description": "grove timeline --json (grove) read into the bridge's switch message threads (threads). A client reads the same threads from the message; the bridge keeps the threads with a target and the events with an event and a numeric at, and gives every missing or mistyped text field as an empty string.",
+  "grove": {
+    "timeline": [
+      {
+        "target": "app/PROJ-5-Thing",
+        "owner": "agy",
+        "phase": "failed-over",
+        "events": [
+          {
+            "at": 1766534400.5,
+            "event": "switch",
+            "from": "claude",
+            "to": "opencode",
+            "account": "default",
+            "via": "manual",
+            "future-field": 1
+          },
+          {
+            "at": 1766538000.0,
+            "event": "failover",
+            "from": "opencode",
+            "to": "agy",
+            "account": null
+          },
+          {
+            "event": "no-time",
+            "from": "x"
+          },
+          {
+            "at": "later",
+            "event": "bad-time"
+          },
+          "not an event"
+        ]
+      },
+      {
+        "target": "desk",
+        "events": [
+          {
+            "at": 1766541600.0,
+            "event": "refused",
+            "why": "Could not confirm the claude in desk stopped: not switching."
+          }
+        ]
+      },
+      {
+        "target": "",
+        "events": []
+      },
+      "not a thread"
+    ]
+  },
+  "threads": [
+    {
+      "target": "app/PROJ-5-Thing",
+      "owner": "agy",
+      "phase": "failed-over",
+      "events": [
+        {
+          "at": 1766534400.5,
+          "event": "switch",
+          "from": "claude",
+          "to": "opencode",
+          "account": "default",
+          "via": "manual",
+          "why": "",
+          "agent": "",
+          "owner": ""
+        },
+        {
+          "at": 1766538000.0,
+          "event": "failover",
+          "from": "opencode",
+          "to": "agy",
+          "account": "",
+          "via": "",
+          "why": "",
+          "agent": "",
+          "owner": ""
+        }
+      ]
+    },
+    {
+      "target": "desk",
+      "owner": "",
+      "phase": "",
+      "events": [
+        {
+          "at": 1766541600.0,
+          "event": "refused",
+          "from": "",
+          "to": "",
+          "account": "",
+          "via": "",
+          "why": "Could not confirm the claude in desk stopped: not switching.",
+          "agent": "",
+          "owner": ""
+        }
+      ]
+    }
+  ]
+}

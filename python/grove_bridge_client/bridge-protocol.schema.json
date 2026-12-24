@@ -3210,6 +3210,9 @@
         },
         {
           "$ref": "#/$defs/to.inbox.remove"
+        },
+        {
+          "$ref": "#/$defs/to.switch.get"
         }
       ]
     },
@@ -3347,6 +3350,9 @@
         },
         {
           "$ref": "#/$defs/from.inbox.assigned"
+        },
+        {
+          "$ref": "#/$defs/from.switch"
         }
       ]
     },
@@ -5898,6 +5904,129 @@
         "image"
       ],
       "description": "inbox extension. A received file was copied to a worktree as an attachment: files.uploaded's fields, and the inbox file."
+    },
+    "to.switch.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "switch.get"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads the moves between agents and accounts, one thread per Desk or worktree."
+    },
+    "SwitchEvent": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "number"
+        },
+        "event": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "event",
+        "from",
+        "to",
+        "account",
+        "via",
+        "why",
+        "agent",
+        "owner"
+      ],
+      "description": "One move of a Desk or worktree between agents or accounts."
+    },
+    "SwitchThread": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SwitchEvent"
+          }
+        }
+      },
+      "required": [
+        "target",
+        "owner",
+        "phase",
+        "events"
+      ],
+      "description": "Everything that happened to one Desk or worktree's agent, across providers, oldest first."
+    },
+    "from.switch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "switch"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "threads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SwitchThread"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "grove"
+      ],
+      "description": "The switch timeline, or why not.",
+      "oneOf": [
+        {
+          "required": [
+            "threads"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
     }
   }
 }

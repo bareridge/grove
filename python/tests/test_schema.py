@@ -47,3 +47,11 @@ def test_invalid_from(path):
 def test_errors_say_where():
     assert schema.errors("to.watch", {"t": "watch", "pane": "w1:p1"}) == []
     assert any("pane" in e for e in schema.errors("to.watch", {"t": "watch"}))
+
+
+def test_the_shared_switch_vector_threads_make_a_valid_switch_message():
+    """protocol/v1/vectors/switch-timeline.json: grove's output, and the threads the bridge reads from it."""
+    vec = json.loads((V1 / "vectors" / "switch-timeline.json").read_text(encoding="utf-8"))
+    schema.validate_from_bridge({"t": "switch", "grove": "local", "threads": vec["threads"]})
+    # grove's own output is not the message: its events may lack fields, which the bridge fills in
+    assert any("owner" not in t or "phase" not in t for t in vec["grove"]["timeline"] if isinstance(t, dict))

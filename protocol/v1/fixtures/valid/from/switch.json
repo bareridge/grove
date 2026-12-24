@@ -1,0 +1,53 @@
+{
+  "t": "switch",
+  "grove": "local",
+  "threads": [
+    {
+      "target": "app/PROJ-5-Thing",
+      "owner": "agy",
+      "phase": "failed-over",
+      "events": [
+        {
+          "at": 1766534400.5,
+          "event": "switch",
+          "from": "claude",
+          "to": "opencode",
+          "account": "default",
+          "via": "manual",
+          "why": "",
+          "agent": "",
+          "owner": ""
+        },
+        {
+          "at": 1766538000.0,
+          "event": "failover",
+          "from": "opencode",
+          "to": "agy",
+          "account": "",
+          "via": "",
+          "why": "",
+          "agent": "",
+          "owner": ""
+        }
+      ]
+    },
+    {
+      "target": "desk",
+      "owner": "",
+      "phase": "",
+      "events": [
+        {
+          "at": 1766541600.0,
+          "event": "refused",
+          "from": "",
+          "to": "",
+          "account": "",
+          "via": "",
+          "why": "Could not confirm the claude in desk stopped: not switching.",
+          "agent": "",
+          "owner": ""
+        }
+      ]
+    }
+  ]
+}

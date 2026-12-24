@@ -524,6 +524,8 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `remove` | `repo`, `folder`, `closeHolders?: true` | `grove remove <repo> <folder> [--close-holders]` |
 | `model` | `repo`, `folder`, `model` | `grove model <model> <repo> <folder>` |
 | `switch-agent` | `repo`, `folder`, `agent` (an agent kind: letters, digits, hyphens, up to 30), `model?` | `grove switch-agent <repo> <folder> <agent> [--model <model>]`: grove stops the worktree's agent and starts `agent` with a note of what was done (never `--force`, never `--note-only`). Up to 120 s. Which agents exist, and whether this one can switch now (busy, a review checkout, no herdr), is grove's to say: its refusal comes back as it is |
+| `switch` | `repo`, `folder` (or `desk: true` for the Desk), `to` (an agent kind), `account?` (an account name from the grove's `config.json`), `model?` | `grove switch <repo>/<folder> --to <to> [--account <account>] [--model <model>]` (`grove switch desk --to ...`): carries the session across agents or accounts with a handoff note. grove stops the old agent first and refuses when it can't tell it stopped. Never `--yes`. Up to 180 s |
+| `switch-bulk` | `from`, `to` (agent kinds), `limited?` (default true: only sessions whose agent shows a real usage limit; `false` for all), `scope?`, `repo?`, `account?` | `grove switch --from <from> --to <to> [--limited] [--scope <scope>] [--repo <repo>] [--account <account>]`. Not tied to a worktree: no `folder`. Up to 300 s |
 | `mode` | `repo`, `folder`, `mode` (`ask`, `edits`, `auto` or `full`) | `grove mode <repo> <folder> <mode>`: the worktree's agent in that permission mode. Whether this agent can take it (the nearest safer one, a restart it can't do on Windows) is grove's to say |
 | `nudge` | `repo`, `number`, `message` (1–2,000) | `grove nudge <repo> <number> --message <message>`: a comment on the PR |
 | `prune` | (none) | `grove remove` for every `done` and `reviewed` worktree, one at a time. With no `grove` on a bridge with several, in every grove |
@@ -536,7 +538,7 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `handoff` | `repo`, `folder`, `note?` (up to 2,000) | `grove handoff <repo> <folder> --json [--note=<note>]`: checks the worktree is clean and its branch pushed, changes nothing. `grove.result` carries `handoff` |
 | `continue` | `command` (a `handoff`'s `command`, as it came) | That command, checked and rebuilt: `grove new-ticket\|new-quick <repo> ... --from-branch [--base <branch>] [--agent <kind>] [--note=<note>]` |
 
-The bridge refuses, without running grove, any action in an `unsupported` grove (with its `error`), an `epic-*` action in a grove without epics (`Epics aren't available here: <why>`, or `in <grove>` with several), `switch-agent` with an `agent` that isn't a name (`That isn't an agent name.`) or a `model` that isn't one (`That isn't a model name.`), `mode` with a `mode` that isn't one of the four (`That isn't a permission mode.`), `handoff` or `continue` in a grove without `handoff` (`Continuing work on another machine isn't available here: <why>`), a `continue` command that isn't a hand-over or names a repo that grove doesn't have, a `repo` grove doesn't list (`Unknown repo.`), a `folder` not on that grove's board (`That worktree isn't on the board.`), an epic not on its board, a step not in the epic's plan, and any field that doesn't fit; the refusal comes back as `grove.result` with `ok: false`.
+The bridge refuses, without running grove, any action in an `unsupported` grove (with its `error`), an `epic-*` action in a grove without epics (`Epics aren't available here: <why>`, or `in <grove>` with several), `switch` or `switch-bulk` with an agent that isn't a name (`That isn't an agent name.`), an `account` that isn't one (`That isn't an account name.`) or a `scope` that isn't one (`That isn't a scope.`), `switch-bulk` with a `repo` grove doesn't list (`Unknown repo.`), `switch-agent` with an `agent` that isn't a name (`That isn't an agent name.`) or a `model` that isn't one (`That isn't a model name.`), `mode` with a `mode` that isn't one of the four (`That isn't a permission mode.`), `handoff` or `continue` in a grove without `handoff` (`Continuing work on another machine isn't available here: <why>`), a `continue` command that isn't a hand-over or names a repo that grove doesn't have, a `repo` grove doesn't list (`Unknown repo.`), a `folder` not on that grove's board (`That worktree isn't on the board.`), an epic not on its board, a step not in the epic's plan, and any field that doesn't fit; the refusal comes back as `grove.result` with `ok: false`.
 
 ```json
 {"t":"grove.do","id":"1764322200000","action":"remove","grove":"local","repo":"app","folder":"quick-Example"}
@@ -736,6 +738,33 @@ An epic is a big task whose steps merge into one integration branch. A board row
 `EpicPr`: `number`, `state` (grove's words: `draft, review required`), `ghState` (`OPEN`, `MERGED`, `CLOSED`), `draft`, `review`, `mergeable`, `checks`, `base`, `url`, `title`, `elsewhere` (it targets another branch than it should).
 
 Steps are changed through `grove.do` (`epic-add`, `epic-start`, `epic-merge`, `epic-done`). When grove refuses one it would do with `--anyway`, `out` says so; show the refusal first, then offer to send the same action again with `anyway: true`.
+
+## Switching agents
+
+`grove switch` carries a Desk or worktree session from one agent to another, or to another account, with a handoff note; `grove failover` does it by itself, when the owner's own `config.json` says so, after an agent hits a usage limit. Both leave one line each in a timeline that `grove timeline --json` reads: one thread per Desk or worktree, across providers. Additive: a bridge that doesn't know `switch.get` answers `unknown message switch.get`, and an older grove answers `switch` with an `error`.
+
+### `switch.get` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `grove` | `string?` | The grove to read. Required with several groves |
+
+### `switch` (from the bridge)
+
+`grove: string` (as asked, `""` if none), and either `threads: SwitchThread[]` or `error: string` (`Which grove? ...`, or grove's own last line, as `grove timeline` isn't in an older grove). The threads come from `grove timeline --json`, newest thread first; the shared vector `protocol/v1/vectors/switch-timeline.json` holds grove's output and the threads read from it, byte for byte.
+
+`SwitchThread`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `target` | `string` | `<repo>/<folder>`, or `desk` |
+| `owner` | `string` | The agent that has it now, when failover knows; otherwise `""` |
+| `phase` | `string` | failover's state for it: `switching`, `failed-over`, `handing-back`, `returned`, `exhausted`, or `""` |
+| `events` | `SwitchEvent[]` | Oldest first |
+
+`SwitchEvent`: `at: number` (epoch seconds), `event: string` (`switch`, `failover`, `handBack`, `stopped`, `refused`, `settled`, `abandoned`, `dropped`; show one you don't know as its name), `from`, `to`, `account`, `via` (`manual` for a `switch`), `why`, `agent`, `owner`: all `string`, `""` when grove gave none. Show `why` as it is: it is grove's own reason.
+
+Switching is changed through `grove.do` (`switch`, `switch-bulk`); a switch that grove refuses (an agent that can't be confirmed stopped, no herdr) comes back as `grove.result` with `ok: false`.
 
 ## Tickets and repos
 
