@@ -1640,6 +1640,11 @@ class Confirm(ModalScreen):
         self.dismiss(False)
 
 
+def board_help(classic: bool) -> str:
+    """BOARD_HELP; the classic board binds no S, L or T, so their lines are left out."""
+    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^[SLT]\s{2,}", l)) + "\n" if classic else BOARD_HELP
+
+
 def keys_help(screen_cls) -> str:
     """The KEYS block of ?: every binding of the screen as it is bound, so help cannot drift from the keys."""
     names = {"slash": "/", "question_mark": "?", "full_stop": ".", "escape": "Esc", "enter": "Enter", "space": "space", "tab": "Tab"}
@@ -2312,7 +2317,7 @@ class BoardScreen(Screen):
     def action_help(self) -> None:
         nudge = self.tui.g.nudge_days()
         self.app.notify(("" if self.classic else keys_help(type(self)))
-                        + BOARD_HELP.format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)",
+                        + board_help(self.classic).format(days=f"{self.tui.board.stale_days:g}", nudge=f"{nudge:g}" if nudge else "(off: 0)",
                                             done=self.tui.board.done_mode),
                         title="grove tui", timeout=20)
 

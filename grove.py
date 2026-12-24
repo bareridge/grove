@@ -6434,6 +6434,7 @@ def cmd_failover(a) -> None:
         time.sleep(interval)
 
 
+TIMELINE_MOVES = ("switch", "failover", "handBack", "settled", "abandoned")
 TIMELINE_FIELDS = ("at", "event", "from", "to", "account", "via", "why", "agent", "owner")
 
 
@@ -6451,11 +6452,16 @@ def timeline_threads(only: str | None = None, limit: int = 500) -> list[dict]:
         th = threads.setdefault(failover_label(item), {"target": failover_label(item), "events": []})
         th["owner"], th["phase"] = item.get("owner"), item.get("phase")
     for th in threads.values():
-        # The last MOVE (not the last event: a stop or a refusal after it moves nothing).
-        last = next((e for e in reversed(th["events"]) if e["event"] in ("switch", "failover", "handBack")), None)
+        # The last MOVE, not the last event: a stop, a refusal or a drop after it moves nothing. Which event is a move,
+        # and who has it after it, is decided per event (tests/test_timeline.py: EVENT_OWNER).
+        last = next((e for e in reversed(th["events"]) if e["event"] in TIMELINE_MOVES), None)
         if last and last["event"] == "switch" and last.get("to"):
             # A manual switch after a failover: failover.json does not know it, the newest move does.
             th["owner"], th["phase"] = last["to"], ""
+        elif last and last["event"] == "abandoned":
+            # The move did not happen, or nobody is left: the event's own word (none, when nobody), whatever was said before.
+            th["owner"], th["phase"] = last.get("owner") or "", ""
+        # failover, handBack, settled: failover.json says (it was written by the same move)
     out = [t for t in threads.values() if only is None or t["target"] == only]
     out.sort(key=lambda t: t["events"][-1]["at"] if t["events"] else 0, reverse=True)
     return out
