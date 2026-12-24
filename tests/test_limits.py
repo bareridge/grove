@@ -55,21 +55,27 @@ def test_empty_pane():
     assert not gl.limit_hit("", "idle")
 
 
+def evening() -> float:
+    """11:40 PM local, as in the capture: its 2:50am reset is still ahead. (Never the wall clock: a test run
+    just after 2:50am would see the message as old.)"""
+    return time.mktime((2026, 12, 23, 23, 40, 0, 0, 0, -1))
+
+
 def test_a_real_claude_capture_is_taken_as_it_is():
     screen = fixture("claude-real")
     assert gl.limit_message(screen, "claude") == "⚠ Usage limit reached · limit resets 2:50am · clau.de/wrap-up"
-    assert gl.limit_hit(screen, "idle", "claude")
+    assert gl.limit_hit(screen, "idle", "claude", now=evening())
     # waiting out the limit by itself ("Continuing automatically ... esc to cancel"): not working on, even if herdr says working
     assert gl.auto_resume_pending(screen)
-    assert gl.limit_hit(screen, "working", "claude")
+    assert gl.limit_hit(screen, "working", "claude", now=evening())
 
 
 def test_the_cancel_of_the_automatic_continue_is_recognised_and_its_absence_too():
     screen = fixture("claude-real")
     cancelled = "\n".join(ln for ln in screen.splitlines() if "automatically" not in ln)  # both countdown lines go once cancelled
     assert not gl.auto_resume_pending(cancelled)
-    assert not gl.limit_hit(cancelled, "working", "claude")  # still shown as working, nothing counting down: not stopped
-    assert gl.limit_hit(cancelled, "idle", "claude")
+    assert not gl.limit_hit(cancelled, "working", "claude", now=evening())  # still shown as working, nothing counting down: not stopped
+    assert gl.limit_hit(cancelled, "idle", "claude", now=evening())
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
