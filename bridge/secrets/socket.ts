@@ -21,7 +21,7 @@
 // processes of this user reach it. `pid` is checked against /proc: it must be this user's, and
 // its working directory and command line are read from there, not taken from the message
 // (bridge/peer.ts, shared with the agent-message socket).
-import { listenLines, peerOf, type Where } from "../peer";
+import { listenLines, peerOf, type LineSocketOptions, type Where } from "../peer";
 import type { Broker } from "./broker";
 import type { DeviceKeys } from "./keys";
 import type { VaultPart } from "./vault";
@@ -50,6 +50,11 @@ export interface SocketOptions {
 }
 
 export function listenSecrets(o: SocketOptions): { stop(): void } {
+  return listenLines({ path: o.path, handle: secretsHandle(o), name: "secrets", log: o.log });
+}
+
+/** What the secrets socket does with one request line: the Unix socket's, and the loopback listener's behind its handshake. */
+export function secretsHandle(o: SocketOptions): LineSocketOptions["handle"] {
   const peerFor = o.peer ?? peerOf;
   const handle = async (line: string, cancelOn: (fn: () => void) => void, notify: (line: unknown) => void): Promise<unknown> => {
     let m: any;
@@ -120,5 +125,5 @@ export function listenSecrets(o: SocketOptions): { stop(): void } {
     cancelOn(r.cancel);
     return await r.done;
   };
-  return listenLines({ path: o.path, handle, name: "secrets", log: o.log });
+  return handle;
 }

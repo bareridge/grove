@@ -121,6 +121,29 @@ def socket_path() -> Path:
     return Path(env.get("GM_SECRETS_DIR") or Path(home) / ".config" / "grove-bridge" / "secrets") / "secrets.sock"
 
 
+def _notify():
+    """grove_notify, which holds the loopback client both commands share (loaded from beside this file on an editable install made before it existed)."""
+    try:
+        import grove_notify  # noqa: PLC0415
+        return grove_notify
+    except ImportError as e:
+        if e.name != "grove_notify":
+            raise
+        import importlib.util  # noqa: PLC0415
+        spec = importlib.util.spec_from_file_location("grove_notify", Path(__file__).with_name("grove_notify.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["grove_notify"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def reachable(path: Path | None = None) -> bool:
+    """Whether a request could connect from here, as far as a file can say: the loopback file where Python has no Unix sockets, else the socket."""
+    path = path or socket_path()
+    n = _notify()
+    return n.loopback_file(path).exists() if n.use_loopback() else hasattr(socket, "AF_UNIX") and path.exists()
+
+
 NOT_PAIRED = "No phone is paired to approve on this bridge."  # broker.ts, for an approve request
 
 
@@ -334,20 +357,36 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
     """Sends one request line, waits for the answer line: the reply, or a SecretError. A bridge that was asked for
     it (`"link": true`) may first send `{"pending": true, "id", "url"}`: on_pending gets it, and the wait goes on."""
     path = sock or socket_path()
-    if not hasattr(socket, "AF_UNIX"):
-        raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here).", EXIT_UNREACHABLE)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    notify = _notify()
+    session = None
+    if notify.use_loopback():
+        # Python has no Unix sockets here: the bridge's loopback port, once it has proved it knows the token. Its
+        # answers are signed too, so a secret or an approval is never taken from a line anything else could write.
+        try:
+            session = notify.loopback_session(path, 10)
+            s = socket.create_connection(("127.0.0.1", session.port), timeout=10)
+        except notify.NotifyError as e:
+            raise SecretError(str(e), e.code) from None
+        except OSError as e:
+            raise SecretError(f"The grove bridge is not reachable (127.0.0.1:{session.port}: {e.strerror or type(e).__name__}). Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
+        wire = session.frame(json.dumps(msg), sign=True)
+    else:
+        if not hasattr(socket, "AF_UNIX"):
+            raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        wire = json.dumps(msg)
     try:
         s.settimeout(10)
-        try:
-            s.connect(str(path))
-        except OSError as e:
-            if e.errno is None and "too long" in str(e):  # AF_UNIX paths hold ~104 bytes (macOS) to 108 (Linux)
-                raise SecretError(f"The socket path is too long for a Unix socket ({len(os.fsencode(path))} bytes): {path}. "
-                                  "Set GROVE_SECRETS_SOCKET (and the bridge's GM_SECRETS_SOCKET) to a shorter one.", EXIT_UNREACHABLE) from None
-            raise SecretError(f"The grove bridge is not reachable ({path}: {e.strerror or type(e).__name__}). "
-                              "Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
-        s.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        if session is None:
+            try:
+                s.connect(str(path))
+            except OSError as e:
+                if e.errno is None and "too long" in str(e):  # AF_UNIX paths hold ~104 bytes (macOS) to 108 (Linux)
+                    raise SecretError(f"The socket path is too long for a Unix socket ({len(os.fsencode(path))} bytes): {path}. "
+                                      "Set GROVE_SECRETS_SOCKET (and the bridge's GM_SECRETS_SOCKET) to a shorter one.", EXIT_UNREACHABLE) from None
+                raise SecretError(f"The grove bridge is not reachable ({path}: {e.strerror or type(e).__name__}). "
+                                  "Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
+        s.sendall((wire + "\n").encode("utf-8"))
         if say:
             say("Waiting for the phone...")
         deadline = time.monotonic() + wait
@@ -374,6 +413,11 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
                                   else "The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE if not buf.strip() else EXIT_FAIL) from None
             if not isinstance(reply, dict):
                 raise SecretError("The bridge sent an answer grove cannot read.")
+            if session is not None:  # whatever it said, only a line signed with the token is believed
+                try:
+                    reply = session.open(reply)
+                except notify.NotifyError as e:
+                    raise SecretError(str(e), e.code) from None
             if reply.get("pending") is True and on_pending is not None and b"\n" in buf:
                 on_pending(reply)
                 buf = buf.split(b"\n", 1)[1]

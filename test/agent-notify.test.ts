@@ -10,7 +10,7 @@ import { mobile, mobileConfigFromEnv, notifySocketPath } from "../bridge/mobile"
 import { AgentGate, RateLimit, agentNotice, cleanMessage, forwardedNotice, type AgentMessage } from "../bridge/mobile/agent";
 import { dataOf } from "../bridge/mobile/fcm";
 import { forwardOnce, forwardTargets, forwardUrl } from "../bridge/mobile/forward";
-import { cleanPrefs, defaultPrefs, forPrefs, payloadFor, type Delivery, type Payload } from "../bridge/mobile/notify";
+import { Notifier, cleanPrefs, defaultPrefs, forPrefs, payloadFor, type Delivery, type Payload } from "../bridge/mobile/notify";
 import { locate } from "../bridge/peer";
 import { startFakeHerdr, type FakeHerdr } from "./fake-herdr";
 import { GROVE_DOC } from "./grove-fixture";
@@ -398,5 +398,20 @@ describe("agent messages through a bridge", () => {
     } finally {
       b.stop();
     }
+  });
+
+  test("stopping with a save still waiting loses no message: a restart finds the last one", async () => {
+    const dir = join(root, "stop-save");
+    const make = () => new Notifier({ dir, groves: { entries: [], nameOf: () => "", multi: false, watch: () => () => {} } as any, herdrs: { view: { panes: [] }, onChange: () => () => {} } as any, deliveries: {}, fullMs: 60000, localMs: 0, batchMs: 5 });
+    const a = make();
+    await a.start();
+    for (const t of ["First", "Last"]) a.announce({ id: `i-${t}`, kind: "agent", what: "message", grove: "", groveName: "", title: t, body: "", tag: `agent:${t}`, open: "/", count: 1, at: Date.now() } as any);
+    await a.flush(); // the save is queued, not yet written
+    a.stop();
+    expect(existsSync(join(dir, "messages.json"))).toBe(true); // written by stop(), not left to the save that was waiting
+    const b = make();
+    await b.start();
+    expect(b.history({ kind: "agent" }).map((n) => n.title)).toEqual(["First", "Last"]);
+    b.stop();
   });
 });

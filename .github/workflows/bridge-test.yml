@@ -6,10 +6,10 @@ name: bridge tests
 # there (named pipes, spawning the fake herdr CLI, slow process start-up).
 on:
   pull_request:
-    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "grove_notify.py", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
+    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "grove_notify.py", "grove_secret.py", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
   push:
     branches: [main]
-    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "grove_notify.py", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
+    paths: ["bridge/**", "test/**", "protocol/**", "python/**", "scripts/**", "grove_notify.py", "grove_secret.py", "docs/bridge-protocol.md", "package.json", "bun.lock", "tsconfig.json", ".github/workflows/bridge-*.yml"]
   # The release workflow runs these first, on the tagged commit.
   workflow_call:
 
@@ -81,7 +81,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked --python ${{ matrix.python }}
       # Python has no Unix sockets here: test/notify-client.test.ts starts the real bridge in a throwaway home and runs the
-      # real `grove notify --strict` and `--hook Stop` against its loopback listener (and checks its token file's ACL).
-      - run: bun test test/loopback.test.ts test/notify-client.test.ts
+      # real `grove notify --strict` and `--hook Stop` against its loopback listener, and the real `grove secret run` and `grove approve`
+      # against the secrets one, a fake phone answering (and checks both token files' ACLs).
+      - run: bun test test/loopback.test.ts test/notify-client.test.ts test/secret-client.test.ts
       - run: bun test
         if: ${{ matrix.python == '3.13' }}
