@@ -62,7 +62,7 @@ jobs:
         run: uv run --locked --python ${{ matrix.python }} pytest -q
 
   windows:
-    name: Windows (bridge tests, grove on ${{ matrix.python }})
+    name: Windows (bridge tests, grove notify on ${{ matrix.python }})
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
