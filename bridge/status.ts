@@ -19,6 +19,8 @@ export interface LiveStatus {
   modelName?: string;
   costUsd?: number;
   context?: { size?: number; pct?: number | null };
+  /** A session that ran through an account's own command (a gateway): the plan limits are the person's own account's, not its. */
+  gateway?: boolean;
   limits: { fiveHour?: Limit; sevenDay?: Limit; spend?: Limit & { usedUsd?: number; limitUsd?: number; period?: string } };
 }
 
@@ -78,6 +80,6 @@ export async function readLive(dir: string, sessionId: string | undefined): Prom
   const account = await readJson(join(dir, "account.json"));
   if (!own && !account) return null;
   const status: LiveStatus = own && typeof own === "object" ? { limits: {}, ...own } : { at: 0, limits: {} };
-  if (account && !status.limits?.fiveHour && !status.limits?.sevenDay) status.limits = { ...account, ...status.limits };
+  if (account && !status.gateway && !status.limits?.fiveHour && !status.limits?.sevenDay) status.limits = { ...account, ...status.limits };
   return status;
 }
