@@ -6589,6 +6589,14 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                     failover_log({"event": "refused", "target": label, "why": str(e)})
                 if "not switching" in str(e) or "Could not confirm" in str(e):
                     del state[key]  # nothing was touched: the next sweep may try again
+                else:
+                    try:   # the old pane still there and no new agent beside it: nothing moved (a herdr that cannot be read says nothing)
+                        found = _failover_panes(state[key])
+                        old = set(state[key].get("outPane") or [])
+                        if any(p["pane_id"] in old for p in found) and not any(p["agent"] == rule["to"] and p["pane_id"] not in old for p in found):
+                            del state[key]
+                    except HerdrError:
+                        pass
                 persist()  # else it stays "switching": the next sweep settles it from the panes
                 continue
             state[key].update(phase="failed-over", owner=rule["to"], at=now)

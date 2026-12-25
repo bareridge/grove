@@ -133,26 +133,25 @@ def test_a_pane_that_will_not_close_does_not_leave_the_new_split_pane_behind(sb,
     assert [p["pane_id"] for p in fakes.panes] == before
 
 
-def test_a_repeating_refusal_is_logged_once_until_its_reason_changes(sb, grove_mod, fakes, worktree_env, monkeypatch):
+@pytest.mark.parametrize("refused_close", [False, True])
+def test_a_repeating_pane_close_refusal_is_logged_once(sb, grove_mod, fakes, worktree_env, monkeypatch, refused_close):
     configure(sb, failover={"rules": [RULE]})
     limited(monkeypatch, grove_mod)
-    why = ["not switching: still open"]
-
-    def refuse(pane_id, label):
-        raise grove_mod.Fail(why[0])
-    monkeypatch.setattr(grove_mod, "confirm_pane_gone", refuse)
     real = grove_mod.herdr
-    monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: {} if a[:3] == ("pane", "close", "w1:p1") else real(*a, **k))  # the old pane stays
 
-    def refused():
-        return [e["why"] for e in grove_mod.failover_timeline() if e["event"] == "refused"]
-    sweep(grove_mod)
-    sweep(grove_mod)
-    assert refused() == ["not switching: still open"]
-    why[0] = "not switching: something else"
-    sweep(grove_mod)
-    sweep(grove_mod)
-    assert refused() == ["not switching: still open", "not switching: something else"]
+    def stuck(*args, **kw):   # the old pane stays, its close accepted without effect or refused
+        if args[:3] == ("pane", "close", "w1:p1"):
+            if refused_close:
+                raise grove_mod.HerdrError("busy", "pane busy")
+            return {}
+        return real(*args, **kw)
+    monkeypatch.setattr(grove_mod, "herdr", stuck)   # the real confirm_pane_gone runs
+    for _ in range(3):
+        res = sweep(grove_mod)
+        assert res["failedOver"] == [] and len(res["errors"]) <= 1
+    events = [e["event"] for e in grove_mod.failover_timeline()]
+    assert events == ["refused"]   # once: no "abandoned" and no second refusal
+    assert state(grove_mod) == {}
 
 
 def test_no_ping_pong_the_next_agent_limited_too_stops_with_one_notification(sb, grove_mod, fakes, worktree_env, monkeypatch):
@@ -685,8 +684,11 @@ def test_a_sweep_that_dies_in_the_middle_releases_the_lock_and_the_next_one_sett
         run_failover(grove_mod)
     assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
     assert grove_mod.failover_sweep_info()["at"] is not None   # it ended, however
-    (item,) = state(grove_mod).values()
-    assert item["phase"] == "switching"   # left for the next sweep to settle from the panes, as before
+    if crash == "fail":
+        assert state(grove_mod) == {}   # refused with the old agent still there and no new one: nothing moved
+    else:
+        (item,) = state(grove_mod).values()
+        assert item["phase"] == "switching"   # left for the next sweep to settle from the panes, as before
     monkeypatch.setattr(grove_mod, "switch_one", real)
     run_failover(grove_mod)   # the next one runs: nobody holds the lock
 
