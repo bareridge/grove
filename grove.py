@@ -4414,7 +4414,8 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
     mode = worktree_mode(repo, path, mode)
     step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else "")
          + (f", mode {mode}" if mode else ""))
-    brief = None
+    brief = wid = None
+    launched = False  # the agent's command has been given to herdr: from then on it may be running
     try:
         existing = herdr_workspaces(label)
         if existing:
@@ -4430,8 +4431,11 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         if prompt and re.search(r"[\r\n]", prompt):  # herdr refuses a multi-line argument: the agent reads it from a private file
             brief = STATE_DIR / "briefs" / f"open-{repo}-{path.name}.md"
             for old in brief.parent.glob("open-*.md"):  # earlier ones, long read
-                if time.time() - old.stat().st_mtime > 86400:
-                    old.unlink(missing_ok=True)
+                try:
+                    if time.time() - old.stat().st_mtime > 86400:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
             write_private(brief, prompt.rstrip() + "\n")
             prompt = f"Read your prompt at {brief} and follow it."
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
@@ -4449,6 +4453,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             command = spec["custom"]["command"]
             if not spec["custom"]["herdrKind"]:
                 # herdr knows no such kind: the pane's shell runs it, and herdr reports no state for it.
+                launched = True
                 herdr("pane", "run", pane, shell_line([*command, *agent_args]))
                 print(f"  {agent_kind} started there ({' '.join(command)}; herdr reports no state for it, so the board shows -)")
                 if not focus:
@@ -4456,6 +4461,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                 return True
             # herdr starts its kind's own program: the command's arguments go after it.
             agent_args = [*command[1:], *agent_args]
+        launched = True
         try:
             herdr("agent", "start", name, "--kind", herdr_start_kind(agent_kind), "--pane", pane,
                   *(["--", *agent_args] if agent_args else []), timeout=60)
@@ -4471,20 +4477,34 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                          f"look in workspace {wid} before trying again.")
                     return False
                 if not running:
-                    herdr("workspace", "close", wid)  # the one just made, with nothing in it
-                    if brief:
-                        brief.unlink(missing_ok=True)
-                    warn(f"herdr: {e}. The {agent_kind} did not start and the prompt was not sent; the workspace was closed.")
+                    herdr_discard(wid, brief, f"herdr: {e}. The {agent_kind} did not start and the prompt was not sent")
                     return False
                 note(f"  herdr: {e}, but the {agent_kind} did start (agent {name})" + (" with the prompt." if prompt else "."))
         if not focus:
             print(f"  Switch to it in the herdr sidebar, or: herdr workspace focus {wid}")
         return True
     except HerdrError as e:
-        if brief:
-            brief.unlink(missing_ok=True)
-        warn(f"herdr: {e}" + (". The prompt was not sent." if prompt else ""))
+        if launched and e.code == "cli":  # a timeout: the command may be running already
+            warn(f"herdr: {e}. It is unknown whether the prompt was sent (and whether the {agent_kind} started)"
+                 + (f": look in workspace {wid} before trying again." if wid else "."))
+        elif wid:
+            herdr_discard(wid, brief, f"herdr: {e}. Nothing was started and the prompt was not sent")
+        else:
+            if brief:
+                brief.unlink(missing_ok=True)
+            warn(f"herdr: {e}" + (". The prompt was not sent." if prompt else ""))
         return False
+
+
+def herdr_discard(wid: str, brief: Path | None, why: str) -> None:
+    """Close the workspace herdr_open just made, with nothing running in it, and drop the prompt file; say so."""
+    try:
+        herdr("workspace", "close", wid)
+        warn(f"{why}; the workspace was closed.")
+    except HerdrError as e:
+        warn(f"{why}; closing workspace {wid} failed too ({e}): close it yourself (herdr workspace close {wid}).")
+    if brief:
+        brief.unlink(missing_ok=True)
 
 
 def herdr_pane_runs_agent(pane_id: str) -> bool | None:
@@ -6918,6 +6938,8 @@ def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, fo
     try:
         herdr("pane", "send-text", pane["pane_id"], prompt)
     except HerdrError as e:
+        if e.code == "cli":  # a timeout or a broken call: the text may be in the pane already
+            raise Fail(f"herdr: {e}: it is unknown whether the prompt was sent: look in the pane before trying again.") from None
         raise Fail(f"herdr: {e}: nothing was sent.") from None
     try:
         herdr("pane", "send-keys", pane["pane_id"], "Enter")
