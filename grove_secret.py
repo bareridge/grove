@@ -241,12 +241,14 @@ def _box_key(shared: bytes, eph: bytes, recipient: bytes, request: str) -> bytes
 
 
 def pq_available() -> bool:
-    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here)."""
+    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here):
+    a build against an OpenSSL without it imports fine but fails to make a key, and then v1 is used."""
     if os.environ.get("GROVE_NO_PQ"):
         return False
     try:
-        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415, F401
-    except ImportError:
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+        mlkem.MLKEM768PrivateKey.generate()
+    except Exception:  # noqa: BLE001
         return False
     return True
 
