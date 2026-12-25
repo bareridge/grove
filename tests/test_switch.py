@@ -317,6 +317,21 @@ def test_cross_scope_warning_skipped_with_yes_or_non_tty(sb, repo, grove_mod, fa
     assert kind(started(fakes)) == "claude"
 
 
+def test_bulk_switch_stops_starting_sessions_once_its_time_is_spent(sb, repo, grove_mod, fakes, monkeypatch):
+    for n in ("One", "Two", "Three"):
+        sb.grove("new-quick", "demo", n)
+    fakes.workspaces = [{"workspace_id": f"w{i}", "label": f"quick-{n} (demo)"} for i, n in enumerate(("One", "Two", "Three"), 1)]
+    fakes.panes = [{"pane_id": f"w{i}:p1", "workspace_id": f"w{i}", "tab_id": f"w{i}:t1", "agent": "claude", "agent_status": "idle",
+                    "cwd": str(sb.dev / "demo" / f"quick-{n}")} for i, n in enumerate(("One", "Two", "Three"), 1)]
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "")
+    monkeypatch.setattr(grove_mod, "SWITCH_BULK_TIME", 0)   # the time is already spent after the first
+    with pytest.raises(grove_mod.Fail, match="2 left"):
+        run_switch(grove_mod, "--from", "claude", "--to", "opencode", "--yes")
+    assert sorted(p["agent"] for p in fakes.panes if p["agent"]) == ["claude", "claude", "opencode"]
+
+
 def test_bulk_switch_filters_by_from_scope_repo_and_limited(sb, repo, grove_mod, fakes, monkeypatch):
     sb.add_repo("personal-repo", scope="personal")
     sb.grove("new-quick", "demo", "One")

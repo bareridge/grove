@@ -5484,6 +5484,7 @@ def cmd_switch_agent(a) -> None:
 
 SWITCH_POLL_INTERVAL = 0.5
 SWITCH_SETTLE_TIMEOUT = 30.0
+SWITCH_BULK_TIME = 200.0   # seconds: a bulk switch starts no further session after this (the bridge ends it at 300), the rest is said
 
 
 def desk_state_dir() -> Path:
@@ -6205,7 +6206,11 @@ def cmd_switch(a) -> None:
         candidates.sort(key=lambda c: c[0])
         switched, cancelled, failed = 0, 0, []
         deferred_close: list[str] = []
+        began, left = time.monotonic(), 0
         for _, c_kind, c_repo, c_path in candidates:
+            if switched + cancelled + len(failed) and time.monotonic() - began > SWITCH_BULK_TIME:
+                left += 1
+                continue
             try:
                 res = switch_one(c_kind, c_repo, c_path, to_kind, asked_account=a.account, model=a.model,
                                  yes=a.yes, wait=wait, budget=budget, expected_from=from_kind,
@@ -6220,6 +6225,8 @@ def cmd_switch(a) -> None:
                 label = f"{c_repo}/{c_path.name}" if c_repo else "desk"
                 warn(f"  {label}: {e}")
                 failed.append((label, str(e)))
+        if left:
+            failed.append(("bulk switch", f"out of time, {left} left: run it again for them"))
         ok(f"Bulk switch complete: {switched} switched, {cancelled} cancelled, {len(failed)} failed.")
         if deferred_close:
             sys.stdout.flush()
