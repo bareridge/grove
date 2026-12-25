@@ -310,6 +310,16 @@ def test_update_edge_with_an_untagged_head_does_not_go_back_to_an_old_tag(sb):
     assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.4-edge.5"
 
 
+def test_update_stable_still_goes_back_from_an_edge_build(sb):
+    """GH-188: the stay-put rule is for the edge channel; stable moves back to the newest release."""
+    pack, engine, _ = _channel_world(sb, {"channel": "stable"})
+    _run_script(sb, engine / "grove.py", "update", "--to", "v1.2.2-edge.10")
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2-edge.10"
+    r = _run_script(sb, engine / "grove.py", "update")
+    assert "Already up to date" not in r.stdout, r.stdout
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.1"
+
+
 def test_update_check_is_read_only(sb):
     pack, engine, _ = _channel_world(sb, {"channel": "stable"})
     r = _run_script(sb, engine / "grove.py", "update", "--check")
