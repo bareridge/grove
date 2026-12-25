@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -203,6 +204,7 @@ def test_arguments_of_the_command_are_never_printed(sb, repo, grove_mod, fakes, 
     assert KEY not in str(e.value)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Antigravity's isolation (bwrap) is Linux only")
 def test_a_command_account_may_keep_its_own_state_folder_under_bwrap(sb, repo, grove_mod, fakes, bash_shell):
     fake_agy(sb)
     wrapper(sb)
@@ -432,9 +434,10 @@ def test_restart_agent_refuses_before_it_touches_the_pane(sb, grove_mod, fakes, 
 
 
 def restart_setup(sb, grove_mod, monkeypatch, **extra):
-    configure(sb, accounts={"client": {"agent": "agy", "command": "agy-gateway", "isolate": "agy-state", **extra}, "default": {}},
+    state = sb.root / "gw-state"   # the command's own folder (its "state"), so a restart may continue in it: no bwrap, any OS
+    state.mkdir()
+    configure(sb, accounts={"client": {"agent": "agy", "command": "agy-gateway", "state": str(state), **extra}, "default": {}},
               accountFor={"repos": {"demo": "client"}})
-    fake_program(sb, "bwrap", "true\n")
     monkeypatch.setenv("SHELL", shutil.which("bash"))
     monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
     monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
@@ -530,6 +533,7 @@ def trusted(settings) -> list:
     return json.loads(settings.read_text(encoding="utf-8")).get("trustedWorkspaces", []) if settings.exists() else []
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Antigravity's isolation (bwrap) is Linux only")
 def test_an_agy_state_account_is_trusted_in_its_own_settings_not_the_persons(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
     monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
     configure(sb, accounts={"org": {"agent": "agy", "isolate": "agy-state"}, "default": {}}, accountFor={"repos": {"demo": "org"}})
