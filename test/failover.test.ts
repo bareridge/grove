@@ -1,7 +1,7 @@
 // The bridge's failover timer: it asks grove, it does not decide. A grove with no "failover" costs one
 // status read; one already sweeping is left alone; a sweep is never cut short; a failing grove is said once.
 import { describe, expect, test } from "bun:test";
-import { failoverConfigFromEnv, startFailover } from "../bridge/failover";
+import { failoverConfigFromEnv, scopeArgs, startFailover, type Launch } from "../bridge/failover";
 
 type Script = { rules?: unknown[]; running?: boolean; status?: string; sweep?: string | Error };
 function fakeGrove(s: Script = {}) {
@@ -18,9 +18,12 @@ function fakeGrove(s: Script = {}) {
   return { s, run, calls, sweeps: () => calls.filter((c) => !c.args.includes("--status")) };
 }
 
+// The sweep goes through the grove's own run here (the real launcher uses systemd-run where there is one).
+const viaRun: Launch = (e, args) => e.run(args, { timeoutMs: 60 * 60_000 });
+
 function start(g: ReturnType<typeof fakeGrove>[], cfg = { seconds: 3600 }) {
   const logs: string[] = [];
-  const t = startFailover({ entries: g.map((x, i) => ({ spec: { id: `g${i}` }, run: x.run }) as any) }, cfg, (l) => logs.push(l));
+  const t = startFailover({ entries: g.map((x, i) => ({ spec: { id: `g${i}`, command: ["grove"] }, run: x.run }) as any) }, cfg, (l) => logs.push(l), viaRun);
   return { t, logs };
 }
 
@@ -110,6 +113,11 @@ describe("the failover timer", () => {
     release();
     await first;
     expect(g.sweeps().length).toBe(1);
+  });
+
+  test("a sweep is started in a scope outside the caller's cgroup, with the grove's own command", () => {
+    expect(scopeArgs(["grove", "failover", "--json"])).toEqual(["--user", "--scope", "--quiet", "--collect", "--", "grove", "failover", "--json"]);
+    expect(scopeArgs(["uv", "run", "grove", "failover"]).slice(4)).toEqual(["--", "uv", "run", "grove", "failover"]);
   });
 
   test("off by GM_FAILOVER=off, and never faster than every 15 seconds", async () => {
