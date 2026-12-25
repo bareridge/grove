@@ -597,3 +597,98 @@ def test_only_a_claude_pane_gives_a_session_to_resume(sb, grove_mod, fakes, work
     assert grove_mod.claude_session_there("not-an-id", None) is False
     assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "claude") is not None
     assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "agy") is None
+
+
+# --- one sweep at a time, and what --status says about who sweeps (GH-212) ---
+
+def run_failover(g, *args):
+    g.cmd_failover(g.parser().parse_args(["failover", *args]))
+
+
+def test_a_sweep_while_another_holds_the_lock_does_nothing(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import os
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(str(os.getpid()), encoding="utf-8")   # a live process holds it
+    run_failover(grove_mod, "--json")
+    assert json.loads(capsys.readouterr().out) == {"busy": True}
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+    assert state(grove_mod) == {}
+    assert lock.read_text(encoding="utf-8") == str(os.getpid())   # not taken over, not removed
+
+
+def test_a_lock_left_by_a_dead_sweep_is_taken_over(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import subprocess, sys
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True).stdout.strip()
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(dead, encoding="utf-8")
+    run_failover(grove_mod)
+    assert "demo/PROJ-5-Thing" in capsys.readouterr().out
+    assert kind(started(fakes)) == "agy"
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("crash", ["fail", "interrupt"])
+def test_a_sweep_that_dies_in_the_middle_releases_the_lock_and_the_next_one_settles(sb, grove_mod, fakes, worktree_env, monkeypatch, crash):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.switch_one
+    def boom(*a, **kw):
+        raise (grove_mod.Fail("herdr: gone") if crash == "fail" else KeyboardInterrupt())
+    monkeypatch.setattr(grove_mod, "switch_one", boom)
+    with pytest.raises((grove_mod.Fail, KeyboardInterrupt)):
+        run_failover(grove_mod)
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert grove_mod.failover_sweep_info()["at"] is not None   # it ended, however
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "switching"   # left for the next sweep to settle from the panes, as before
+    monkeypatch.setattr(grove_mod, "switch_one", real)
+    run_failover(grove_mod)   # the next one runs: nobody holds the lock
+
+
+def test_status_says_whether_something_sweeps_and_when_it_last_did(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import os, time as _t
+    configure(sb, failover={"rules": [RULE]})
+    run_failover(grove_mod, "--status")
+    seen = capsys.readouterr()
+    assert "No sweep has run" in seen.out + seen.err
+    limited(monkeypatch, grove_mod)
+    run_failover(grove_mod)
+    capsys.readouterr()
+    run_failover(grove_mod, "--status", "--json")
+    sweep_info = json.loads(capsys.readouterr().out)["sweep"]
+    assert sweep_info["running"] is False and abs(sweep_info["at"] - _t.time()) < 60
+    # a sweep running now
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    assert grove_mod.failover_sweep_info()["running"] is True
+    lock.unlink()
+    # one that ended long ago is said to look abandoned
+    (grove_mod.STATE_DIR / "failover-sweep.json").write_text(json.dumps({"at": _t.time() - 3600}), encoding="utf-8")
+    assert grove_mod.failover_sweep_info()["at"] < _t.time() - 3000
+    (grove_mod.STATE_DIR / "failover-sweep.json").write_text("not json", encoding="utf-8")
+    assert grove_mod.failover_sweep_info() == {"running": False, "pid": None, "at": None, "watch": False}
+
+
+def test_a_dry_run_takes_no_lock_and_records_no_sweep(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    run_failover(grove_mod, "--dry-run")
+    assert not (grove_mod.STATE_DIR / "failover-sweep.json").exists()
+    assert not (grove_mod.STATE_DIR / "locks").exists()
+
+
+def test_an_unreadable_herdr_ends_the_sweep_releases_the_lock_and_moves_nothing(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    herdr_down_after(grove_mod, monkeypatch, 0)
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        run_failover(grove_mod)
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert state(grove_mod) == {}

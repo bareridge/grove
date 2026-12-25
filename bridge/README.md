@@ -292,6 +292,15 @@ It fails safe: a grove without `grove schedule` is asked again only every 30 min
 | `GM_SCHEDULES` | on | `off` is the kill switch: no extension, nothing ticks |
 | `GM_SCHEDULES_SECONDS` | `120` | Seconds between looks (at least 15): also how often triggers are asked of GitHub |
 
+## Failover
+
+Not an extension, no messages: a timer in `bridge/failover.ts`. Every `GM_FAILOVER_SECONDS` it asks each grove `grove failover --status --json` and, when that grove's `config.json` has `"failover"` and nothing else is sweeping, runs `grove failover` (one sweep). grove decides everything and takes its own lock, so a `grove failover --watch` on the same machine never runs at the same time. A grove without `"failover"` costs one status read per interval. A sweep is never cut short by the bridge stopping or restarting; one that is cut short is settled by the next from the panes.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GM_FAILOVER` | on | `off` is the kill switch: nothing is swept by this bridge |
+| `GM_FAILOVER_SECONDS` | `60` | Seconds between sweeps (at least 15) |
+
 ## Turn diffs
 
 The `diff` extension answers `diff.get` with what an agent's turn changed in its worktree, for review on the phone: a bounded unified diff per file, against the state when the turn began or against the repo's default branch. It notes a git tree of the worktree (a throwaway index; the repo's own index, refs and files are never touched) when a pane's agent starts working, and only ever reads the worktree of a pane on a grove's board. The messages are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#turn-diffs).

@@ -6183,6 +6183,7 @@ def cmd_switch(a) -> None:
 # a crash leaves "switching" for the next sweep to settle from the panes);
 # ~/.grove/failover-log.jsonl is the timeline, one line per move.
 
+FAILOVER_SWEEP = "failover-sweep.json"   # when the last sweep ended, and by what ({at, pid, watch})
 FAILOVER_STATE = "failover.json"
 FAILOVER_LOG = "failover-log.jsonl"
 FAILOVER_HAND_BACK_AFTER = 300  # minutes: a 5-hour usage window
@@ -6512,13 +6513,59 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
     return res
 
 
+class SweepBusy(Exception):
+    """Another sweep holds the lock: this one does not run (never two at once)."""
+
+
+def failover_sweep_info() -> dict:
+    """Whether a sweep runs now and when the last one ended: {"running", "pid", "at", "watch"} (at None: none yet)."""
+    lock = STATE_DIR / "locks" / "failover.lock"
+    pid = _read_lock_pid(lock)
+    try:
+        last = read_json(STATE_DIR / FAILOVER_SWEEP)
+    except Exception:  # noqa: BLE001 - no such file, or not JSON: no sweep known
+        last = {}
+    last = last if isinstance(last, dict) else {}
+    at = last.get("at")
+    return {"running": bool(pid) and _pid_alive(pid), "pid": pid or None,
+            "at": at if isinstance(at, (int, float)) and not isinstance(at, bool) else None, "watch": last.get("watch") is True}
+
+
+def failover_sweep_once(a) -> dict | None:
+    """One sweep under the lock (None when another sweep holds it), and a note of when it ended. A dry run
+    touches nothing, so it takes no lock."""
+    if a.dry_run:
+        return failover_sweep(dry_run=True)
+    busy = lambda pid: f"A failover sweep is already running (process {pid})."  # noqa: E731
+    try:
+        with pid_lock(STATE_DIR / "locks" / "failover.lock", busy, fail=SweepBusy):
+            try:
+                return failover_sweep()
+            finally:
+                try:   # the sweep ended, however it ended: someone is running failover
+                    write_private(STATE_DIR / FAILOVER_SWEEP, json.dumps({"at": time.time(), "pid": os.getpid(), "watch": bool(a.watch)}))
+                except OSError:
+                    pass
+    except SweepBusy:
+        return None
+
+
 def cmd_failover(a) -> None:
     """grove failover [--watch] [--interval S] [--dry-run] [--status] [--json]."""
     if a.status:
-        state, log = failover_state(), failover_timeline()
+        state, log, sweep = failover_state(), failover_timeline(), failover_sweep_info()
         if a.json:
-            print(json.dumps({"rules": failover_rules(), "worktrees": state, "timeline": log}, indent=1))
+            print(json.dumps({"rules": failover_rules(), "worktrees": state, "timeline": log, "sweep": sweep}, indent=1))
             return
+        if sweep["running"]:
+            note(f"A sweep is running now (process {sweep['pid']}).")
+        elif sweep["at"] is None:
+            note("No sweep has run: nothing runs failover. Run the bridge on this machine, or grove failover --watch.")
+        else:
+            age = time.time() - sweep["at"]
+            note(f"The last sweep ended {age_text(age)} ago" + (" (grove failover --watch)." if sweep["watch"] else "."))
+            if age > 600:
+                warn("  Over 10 minutes ago: nothing seems to be sweeping now. Is the bridge or grove failover --watch running?")
         if not state and not log:
             note("No failovers recorded.")
         for i in state.values():
@@ -6531,11 +6578,20 @@ def cmd_failover(a) -> None:
     interval = max(5.0, a.interval)
     while True:
         try:
-            res = failover_sweep(dry_run=a.dry_run)
+            res = failover_sweep_once(a)
         except (Fail, HerdrError) as e:
             if not a.watch:
                 raise
             warn(f"failover: {e}; trying again in {interval:g}s.")   # a herdr restart does not end the watch
+            time.sleep(interval)
+            continue
+        if res is None:
+            if a.json:
+                print(json.dumps({"busy": True}), flush=True)
+            else:
+                note("Another sweep is running: this one is skipped.")
+            if not a.watch:
+                return
             time.sleep(interval)
             continue
         if a.json:

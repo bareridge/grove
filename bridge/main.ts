@@ -3,6 +3,7 @@
 // only imported when it is on, so a bridge for the Grove TUI alone never loads it.
 import { join } from "node:path";
 import type { ExtensionFactory } from "./extension";
+import { failoverConfigFromEnv, startFailover } from "./failover";
 import { configFromEnv, startBridge } from "./server";
 import { CHANNEL_BRANCH, checkForUpdate, currentChannel, currentVersion, respawn } from "./update";
 
@@ -102,8 +103,11 @@ cfg.extensions = extensions;
 
 const b = startBridge(cfg);
 await b.ready;
+// `grove failover` on a timer, when config.json has "failover" (GM_FAILOVER=off turns it off). A sweep still running
+// when the bridge stops is left to finish: grove's lock keeps the next one away.
+const failover = startFailover(b.groves, failoverConfigFromEnv(env), (l) => console.log(l));
 // A stop from the supervisor or a Ctrl-C still saves the usage counts the debounce was holding.
-for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { b.stop(); process.exit(0); });
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { failover.stop(); b.stop(); process.exit(0); });
 const onUpdated = (r: Extract<Awaited<ReturnType<typeof checkForUpdate>>, { updated: true }>) => {
   console.log(`updated ${r.from} -> ${r.to} (${r.files.length} files)${r.restart ? ", restarting" : ""}`);
   b.setVersion(r.to);
@@ -111,6 +115,7 @@ const onUpdated = (r: Extract<Awaited<ReturnType<typeof checkForUpdate>>, { upda
   // Under a supervisor (systemd, the Windows launcher's loop) exiting is enough; otherwise
   // start ourselves again, detached, with nothing watching it and its output going nowhere.
   setTimeout(() => {
+    failover.stop();
     b.stop();
     if (env.GM_SUPERVISED !== "1") respawn();
     process.exit(0);
