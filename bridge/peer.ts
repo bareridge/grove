@@ -263,7 +263,7 @@ export function restrictToUser(path: string) {
  * A request may add `"sign":true`: every line answered is then `{"rep":"<the line as a string>","mac":HMAC(token,"reply\nsn\nrep")}`, so a
  * client that cannot afford a forged answer (an approval, a secret) checks it too. Without it the lines are as the Unix socket's.
  */
-export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string }): { stop(): void } {
+export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string; /** Tests make locking the file down fail. */ lock?: (path: string) => void }): { stop(): void } {
   const token = randomBytes(32).toString("hex");
   const mac = (...parts: string[]) => createHmac("sha256", token).update(parts.join("\n")).digest("hex");
   const same = (a: unknown, b: string) => typeof a === "string" && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -299,7 +299,7 @@ export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "l
   const server = serveLines({ ...o, handle, maxLine: (o.maxLine ?? 8192) * 2 }, { hostname: "127.0.0.1", port: 0 });
   try {
     writeFileSync(o.file, "", { mode: 0o600 });
-    restrictToUser(o.file); // the token goes in only once nobody else can read the file
+    (o.lock ?? restrictToUser)(o.file); // the token goes in only once nobody else can read the file; if that fails there is no listener at all
     writeFileSync(o.file, JSON.stringify({ port: server.port, token, pid: process.pid }));
   } catch (e) {
     server.stop(true);

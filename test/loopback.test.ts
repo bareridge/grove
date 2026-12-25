@@ -116,6 +116,21 @@ describe("the loopback listener", () => {
     expect(JSON.parse(readFileSync(file, "utf8")).port).toBe(info.port);
   });
 
+  test("when the file cannot be locked down there is no listener and no file: never a weaker way in", async () => {
+    const f = loopbackFile(join(root, "unlocked", "u.sock"));
+    expect(() =>
+      listenLoopback({
+        file: f,
+        name: "u",
+        handle: async () => ({ ok: true }),
+        lock: () => {
+          throw new Error("icacls failed: made up");
+        },
+      }),
+    ).toThrow("icacls failed");
+    expect(() => readFileSync(f)).toThrow();
+  });
+
   test("stopping removes the file", () => {
     const f = loopbackFile(join(root, "other", "x.sock"));
     const o = listenLoopback({ file: f, name: "x", handle: async () => ({ ok: true }) });
