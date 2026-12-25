@@ -2503,6 +2503,17 @@ def gh_json(args: list[str], cwd: Path | None = None) -> tuple[dict | None, str]
         return None, "unreadable gh output"
 
 
+def mark_not_run(slug: str, rollup: list[dict] | None) -> None:
+    """Marks "notRun" each cancelled check run whose Actions job ran no step (no runner picked it up: a cancel after about 15
+    minutes, not a verdict on the code). One that ran a step (a timeout), or that gh cannot say, stays the failure it is."""
+    for c in rollup or []:
+        job = re.search(r"/actions/runs/\d+/job/(\d+)", c.get("detailsUrl") or "")
+        if c.get("conclusion") == "CANCELLED" and job:
+            got, _ = gh_json(["api", f"repos/{slug}/actions/jobs/{job[1]}"])
+            if isinstance(got, dict) and got.get("steps") == []:
+                c["notRun"] = True
+
+
 def close_issue(slug: str, key: str, prs: list[str], merged: bool) -> None:
     """After remove (a ticket): the PR's "Closes #N" normally closed the issue when it
     merged. If it is still open, close it, unless the branch was not merged
@@ -9036,8 +9047,12 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         got, why = gh_json(["pr", "view", n, "-R", where, "--json", pr_fields], cwd=base)
         if got is None:
             raise Fail(f"Cannot read PR #{n} of {a.repo} ({why}).")
+        mark_not_run(where, got.get("statusCheckRollup"))
         return got
     pr = read_pr()
+    not_run = [c.get("name") or "a job" for c in pr.get("statusCheckRollup") or [] if c.get("notRun")]
+    if not_run:  # no runner picked these up: CI is incomplete, so nothing is approved or objected to until they run (rerun them)
+        raise Fail(f"PR #{n}: CI is incomplete, not reviewed: not run (cancelled with no step run): {', '.join(not_run)}. Rerun them; the review follows once CI has finished.")
     fork = bool(pr.get("isCrossRepository"))  # an outside fork: read-only review, nothing of it is installed or run on this host
     tiers = policy(find_repo(a.repo))["autoReviewTiers"]
     # With the tiers on, nothing is installed until the mode is full: a light review reads a diff, and an install runs the PR's scripts.
@@ -9911,7 +9926,9 @@ def pr_checks(pr: dict) -> tuple[int, int, int]:
     passed = failed = pending = 0
     for c in pr.get("statusCheckRollup") or []:
         result = (c.get("conclusion") or "") if c.get("__typename") != "StatusContext" else (c.get("state") or "")
-        if result in CHECK_PASS:
+        if c.get("notRun"):  # cancelled with no step run (mark_not_run): not a verdict, CI has not finished
+            pending += 1
+        elif result in CHECK_PASS:
             passed += 1
         elif result in CHECK_FAIL:
             failed += 1

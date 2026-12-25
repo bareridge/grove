@@ -828,7 +828,10 @@ def ci_summary(rollup: list[dict] | None) -> tuple[str, str]:
     for c in rollup or []:
         status = (c.get("state") if c.get("__typename") == "StatusContext" else c.get("conclusion")) or ""
         name = c.get("name") or c.get("context") or "check"
-        if status in CI_PASS:
+        if c.get("notRun"):  # cancelled with no step run: no runner picked it up, so nothing was checked
+            pending += 1
+            lines.append(f"- {name}: not run (cancelled before any step ran); not a failure of the code")
+        elif status in CI_PASS:
             lines.append(f"- {name}: passed")
         elif status in CI_FAIL:
             red += 1

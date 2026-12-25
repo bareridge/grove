@@ -2071,3 +2071,39 @@ def test_restate_sha_checks_any_verdict_line(text):
 def test_restate_sha_is_not_tripped_by_prose_that_mentions_a_commit():
     for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean.", "Changes at abc1234 are small.", "Approved at abc1234 by nobody yet, see below.", "Verdict: see abc1234 for the earlier review"):
         assert gr.restate_sha(prose + "\nbody", HEAD40) == HEAD40
+
+
+# --- a CI job no runner picked up is not a failure of the code (GH-187) -------------------
+
+# The shape seen on edge: "suite complete (macos-latest)" cancelled after 15 minutes, no step run.
+NOT_RUN = {"__typename": "CheckRun", "name": "suite complete (macos-latest)", "conclusion": "CANCELLED",
+           "detailsUrl": "https://github.com/o/r/actions/runs/55/job/777"}
+RAN = {**NOT_RUN, "name": "suite complete (ubuntu-latest)", "detailsUrl": "https://github.com/o/r/actions/runs/55/job/778"}
+OK = {"__typename": "CheckRun", "name": "lint", "conclusion": "SUCCESS"}
+
+
+def test_a_cancelled_job_that_ran_no_step_is_not_run_not_failed(grove_mod, monkeypatch):
+    # 777 is the real job that never started (run 51703164116, attempt 1) as the jobs API returned it
+    jobs = {"/actions/jobs/777": {"id": 159833883088, "status": "completed", "conclusion": "cancelled", "runner_id": None, "runner_name": "", "steps": []}, "/actions/jobs/778": {"steps": [{"name": "Set up job", "conclusion": "success"}]}}
+    monkeypatch.setattr(grove_mod, "gh_json", lambda args, cwd=None: (jobs[args[1][args[1].index("/actions"):]], ""))
+    rollup = [OK, dict(NOT_RUN), dict(RAN)]
+    grove_mod.mark_not_run("o/r", rollup)
+    assert [c.get("notRun") for c in rollup] == [None, True, None]  # a timeout that ran steps stays a failure
+    assert grove_mod.pr_checks({"statusCheckRollup": [OK, rollup[1]]}) == (1, 0, 1)  # waits, as for pending CI
+    assert grove_mod.pr_checks({"statusCheckRollup": [OK, rollup[2]]}) == (1, 1, 0)
+    state, text = gr.ci_summary([OK, rollup[1]])
+    assert state == "pending" and "not run" in text and "FAILED" not in text
+    assert gr.ci_summary([OK, rollup[2]])[0] == "red"
+    assert gr.ci_summary([rollup[1], rollup[2]])[0] == "red"  # a real failure still shows
+    assert not gr.ci_all_succeeded([OK, rollup[1]])
+
+
+def test_review_is_not_made_while_a_job_has_not_run(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[OK, dict(NOT_RUN)])
+    (sb.bin / "jobs.json").write_text(json.dumps({"777": {"steps": []}}), encoding="utf-8")
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not run" in r.err and "suite complete (macos-latest)" in r.err
+    assert "**grove review" not in r.text and not (sb.bin / "posted.md").exists()
