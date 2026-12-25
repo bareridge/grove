@@ -664,28 +664,20 @@ export class Notifier {
       await mkdir(this.o.dir, { recursive: true, mode: 0o700 });
       await writeFile(tmp, JSON.stringify(this.kept), { mode: 0o600 });
       if (this.stopped) return void unlinkSync(tmp); // not a stale list over the one stop() wrote
-      this.renaming = rev;
-      await rename(tmp, path);
+      renameSync(tmp, path); // not awaited: no rename is ever under way while stop() runs, and none is left to finish after it
       this.savedRev = Math.max(this.savedRev, rev);
     } catch (e: any) {
       this.o.log?.(`notify: couldn't save the agent messages: ${e?.message ?? e}`);
-    } finally {
-      this.renaming = 0;
     }
   }
 
   private keptRev = 0;
   private savedRev = 0;
-  /** The kept list's revision being renamed right now (0: none). */
-  private renaming = 0;
   private stopped = false;
 
-  /**
-   * For stop(): writes the kept list if the last save hasn't (or isn't about to) put it in place.
-   * A rename already under way with the current list is left alone: a second one over it fails on Windows.
-   */
+  /** For stop(): writes the kept list if the last save hasn't put it in place. */
   private flushKeptSync() {
-    if (this.savedRev >= this.keptRev || this.renaming === this.keptRev) return;
+    if (this.savedRev >= this.keptRev) return;
     const path = join(this.o.dir, KEPT_FILE);
     const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`;
     try {
