@@ -546,3 +546,420 @@ def test_a_claude_to_claude_hand_back_is_settled_by_the_outgoing_pane_before_and
     monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("settling does not switch"))
     sweep(grove_mod, now=1000.0 + 3602)                  # after: the old pane is gone and a claude runs
     assert next(iter(state(grove_mod).values()))["phase"] == "returned"
+
+
+def _failed_over(sb, g, fakes, monkeypatch, with_transcript):
+    from test_switch_agent import transcript
+    if with_transcript:
+        transcript(sb, sb.dev / "demo" / "PROJ-5-Thing", [("user", "Build it."), ("assistant", "Done half.")])
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1}]})
+    limited(monkeypatch, g)
+    sweep(g, now=1000.0)
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(g, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+
+
+def test_hand_back_resumes_the_first_conversation_with_a_one_line_prompt(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    from test_switch_agent import SESSION
+    _failed_over(sb, grove_mod, fakes, monkeypatch, True)
+    (item,) = state(grove_mod).values()
+    assert item["session"] == SESSION   # recorded at the failover, from the outgoing pane
+    assert sweep(grove_mod, now=1000.0 + 120)["handedBack"] == ["demo/PROJ-5-Thing"]
+    call = started(fakes)
+    assert kind(call) == "claude"
+    assert call[call.index("--resume") + 1] == SESSION
+    assert "handoff.md" in call[-1] and "\n" not in call[-1]
+    assert grove_mod.failover_timeline()[-1]["resumed"] is True
+
+
+def test_hand_back_without_the_old_transcript_starts_a_fresh_session(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    _failed_over(sb, grove_mod, fakes, monkeypatch, False)
+    assert sweep(grove_mod, now=1000.0 + 120)["handedBack"] == ["demo/PROJ-5-Thing"]
+    call = started(fakes)
+    assert kind(call) == "claude" and "--resume" not in call
+    assert call[-1].startswith("Read ") and "handoff.md" in call[-1]
+    assert grove_mod.failover_timeline()[-1]["resumed"] is False
+
+
+def test_a_session_id_that_is_not_one_is_never_passed_to_resume(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    _failed_over(sb, grove_mod, fakes, monkeypatch, True)
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["session"] = "--dangerously-skip-permissions"
+    grove_mod.save_failover_state(items)
+    sweep(grove_mod, now=1000.0 + 120)
+    assert "--resume" not in started(fakes)
+
+
+def test_only_a_claude_pane_gives_a_session_to_resume(sb, grove_mod, fakes, worktree_env):
+    spaces = [{"workspace_id": "w1", "label": "PROJ-5-Thing (demo)"}]
+    assert grove_mod.claude_session_there("not-an-id", None) is False
+    assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "claude") is not None
+    assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "agy") is None
+
+
+# --- one sweep at a time, and what --status says about who sweeps (GH-212) ---
+
+def run_failover(g, *args):
+    g.cmd_failover(g.parser().parse_args(["failover", *args]))
+
+
+def test_a_sweep_while_another_holds_the_lock_does_nothing(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import os
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(str(os.getpid()), encoding="utf-8")   # a live process holds it
+    run_failover(grove_mod, "--json")
+    assert json.loads(capsys.readouterr().out) == {"busy": True}
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+    assert state(grove_mod) == {}
+    assert lock.read_text(encoding="utf-8") == str(os.getpid())   # not taken over, not removed
+
+
+def test_a_lock_left_by_a_dead_sweep_is_taken_over(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import subprocess, sys
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True).stdout.strip()
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(dead, encoding="utf-8")
+    run_failover(grove_mod)
+    assert "demo/PROJ-5-Thing" in capsys.readouterr().out
+    assert kind(started(fakes)) == "agy"
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("crash", ["fail", "interrupt"])
+def test_a_sweep_that_dies_in_the_middle_releases_the_lock_and_the_next_one_settles(sb, grove_mod, fakes, worktree_env, monkeypatch, crash):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.switch_one
+    def boom(*a, **kw):
+        raise (grove_mod.Fail("herdr: gone") if crash == "fail" else KeyboardInterrupt())
+    monkeypatch.setattr(grove_mod, "switch_one", boom)
+    with pytest.raises((grove_mod.Fail, KeyboardInterrupt)):
+        run_failover(grove_mod)
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert grove_mod.failover_sweep_info()["at"] is not None   # it ended, however
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "switching"   # left for the next sweep to settle from the panes, as before
+    monkeypatch.setattr(grove_mod, "switch_one", real)
+    run_failover(grove_mod)   # the next one runs: nobody holds the lock
+
+
+def test_status_says_whether_something_sweeps_and_when_it_last_did(sb, grove_mod, fakes, worktree_env, monkeypatch, capsys):
+    import os, time as _t
+    configure(sb, failover={"rules": [RULE]})
+    run_failover(grove_mod, "--status")
+    seen = capsys.readouterr()
+    assert "No sweep has run" in seen.out + seen.err
+    limited(monkeypatch, grove_mod)
+    run_failover(grove_mod)
+    capsys.readouterr()
+    run_failover(grove_mod, "--status", "--json")
+    sweep_info = json.loads(capsys.readouterr().out)["sweep"]
+    assert sweep_info["running"] is False and abs(sweep_info["at"] - _t.time()) < 60
+    # a sweep running now
+    lock = grove_mod.STATE_DIR / "locks" / "failover.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    assert grove_mod.failover_sweep_info()["running"] is True
+    lock.unlink()
+    # one that ended long ago is said to look abandoned
+    (grove_mod.STATE_DIR / "failover-sweep.json").write_text(json.dumps({"at": _t.time() - 3600}), encoding="utf-8")
+    assert grove_mod.failover_sweep_info()["at"] < _t.time() - 3000
+    (grove_mod.STATE_DIR / "failover-sweep.json").write_text("not json", encoding="utf-8")
+    assert grove_mod.failover_sweep_info() == {"running": False, "pid": None, "at": None, "watch": False}
+
+
+def test_a_dry_run_takes_no_lock_and_records_no_sweep(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    run_failover(grove_mod, "--dry-run")
+    assert not (grove_mod.STATE_DIR / "failover-sweep.json").exists()
+    assert not (grove_mod.STATE_DIR / "locks").exists()
+
+
+def test_an_unreadable_herdr_ends_the_sweep_releases_the_lock_and_moves_nothing(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    herdr_down_after(grove_mod, monkeypatch, 0)
+    with pytest.raises(grove_mod.Fail, match="herdr"):
+        run_failover(grove_mod)
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert state(grove_mod) == {}
+
+
+# --- notifications: one per move and per hand-back, when the rule says "notify": true (GH-212) ---
+
+def test_notify_is_true_or_false_and_off_by_default(sb, grove_mod):
+    configure(sb, failover={"rules": [{**RULE, "notify": "yes"}]})
+    with pytest.raises(grove_mod.Fail, match='"notify" is true or false'):
+        grove_mod.failover_rules()
+    configure(sb, failover={"rules": [RULE]})
+    assert grove_mod.failover_rules()[0]["notify"] is False
+
+
+def test_one_notification_per_move_and_per_hand_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append((t, b)))
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    sweep(grove_mod, now=1000.0)
+    assert len(sent) == 1 and "moved to" in sent[0][0] and "demo/PROJ-5-Thing" in sent[0][0]
+    sweep(grove_mod, now=1000.0)   # nothing new: no second one
+    assert len(sent) == 1
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1000.0 + 120)
+    assert len(sent) == 2 and "back on" in sent[1][0]
+    assert all("secret" not in t.lower() + b.lower() for t, b in sent)
+
+
+def test_no_notification_unless_the_rule_asks(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1}]})
+    limited(monkeypatch, grove_mod)
+    sweep(grove_mod, now=1000.0)
+    assert sent == []
+
+
+def test_a_notification_that_fails_never_stops_the_sweep_or_undoes_the_move(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [{**RULE, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    monkeypatch.setattr(grove_mod, "notify_module", lambda: (_ for _ in ()).throw(RuntimeError("no phone")))
+    assert sweep(grove_mod, now=1000.0)["failedOver"] == ["demo/PROJ-5-Thing"]
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+
+
+def test_a_move_cut_short_and_settled_later_is_notified_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    configure(sb, failover={"rules": [{**RULE, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.switch_one
+    def crash(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(grove_mod, "switch_one", crash)
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0)
+    assert sent == []
+    monkeypatch.setattr(grove_mod, "switch_one", real)
+    # it died after agy had started and the old pane closed: the panes say agy has it
+    fakes.panes[:] = [{"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "agy", "agent_status": "idle", "cwd": str(worktree_env)}]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1100.0)
+    sweep(grove_mod, now=1200.0)
+    assert len(sent) == 1 and "moved to" in sent[0]
+
+
+# --- a cut-short move with nobody running is finished once; hand-back follows a known reset (GH-212) ---
+
+def _cut_short_failover(sb, g, fakes, monkeypatch, rule=None):
+    """A failover that died after the old pane closed and before the new agent started: handoff.md is written, no agent runs."""
+    import time as _t
+    configure(sb, failover={"rules": [{**RULE, **(rule or {})}]})
+    limited(monkeypatch, g)
+    real = g._start_switched_agent
+    monkeypatch.setattr(g, "_start_switched_agent", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(g, now=_t.time())
+    monkeypatch.setattr(g, "_start_switched_agent", real)
+    fakes.panes[:] = [p for p in fakes.panes if p["agent"] is None]   # nobody runs there
+    (item,) = state(g).values()
+    assert item["phase"] == "switching"
+    return item
+
+
+def test_a_cut_short_move_with_nobody_running_is_finished_once_from_its_handoff(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch, {"notify": True})
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    before = len([c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")])
+    sweep(grove_mod, now=_t.time())
+    starts = [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+    assert len(starts) == before + 1 and kind(starts[-1]) == "agy"
+    assert "handoff.md" in starts[-1][-1]
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+    assert [e for e in grove_mod.failover_timeline() if e["event"] == "settled"][-1]["revived"] is True
+    assert len(sent) == 1 and "restarted" in sent[0]
+    # one try: the next sweep starts nothing more (the fake leaves no agy pane, so it would if it tried again)
+    sweep(grove_mod, now=_t.time())
+    assert len([c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]) == before + 1
+
+
+def test_a_cut_short_move_is_not_finished_from_an_old_handoff_or_beside_another_agent(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    sweep(grove_mod, now=_t.time() + 2 * 3600)   # the handoff is two hours old
+    assert len(sent) == 1 and "no agent running" in sent[0]
+    assert state(grove_mod) == {}
+
+
+def test_another_agent_running_there_is_never_started_beside(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    fakes.panes.append({"pane_id": "w1:p7", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "opencode", "agent_status": "idle", "cwd": str(worktree_env)})
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    sweep(grove_mod, now=_t.time())
+
+
+def test_a_restart_that_fails_falls_back_to_the_notice_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(grove_mod.Fail("herdr: gone")))
+    sweep(grove_mod, now=_t.time())
+    sweep(grove_mod, now=_t.time())
+    assert len(sent) == 1 and "no agent running" in sent[0]
+
+
+def test_an_unreadable_herdr_does_not_start_anything_for_a_cut_short_move(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    monkeypatch.setattr(grove_mod, "_failover_panes", lambda item: (_ for _ in ()).throw(grove_mod.HerdrError("down", "restarting")))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    try:
+        sweep(grove_mod, now=_t.time())
+    except grove_mod.Fail:
+        pass
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "switching"
+
+
+def test_hand_back_follows_a_known_reset_not_the_default_window(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    new = failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True})   # handBackAfter not set: 300 minutes by default
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["resetsAt"] = 1000.0 + 40 * 60   # the limit resets in 40 minutes
+    grove_mod.save_failover_state(items)
+    assert sweep(grove_mod, now=1000.0 + 41 * 60)["handedBack"] == []         # reset passed, margin not yet
+    assert sweep(grove_mod, now=1000.0 + 46 * 60)["handedBack"] == ["demo/PROJ-5-Thing"]
+
+
+def test_a_handbackafter_the_user_set_still_holds_and_no_known_reset_uses_the_window(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True, "handBackAfter": 120})
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["resetsAt"] = 1000.0 + 40 * 60
+    grove_mod.save_failover_state(items)
+    assert sweep(grove_mod, now=1000.0 + 60 * 60)["handedBack"] == []          # the user said 120 minutes
+    assert sweep(grove_mod, now=1000.0 + 121 * 60)["handedBack"] == ["demo/PROJ-5-Thing"]
+
+
+# --- a sweep whose reader is gone (a scoped sweep outliving the bridge that started it) finishes its move (GH-212) ---
+
+@pytest.mark.parametrize("which", ["stdout", "stderr"])
+def test_a_sweep_whose_output_is_closed_mid_move_still_completes_and_records_it(sb, grove_mod, fakes, worktree_env, monkeypatch, which):
+    import os, sys
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    r, w = os.pipe()
+    stream = os.fdopen(w, "w")
+    monkeypatch.setattr(sys, which, stream)
+    real = grove_mod._start_switched_agent
+
+    def start_after_the_reader_left(*a, **k):
+        os.close(r)   # the bridge exited: nobody reads the pipe any more, in the middle of the move
+        return real(*a, **k)   # prints "agy started ..." into the closed pipe
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", start_after_the_reader_left)
+    monkeypatch.setattr(grove_mod, "warn", lambda m: print(m, file=sys.stderr, flush=True))
+    run_failover(grove_mod, "--json")   # no BrokenPipeError
+    assert kind(started(fakes)) == "agy"
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+    assert [e["event"] for e in grove_mod.failover_timeline()] == ["failover"]
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert sys.stdout is stream or which == "stderr"   # the process's own streams are put back after the sweep
+
+
+def test_a_restart_with_a_closed_output_is_not_taken_for_a_failed_start(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import os, sys, time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    r, w = os.pipe()
+    os.close(r)
+    monkeypatch.setattr(sys, "stdout", os.fdopen(w, "w"))
+    run_failover(grove_mod, "--json")
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy" and sent == []
+
+
+# --- a restart keeps the rule's model and a Desk session's folder (GH-212) ---
+
+def test_a_cut_short_move_restarts_on_the_rules_model(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    item = _cut_short_failover(sb, grove_mod, fakes, monkeypatch, {"model": "big-model"})
+    assert item["model"] == "big-model"   # stored before the move
+    seen = {}
+    real = grove_mod.agent_command
+    def spy(kind_, model, *a, **k):
+        seen["model"] = model
+        return real(kind_, model, *a, **k)
+    monkeypatch.setattr(grove_mod, "agent_command", spy)
+    sweep(grove_mod, now=_t.time())
+    assert seen["model"] == "big-model"
+    (item,) = state(grove_mod).values()
+    assert item["owner"] == "agy"
+
+
+def test_a_cut_short_desk_move_restarts_in_the_folder_the_session_ran_in(sb, grove_mod, fakes, monkeypatch):
+    import time as _t
+    elsewhere = sb.home / "projects" / "elsewhere"
+    elsewhere.mkdir(parents=True)
+    grove_mod.DESK_ROOT.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    fakes.workspaces = [{"workspace_id": "wd", "label": "desk"}]
+    fakes.panes = [{"pane_id": "wd:p1", "workspace_id": "wd", "tab_id": "wd:t1", "agent": "claude", "agent_status": "idle", "cwd": str(elsewhere)},
+                   {"pane_id": "wd:p2", "workspace_id": "wd", "tab_id": "wd:t1", "agent": None, "agent_status": "unknown", "cwd": str(elsewhere)}]
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod._start_switched_agent
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=_t.time())
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", real)
+    (item,) = state(grove_mod).values()
+    assert item["folder"] == str(elsewhere)
+    # the old pane is gone, and the shell pane that was beside it now sits elsewhere: only the record knows
+    fakes.panes[:] = [{**p, "cwd": str(grove_mod.DESK_ROOT)} for p in fakes.panes if p["agent"] is None]
+    fakes.calls.clear()
+    sweep(grove_mod, now=_t.time())
+    split = next(c for c in fakes.calls if c[:3] == ("herdr", "pane", "split"))
+    assert split[split.index("--cwd") + 1] == str(elsewhere)
+    assert kind(started(fakes)) == "agy"
+
+
+# --- private files (GH-212) ---
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="no modes on Windows")
+def test_handoff_and_state_files_are_for_the_user_only_from_the_first_byte(sb, grove_mod, worktree_env, monkeypatch):
+    import os, stat
+    seen = []
+    real_open = os.open
+    def spy(path, flags, mode=0o777, **k):
+        if str(path).endswith(".tmp"):
+            seen.append(mode)
+        return real_open(path, flags, mode, **k)
+    monkeypatch.setattr(os, "open", spy)
+    from test_switch import run_switch, git_dir_of
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "agy")
+    assert 0o600 in seen
+    h = git_dir_of(sb, worktree_env) / "handoff.md"
+    assert stat.S_IMODE(h.stat().st_mode) == 0o600

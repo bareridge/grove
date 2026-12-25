@@ -4665,7 +4665,7 @@ def write_grove_brief(name: str, text: str) -> Path:
 
 
 def brief_prompt(path: Path) -> str:
-    return f"Read your brief at {path} and follow it."
+    return f"Read your brief at {path} and follow it." + state_prompt()
 
 
 def no_code_brief(repo: str, key: str, folder: str, notes_rel: str, tracker: dict, moved: bool, direct: bool,
@@ -5602,6 +5602,108 @@ def worktree_handoff_path(path: Path) -> Path:
     return Path(gitdir) / "handoff.md"
 
 
+def state_file_path(kind: str, path: Path) -> Path:
+    """The state file the agent that has the work keeps: <worktree git dir>/state.md, ~/.grove/desk/state.md for the Desk."""
+    return desk_state_dir() / "state.md" if kind == "desk" else worktree_handoff_path(path).with_name("state.md")
+
+
+def write_private(path: Path, text: str) -> None:
+    """Written whole and swapped in (a crash leaves the old file or the new), readable by the user only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # 0600 from the start: never readable, even for a moment
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    try:
+        os.chmod(tmp, 0o600)   # a leftover .tmp from a crash keeps its old mode otherwise
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def age_text(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    for unit, n in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= n:
+            return f"{seconds // n} {unit}{'s' if seconds // n != 1 else ''}"
+    return "under a minute"
+
+
+def state_section(kind: str, folder: Path, transcript: Path | None, now: float | None = None) -> str:
+    """The handoff's first section: the agent's state.md as it is, how old it is, and whether the work moved on after it
+    (a later commit or message): then the new agent checks it against git before acting."""
+    now = time.time() if now is None else now
+    try:
+        p = state_file_path(kind, folder)
+        text = p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+        written = p.stat().st_mtime if text else None
+    except (OSError, Fail):
+        text, written = "", None
+    if not text:
+        return ("## State\n\nThe previous agent kept no state file, so nothing here says what it decided or planned: "
+                "rely on the sections below, and ask the user when a decision is unclear.")
+    seen = []
+    last_commit = None
+    if kind != "desk":
+        out = git_out("log", "-1", "--format=%ct", cwd=folder)
+        last_commit = float(out) if out and out.strip().isdigit() else None
+        if last_commit:
+            seen.append(f"last commit {age_text(now - last_commit)} ago")
+    last_msg = None
+    try:
+        last_msg = transcript.stat().st_mtime if transcript else None
+    except OSError:
+        pass
+    if last_msg:
+        seen.append(f"last message {age_text(now - last_msg)} ago")
+    stale = any(t and t > written for t in (last_commit, last_msg))
+    line = f"State written {age_text(now - written)} ago" + (f" ({', '.join(seen)})" if seen else "") + "."
+    if stale:
+        line += " The work moved on after it was written: check it against git before acting."
+    return f"## State (kept by the previous agent)\n\n{line}\n\n{text}"
+
+
+STATE_PROMPT = ("Keep your state file current: `grove state set` replaces it from stdin (the whole text), `grove state show` reads it. It holds the goal, "
+                "the user's decisions and limits in their own words, what is done, what runs now, the next step, what must not be touched, "
+                "open questions; update it after a decision, a finished step and before a long wait. Never put a secret in it.")
+
+
+def state_prompt() -> str:
+    """STATE_PROMPT while config.json has "failover", else nothing: grove tells no agent about it for a user without failover."""
+    return (" " + STATE_PROMPT) if config_data().get("failover") is not None else ""
+
+
+def cmd_state(a) -> None:
+    """grove state [show|path|set] [--target <worktree|desk>]: the state file the agent that has the work keeps up to date."""
+    kind, _, path = resolve_switch_target(a.target)
+    p = state_file_path(kind, path)
+    if a.action == "path":
+        print(p)
+    elif a.action == "set":
+        text = sys.stdin.read()
+        if not text.strip():
+            raise Fail("grove state set: the text is empty; not replacing the state file.")
+        write_private(p, text.rstrip() + "\n")
+        ok(f"State written to {p}.")
+    else:
+        print(p.read_text(encoding="utf-8") if p.is_file() else f"(no state file yet: {p})", end="")
+
+
+def instruction_files(folder: Path) -> list[Path]:
+    """The instruction files that exist for an agent working in folder: its CLAUDE.md and AGENTS.md, and the user's global
+    CLAUDE.md. The next provider may not load them by itself, so the handoff names them."""
+    found = [folder / "CLAUDE.md", folder / "AGENTS.md", Path.home() / ".claude" / "CLAUDE.md"]
+    return [f for f in found if f.is_file()]
+
+
+def carry_on_rules(folder: Path) -> str:
+    """The lines every handoff's "Carry on" ends with: the instruction files to read, and what did not survive the move."""
+    files = instruction_files(folder)
+    return (("Read the instruction files that apply here, the new agent may not load them by itself: " + ", ".join(f"`{f}`" for f in files) + ".\n")
+            if files else "") + \
+        "The previous agent's background tasks, timers and scheduled wake-ups are gone with it: start again any that are still needed.\n"
+
+
 def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kind: str,
                             to_acct: dict | None, conv: dict | None, screen: str,
                             budget: int, transcript: Path | None = None) -> str:
@@ -5634,6 +5736,7 @@ def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kin
     sections = [
         f"# Handoff: {path.name} ({repo})\n\n"
         f"- From: {from_name}\n- To: {to_name}{acct_line}\n- Branch: {branch} (base: {target})\n- Updated: {now}",
+        state_section("worktree", path, transcript),
         f"## Issue & PR state\n\n{worktree_issue_pr_state(repo, path, branch)}",
         f"## Git status\n\n{status_block}",
         f"## Recent commits\n\n{commits_block}{edited_block}",
@@ -5647,30 +5750,23 @@ def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kin
         "## Carry on\n\n"
         "1. Commits and uncommitted changes in this worktree are untouched; inspect `git status` / `git diff` / `git log` as needed.\n"
         "2. Continue directly from where the previous agent left off without asking the user to repeat themselves.\n"
-        "3. Follow the repo's conventions (`CLAUDE.md` / `AGENTS.md`)."
+        "3. Follow the repo's conventions (`CLAUDE.md` / `AGENTS.md`).\n"
+        + carry_on_rules(path)
     )
     return "\n\n".join(sections).rstrip() + "\n"
 
 
 def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None,
                        conv: dict | None, screen: str, budget: int,
-                       transcript: Path | None = None) -> tuple[Path, Path]:
-    """Write ~/.grove/desk/state.md and ~/.grove/desk/handoff.md for a Desk session."""
+                       transcript: Path | None = None, folder: Path | None = None) -> tuple[Path, Path]:
+    """Write ~/.grove/desk/handoff.md for a Desk session: the agent's state.md first, then what grove found out.
+    state.md itself is the agent's: grove never writes it (grove state)."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ddir = desk_state_dir()
     ddir.mkdir(parents=True, exist_ok=True)
     state_path = ddir / "state.md"
     handoff_path = ddir / "handoff.md"
-
-    existing_notes = ""
-    if state_path.is_file():
-        try:
-            old_text = state_path.read_text(encoding="utf-8", errors="replace")
-            if "## Notes" in old_text:
-                existing_notes = old_text.split("## Notes", 1)[1].strip()
-        except OSError:
-            pass
 
     notes_dir = DESK_ROOT / "notes"
     recent_notes: list[str] = []
@@ -5689,22 +5785,17 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
     from_name = agent_name_of(from_kind) if from_kind else "previous agent"
     to_name = agent_name_of(to_kind)
     acct_name = to_acct["name"] if to_acct and to_acct.get("name") else "default"
+    folder = folder or DESK_ROOT   # where the session runs: a Desk session may be somewhere else, with its own instructions
 
     qs = open_questions((conv or {}).get("turns") or [])
-    state_parts = [
-        f"# Desk State\n\n- Updated: {now}\n- Active agent: {to_name} ({to_kind})\n- Account: {acct_name}\n- Desk folder: {DESK_ROOT}",
+    handoff_parts = [
+        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Folder: {folder}",
+        state_section("desk", folder, transcript),
         "## Recent desk notes\n\n" + ("\n".join(recent_notes) if recent_notes else "- (none)"),
         "## Open worktrees\n\n" + ("\n".join(open_trees[:30]) if open_trees else "- (none)"),
     ]
     if qs:
-        state_parts.append("## Open questions from last session\n\n" + "\n".join(f"- {q}" for q in qs))
-    if existing_notes:
-        state_parts.append(f"## Notes\n\n{existing_notes}")
-    state_path.write_text("\n\n".join(state_parts).rstrip() + "\n", encoding="utf-8")
-
-    handoff_parts = [
-        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Instructions: {DESK_ROOT / 'CLAUDE.md'}",
-    ]
+        handoff_parts.append("## Open questions from last session\n\n" + "\n".join(f"- {q}" for q in qs))
     if (conv or {}).get("turns"):
         handoff_parts.append(f"## Session context\n\n{conversation_text(conv, '', from_name, budget, transcript)}")
     if screen.strip():
@@ -5712,10 +5803,11 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
         handoff_parts.append(f"## Outgoing pane tail\n\n```\n{tail}\n```")
     handoff_parts.append(
         "## Carry on\n\n"
-        f"1. Read `{state_path}` and `{DESK_ROOT / 'CLAUDE.md'}`.\n"
-        "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves."
+        f"1. Read `{state_path}`.\n"
+        "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves.\n"
+        + carry_on_rules(folder)
     )
-    handoff_path.write_text("\n\n".join(handoff_parts).rstrip() + "\n", encoding="utf-8")
+    write_private(handoff_path, "\n\n".join(handoff_parts).rstrip() + "\n")   # it holds the state file's text: for the user only
     try:
         (ddir / "agent").write_text(to_kind + "\n", encoding="utf-8")
     except OSError:
@@ -5784,12 +5876,17 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                asked_account: str | None = None, model: str | None = None,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
-               defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual") -> dict:
+               defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual",
+               resume_session: str | None = None, reuse_handoff: bool = False, folder: str | None = None) -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account).
     verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
     continue cancelled, before the new one starts, and its pane checked gone after; when
     that cannot be confirmed nothing is switched. log: how this move is recorded in the timeline
-    ("manual", or None when the caller records it, as failover does)."""
+    ("manual", or None when the caller records it, as failover does). resume_session (failover's hand-back): the
+    Claude Code session to bring back, when the new agent is claude and its transcript is there; else a fresh one.
+    reuse_handoff (failover finishing a move that was cut short): the handoff the cut-short move wrote is kept, not
+    rewritten from a pane that is gone. folder (a Desk session's, recorded before the move): where the new agent starts when
+    the old pane, which would say, is gone."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5834,6 +5931,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
         old = agents[-1]
 
+    # The new agent starts where the old one ran: a Desk session may run in any folder, and its instructions and memory go with it.
+    where = next((Path(c) for c in [*((old or {}).get("cwds") or []), folder or ""] if kind == "desk" and c and Path(c).is_dir()), path)
     mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
     if mine and verify_stopped:
         raise Fail("The agent to fail over is the one running this command: run grove failover outside it, so it can be confirmed stopped.")
@@ -5867,7 +5966,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     conv, transcript = None, None
     if from_kind in (None, "claude"):
-        transcript = claude_transcript_any(path, old.get("session") if old else None)
+        transcript = claude_transcript_any(where, old.get("session") if old else None)
         if transcript:
             conv = read_claude_conversation(transcript)
     if old:
@@ -5884,24 +5983,30 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     if kind == "worktree":
         handoff_path = worktree_handoff_path(path)
-        handoff_path.write_text(
-            render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
-            encoding="utf-8",
-        )
-        prompt = f"Read {handoff_path} and continue from where the previous agent left off."
+        if not (reuse_handoff and handoff_path.is_file()):
+            write_private(handoff_path, render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript))
+        prompt = f"Read {handoff_path} and continue from where the previous agent left off." + state_prompt()
     else:
-        state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript)
-        prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off."
+        if reuse_handoff and (desk_state_dir() / "handoff.md").is_file():
+            state_path, handoff_path = desk_state_dir() / "state.md", desk_state_dir() / "handoff.md"
+        else:
+            state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript, folder=where)
+        prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off." + state_prompt()
 
     target_model = model or (default_model() if to_kind == default_agent() else None)
     mode = worktree_mode(repo, path) if repo else None
-    trust_folder(path, to_kind, account_claude_dir(acct) if acct else None)
-    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode)
+    trust_folder(where, to_kind, account_claude_dir(acct) if acct else None)
+    resumed = bool(resume_session) and to_kind == "claude" and claude_session_there(resume_session, acct)
+    if resumed:
+        # The original conversation, with its own context; the one-line prompt points it at what happened meanwhile.
+        prompt = (f"You are back after a usage limit: another agent carried on meanwhile. Read {handoff_path} for what it did, "
+                  "and check git before you go on." + state_prompt())
+    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode, ["--resume", resume_session] if resumed else None)
     full_env = [*acct_env, *agent_env]
 
     try:
         if not spaces:
-            made = herdr("workspace", "create", "--cwd", str(path), "--label", label,
+            made = herdr("workspace", "create", "--cwd", str(where), "--label", label,
                          *[x for kv in full_env for x in ("--env", kv)])
             wid, new_pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
             taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
@@ -5914,7 +6019,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             if anchor is None:
                 raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}.")
             wid = spaces[0]["workspace_id"]
-            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(path), "--no-focus",
+            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(where), "--no-focus",
                          *[x for kv in full_env for x in ("--env", kv)])
             new_pane = (made.get("pane") or made)["pane_id"]
             if old and not mine:
@@ -5945,8 +6050,20 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                 herdr("pane", "close", old["pane_id"])
             except HerdrError as e:
                 warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
-    return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
+    return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind, "resumed": resumed,
             "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
+
+
+def claude_session_there(session: str, acct: dict | None) -> bool:
+    """A Claude Code transcript for session exists in the home the new claude will run in (its account's, else the launcher's):
+    only then can it be resumed."""
+    if not re.match(r"^[0-9a-fA-F-]{36}$", session or ""):
+        return False
+    home = (account_claude_dir(acct) if acct else None) or claude_homes()[0]
+    try:
+        return any(p.is_file() for p in (home / "projects").glob(f"*/{session}.jsonl"))
+    except OSError:
+        return False
 
 
 def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[dict], *, repo: str | None = None,
@@ -6060,7 +6177,7 @@ def cmd_switch(a) -> None:
 # back once the limit has had time to reset:
 #   "failover": {"rules": [{"from": "claude", "to": "agy", "scope": "work", "repo": "demo",
 #                           "account": "other", "model": "m", "handBack": true, "handBackAfter": 300}]}
-# (scope, repo, account, model: optional; handBack off unless true; handBackAfter in
+# (scope, repo, account, model: optional; handBack and notify off unless true; handBackAfter in
 # minutes, default 300.) Without "failover" nothing here does anything, and no provider
 # or account outside a rule is ever used. grove failover sweeps once, or with --watch
 # every --interval seconds, and moves a session only when grove_limits sees a real limit
@@ -6072,9 +6189,11 @@ def cmd_switch(a) -> None:
 # a crash leaves "switching" for the next sweep to settle from the panes);
 # ~/.grove/failover-log.jsonl is the timeline, one line per move.
 
+FAILOVER_SWEEP = "failover-sweep.json"   # when the last sweep ended, and by what ({at, pid, watch})
 FAILOVER_STATE = "failover.json"
 FAILOVER_LOG = "failover-log.jsonl"
 FAILOVER_HAND_BACK_AFTER = 300  # minutes: a 5-hour usage window
+FAILOVER_RESET_MARGIN = 300     # seconds after a known reset before the hand-back
 FAILOVER_RETURN_COOLDOWN = 60   # minutes after a hand-back before a limit may move the worktree again
 
 
@@ -6094,7 +6213,7 @@ def failover_rules() -> list[dict]:
         if not isinstance(r, dict):
             raise Fail(f"{here}: must be an object.")
         for k in r:
-            if k not in ("from", "to", "scope", "repo", "account", "model", "handBack", "handBackAfter"):
+            if k not in ("from", "to", "scope", "repo", "account", "model", "handBack", "handBackAfter", "notify"):
                 raise Fail(f'{here}: unknown key "{k}".')
         for k in ("from", "to"):
             if not isinstance(r.get(k), str):
@@ -6110,9 +6229,10 @@ def failover_rules() -> list[dict]:
                 raise Fail(f'{here}: "{k}" must be text.')
         if r.get("account") and r["account"] != "default" and r["account"] not in accounts:
             raise Fail(f'{here}: no account "{r["account"]}" in "accounts" ({", ".join(accounts) or "none"}).')
-        if "handBack" in r and not isinstance(r["handBack"], bool):
-            raise Fail(f'{here}: "handBack" is true or false.')
-        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after})
+        for k in ("handBack", "notify"):
+            if k in r and not isinstance(r[k], bool):
+                raise Fail(f'{here}: "{k}" is true or false.')
+        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after, "afterSet": "handBackAfter" in r, "notify": r.get("notify", False)})
     return out
 
 
@@ -6196,12 +6316,47 @@ def failover_out_panes(spaces: list[dict], panes: list[dict], repo: str | None, 
     return [p["pane_id"] for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None)]
 
 
+def failover_folder(spaces: list[dict], panes: list[dict], path: Path, agent: str) -> str | None:
+    """Where a Desk session's agent runs (its pane's folder), to start its successor there even when the pane is gone."""
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == "desk"}
+    return next((c for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None) for c in p.get("cwds") or [] if Path(c).is_dir()), None)
+
+
 def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str:
     """The tail of the panes running agent in a worktree's (or the Desk's) workspace."""
     label = herdr_label(repo, path.name) if repo else "desk"
     ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
     return "\n".join(_safe_herdr_screen(p["pane_id"], lines=80) for p in panes
                      if p["workspace_id"] in ws and switch_from_matches(p, agent, None))
+
+
+def failover_session(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str | None:
+    """The Claude Code session id of the pane running agent (claude) in a worktree's or the Desk's workspace, for a hand-back to resume."""
+    if agent != "claude":
+        return None
+    label = herdr_label(repo, path.name) if repo else "desk"
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    return next((p["session"] for p in panes if p["workspace_id"] in ws and p.get("session") and switch_from_matches(p, agent, None)), None)
+
+
+FAILOVER_REVIVE_WITHIN = 3600   # seconds: a cut-short move's handoff older than this is not acted on
+
+
+def failover_revive(item: dict, agent: str, back: bool, wait: float, now: float) -> bool:
+    """Start `agent` in a worktree (or the Desk) where a cut-short move left nobody, from the handoff that move wrote,
+    once. False (and nothing started) when there is no fresh handoff or the start does not go through."""
+    try:
+        path = Path(item["path"])
+        handoff = (desk_state_dir() / "handoff.md") if item["kind"] == "desk" else worktree_handoff_path(path)
+        if not handoff.is_file() or not 0 <= now - handoff.stat().st_mtime <= FAILOVER_REVIVE_WITHIN:
+            return False
+        switch_one(item["kind"], item["repo"], path, agent, asked_account=None if back else item.get("account"), yes=True, wait=wait,
+                   log=None, reuse_handoff=True, resume_session=item.get("session") if back else None,
+                   model=None if back else item.get("model"), folder=item.get("folder"))
+        return True
+    except (Fail, HerdrError, OSError) as e:
+        warn(f"  {failover_label(item)}: could not restart {agent}: {e}")
+        return False
 
 
 def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
@@ -6249,12 +6404,24 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             item["phase"], item["owner"] = ("returned", item["from"]) if back else ("failed-over", item["to"])
             item["at"] = now if back else item["at"]
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
+            if item.get("notify") and not dry_run:   # the interrupted move did happen: said once, as a move is
+                failover_notify(f"{label}: " + (f"back on {agent_name_of(item['owner'])}" if back else f"moved to {agent_name_of(item['owner'])}"),
+                                "A move that was cut short went through; the agent carries on from the handoff.")
         elif stayed and back:
             item["phase"], item["owner"] = "failed-over", item["to"]   # the hand-back did not happen: it will be tried again
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
         elif stayed:
             del state[key]   # the failover did not happen: nothing is held, the next limit message starts it again
             log_it = {"event": "abandoned", "target": label, "owner": item["from"]}
+        elif nobody and not found and not dry_run and failover_revive(item, here, back, wait, now):
+            # Nobody had it, no agent of any kind runs there, and the handoff the cut-short move wrote is fresh: the agent
+            # it was moving to is started once, by the same steps as any move. If that fails, the notice below is all there is.
+            item["phase"], item["owner"] = ("returned", item["from"]) if back else ("failed-over", item["to"])
+            item["at"] = now
+            log_it = {"event": "settled", "target": label, "owner": item["owner"], "revived": True}
+            if item.get("notify"):
+                failover_notify(f"{label}: {agent_name_of(item['owner'])} restarted",
+                                "A move was cut short and nobody was running: grove started the agent it was moving to, from the handoff.")
         elif nobody:
             # Nobody has it: said once, and a hand-back's worktree never moved on its own again.
             if back:
@@ -6329,8 +6496,11 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             resets = sibling_module("grove_limits").reset_time(
                 failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now, rule["from"])
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
-                          "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
-                          "handBack": rule["handBack"], "account": account, "resetsAt": resets,
+                          "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"], "afterSet": rule["afterSet"],
+                          "handBack": rule["handBack"], "notify": rule["notify"], "account": account, "resetsAt": resets,
+                          "session": failover_session(spaces, panes, c_repo, c_path, rule["from"]),
+                          "model": rule.get("model"), "folder": failover_folder(spaces, panes, c_path, rule["from"]) if c_kind == "desk" else None,
+                          "fromAccount": ((account_for_path(c_path) or {}).get("name") or "default") if c_kind == "worktree" and accounts_config() else None,
                           "outPane": failover_out_panes(spaces, panes, c_repo, c_path, rule["from"])}
             persist()
             try:
@@ -6349,9 +6519,16 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             res["failedOver"].append(label)
             just.add(key)
             failover_log({"event": "failover", "target": label, "from": rule["from"], "to": rule["to"], "account": r.get("account")})
+            if rule["notify"]:
+                failover_notify(f"{label}: moved to {agent_name_of(rule['to'])}",
+                                f"{agent_name_of(rule['from'])} hit its limit. {agent_name_of(rule['to'])} carries on from the handoff"
+                                + (f"; it goes back after the reset." if rule["handBack"] else "."))
 
     for key, item in list(state.items()):
-        due = max(item["at"] + item["after"] * 60, item.get("resetsAt") or 0)  # never before the reset the CLI named
+        # The reset the CLI named, plus a margin, when it is known and the rule did not set handBackAfter itself; else the
+        # window (default 300 minutes), and never before the reset.
+        reset = item.get("resetsAt") or 0
+        due = reset + FAILOVER_RESET_MARGIN if reset and not item.get("afterSet") else max(item["at"] + item["after"] * 60, reset)
         if key in just or item["phase"] != "failed-over" or not item.get("handBack") or now < due:
             continue
         label = failover_label(item)
@@ -6373,8 +6550,8 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         item["outPane"] = [p["pane_id"] for p in cur]   # the panes the move closes: how a same-agent hand-back is settled
         persist()
         try:
-            switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
-                       expected_from=item["to"], verify_stopped=True, log=None)
+            back = switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
+                              expected_from=item["to"], verify_stopped=True, log=None, resume_session=item.get("session"))
         except Fail as e:
             warn(f"  {label}: {e}")
             res["errors"].append(f"{label}: {e}")
@@ -6385,18 +6562,94 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         item.update(phase="returned", owner=item["from"], at=now)
         persist()
         res["handedBack"].append(label)
-        failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"]})
+        failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"], "resumed": back.get("resumed", False)})
+        if item.get("notify"):
+            failover_notify(f"{label}: back on {agent_name_of(item['from'])}",
+                            "The limit has reset: " + ("the first conversation is resumed." if back.get("resumed") else "a fresh session carries on from the handoff."))
     persist()
     return res
+
+
+class _Survivor:
+    """A stream that goes quiet when its reader is gone (a sweep started by a bridge that has since exited, its output pipe
+    closed): a message nobody reads must never stop a move halfway, nor make a started agent look like a failed start."""
+    def __init__(self, stream):
+        self._s = stream
+
+    def _guard(self, name, *a):
+        if self._s is not None:
+            try:
+                return getattr(self._s, name)(*a)
+            except (BrokenPipeError, OSError, ValueError):
+                self._s = None
+        return 0 if name == "write" else None
+
+    def write(self, text):
+        return self._guard("write", text)
+
+    def flush(self):
+        return self._guard("flush")
+
+    def isatty(self):
+        return bool(self._s and getattr(self._s, "isatty", lambda: False)())
+
+    def __getattr__(self, name):
+        return getattr(self._s, name) if self._s is not None else (lambda *a, **k: None)
+
+
+class SweepBusy(Exception):
+    """Another sweep holds the lock: this one does not run (never two at once)."""
+
+
+def failover_sweep_info() -> dict:
+    """Whether a sweep runs now and when the last one ended: {"running", "pid", "at", "watch"} (at None: none yet)."""
+    lock = STATE_DIR / "locks" / "failover.lock"
+    pid = _read_lock_pid(lock)
+    try:
+        last = read_json(STATE_DIR / FAILOVER_SWEEP)
+    except Exception:  # noqa: BLE001 - no such file, or not JSON: no sweep known
+        last = {}
+    last = last if isinstance(last, dict) else {}
+    at = last.get("at")
+    return {"running": bool(pid) and _pid_alive(pid), "pid": pid or None,
+            "at": at if isinstance(at, (int, float)) and not isinstance(at, bool) else None, "watch": last.get("watch") is True}
+
+
+def failover_sweep_once(a) -> dict | None:
+    """One sweep under the lock (None when another sweep holds it), and a note of when it ended. A dry run
+    touches nothing, so it takes no lock."""
+    if a.dry_run:
+        return failover_sweep(dry_run=True)
+    busy = lambda pid: f"A failover sweep is already running (process {pid})."  # noqa: E731
+    try:
+        with pid_lock(STATE_DIR / "locks" / "failover.lock", busy, fail=SweepBusy):
+            try:
+                return failover_sweep()
+            finally:
+                try:   # the sweep ended, however it ended: someone is running failover
+                    write_private(STATE_DIR / FAILOVER_SWEEP, json.dumps({"at": time.time(), "pid": os.getpid(), "watch": bool(a.watch)}))
+                except OSError:
+                    pass
+    except SweepBusy:
+        return None
 
 
 def cmd_failover(a) -> None:
     """grove failover [--watch] [--interval S] [--dry-run] [--status] [--json]."""
     if a.status:
-        state, log = failover_state(), failover_timeline()
+        state, log, sweep = failover_state(), failover_timeline(), failover_sweep_info()
         if a.json:
-            print(json.dumps({"rules": failover_rules(), "worktrees": state, "timeline": log}, indent=1))
+            print(json.dumps({"rules": failover_rules(), "worktrees": state, "timeline": log, "sweep": sweep}, indent=1))
             return
+        if sweep["running"]:
+            note(f"A sweep is running now (process {sweep['pid']}).")
+        elif sweep["at"] is None:
+            note("No sweep has run: nothing runs failover. Run the bridge on this machine, or grove failover --watch.")
+        else:
+            age = time.time() - sweep["at"]
+            note(f"The last sweep ended {age_text(age)} ago" + (" (grove failover --watch)." if sweep["watch"] else "."))
+            if age > 600:
+                warn("  Over 10 minutes ago: nothing seems to be sweeping now. Is the bridge or grove failover --watch running?")
         if not state and not log:
             note("No failovers recorded.")
         for i in state.values():
@@ -6404,16 +6657,36 @@ def cmd_failover(a) -> None:
         for e in log[-10:]:
             note(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['at']))} {e['event']} {e.get('target', '')}")
         return
+    if not a.dry_run:
+        out, err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Survivor(out), _Survivor(err)
+        try:
+            return cmd_failover_sweeps(a)
+        finally:
+            sys.stdout, sys.stderr = out, err
+    return cmd_failover_sweeps(a)
+
+
+def cmd_failover_sweeps(a) -> None:
     if not failover_rules():
         raise Fail(f'{CONFIG_PATH} has no "failover": add {{"failover": {{"rules": [{{"from": "claude", "to": "agy"}}]}}}} to turn it on.')
     interval = max(5.0, a.interval)
     while True:
         try:
-            res = failover_sweep(dry_run=a.dry_run)
+            res = failover_sweep_once(a)
         except (Fail, HerdrError) as e:
             if not a.watch:
                 raise
             warn(f"failover: {e}; trying again in {interval:g}s.")   # a herdr restart does not end the watch
+            time.sleep(interval)
+            continue
+        if res is None:
+            if a.json:
+                print(json.dumps({"busy": True}), flush=True)
+            else:
+                note("Another sweep is running: this one is skipped.")
+            if not a.watch:
+                return
             time.sleep(interval)
             continue
         if a.json:
@@ -14948,6 +15221,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="say what would move; touch nothing")
     sp.add_argument("--status", action="store_true", help="the open hand-backs and the last failovers (the timeline)")
     sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
+    sp = add("state", cmd_state, "the state file the agent that has the work keeps up to date: show, path, or set (replace it from stdin)")
+    sp.add_argument("action", nargs="?", choices=["show", "path", "set"], default="show")
+    sp.add_argument("--target", metavar="worktree|desk", help="another one than the one this runs in (<repo>/<folder>, path or 'desk')")
     sp = add("timeline", cmd_timeline, "the moves between agents and accounts, one thread per Desk or worktree")
     sp.add_argument("target", nargs="?", metavar="worktree|desk", help="only this one (<repo>/<folder>, unique folder/key, path or 'desk')")
     sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")

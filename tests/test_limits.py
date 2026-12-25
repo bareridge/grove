@@ -146,9 +146,12 @@ def test_the_reset_time_is_the_one_on_the_limit_line_not_other_text_below_it():
 # Each pattern's own words, one list per provider: every pattern must be matched by at least one, so a new
 # pattern needs its words here. Fed in as the CLI's line they match; fed in as prose they never do.
 WORDS = {
-    "claude": ["⚠ Usage limit reached · limit resets 2:50am", "∷ Usage limit reached · set to continue"],
+    "claude": ["⚠ Usage limit reached · limit resets 2:50am", "∷ Usage limit reached · set to continue",
+               "∷ Usage limit reached again · continuing automatically at 2:50am",
+               "⚠ You've hit your weekly limit · resets Dec 9, 11pm (America/New_York)"],
     "agy": ["Error: You have exhausted your capacity on this model", "Error: You have exhausted your quota", "■ Quota exceeded for metric x",
-            "Error: RESOURCE_EXHAUSTED", "■ Rate limit exceeded"],
+            "Error: RESOURCE_EXHAUSTED", "■ Rate limit exceeded",
+            "Individual quota reached. Please upgrade your subscription."],
     "codex": ["■ You've hit your usage limit.", "■ You have hit your usage limit."],
     "opencode": ["Error: insufficient_quota", "Error: You exceeded your current quota", "Error: rate limit exceeded", "Error: rate limited exceeded",
                  "Error: rate_limit_exceeded"],
@@ -197,3 +200,80 @@ def test_a_reset_time_that_could_be_old_or_far_ahead_is_unclear_not_guessed():
     assert gl.limit_state(screen, "idle", "claude", now=at(1)) == "limited"
     assert gl.limit_state(screen, "idle", "claude", now=at(3, 30)) == "not"
     assert gl.limit_state("● hello\n> ", "idle", "claude", now=at(1)) == "not"
+
+
+# --- the messages seen in real transcripts and logs (GH-212) ---
+
+def utc(*a):
+    from datetime import datetime, timezone
+    return datetime(*a, tzinfo=timezone.utc).timestamp()
+
+
+def zone(name):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - Windows without tzdata
+        pytest.skip(f"no zone database for {name}")
+
+
+def test_a_second_limit_in_one_session_is_a_limit_and_continues_automatically():
+    screen = fixture("claude-again")
+    assert gl.limit_message(screen, "claude").startswith("∷ Usage limit reached again")
+    assert gl.auto_resume_pending(screen)
+    assert gl.limit_hit(screen, "working", "claude", now=at(1))
+    assert time.strftime("%H:%M", time.localtime(gl.reset_time(screen, at(1), "claude"))) == "02:50"
+
+
+def test_the_weekly_limit_names_a_date_and_a_zone_so_it_is_limited_not_unclear():
+    ny = zone("America/New_York")
+    screen = fixture("claude-weekly")
+    now = utc(2026, 12, 5, 12)   # four days before
+    t = gl.reset_time(screen, now, "claude")
+    from datetime import datetime
+    assert datetime.fromtimestamp(t, ny).strftime("%Y-%m-%d %H:%M") == "2026-12-09 23:00"
+    assert gl.reset_state(screen, now, "claude") == "ahead"
+    assert gl.limit_state(screen, "idle", "claude", now=now) == "limited"
+    assert gl.limit_state(screen, "idle", "claude", now=t + 60) == "not"     # its reset has passed: old news
+    assert gl.limit_state(screen, "idle", "claude", now=utc(2027, 1, 20)) == "not"
+    # the year is not printed: a date in January seen in December is next year's
+    jan = "⚠ You've hit your weekly limit · resets Jan 3, 9am (America/New_York)"
+    assert datetime.fromtimestamp(gl.reset_time(jan, now, "claude"), ny).strftime("%Y-%m-%d") == "2027-01-03"
+
+
+def test_the_weekly_limit_with_only_a_clock_time_and_a_zone():
+    zone("America/New_York")
+    ny = "You've hit your weekly limit · resets 11pm (America/New_York)"
+    now = utc(2026, 12, 5, 17)   # noon in New York: 11pm is 11 hours away, last night's was 13 hours ago
+    assert gl.reset_state(ny, now, "claude") == "ahead"
+    assert gl.reset_time(ny, now, "claude") == utc(2026, 12, 6, 4)
+    assert gl.limit_state(ny, "idle", "claude", now=now) == "limited"
+    assert gl.reset_state(ny, utc(2026, 12, 5, 12), "claude") == "unclear"   # 7am: 8 hours since 11pm, a bare time cannot say
+    utc5 = "⚠ You've hit your weekly limit · resets 5am (UTC)"
+    assert gl.reset_time(utc5, utc(2026, 12, 5, 12), "claude") == utc(2026, 12, 6, 5)
+    assert gl.reset_state(utc5, utc(2026, 12, 5, 7), "claude") == "passed"     # two hours ago: old news
+    assert gl.reset_state(utc5, utc(2026, 12, 5, 13), "claude") == "unclear"   # eight hours ago, or sixteen ahead: not guessed
+
+
+def test_a_zone_or_date_that_cannot_be_read_is_unclear_and_never_moves_anything():
+    for line in ("⚠ You've hit your weekly limit · resets Dec 9, 11pm (Mars/Olympus)",
+                 "⚠ You've hit your weekly limit · resets Foo 9, 11pm (UTC)",
+                 "⚠ You've hit your weekly limit · resets Feb 31, 11pm (UTC)"):
+        assert gl.limit_state(line, "idle", "claude", now=utc(2026, 12, 5)) == "unclear", line
+        assert gl.reset_time(line, utc(2026, 12, 5), "claude") is None
+
+
+def test_agy_quota_reset_is_relative_and_counted_from_when_it_is_read():
+    screen = fixture("agy-quota")
+    assert gl.limit_hit(screen, "idle", "agy")
+    assert gl.relative_seconds(screen, "agy") == 7985
+    assert gl.reset_time(screen, 1000.0, "agy") == 1000.0 + 7985
+    assert gl.reset_time(screen, 5000.0, "agy") == 5000.0 + 7985      # counted from the caller's now: the sweep that first moves it
+    assert gl.limit_state(screen, "idle", "agy", now=1000.0) == "limited"   # no clock to be old: a stopped agent with the line
+    assert gl.relative_seconds("Error: Individual quota reached. Resets in 45s.", "agy") == 45
+    assert gl.relative_seconds("Error: Individual quota reached. Resets in.", "agy") is None
+
+
+def test_the_new_messages_are_not_matched_as_prose_or_by_another_agent():
+    assert not gl.limit_hit(fixture("claude-weekly"), "idle", "codex")
+    assert not gl.limit_hit(fixture("agy-quota"), "idle", "claude")

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 # Only Claude Code's wording is checked against a real capture (tests/fixtures/limits/claude-real.txt).
 # The others are best guesses at what those CLIs print, UNVERIFIED until a real pane is captured: a
@@ -19,9 +21,11 @@ VERIFIED = ("claude",)
 # starts with the CLI's mark (∷ ⚠ ■ ✖ or "Error:"): Claude Code's is "⚠ Usage limit reached · limit resets 2:50am · ...".
 _MARK = r"^\s*(?:[∷⚠■✖]\s*|error:\s*)"
 PROVIDER_PATTERNS: dict[str, list[str]] = {
-    "claude": [r"^\s*[∷⚠]\s*Usage limit reached\s*·"],   # case-sensitive, as printed
+    "claude": [r"^\s*[∷⚠]\s*Usage limit reached(?: again)?\s*·",   # case-sensitive, as printed ("again": a second limit in one session)
+               r"^\s*(?:[∷⚠]\s*)?You've hit your (?:weekly|session|usage) limit\s*·\s*resets\b"],
     # UNVERIFIED guesses, in the same shape:
     "agy": [
+        r"^\s*(?:[∷⚠■✖]\s*|error:\s*)?individual quota reached\.",   # from AGY's log; how its pane shows it needs a capture
         _MARK + r"you have exhausted your (?:daily )?(?:capacity|quota)",
         _MARK + r"quota exceeded for",
         _MARK + r"resource_exhausted",
@@ -41,11 +45,17 @@ CASE_SENSITIVE = ("claude",)
 
 # The CLI waiting out the limit by itself, as its own line: it will go on unless cancelled.
 AUTO_RESUME = re.compile(
-    r"^\s*(?:[∷⚠]\s*Usage limit reached\s*·.*continue automatically (?:at|in)\b|"
+    r"^\s*(?:[∷⚠]\s*Usage limit reached(?: again)?\s*·.*continu(?:e|ing) automatically (?:at|in)\b|"
     r"(?:continuing|resuming) automatically (?:at|in)\b|auto-?resume in\b)", re.I)
 # "resets 2:50am", "will reset at 3pm", "continue automatically at 2:50am": a clock time with no date
 # or zone, the machine's local one.
 _CLOCK = re.compile(r"(?:resets?(?:\s+at)?|automatically at|continuing at)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
+
+# "resets Dec 9, 11pm (America/New_York)", "resets 5am (UTC)": the line names a zone, sometimes a date.
+_ZONED = re.compile(r"\bresets?\s+(?:([A-Z][a-z]{2})[a-z]*\s+(\d{1,2}),\s*)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([A-Za-z0-9_+\-/]+)\)")
+# "Resets in 2h13m5s": counted from when it is read, which for a failover is the sweep that first moves the session.
+_RELATIVE = re.compile(r"\bresets in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?(?!\w)", re.I)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 TAIL_LINES = 12   # non-empty lines from the bottom of the pane that count
 STOPPED = ("idle", "done", "blocked", "unknown", "")
@@ -98,51 +108,111 @@ def limit_hit(screen: str, status: str = "", agent: str | None = None, now: floa
     return limit_state(screen, status, agent, now) == "limited"
 
 
-def _clock(screen: str, agent: str | None = None) -> tuple[int, int] | None:
-    """The clock time the limit line itself names, else the CLI's own countdown line: never other text near it."""
+def _spec(screen: str, agent: str | None = None):
+    """The reset time the limit line itself names (else the CLI's own countdown line: never other text near it) as
+    (hour, minute, zone, (month, day) | None): zone None is the machine's, as the CLI prints no zone then. None when it
+    names none; "bad" when it names one that cannot be read (an unknown zone, a date that is not one): not guessed."""
     lines = [limit_message(screen, agent)] if agent else []
     lines += [ln for ln in reversed(_lines(screen)) if AUTO_RESUME.search(ln)]
     for ln in lines:
+        z = _ZONED.search(ln or "")
+        if z:
+            mon, day, hour, minute, ampm, zone = z.groups()
+            hour, minute = int(hour), int(minute or 0)
+            if not (1 <= hour <= 12 and minute <= 59):
+                return "bad"
+            date = None
+            if mon:
+                if mon.lower() not in _MONTHS or not 1 <= int(day) <= 31:
+                    return "bad"
+                date = (_MONTHS.index(mon.lower()) + 1, int(day))
+            try:
+                tz = timezone.utc if zone.upper() in ("UTC", "GMT") else ZoneInfo(zone)
+            except Exception:  # noqa: BLE001 - no such zone, or no zone database here (Windows without tzdata)
+                return "bad"
+            return hour % 12 + (12 if ampm.lower() == "pm" else 0), minute, tz, date
         m = _CLOCK.search(ln or "")
         if not m:
             continue
         hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
         if 1 <= hour <= 12 and minute <= 59:
-            return hour % 12 + (12 if ampm == "pm" else 0), minute
+            return hour % 12 + (12 if ampm == "pm" else 0), minute, None, None
     return None
 
 
-def _at(base: time.struct_time, day: int, hour: int, minute: int) -> float:
-    return time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
+def _at(now: float, day: int, spec) -> float:
+    """The spec's clock time on the day `day` from today (in its zone, else the machine's), as an epoch time."""
+    hour, minute, tz, _ = spec
+    if tz is None:
+        base = time.localtime(now)
+        return time.mktime((base.tm_year, base.tm_mon, base.tm_mday + day, hour, minute, 0, 0, 0, -1))
+    d = datetime.fromtimestamp(now, tz).date() + timedelta(days=day)
+    return datetime(d.year, d.month, d.day, hour, minute, tzinfo=tz).timestamp()
+
+
+def _dated(now: float, spec) -> float | None:
+    """A reset with a date: the one within half a year of now (the line prints no year); None when the date is no date."""
+    hour, minute, tz, (mon, day) = spec
+    year = datetime.fromtimestamp(now, tz).year
+    best = None
+    for y in (year - 1, year, year + 1):
+        try:
+            t = datetime(y, mon, day, hour, minute, tzinfo=tz or datetime.fromtimestamp(now).astimezone().tzinfo).timestamp()
+        except ValueError:
+            return None
+        if best is None or abs(t - now) < abs(best - now):
+            best = t
+    return best
+
+
+def relative_seconds(screen: str, agent: str | None = None) -> float | None:
+    """AGY's "Resets in 2h13m5s" on its limit line: the seconds it names, else None. (Claude Code's own "resets in 4h" is not
+    read: grove has never counted it, and hand-back keeps its own window.)"""
+    if agent != "agy":
+        return None
+    m = _RELATIVE.search(limit_message(screen, agent) or "")
+    if not m or not any(m.groups()):
+        return None
+    h, mi, sec = (int(g or 0) for g in m.groups())
+    return float(h * 3600 + mi * 60 + sec)
 
 
 def reset_time(screen: str, now: float | None = None, agent: str | None = None) -> float | None:
-    """When the limit resets or the CLI continues by itself, as an epoch time: the next
-    occurrence, after now, of the clock time the limit line names, read as the machine's local time
-    (the CLI prints no zone). None when it names none."""
+    """When the limit resets or the CLI continues by itself, as an epoch time. A dated one (weekly) is that date; a clock
+    time is the next occurrence after now, in the zone it names, else the machine's; "Resets in 2h13m" counts from now.
+    None when it names none (or cannot be read)."""
     now = time.time() if now is None else now
-    hm = _clock(screen, agent)
-    if hm is None:
+    spec = _spec(screen, agent)
+    if spec is None:
+        rel = relative_seconds(screen, agent)
+        return None if rel is None else now + rel
+    if spec == "bad":
         return None
-    base = time.localtime(now)
+    if spec[3]:
+        return _dated(now, spec)
     for day in (0, 1):
-        t = _at(base, day, *hm)
+        t = _at(now, day, spec)
         if t > now:
             return t
     return None
 
 
 def reset_state(screen: str, now: float | None = None, agent: str | None = None) -> str | None:
-    """Where the clock time the limit line names is, against now. A bare clock time has no date, so:
-    "passed" when it passed within 6 hours (a 5-hour window plus a margin: the message is old news),
-    "ahead" when it is under 12 hours away, "unclear" in between (an old message, or a limit longer than
-    12 hours: it cannot be told, so it is not guessed). None when the line names no time."""
+    """Where the reset time the limit line names is, against now. A date with a zone is exact: "passed" or "ahead", however
+    far. A bare clock time has no date, so: "passed" when it passed within 6 hours (a 5-hour window plus a margin: the
+    message is old news), "ahead" when it is under 12 hours away, "unclear" in between (an old message, or a limit longer
+    than 12 hours: it cannot be told, so it is not guessed). "unclear" too when the line names a zone or date that cannot
+    be read. None when the line names no time (a relative one is counted by whoever moves the session)."""
     now = time.time() if now is None else now
-    hm = _clock(screen, agent)
-    if hm is None:
+    spec = _spec(screen, agent)
+    if spec is None:
         return None
-    base = time.localtime(now)
-    prev = next(_at(base, d, *hm) for d in (0, -1) if _at(base, d, *hm) <= now)
+    if spec == "bad":
+        return "unclear"
+    if spec[3]:
+        t = _dated(now, spec)
+        return "unclear" if t is None else "passed" if t <= now else "ahead"
+    prev = next(_at(now, d, spec) for d in (0, -1) if _at(now, d, spec) <= now)
     elapsed = now - prev
     if elapsed <= PASSED_WITHIN:
         return "passed"

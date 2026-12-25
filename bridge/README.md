@@ -292,6 +292,15 @@ It fails safe: a grove without `grove schedule` is asked again only every 30 min
 | `GM_SCHEDULES` | on | `off` is the kill switch: no extension, nothing ticks |
 | `GM_SCHEDULES_SECONDS` | `120` | Seconds between looks (at least 15): also how often triggers are asked of GitHub |
 
+## Failover
+
+Not an extension, no messages: a timer in `bridge/failover.ts`. Every `GM_FAILOVER_SECONDS` it asks each grove `grove failover --status --json` and, when that grove's `config.json` has `"failover"` and nothing else is sweeping, runs `grove failover` (one sweep). grove decides everything and takes its own lock, so a `grove failover --watch` on the same machine never runs at the same time. A grove without `"failover"` costs one status read per interval. What holds when the bridge restarts (every update does one): **on Linux with systemd**, a restart kills every process in the bridge's unit (`KillMode=control-group`), so a sweep is started in a scope of its own (`systemd-run --user --scope`, used when it answers on this machine) and finishes (its output goes to the bridge through a pipe, and a sweep whose pipe has closed goes quiet and carries on); this does not depend on the unit file, so an existing install needs no change. **Without systemd, on Windows and on macOS**, a sweep is a plain child process of the bridge: it is not stopped by the bridge's own code, but whether it survives the bridge's end depends on how the bridge is supervised there, and nothing here promises it. A sweep cut short is not lost: `failover.json` says what was under way, and grove's next sweep settles it from the panes, and, when no agent of any kind runs there and the move's handoff is under an hour old, starts the agent it was moving to, once (else one notice). A sweep that runs longer than an hour is stopped.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GM_FAILOVER` | on | `off` is the kill switch: nothing is swept by this bridge |
+| `GM_FAILOVER_SECONDS` | `60` | Seconds between sweeps (at least 15) |
+
 ## Turn diffs
 
 The `diff` extension answers `diff.get` with what an agent's turn changed in its worktree, for review on the phone: a bounded unified diff per file, against the state when the turn began or against the repo's default branch. It notes a git tree of the worktree (a throwaway index; the repo's own index, refs and files are never touched) when a pane's agent starts working, and only ever reads the worktree of a pane on a grove's board. The messages are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#turn-diffs).
