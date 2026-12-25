@@ -4414,6 +4414,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
     mode = worktree_mode(repo, path, mode)
     step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else "")
          + (f", mode {mode}" if mode else ""))
+    brief = None
     try:
         existing = herdr_workspaces(label)
         if existing:
@@ -4426,6 +4427,13 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         entry = find_repo(repo) if accounts_config() else None  # no "accounts": the repo list is not read
         account = account_env(entry, agent_kind) if entry else []  # refuses an account that is not signed in
         trust_folder(path, agent_kind, claude_account_dir(entry))
+        if prompt and re.search(r"[\r\n]", prompt):  # herdr refuses a multi-line argument: the agent reads it from a private file
+            brief = STATE_DIR / "briefs" / f"open-{repo}-{path.name}.md"
+            for old in brief.parent.glob("open-*.md"):  # earlier ones, long read
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink(missing_ok=True)
+            write_private(brief, prompt.rstrip() + "\n")
+            prompt = f"Read your prompt at {brief} and follow it."
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
         agent_env = [*account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
@@ -4453,16 +4461,38 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                   *(["--", *agent_args] if agent_args else []), timeout=60)
             print(f"  {agent_kind} started there (agent {name}" + (f", on {model}" if model else "") + ")")
         except HerdrError as e:
-            if e.code != "agent_not_ready":
-                raise
-            # In a folder it has not seen, the agent may wait at an interactive prompt.
-            note(f"  {agent_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
+            if e.code == "agent_not_ready":
+                # In a folder it has not seen, the agent may wait at an interactive prompt.
+                note(f"  {agent_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
+            else:
+                running = herdr_pane_runs_agent(pane)
+                if running is None:
+                    warn(f"herdr: {e}. It is unknown whether the prompt was sent (and whether the {agent_kind} started): "
+                         f"look in workspace {wid} before trying again.")
+                    return False
+                if not running:
+                    herdr("workspace", "close", wid)  # the one just made, with nothing in it
+                    if brief:
+                        brief.unlink(missing_ok=True)
+                    warn(f"herdr: {e}. The {agent_kind} did not start and the prompt was not sent; the workspace was closed.")
+                    return False
+                note(f"  herdr: {e}, but the {agent_kind} did start (agent {name})" + (" with the prompt." if prompt else "."))
         if not focus:
             print(f"  Switch to it in the herdr sidebar, or: herdr workspace focus {wid}")
         return True
     except HerdrError as e:
-        warn(f"herdr: {e}")
+        if brief:
+            brief.unlink(missing_ok=True)
+        warn(f"herdr: {e}" + (". The prompt was not sent." if prompt else ""))
         return False
+
+
+def herdr_pane_runs_agent(pane_id: str) -> bool | None:
+    """Whether an agent runs in the pane now; None when herdr cannot say."""
+    try:
+        return any(p["pane_id"] == pane_id and p.get("agent") for p in herdr_panes())
+    except HerdrError:
+        return None
 
 
 def herdr_scan(repo: str, path: Path) -> tuple[list[dict], list[dict]] | None:
@@ -6885,10 +6915,19 @@ def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, fo
         scan = herdr_scan(repo, path)
         now = [p for p in (scan[1] if scan else []) if p["pane_id"] == pane["pane_id"]]
         pane = now[0] if now else pane
-    herdr("pane", "send-text", pane["pane_id"], prompt)
-    herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    try:
+        herdr("pane", "send-text", pane["pane_id"], prompt)
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}: nothing was sent.") from None
+    try:
+        herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}: the prompt was typed, but it is unknown whether the prompt was sent: look in the pane before trying again.") from None
     if focus:
-        herdr("workspace", "focus", pane["workspace_id"])
+        try:
+            herdr("workspace", "focus", pane["workspace_id"])
+        except HerdrError as e:
+            warn(f"herdr could not switch to the workspace: {e}")  # the prompt went; nothing to retry
     ok(f"Sent the prompt to the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}).")
     return True
 
