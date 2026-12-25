@@ -111,6 +111,22 @@ def test_edge_channel_follows_edge(engine, tmp_path):
     assert pick(engine, tmp_path, {"channel": "edge"}) == "v1.3.0-edge.40"
 
 
+@POSIX
+def test_edge_channel_skips_old_edge_tags_the_newest_release_contains(tmp_path):
+    """GH-188: v1.3.0-edge.* sorts above v1.2.x-edge.N but predates v1.2.3; with no tag at edge's head it must not win."""
+    repo = tmp_path / "engine"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "edge")
+    for i, t in enumerate(["v1.3.0-edge.40", "v1.2.3", "v1.2.4-edge.1", None]):
+        (repo / "grove.py").write_text(str(i))
+        git(repo, "add", "grove.py")
+        git(repo, "commit", "-q", "-m", t or "untagged head")
+        if t:
+            git(repo, "tag", t)
+    git(repo, "update-ref", "refs/remotes/origin/edge", "HEAD")
+    assert pick(repo, tmp_path, {"channel": "edge"}) == "v1.2.4-edge.1"
+
+
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="needs pwsh")
 def test_install_ps1_parses():
     cmd = f"$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{PS1}',[ref]$null,[ref]$e); exit $e.Count"
