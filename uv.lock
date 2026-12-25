@@ -400,7 +400,7 @@ wheels = [
 
 [[package]]
 name = "grove"
-version = "1.2.4a0"
+version = "1.2.5a0"
 source = { editable = "." }
 dependencies = [
     { name = "colorama" },
