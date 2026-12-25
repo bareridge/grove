@@ -23,14 +23,25 @@ message is taken (a sender never waits on a push service):
 The socket is GROVE_NOTIFY_SOCKET or GM_NOTIFY_SOCKET (the bridge's own name for it), else
 $XDG_RUNTIME_DIR/grove-bridge/notify.sock, else <GM_NOTIFY_DIR, default
 ~/.cache/grove-mobile/notify>/notify.sock: the bridge's own defaults.
+
+Python on Windows cannot open a Unix socket, so there (or with GM_LOOPBACK=on) the same one-line requests go
+to the bridge's loopback listener: its port and a token are in `<socket path>.tcp`, readable by this user
+only. Anyone can connect to a loopback port, and a stale file can point at a port something else took, so
+neither side takes the other's word: grove sends a nonce, the bridge answers with an HMAC of it under the
+token, and only once grove has checked that does it send the request, signed the same way. The token itself
+is never sent (bridge/peer.ts, listenLoopback, has the handshake).
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import sys
+import time
 from pathlib import Path
 
 EXIT_FAIL, EXIT_UNREACHABLE, EXIT_REFUSED = 1, 22, 24
@@ -59,6 +70,106 @@ def socket_path() -> Path:
         return Path(env["XDG_RUNTIME_DIR"]) / "grove-bridge" / "notify.sock"
     home = env.get("HOME") or str(Path.home())
     return Path(env.get("GM_NOTIFY_DIR") or Path(home) / ".cache" / "grove-mobile" / "notify") / "notify.sock"
+
+
+def no_unix_sockets() -> bool:
+    """Python cannot open a Unix socket here (Windows)."""
+    return not hasattr(socket, "AF_UNIX") or sys.platform == "win32"
+
+
+def use_loopback() -> bool:
+    """Whether to take the bridge's loopback listener: where Python has no Unix sockets, or GM_LOOPBACK says on."""
+    flag = os.environ.get("GM_LOOPBACK", "").lower()
+    if flag:
+        return flag not in ("off", "0", "false", "no")
+    return no_unix_sockets()
+
+
+def loopback_file(path: Path) -> Path:
+    return Path(f"{path}.tcp")
+
+
+def reachable(path: Path | None = None) -> bool:
+    """Whether `send` could connect from here, as far as a file can say: the loopback file, or the socket where Unix sockets work."""
+    path = path or socket_path()
+    return loopback_file(path).exists() if use_loopback() else hasattr(socket, "AF_UNIX") and path.exists()
+
+
+def _mac(token: str, *parts: str) -> str:
+    return hmac.new(token.encode("utf-8"), "\n".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _line(port: int, text: str, wait: float) -> dict:
+    """One line to the loopback port and its one answer line back: the answer, or a NotifyError. `wait` bounds the connect and the whole read."""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    except OSError as e:
+        raise NotifyError(f"The grove bridge is not reachable (127.0.0.1:{port}: {e.strerror or type(e).__name__}). Is it running? A file left by a stopped bridge points nowhere.", EXIT_UNREACHABLE) from None
+    with s:
+        deadline = time.monotonic() + wait
+        buf = b""
+        try:
+            s.sendall((text + "\n").encode("utf-8"))
+            while b"\n" not in buf and len(buf) < 65536:
+                s.settimeout(max(deadline - time.monotonic(), 0.001))
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError as e:
+            raise NotifyError(f"The bridge did not answer ({getattr(e, 'strerror', None) or type(e).__name__}).", EXIT_UNREACHABLE) from None
+    try:
+        reply = json.loads(buf.split(b"\n", 1)[0])
+    except ValueError:
+        raise NotifyError("The bridge closed the connection without an answer grove can read.", EXIT_UNREACHABLE) from None
+    if not isinstance(reply, dict):
+        raise NotifyError("The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE)
+    return reply
+
+
+def loopback_session(path: Path, wait: float) -> "LoopbackSession":
+    """Checks the listener on the loopback port knows the token, then gives the session that signs requests for it."""
+    fix = "Update the grove bridge and restart it (it writes that file when it starts)."
+    try:
+        info = json.loads(loopback_file(path).read_text("utf-8"))
+        port, token = int(info["port"]), str(info["token"])
+    except FileNotFoundError:
+        raise NotifyError(f"The grove bridge has no loopback listener here ({loopback_file(path)} is missing). {fix}", EXIT_UNREACHABLE) from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise NotifyError(f"{loopback_file(path)} is not readable. {fix}", EXIT_UNREACHABLE) from None
+    cn = secrets.token_hex(16)
+    hello = _line(port, json.dumps({"op": "hello", "cn": cn}), wait)
+    sn, proof = hello.get("sn"), hello.get("proof")
+    if not (hello.get("ok") is True and isinstance(sn, str) and isinstance(proof, str) and hmac.compare_digest(proof, _mac(token, "server", cn, sn))):
+        raise NotifyError(f"Whatever listens on 127.0.0.1:{port} did not prove it is this user's grove bridge, so nothing was sent.", EXIT_UNREACHABLE)
+    return LoopbackSession(port, token, sn)
+
+
+class LoopbackSession:
+    """A bridge that proved it knows the token: signs requests for it, and checks the answers it signed."""
+
+    def __init__(self, port: int, token: str, sn: str):
+        self.port, self.token, self.sn = port, token, sn
+
+    def frame(self, req: str, sign: bool = False) -> str:
+        """A request line, signed. `sign` asks for every answer line to be signed too (open() checks them)."""
+        out = {"sn": self.sn, "req": req, "mac": _mac(self.token, "client", self.sn, req)}
+        if sign:
+            out["sign"] = True
+        return json.dumps(out)
+
+    def open(self, line: dict) -> dict:
+        """The answer inside a signed line, or a NotifyError when it was not signed with the token: nothing in it is believed."""
+        rep, mac = line.get("rep"), line.get("mac")
+        if not (isinstance(rep, str) and isinstance(mac, str) and hmac.compare_digest(mac, _mac(self.token, "reply", self.sn, rep))):
+            raise NotifyError("An answer on the loopback port was not signed by this user's bridge, and was ignored.", EXIT_UNREACHABLE)
+        try:
+            inner = json.loads(rep)
+        except ValueError:
+            inner = None
+        if not isinstance(inner, dict):
+            raise NotifyError("The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE)
+        return inner
 
 
 def cut(text: str, limit: int) -> str:
@@ -90,8 +201,11 @@ def build_message(title: str, body: str = "", priority: str = "", link: str = ""
 def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dict:
     """One request line, one answer line: the bridge's reply, or a NotifyError."""
     path = sock or socket_path()
+    if use_loopback():
+        session = loopback_session(path, wait)
+        return _checked(_line(session.port, session.frame(json.dumps(msg)), wait))
     if not hasattr(socket, "AF_UNIX"):
-        raise NotifyError("This machine cannot reach the bridge's local socket (no Unix sockets here).", EXIT_UNREACHABLE)
+        raise NotifyError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.settimeout(wait)
@@ -117,8 +231,12 @@ def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dic
         reply = json.loads(buf.split(b"\n", 1)[0])
     except ValueError:
         raise NotifyError("The bridge closed the connection without an answer grove can read.", EXIT_UNREACHABLE) from None
+    return _checked(reply)
+
+
+def _checked(reply) -> dict:
     if not isinstance(reply, dict):
-        raise NotifyError("The bridge sent an answer grove cannot read.")
+        raise NotifyError("The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE)
     if reply.get("ok") is not True:
         error = str(reply.get("error") or "no reason given")[:300]
         raise NotifyError(f"The bridge refused the message: {error}", EXIT_REFUSED)

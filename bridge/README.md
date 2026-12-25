@@ -45,7 +45,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/herdr*.ts`, `state.ts`, `stream.ts`, `relay.ts`, `wsl-relay.py` | herdr: the client, the session view, the live view, WSL's herdr through a relay |
 | `bridge/grove*.ts`, `epic.ts`, `plugins.ts` | grove: boards, actions, epics, plugins |
 | `bridge/chat/` | The chat view: Claude Code, agy and OpenCode transcripts |
-| `bridge/uploads.ts`, `attachments.ts` | Files from the phone: `POST /upload`'s folder, and `files.upload`'s, in the agent's worktree |
+| `bridge/uploads.ts`, `attachments.ts`, `bigupload.ts` | Files from the phone: `POST /upload`'s folder, `files.upload`'s, in the agent's worktree, and chunked, resumable big uploads (`POST /upload/big`) |
 | `bridge/usage.ts`, `usage-prices.ts` | Usage: tokens, cache hits and estimated cost read from those transcripts |
 | `docs/bridge-protocol.md` | The protocol, the contract every client is built against |
 | `docs/vault.md` | The Grove vault: why OpenBao, the bareridge/openbao fork, how the bridge runs it sealed |
@@ -63,7 +63,7 @@ grove bridge status                          # also: logs [-f], restart, uninsta
 tailscale serve --bg 7341
 ```
 
-It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
+It runs from grove's own checkout, as a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows). The settings people set live in a `"bridge"` section of grove's `config.json`: `allow` (a list of Tailscale logins), `name`, `port`, `previews`, `inbox`, `vault`, `channel`, `groves` (a list of grove objects, serialized as JSON to `GM_GROVES`); everything else keeps its default. A `GM_*` variable in the environment wins over the file, so `restart` after an edit. The bridge started this way does not update itself: it restarts on the new code when grove's checkout moves (`git pull`, or updating grove). On a machine with a bridge already running another way, `setup` says so and changes nothing.
 
 The manual way, from a clone of this repo:
 
@@ -99,12 +99,16 @@ The bridge serves a web app only when told where it is: `GM_WEB_ROOT=/path/to/gr
 | `GM_WEB_ROOT` | none: the API only | A web app to serve at `/` ([above](#serving-the-web-app)) |
 | `GM_SERVE_WEB` | on | `0` doesn't serve `GM_WEB_ROOT` even when set |
 | `GM_UPLOAD_DIR` | `~/.cache/grove-mobile/uploads` | Where uploaded files are kept (7 days) |
+| `GM_BIG_UPLOAD_MAX` | `1073741824` (1 GiB) | The largest big upload (`POST /upload/big`), in bytes; `0` turns big uploads off |
+| `GM_BIG_UPLOAD_TOTAL` | `4294967296` (4 GiB) | All unfinished big uploads together; they are staged in `<GM_UPLOAD_DIR>/.big` and removed a day after their last chunk |
+| `GM_BIG_UPLOAD_RESERVE` | `1073741824` (1 GiB) | Free disk space an upload may not use: a start that would leave less is refused |
 | `JIRA_SITE`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Jira's API, for Jira tickets on the Tickets page |
 | `GM_UPDATE_CHANNEL` | the checkout's branch: `edge` on `edge`, else `stable` | Which branch the bridge [updates itself](#automatic-updates) from |
 | `GM_AUTO_UPDATE`, `GM_UPDATE_MINUTES`, `GM_UPDATE_REQUIRE_CHECKS`, `GM_SUPERVISED` | on, `30`, off, off | [Automatic updates](#automatic-updates) |
 | `GM_MANAGED` | off | `1`: run by `grove bridge`, so no self-update (set by `grove bridge run`) |
 | `GM_MOBILE` | on | `0` runs the bridge without the mobile extension: no notifications or pairing, nothing of `bridge/mobile/` loaded |
 | `GM_PREVIEW` | off | `1` turns on [previews](#previews) of worktrees' dev servers |
+| `GM_INBOX` | off | `1` turns on the [inbox](#inbox): files shared from the phone with Taildrop (grove's `config.json`: `"bridge": {"inbox": true}`) |
 
 The mobile extension's own, read only while it is on:
 
@@ -119,6 +123,7 @@ The mobile extension's own, read only while it is on:
 | `GM_PUSH_CONTACT` | this repository's URL | The contact Web Push services are given (a `mailto:` or `https:` URL) |
 | `GM_RELEASE_REPO` | `bareridge/grove-mobile` | GitHub repository (`owner/repo`) whose Android releases `/app-release` and `/app-release/apk` proxy via `gh` |
 | `GM_UNIFIEDPUSH` | edge channel on, stable off | `on` or `off` turns [UnifiedPush](#notifications) delivery on or off on either channel (not yet tested on a real phone, so the stable channel leaves it off) |
+| `GM_LOOPBACK` | `on` on Windows, else off | `on`: agent messages and secret requests are also taken on `127.0.0.1` ports of their own (one each), behind a handshake, for Python on Windows (which has no Unix sockets); the port and a token are in `<socket>.tcp` beside each, readable by this user only (no listener at all if that cannot be made so). `off` turns it off |
 | `GM_AGENT_NOTIFY` | on | `off`: no socket for [agent messages](#agent-messages) (the rest of the extension runs as before) |
 | `GM_NOTIFY_SOCKET` | `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, else `GM_NOTIFY_DIR/notify.sock` | The socket agents and scripts send messages on |
 | `GM_NOTIFY_FORWARD` | none | Comma-separated linked bridges (`host.tailnet.ts.net`, `wss://host/ws`) every agent message sent here is also forwarded to |
@@ -175,7 +180,7 @@ One bridge answers for its own machine; a client with several bridges adds them 
 
 `files.upload` saves a file or photo from the phone in the worktree of the agent it is for, so the agent opens it by a path in its own folder: `<worktree>/.grove/attachments/`. The bridge writes `.grove/.gitignore` (`*`) there, so git never sees the files, the worktree's `git status` stays clean, and `grove remove` takes them away with the worktree; nothing else cleans them up. Only a worktree on a grove's board can be written to, at the path grove gives (for a WSL grove, through `wsl.exe`). Up to 10 MB, and only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text, told by their bytes, not their name. The message is in [docs/bridge-protocol.md](../docs/bridge-protocol.md#attachments).
 
-`POST /upload` is still there, for any file up to 25 MB, kept for 7 days in `GM_UPLOAD_DIR`, outside every worktree.
+`POST /upload` is still there, for any file up to 25 MB (bigger ones go in chunks through `POST /upload/big`, see the protocol doc), kept for 7 days in `GM_UPLOAD_DIR`, outside every worktree.
 
 ## More than one grove
 
@@ -227,6 +232,8 @@ Agents and scripts tell you things themselves: `grove notify "Tests pass" "42 of
 - **Limits.** A looping agent can't bury the phone: 5 at once per worktree, then one each 30 s; 20 at once for the whole bridge, then one each 6 s. The same message within 10 minutes is told once.
 - **History.** The last 200 agent messages of 7 days are kept (`GM_NOTIFY_DIR/messages.json`), so the app's list (`notices.history`) and an app woken by a push show what it missed.
 - **Linked machines.** A machine whose phone is subscribed on another bridge lists it in `GM_NOTIFY_FORWARD`; each message sent here is passed on (`notify.forward`, as this machine's Tailscale login, so the other bridge's `GM_ALLOW_USERS` must allow it). A forwarded message is never forwarded again, and a phone that hears it from both shows it once.
+- **Windows.** The Python client cannot open a Unix socket there, so the bridge also listens on a loopback port of its own (never the web port, so `tailscale serve` never reaches it). Its port and a token are in `notify.sock.tcp` beside the socket, a file only this user can read (its ACL is cut to this user), and each side proves it knows the token (HMAC over a fresh challenge) before the client sends a request: [the protocol](../docs/bridge-protocol.md#agent-messages). Restart the bridge once after updating to get it.
+- **Secrets too.** The secrets socket has its own loopback listener the same way (`secrets.sock.tcp`, its own token), and its clients ask for every answer to be signed with the token, so a secret or an approval is never taken from an unsigned line.
 - **Fails alone.** The sender gets its answer when the message is taken, never waits on a push service, and a bridge that can't make the socket says so in its log and runs on.
 
 The socket's lines are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#agent-messages).
@@ -288,6 +295,15 @@ It fails safe: a grove without `grove schedule` is asked again only every 30 min
 | `GM_SCHEDULES` | on | `off` is the kill switch: no extension, nothing ticks |
 | `GM_SCHEDULES_SECONDS` | `120` | Seconds between looks (at least 15): also how often triggers are asked of GitHub |
 
+## Failover
+
+Not an extension, no messages: a timer in `bridge/failover.ts`. Every `GM_FAILOVER_SECONDS` it asks each grove `grove failover --status --json` and, when that grove's `config.json` has `"failover"` and nothing else is sweeping, runs `grove failover` (one sweep). grove decides everything and takes its own lock, so a `grove failover --watch` on the same machine never runs at the same time. A grove without `"failover"` costs one status read per interval. What holds when the bridge restarts (every update does one): **on Linux with systemd**, a restart kills every process in the bridge's unit (`KillMode=control-group`), so a sweep is started in a scope of its own (`systemd-run --user --scope`, used when it answers on this machine) and finishes (its output goes to the bridge through a pipe, and a sweep whose pipe has closed goes quiet and carries on); this does not depend on the unit file, so an existing install needs no change. **Without systemd, on Windows and on macOS**, a sweep is a plain child process of the bridge: it is not stopped by the bridge's own code, but whether it survives the bridge's end depends on how the bridge is supervised there, and nothing here promises it. A sweep cut short is not lost: `failover.json` says what was under way, and grove's next sweep settles it from the panes, and, when no agent of any kind runs there and the move's handoff is under an hour old, starts the agent it was moving to, once (else one notice). A sweep that runs longer than an hour is stopped.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GM_FAILOVER` | on | `off` is the kill switch: nothing is swept by this bridge |
+| `GM_FAILOVER_SECONDS` | `60` | Seconds between sweeps (at least 15) |
+
 ## Turn diffs
 
 The `diff` extension answers `diff.get` with what an agent's turn changed in its worktree, for review on the phone: a bounded unified diff per file, against the state when the turn began or against the repo's default branch. It notes a git tree of the worktree (a throwaway index; the repo's own index, refs and files are never touched) when a pane's agent starts working, and only ever reads the worktree of a pane on a grove's board. The messages are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#turn-diffs).
@@ -328,6 +344,12 @@ To expose the watchers panel and `sub` / `unsub` / `list` actions in a grove pac
   ]
 }
 ```
+
+## Inbox
+
+Files shared from the phone to this machine with Taildrop (the Android share sheet's Tailscale target), received into `~/.grove/inbox/` and offered to a client, which lets the user pick the agent a file is for. Off unless `GM_INBOX=1`: Taildrop has one inbox per machine, and turning this on takes it over (`tailscale file get --wait` runs from the bridge, round after round); turning it off gives it back, and what was not yet fetched is still in Tailscale's inbox. Needs the user to be the Tailscale operator (`sudo tailscale set --operator=$USER`, once). Linux first; where Tailscale's command line can't do it, the extension says so in its `state`.
+
+A file that arrives is data from outside: it is named safely, kept `0600`, never opened or run, and reaches an agent only when the user picks a worktree for it (`inbox.assign`, which copies it as an attachment). The protocol, limits, and what happens with a full disk, two bridges, a file still arriving or the bridge off, are in [the protocol](../docs/bridge-protocol.md#inbox). Settings: `GM_INBOX_DIR`, `GM_INBOX_MAX_FILE_MB` (100), `GM_INBOX_MAX_MB` (1000), `GM_INBOX_MIN_FREE_MB` (500), `GM_INBOX_DAYS` (14), `GM_INBOX_TAILSCALE` (the command, for tests). Code: `bridge/inbox/` (`receiver.ts` receives and keeps, `index.ts` is the messages); tests use a fake `tailscale` and never touch a real inbox.
 
 ## Previews
 

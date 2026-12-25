@@ -121,6 +121,29 @@ def socket_path() -> Path:
     return Path(env.get("GM_SECRETS_DIR") or Path(home) / ".config" / "grove-bridge" / "secrets") / "secrets.sock"
 
 
+def _notify():
+    """grove_notify, which holds the loopback client both commands share (loaded from beside this file on an editable install made before it existed)."""
+    try:
+        import grove_notify  # noqa: PLC0415
+        return grove_notify
+    except ImportError as e:
+        if e.name != "grove_notify":
+            raise
+        import importlib.util  # noqa: PLC0415
+        spec = importlib.util.spec_from_file_location("grove_notify", Path(__file__).with_name("grove_notify.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["grove_notify"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def reachable(path: Path | None = None) -> bool:
+    """Whether a request could connect from here, as far as a file can say: the loopback file where Python has no Unix sockets, else the socket."""
+    path = path or socket_path()
+    n = _notify()
+    return n.loopback_file(path).exists() if n.use_loopback() else hasattr(socket, "AF_UNIX") and path.exists()
+
+
 NOT_PAIRED = "No phone is paired to approve on this bridge."  # broker.ts, for an approve request
 
 
@@ -218,12 +241,14 @@ def _box_key(shared: bytes, eph: bytes, recipient: bytes, request: str) -> bytes
 
 
 def pq_available() -> bool:
-    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here)."""
+    """True when this install can do ML-KEM-768 (the cryptography package's own; nothing is written here):
+    a build against an OpenSSL without it imports fine but fails to make a key, and then v1 is used."""
     if os.environ.get("GROVE_NO_PQ"):
         return False
     try:
-        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415, F401
-    except ImportError:
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: PLC0415
+        mlkem.MLKEM768PrivateKey.generate()
+    except Exception:  # noqa: BLE001
         return False
     return True
 
@@ -290,7 +315,8 @@ def unseal_bytes(blob: bytes, private, recipient: bytes, request: str, nonce: st
         raise SecretError("The answer was not sealed to this request's key; nothing was released.") from None
 
 
-FILE_MAX = 64 * 1024  # a file as a secret: the bridge's limit too (a text value is at most 4096 bytes)
+FILE_MAX = 5 * 1024 * 1024  # a file as a secret: the bridge's limit too (a text value is at most 4096 bytes)
+ENV_FILE_MAX = 64 * 1024  # a text file put in an environment variable: it can't hold megabytes everywhere
 
 
 class Secret:
@@ -308,7 +334,9 @@ class Secret:
             raise SecretError("The secret is not text: use grove secret get NAME --to-file <path> for a file.") from None
 
     def env_text(self, name: str) -> str:
-        """The value for an environment variable: a file only when it is text (no NUL byte, valid UTF-8)."""
+        """The value for an environment variable: a file only when it is text (no NUL byte, valid UTF-8) and at most 64 KiB."""
+        if self.is_file and len(self.data) > ENV_FILE_MAX:
+            raise SecretError(f"{name} is a file of more than 64 KiB, which is too big for an environment variable: use grove secret get {name} --to-file <path>.")
         if self.is_file and b"\x00" in self.data:
             raise SecretError(f"{name} is a binary file, which cannot go in an environment variable: use grove secret get {name} --to-file <path>.")
         if self.is_file:
@@ -331,20 +359,36 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
     """Sends one request line, waits for the answer line: the reply, or a SecretError. A bridge that was asked for
     it (`"link": true`) may first send `{"pending": true, "id", "url"}`: on_pending gets it, and the wait goes on."""
     path = sock or socket_path()
-    if not hasattr(socket, "AF_UNIX"):
-        raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here).", EXIT_UNREACHABLE)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    notify = _notify()
+    session = None
+    if notify.use_loopback():
+        # Python has no Unix sockets here: the bridge's loopback port, once it has proved it knows the token. Its
+        # answers are signed too, so a secret or an approval is never taken from a line anything else could write.
+        try:
+            session = notify.loopback_session(path, 10)
+            s = socket.create_connection(("127.0.0.1", session.port), timeout=10)
+        except notify.NotifyError as e:
+            raise SecretError(str(e), e.code) from None
+        except OSError as e:
+            raise SecretError(f"The grove bridge is not reachable (127.0.0.1:{session.port}: {e.strerror or type(e).__name__}). Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
+        wire = session.frame(json.dumps(msg), sign=True)
+    else:
+        if not hasattr(socket, "AF_UNIX"):
+            raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        wire = json.dumps(msg)
     try:
         s.settimeout(10)
-        try:
-            s.connect(str(path))
-        except OSError as e:
-            if e.errno is None and "too long" in str(e):  # AF_UNIX paths hold ~104 bytes (macOS) to 108 (Linux)
-                raise SecretError(f"The socket path is too long for a Unix socket ({len(os.fsencode(path))} bytes): {path}. "
-                                  "Set GROVE_SECRETS_SOCKET (and the bridge's GM_SECRETS_SOCKET) to a shorter one.", EXIT_UNREACHABLE) from None
-            raise SecretError(f"The grove bridge is not reachable ({path}: {e.strerror or type(e).__name__}). "
-                              "Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
-        s.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        if session is None:
+            try:
+                s.connect(str(path))
+            except OSError as e:
+                if e.errno is None and "too long" in str(e):  # AF_UNIX paths hold ~104 bytes (macOS) to 108 (Linux)
+                    raise SecretError(f"The socket path is too long for a Unix socket ({len(os.fsencode(path))} bytes): {path}. "
+                                      "Set GROVE_SECRETS_SOCKET (and the bridge's GM_SECRETS_SOCKET) to a shorter one.", EXIT_UNREACHABLE) from None
+                raise SecretError(f"The grove bridge is not reachable ({path}: {e.strerror or type(e).__name__}). "
+                                  "Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
+        s.sendall((wire + "\n").encode("utf-8"))
         if say:
             say("Waiting for the phone...")
         deadline = time.monotonic() + wait
@@ -356,7 +400,7 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
                     raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED)
                 s.settimeout(left)
                 try:
-                    chunk = s.recv(65536)
+                    chunk = s.recv(1 << 20)
                 except socket.timeout:
                     raise SecretError("No answer from the bridge in time; nothing was released.", EXIT_EXPIRED) from None
                 except OSError as e:
@@ -371,6 +415,11 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
                                   else "The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE if not buf.strip() else EXIT_FAIL) from None
             if not isinstance(reply, dict):
                 raise SecretError("The bridge sent an answer grove cannot read.")
+            if session is not None:  # whatever it said, only a line signed with the token is believed
+                try:
+                    reply = session.open(reply)
+                except notify.NotifyError as e:
+                    raise SecretError(str(e), e.code) from None
             if reply.get("pending") is True and on_pending is not None and b"\n" in buf:
                 on_pending(reply)
                 buf = buf.split(b"\n", 1)[1]
@@ -442,7 +491,7 @@ def ask_secret(name: str, label: str = "", reason: str = "", sock: Path | None =
     else:
         data = unseal_bytes(blob, private, pub, request, nonce)
     if is_file and len(data) > FILE_MAX:
-        raise SecretError("The file is bigger than 64 KiB; nothing was released.")
+        raise SecretError("The file is bigger than 5 MiB; nothing was released.")
     return Secret(data, filename, is_file)
 
 

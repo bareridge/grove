@@ -376,7 +376,7 @@ def step_argv(run: dict, st: dict, g=None) -> list[str]:
     if do == "review-bot":
         entry = g.find_repo(repo)
         post = bool(entry and g.policy(entry).get("autoReviewPost"))  # read when it runs: turning posting on takes effect at once
-        return ["review", repo, str(number), *(["--post"] if post else []), *(["--expect-head", ctx["sha"]] if ctx.get("sha") else [])]
+        return ["review", repo, str(number), *(["--post"] if post else []), *(["--expect-head", ctx["sha"]] if ctx.get("sha") else []), *(["--again"] if ctx.get("again") else [])]
     return ["nudge", repo, str(number), "--message", text or "Friendly reminder: this PR is waiting for a review."]
 
 
@@ -394,6 +394,7 @@ def bot_head(g, ctx: dict) -> tuple[str, str]:
         return "stale", f"PR #{ctx['number']} is {str(pr['state']).lower()}"
     if pr.get("headRefOid") and pr["headRefOid"] != ctx["sha"]:
         return "stale", f"PR #{ctx['number']} has a newer head ({pr['headRefOid'][:8]}): it is reviewed on its own run, after its CI"
+    g.mark_not_run(slug, pr.get("statusCheckRollup"))
     if g.pr_checks(pr)[2]:
         return "wait", f"waiting for CI on {ctx['sha'][:8]}"
     return "ok", ""
@@ -563,6 +564,7 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
             record_keys: set[str] = set()
             protect_keys: set[str] = set()
             for p in found or []:
+                g.mark_not_run(slug, p.get("statusCheckRollup"))  # a job no runner picked up is pending, so the head is queued once it has run
                 if p.get("number") is not None and p.get("headRefOid"):
                     open_head = f"{p['number']}@{p['headRefOid']}"
                     protect_keys.add(open_head)
@@ -580,6 +582,14 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
                 rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
                               "url": p["url"], "sha": p["headRefOid"],
                               "author": (p.get("author") or {}).get("login", "")}, why_text)
+                # A head seen with failing checks gets one more review (`--again`) once every check has passed on it: a real review decides.
+                red, settle = f"{head_key}:red", f"{head_key}:settle"
+                protect_keys.update((red, settle))
+                if g.pr_checks(p)[1]:
+                    record_keys.add(red)
+                elif red in (state["seen"].get(name) or ()) and g.pr_checks(p)[0]:
+                    record_keys.add(settle)
+                    rows[settle] = ({**rows[key][0], "again": True}, f"checks passed on {p['headRefOid'][:8]}, PR #{p['number']}")
         else:
             found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
                                     "number,title,url,headRefOid,statusCheckRollup"])

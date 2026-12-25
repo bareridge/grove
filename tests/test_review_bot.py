@@ -2011,3 +2011,163 @@ def test_a_refused_check_run_never_stops_the_skip_note(tiers, pr, app):
     app.checks_status = 403
     r = tiers.grove("review", "demo", "12", "--post")
     assert "Posted a skip note" in r.out and "checks: write" in r.err + r.out
+
+
+def test_a_result_line_without_a_sha_or_with_the_placeholder_takes_the_runs_sha():
+    head = "999002d7a17d" + "0" * 28
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    for line in ("Result: approve", "Result: approve at <sha>"):
+        p = gr.parse_review(line + body, head)
+        assert p["verdict"] == "MERGE" and p["sha"] == head
+    with pytest.raises(ValueError):
+        gr.parse_review("Result: approve" + body)  # no run sha to take: still refused
+    with pytest.raises(gr.StaleReview):
+        gr.parse_review("Result: approve at abc1234" + body, head)
+    assert "Result: approve|changes at 999002d7a17d\n" in gr.restate_brief("r", "e", None, head)
+
+
+HEAD40 = "999002d7a17d" + "0" * 28
+
+
+@pytest.mark.parametrize("line", ["**Result: approve at `{}`**", "Result: approve at `{}`", "**Result:** changes at **{}**", "Result: approve at {}."])
+def test_restate_sha_refuses_a_badly_formatted_result_for_another_commit(line):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(line.format("abc1234") + "\nFix before merging:\n1. nothing\n", HEAD40)
+    assert gr.restate_sha(line.format(HEAD40[:12]) + "\nbody\n", HEAD40) == ""  # the right commit: restated, as the agent named it
+    assert gr.restate_sha(line.format(HEAD40[:12].upper()) + "\nbody\n", HEAD40) == ""
+
+
+def test_restate_sha_names_the_head_only_when_the_reply_names_no_commit():
+    assert gr.restate_sha("Result: approve\nbody", HEAD40) == HEAD40
+    assert gr.restate_sha("Looks fine to me", HEAD40) == HEAD40
+    assert gr.restate_sha("Result: approve at <sha>", HEAD40) == HEAD40
+
+
+def test_the_placeholder_is_accepted_in_any_case():
+    body = "\nFix before merging:\n1. nothing\nVerified:\n- x\nLater:\n- none\n"
+    assert gr.parse_review("Result: approve at <SHA>" + body, HEAD40)["sha"] == HEAD40
+    assert gr.parse_review("Result: approve at " + HEAD40[:12].upper() + body, HEAD40)["verdict"] == "MERGE"
+    assert "it.  Every" not in gr.restate_brief("r", "e", None, HEAD40) and "review.  Every" not in gr.restate_brief("r", "e", None, HEAD40)
+
+
+def test_a_bold_result_for_another_commit_is_not_restated(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    stale = sb.root / "bold_agent.py"
+    stale.write_text("import sys\nsys.stdin.read()\nprint('**Result: approve at `1234567`**\\nFix before merging:\\n1. nothing\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {stale}"
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not a review of this commit" in r.err and not (sb.bin / "posted.md").exists()
+    assert len(list((sb.home / ".grove" / "review" / "raw").glob("*"))) == 1  # asked once, not restated
+
+
+@pytest.mark.parametrize("text", ["**Verdict:** approve at `{}`\nbody", "Verdict: changes at {}\nbody", "## Result\n**approve at `{}`**\nbody", "## Result\napprove at {}\nbody", "Approved at {}", "Verdict: approve (`{}`)", "Final verdict: approve at {}", "Verdict: approve at commit {}.", "**Final verdict:** changes requested at `{}`"])
+def test_restate_sha_checks_any_verdict_line(text):
+    with pytest.raises(gr.StaleReview):
+        gr.restate_sha(text.format("abc1234"), HEAD40)
+    assert gr.restate_sha(text.format(HEAD40[:12]), HEAD40) == ""
+
+
+def test_restate_sha_is_not_tripped_by_prose_that_mentions_a_commit():
+    for prose in ("I looked at commit abc1234 and it is fine.", "The changes at abc1234 are small.", "Fixed in abc1234, so approve this.", "Compared with abc1234 the diff is clean.", "Changes at abc1234 are small.", "Approved at abc1234 by nobody yet, see below.", "Verdict: see abc1234 for the earlier review"):
+        assert gr.restate_sha(prose + "\nbody", HEAD40) == HEAD40
+
+
+# --- a CI job no runner picked up is not a failure of the code (GH-187) -------------------
+
+# The shape seen on edge: "suite complete (macos-latest)" cancelled after 15 minutes, no step run.
+NOT_RUN = {"__typename": "CheckRun", "name": "suite complete (macos-latest)", "conclusion": "CANCELLED",
+           "detailsUrl": "https://github.com/o/r/actions/runs/55/job/777"}
+RAN = {**NOT_RUN, "name": "suite complete (ubuntu-latest)", "detailsUrl": "https://github.com/o/r/actions/runs/55/job/778"}
+OK = {"__typename": "CheckRun", "name": "lint", "conclusion": "SUCCESS"}
+
+
+def test_a_cancelled_job_that_ran_no_step_is_not_run_not_failed(grove_mod, monkeypatch):
+    # 777 is the real job that never started (run 51703164116, attempt 1) as the jobs API returned it
+    jobs = {"/actions/jobs/777": {"id": 159833883088, "status": "completed", "conclusion": "cancelled", "runner_id": None, "runner_name": "", "steps": []}, "/actions/jobs/778": {"steps": [{"name": "Set up job", "conclusion": "success"}]}}
+    monkeypatch.setattr(grove_mod, "gh_json", lambda args, cwd=None: (jobs[args[1][args[1].index("/actions"):]], ""))
+    rollup = [OK, dict(NOT_RUN), dict(RAN)]
+    grove_mod.mark_not_run("o/r", rollup)
+    assert [c.get("notRun") for c in rollup] == [None, True, None]  # a timeout that ran steps stays a failure
+    assert grove_mod.pr_checks({"statusCheckRollup": [OK, rollup[1]]}) == (1, 0, 1)  # waits, as for pending CI
+    assert grove_mod.pr_checks({"statusCheckRollup": [OK, rollup[2]]}) == (1, 1, 0)
+    state, text = gr.ci_summary([OK, rollup[1]])
+    assert state == "pending" and "not run" in text and "FAILED" not in text
+    assert gr.ci_summary([OK, rollup[2]])[0] == "red"
+    assert gr.ci_summary([rollup[1], rollup[2]])[0] == "red"  # a real failure still shows
+    assert not gr.ci_all_succeeded([OK, rollup[1]])
+
+
+def test_review_is_not_made_while_a_job_has_not_run(sb, pr):
+    sb.repos[0]["autoReview"] = True
+    sb.save_repos()
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=[OK, dict(NOT_RUN)])
+    (sb.bin / "jobs.json").write_text(json.dumps({"777": {"steps": []}}), encoding="utf-8")
+    r = sb.grove("review", "demo", "12", "--post", ok=False)
+    assert "not run" in r.err and "suite complete (macos-latest)" in r.err
+    assert "**grove review" not in r.text and not (sb.bin / "posted.md").exists()
+
+
+# --- a head whose review came while CI was red is reviewed once more when CI has passed (GH-187) -------------
+
+JOB = "pytest (ubuntu-latest)"
+RED = {"__typename": "CheckRun", "name": JOB, "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/5/job/9"}
+GREEN = {**RED, "conclusion": "SUCCESS"}
+
+
+def agent_says(sb, verdict_lines):
+    agent = sb.root / "items_agent.py"
+    agent.write_text("import re, sys\nbrief = sys.stdin.read()\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                     f"print('Result: ' + {verdict_lines!r}.replace('SHA', sha[:12]))\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent}"
+
+
+CHANGES = "changes at SHA\nFix before merging:\n1. feature.py:1 f returns 1 instead of 2\nVerified:\n- x\nLater:\n- none"
+MERGE = "approve at SHA\nFix before merging:\n- none\nVerified:\n- x\nLater:\n- none"
+SINCE = "Since the last review:\n- "  # the second review answers each earlier item
+MERGE_AGAIN = MERGE.replace("Fix before", SINCE + "fixed: 1\nFix before")
+CHANGES_AGAIN = CHANGES.replace("Fix before", SINCE + "open: 1 still returns 1\nFix before")
+
+
+def ci_now(sb, pr, rollup):
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=rollup)
+
+
+def reviewed_while_red(sb, pr, says=CHANGES):
+    ci_now(sb, pr, [RED])
+    agent_says(sb, says)
+    sb.grove("review", "demo", "12", "--post")
+
+
+def test_again_gives_the_head_one_more_full_review_and_a_real_review_decides(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post").out and len(post_calls(app)) == 1  # not without --again
+    agent_says(sb, MERGE_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "APPROVE"
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 2  # once per head
+
+
+def test_again_finding_the_code_blocker_again_stays_a_refusal(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    agent_says(sb, CHANGES_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "REQUEST_CHANGES"
+
+
+@pytest.mark.parametrize("rollup", [[RED], [GREEN, {"conclusion": ""}], [GREEN, dict(NOT_RUN)], []])
+def test_again_waits_until_every_check_has_passed(sb, pr, app, rollup):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, rollup)
+    sb.grove("review", "demo", "12", "--post", "--again", ok=None)
+    assert len(post_calls(app)) == 1
+
+
+def test_again_does_not_add_a_review_to_an_approved_head(sb, pr, app):
+    reviewed_while_red(sb, pr, MERGE)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 1

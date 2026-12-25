@@ -129,6 +129,7 @@ describe("a real bridge's messages", () => {
       { t: "send", id: 4, pane: "nope", text: "x" },
       { t: "commands", pane: "w1:p1" },
       { t: "epic.get", epic: "NOPE-1" },
+      { t: "switch.get" },
       { t: "grove.do", id: 5, action: "open", repo: "nope", folder: "nope" },
       { t: "plugin.do", id: 6, plugin: "nope", action: "x" },
       { t: "update.check" },
@@ -141,7 +142,7 @@ describe("a real bridge's messages", () => {
       ws.send(JSON.stringify(m));
     }
     ws.send("not json");
-    const want = ["bridge", "session", "grove", "frame", "ok", "error", "commands", "epic", "grove.result", "plugin.result", "update"];
+    const want = ["bridge", "session", "grove", "frame", "ok", "error", "commands", "epic", "switch", "grove.result", "plugin.result", "update"];
     for (let i = 0; i < 300 && !want.every((t) => got.some((m) => m.t === t)); i++) await Bun.sleep(10);
     ws.close();
     expect(want.filter((t) => !got.some((m) => m.t === t))).toEqual([]);

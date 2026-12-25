@@ -59,7 +59,7 @@ def _load_mod(sb, monkeypatch, path: Path, name: str):
 
 def _copy_engine(dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
-    for f in ("grove.py", "grove_update.py", "grove_fs.py", "pyproject.toml", "constraints.txt", "uv.lock", ".gitignore"):
+    for f in ("grove.py", "grove_update.py", "grove_winswap.py", "grove_fs.py", "pyproject.toml", "constraints.txt", "uv.lock", ".gitignore"):
         shutil.copy2(CHECKOUT / f, dst / f)
     for d in ("dev", "desk", "claude"):
         if (dst / d).exists():
@@ -289,6 +289,35 @@ def test_update_edge_prefers_edge_head_over_older_higher_semver(sb):
     r = _run_script(sb, engine / "grove.py", "update")
     assert "Checked out v1.2.2-edge.74" in r.stdout
     assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2-edge.74"
+
+
+def test_update_edge_with_an_untagged_head_does_not_go_back_to_an_old_tag(sb):
+    """GH-188: v1.3.0-edge.40 sorts above v1.2.4-edge.N, but a checkout that already contains it stays put."""
+    pack, engine, work = _channel_world(sb, {"channel": "edge"})
+    sb.git("checkout", "-q", "-b", "edge", "v1.2.0", cwd=work)
+    sb.commit(work, {"old.txt": "130\n"}, "old 1.3.0 edge")
+    sb.git("tag", "-a", "v1.3.0-edge.40", "-m", "old 1.3.0 edge", cwd=work)
+    sb.commit(work, {"new.txt": "124\n"}, "edge 1.2.4")
+    sb.git("tag", "-a", "v1.2.4-edge.5", "-m", "edge 5", cwd=work)
+    sb.git("push", "-q", "origin", "edge", "refs/tags/v1.3.0-edge.40", "refs/tags/v1.2.4-edge.5", cwd=work)
+    sb.git("fetch", "-q", "--tags", "origin", cwd=engine)
+    sb.git("checkout", "-q", "--detach", "v1.2.4-edge.5", cwd=engine)
+    sb.commit(work, {"next.txt": "untagged\n"}, "edge head, not yet released")
+    sb.git("push", "-q", "origin", "edge", cwd=work)
+
+    r = _run_script(sb, engine / "grove.py", "update")
+    assert "Checked out" not in r.stdout, r.stdout
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.4-edge.5"
+
+
+def test_update_stable_still_goes_back_from_an_edge_build(sb):
+    """GH-188: the stay-put rule is for the edge channel; stable moves back to the newest release."""
+    pack, engine, _ = _channel_world(sb, {"channel": "stable"})
+    _run_script(sb, engine / "grove.py", "update", "--to", "v1.2.2-edge.10")
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2-edge.10"
+    r = _run_script(sb, engine / "grove.py", "update")
+    assert "Already up to date" not in r.stdout, r.stdout
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.1"
 
 
 def test_update_check_is_read_only(sb):
@@ -619,3 +648,177 @@ def test_edge_ordering_is_by_version_then_counter(grove_mod):
     assert gu.latest_for_channel(g, tags, "edge") == ("v1.3.0-edge.2", "c")
     assert gu.is_newer(g, "edge", "v1.2.3-edge.79", "a", "v1.3.0-edge.1", "b")
     assert not gu.is_newer(g, "edge", "v1.3.0-edge.1", "b", "v1.2.3-edge.79", "a")
+
+
+# --- GH-223: replacing grove's environment on Windows, driven here with a fake uv ----------------
+
+def _winswap():
+    spec = importlib.util.spec_from_file_location("grove_winswap_t", CHECKOUT / "grove_winswap.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _swap_job(tmp_path, uv_ok=True, verify_ok=True, setup_ok=True, pending=True):
+    env = tmp_path / "tools" / "grove"
+    (env / "Scripts").mkdir(parents=True)
+    (env / "Scripts" / "marker").write_text("old", encoding="utf-8")
+    fake = tmp_path / "fakeuv.py"
+    fake.write_text(
+        "import pathlib, sys\n"
+        f"env = pathlib.Path({str(env)!r})\n"
+        f"if not {uv_ok}: (env / 'half').mkdir(parents=True); sys.exit(1)\n"
+        "(env / 'Scripts').mkdir(parents=True); (env / 'Scripts' / 'marker').write_text('new')\n", encoding="utf-8")
+    ok = tmp_path / "ok.py"
+    ok.write_text(f"import sys; sys.exit({0 if verify_ok else 3})\n", encoding="utf-8")
+    setup = tmp_path / "setup.py"
+    setup.write_text(f"import sys; sys.exit({0 if setup_ok else 4})\n", encoding="utf-8")
+    pend = tmp_path / "pending.json"
+    if pending:
+        pend.write_text(json.dumps({"reinstall": True, "reinstall_reasons": ["x"], "setup": True, "installed_sha": "a"}), encoding="utf-8")
+    return env, {"env": str(env), "uv": [sys.executable, str(fake)], "verify": [sys.executable, str(ok)],
+                 "setup": [sys.executable, str(setup)], "wait_pids": [], "wait": 3, "log": str(tmp_path / "log" / "u.log"),
+                 "to_sha": "b", "pending": str(pend) if pending else "", "restart_bridge": True}
+
+
+def test_swap_replaces_the_environment_and_starts_the_bridge_again(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path)
+    started = []
+    assert ws.run_job(job, restart=lambda: (started.append(1), (True, ""))[1])
+    assert (env / "Scripts" / "marker").read_text() == "new"
+    assert not Path(str(env) + ".old").exists()
+    assert not Path(job["pending"]).exists()  # settled: nothing left to do
+    assert started == [1]
+    assert "done: grove is updated" in Path(job["log"]).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fail", ["uv_ok", "verify_ok"])
+def test_swap_puts_the_old_environment_back_when_the_new_one_fails(tmp_path, fail):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, **{fail: False})
+    started = []
+    assert not ws.run_job(job, restart=lambda: (started.append(1), (True, ""))[1])
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert not (env / "half").exists() and not Path(str(env) + ".old").exists()
+    assert json.loads(Path(job["pending"]).read_text())["reinstall"] is True  # the next grove update retries
+    assert started == [1]  # the bridge is back whatever happened
+    assert "FAILED" in Path(job["log"]).read_text(encoding="utf-8")
+
+
+def test_swap_keeps_the_new_environment_when_only_setup_fails(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, setup_ok=False)
+    assert ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "new"
+    pending = json.loads(Path(job["pending"]).read_text())
+    assert pending["reinstall"] is False and pending["setup"] is True and pending["installed_sha"] == "b"
+
+
+def test_swap_restores_an_environment_an_earlier_run_left_aside(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    os.rename(env, str(env) + ".old")  # died between the two renames
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
+
+
+def test_classify_names_what_blocks_and_spares_this_command():
+    ws = _winswap()
+    env = "C:\\t\\grove"
+    P = lambda pid, ppid, name, exe, cmd="": {"pid": pid, "ppid": ppid, "name": name, "exe": exe, "cmd": cmd}
+    procs = [P(1, 0, "explorer.exe", "C:\\Windows\\explorer.exe"),
+             P(10, 1, "grove.exe", "C:\\bin\\grove.exe", "grove update"),
+             P(11, 10, "python.exe", env + "\\Scripts\\python.exe", "python grove.py update"),
+             P(20, 1, "python.exe", env + "\\Scripts\\python.exe", "python grove.py bridge run"),
+             P(21, 20, "python.exe", env + "\\Scripts\\python.exe", "python grove.py setup status"),
+             P(30, 1, "grove.exe", "C:\\bin\\grove.exe", "grove tui")]
+    plan = ws.classify(procs, env, ["C:\\bin\\grove.exe"], 11, True)
+    assert plan["mine"] == [10, 11]
+    assert [p["pid"] for p in plan["bridge"]] == [20, 21]
+    assert [p["pid"] for p in plan["others"]] == [30]
+    assert "grove tui" in ws.describe(plan["others"][0])
+    # no service set up: a bridge run by hand is the person's
+    plan = ws.classify(procs, env, ["C:\\bin\\grove.exe"], 11, False)
+    assert [p["pid"] for p in plan["others"]] == [20, 21, 30]
+
+
+def test_swap_a_verify_that_cannot_start_is_a_failure_and_the_old_environment_comes_back(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path)
+    job["verify"] = [str(tmp_path / "no-such-python")]
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert not Path(str(env) + ".old").exists()
+
+
+def test_swap_keeps_the_working_one_of_a_half_built_environment_and_an_old_one(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    # an earlier run died during uv: a half-built env beside the good one it moved aside
+    os.rename(env, str(env) + ".old")
+    (env / "half").mkdir(parents=True)
+    ok = tmp_path / "ok.py"
+    ok.write_text(f"import sys, pathlib; sys.exit(0 if (pathlib.Path({str(env)!r}) / 'Scripts' / 'marker').exists() else 3)\n", encoding="utf-8")
+    assert not ws.run_job(job, restart=lambda: (True, ""))  # uv fails again
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert not (env / "half").exists()
+
+
+def test_swap_puts_the_engine_back_at_the_release_the_old_environment_was_built_for(tmp_path):
+    ws = _winswap()
+    repo = tmp_path / "engine"
+    repo.mkdir()
+    for cmd in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "one"]):
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    old = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "two"], cwd=repo, check=True)
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    job.update(cwd=str(repo), restore_sha=old)
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip() == old
+    assert not Path(job["pending"]).exists()  # nothing half-done to resume
+
+
+def test_classify_does_not_treat_a_tui_that_started_the_update_as_this_command():
+    ws = _winswap()
+    env = "C:\\t\\grove"
+    P = lambda pid, ppid, name, exe, cmd="": {"pid": pid, "ppid": ppid, "name": name, "exe": exe, "cmd": cmd}
+    procs = [P(40, 1, "python.exe", env + "\\Scripts\\python.exe", "python grove.py tui"),
+             P(41, 40, "grove.exe", "C:\\bin\\grove.exe", "grove update"),
+             P(42, 41, "python.exe", env + "\\Scripts\\python.exe", "python grove.py update")]
+    plan = ws.classify(procs, env, ["C:\\bin\\grove.exe"], 42, False)
+    assert plan["mine"] == [41, 42]
+    assert [p["pid"] for p in plan["others"]] == [40]
+
+
+def test_classify_reports_a_bridge_that_started_this_command():
+    ws = _winswap()
+    env = "C:\\t\\grove"
+    P = lambda pid, ppid, name, exe, cmd="": {"pid": pid, "ppid": ppid, "name": name, "exe": exe, "cmd": cmd}
+    procs = [P(50, 1, "python.exe", env + "\\Scripts\\python.exe", "python grove.py bridge run"),
+             P(51, 50, "pwsh.exe", "C:\\pwsh.exe", "pwsh"),
+             P(52, 51, "python.exe", env + "\\Scripts\\python.exe", "python grove.py update")]
+    plan = ws.classify(procs, env, [], 52, True)
+    assert [p["pid"] for p in plan["bridge_above"]] == [50]
+    assert ws.classify(procs, env, [], 52, False)["bridge_above"] == []
+
+
+def test_swap_gives_up_with_nothing_changed_when_grove_update_does_not_exit(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path)
+    job.update(wait_pids=[os.getpid()], wait=1)
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert "install was not touched" in Path(job["log"]).read_text(encoding="utf-8")
+
+
+def test_swap_a_half_built_environment_without_its_packages_is_not_kept(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    os.rename(env, str(env) + ".old")
+    (env / "Scripts").mkdir(parents=True)   # a venv killed before uv installed anything
+    job["verify"] = [sys.executable, "-c", "pass"]       # it starts
+    job["imports"] = ["grove_no_such_dependency"]        # but lacks its packages
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"

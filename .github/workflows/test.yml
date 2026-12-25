@@ -1,6 +1,7 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
 # that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed. Doc-only changes skip it.
+# platform-only line cannot land unnoticed (macOS: edge pushes, PRs to main and the release; a PR into edge
+# adds it with the full-ci label). Doc-only changes skip it.
 #
 # The userspace contract (tests/contract/README.md) runs first, as its own
 # step, on every pull request this workflow tests.
@@ -38,7 +39,13 @@ jobs:
     strategy:
       fail-fast: false  # a failure on one OS is the news; see whether the others agree
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # One cell per shard of the full suite: Windows (one core, the slowest) in four, Linux in two, macOS in one.
+        # macOS only where it gates a release: a pull request into edge runs ubuntu and windows (macOS arm64
+        # runners are often not free for 15+ minutes, which cancels the job and blocks the PR). Edge pushes, PRs to
+        # main, workflow_call (the release) and the full-ci label keep all three. A run that picks a subset of the
+        # tests runs it in shard 1 and leaves the other shards empty.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[{"os":"ubuntu-latest","shard":1,"of":2},{"os":"ubuntu-latest","shard":2,"of":2},{"os":"windows-latest","shard":1,"of":4},{"os":"windows-latest","shard":2,"of":4},{"os":"windows-latest","shard":3,"of":4},{"os":"windows-latest","shard":4,"of":4}]' || '[{"os":"ubuntu-latest","shard":1,"of":2},{"os":"ubuntu-latest","shard":2,"of":2},{"os":"windows-latest","shard":1,"of":4},{"os":"windows-latest","shard":2,"of":4},{"os":"windows-latest","shard":3,"of":4},{"os":"windows-latest","shard":4,"of":4},{"os":"macos-latest","shard":1,"of":1}]') }}
+    name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }}/${{ matrix.of }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22  # the windows runner, one core, takes about 11 and growing
     steps:
@@ -56,11 +63,22 @@ jobs:
       # A step's own limit, under the job's: a step that runs out still keeps its log, a job that does keeps nothing.
       # faulthandler prints every thread's stack for a test still running after 4 minutes, so a hang names itself.
       - name: userspace contract (tests/contract)
+        if: ${{ matrix.shard == 1 }}  # once per system
         timeout-minutes: 5
         run: uv run pytest tests/contract -o faulthandler_timeout=240
-      # A pull request to edge runs the tests its diff reaches (changed code + one degree out); everything else,
-      # and anything the selector cannot map, runs the full suite. The log lists each test file and why.
-      # Add the full-ci label (then push or re-run) to force the full suite.
+      # An edge run (a push, or a release's workflow_call) runs the whole suite recording which functions each test
+      # file executes, `grove` subprocesses included (.github/scripts/testmap/); that execution map is cached by
+      # commit. A pull request to edge restores the newest one and runs the tests that execute what its diff
+      # changes, plus the tests it changes; anything the selector cannot map (no map, a map that does not line
+      # up with the base, module-level code, a changed function no test executes) runs the full suite. The log
+      # lists each test file and why. Add the full-ci label (then push or re-run) to force the full suite.
+      - name: restore the execution map
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: testmap.json
+          key: testmap-${{ runner.os }}-none
+          restore-keys: testmap-${{ runner.os }}-
       - name: select the tests (.github/scripts/select_tests.py)
         id: select
         shell: bash
@@ -68,24 +86,78 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_BRANCH: ${{ github.base_ref }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: uv run python .github/scripts/select_tests.py "origin/$BASE_BRANCH" --event "$EVENT" --base-branch "$BASE_BRANCH" --labels "$LABELS" --github-output "$GITHUB_OUTPUT"
+        run: uv run python .github/scripts/select_tests.py "origin/$BASE_BRANCH" --event "$EVENT" --base-branch "$BASE_BRANCH" --labels "$LABELS" --map testmap.json --args-file "$RUNNER_TEMP/pytest-args.txt" --github-output "$GITHUB_OUTPUT"
       # The engine's tests run against the fixture pack in tests/pack (conftest lays it beside each sandbox's grove.py).
-      - name: the rest of the tests
-        if: ${{ steps.select.outputs.mode != 'none' }}
+      # A full run is dealt out by .github/scripts/shard_tests.py: this shard runs its files, and writes the ids it ran
+      # (shard_ran.py) for the complete job, which fails the run unless the shards together ran every test exactly
+      # once. A subset runs whole in shard 1 and leaves a marker; the other shards have nothing to do.
+      - name: the rest of the tests (shard ${{ matrix.shard }}/${{ matrix.of }})
+        if: ${{ steps.select.outputs.mode != 'none' && (steps.select.outputs.mode == 'full' || matrix.shard == 1) }}
         timeout-minutes: 16
         shell: bash
         env:
           MODE: ${{ steps.select.outputs.mode }}
-          FILES: ${{ steps.select.outputs.files }}
+          ARGS_FILE: ${{ runner.temp }}/pytest-args.txt
+          SHARD_ARGS: ${{ runner.temp }}/shard-args.txt
+          RECORD: ${{ github.event_name != 'pull_request' }}
+          SHARD: ${{ matrix.shard }}
+          OF: ${{ matrix.of }}
+          SHARD_RAN: ${{ runner.temp }}/ran/ran-${{ matrix.shard }}.txt
         run: |
+          mkdir -p "$RUNNER_TEMP/ran" "$RUNNER_TEMP/junit"
+          export PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/testmap"
           if [ "$MODE" = subset ]; then
-            uv run pytest $FILES -o faulthandler_timeout=240
-          else
-            uv run pytest --ignore=tests/contract -o faulthandler_timeout=240
+            uv run pytest "@$ARGS_FILE" -o faulthandler_timeout=240  # whole files and single test ids, a file: Windows limits a command line
+            exit 0
           fi
+          uv run python .github/scripts/shard_tests.py plan --shards "$OF" --index "$SHARD" --args-file "$SHARD_ARGS"
+          if [ "$RECORD" = true ] && uv run python -c "import pytest_testmap"; then
+            # The map is an extra: a recorder that cannot load runs the plain suite, a Python without sys.monitoring
+            # records nothing (a warning); only a failing TEST fails the job. The recorder rides along on PYTHONPATH
+            # (sitecustomize.py), so every grove subprocess records too. Each shard records its own files; the
+            # complete job merges them.
+            TESTMAP_DIR="$RUNNER_TEMP/testmap-raw" TESTMAP_ROOT="$GITHUB_WORKSPACE" \
+              uv run pytest -p pytest_testmap -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240 --junitxml="$RUNNER_TEMP/junit/junit.xml"
+          else
+            uv run pytest -p shard_ran "@$SHARD_ARGS" -o faulthandler_timeout=240 --junitxml="$RUNNER_TEMP/junit/junit.xml"
+          fi
+      - name: leave what this shard ran for the complete job
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ran" "$RUNNER_TEMP/testmap-raw"
+          # a run that picked a subset, or no tests, says so, once per system, so "no shard reported" is never a pass
+          if [ "${{ steps.select.outputs.mode }}" != full ] && [ "${{ matrix.shard }}" = 1 ]; then echo "${{ steps.select.outputs.mode }}" > "$RUNNER_TEMP/ran/not-full.txt"; fi
+      - name: upload what this shard ran
+        if: ${{ !cancelled() && (steps.select.outputs.mode == 'full' || matrix.shard == 1) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ran-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ran
+          if-no-files-found: error
+          overwrite: true  # a rerun of one failed shard replaces its own artifact
+      # How long each test file took here, for balancing the shards: `shard_tests.py refresh <run id>` reads these.
+      - name: upload this shard's junit report
+        if: ${{ !cancelled() && steps.select.outputs.mode == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+      - name: upload this shard's execution map pieces
+        if: ${{ github.event_name != 'pull_request' && steps.select.outputs.mode == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/testmap-raw
+          if-no-files-found: ignore
+          overwrite: true
       # The example pack a new pack starts from is one grove reads: info and policy work with GROVE_PACK naming
       # it, in a dev folder of its own (nothing cloned there), and its pack.json sets no error.
       - name: the example pack is valid
+        if: ${{ matrix.shard == 1 }}
         shell: bash
         run: |
           export GROVE_PACK="${{ github.workspace }}/examples/pack" GROVE_DEV_ROOT="${{ runner.temp }}/dev"
@@ -108,3 +180,74 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 .github/scripts/userspace_gate.py "origin/${{ github.base_ref }}"
+
+  # Every shard of a system, together: ran every test exactly once (shard_tests.py verify), and (an edge run) their
+  # recordings merge into one execution map per system, saved by commit. Skipped when any shard failed, so no map is
+  # saved from a partial run (a pull request then finds the previous one, or runs the full suite), and a release or
+  # edge build, which needs this workflow whole, is published only when every shard on every system passed.
+  suite-complete:
+    if: ${{ github.event.action != 'edited' }}
+    needs: pytest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4}]' || '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4},{"os":"macos-latest","of":1}]') }}
+    name: suite complete (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      # The shards collected with the restored map in the tree (a test checks every tracked-looking file), so collect with it.
+      - name: restore the execution map
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: testmap.json
+          key: testmap-${{ runner.os }}-none
+          restore-keys: testmap-${{ runner.os }}-
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ran-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/ran-all
+          merge-multiple: true
+      - name: every test ran exactly once
+        shell: bash
+        env:
+          OF: ${{ matrix.of }}
+        run: |
+          if [ -f "$RUNNER_TEMP/ran-all/not-full.txt" ]; then
+            echo "this run picked tests ($(cat "$RUNNER_TEMP/ran-all/not-full.txt")), not the full suite: nothing to prove complete"
+          else
+            uv run python .github/scripts/shard_tests.py verify --ran "$RUNNER_TEMP/ran-all" --shards "$OF"
+          fi
+      # An edge run (a push, or a release's workflow_call): every shard's recording, merged. The map is an extra: a
+      # merge that fails warns, and only a failing TEST fails the run.
+      - uses: actions/download-artifact@v4
+        if: ${{ github.event_name != 'pull_request' }}
+        with:
+          pattern: raw-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/raw-all
+      - name: merge the execution map
+        if: ${{ github.event_name != 'pull_request' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/raw-merged"
+          for d in "$RUNNER_TEMP"/raw-all/*/; do
+            for f in "$d"*; do [ -f "$f" ] && cp "$f" "$RUNNER_TEMP/raw-merged/$(basename "$d")-$(basename "$f")"; done
+          done
+          if ls "$RUNNER_TEMP"/raw-merged/*.tsv >/dev/null 2>&1; then
+            uv run python .github/scripts/testmap/merge.py "$RUNNER_TEMP/raw-merged" testmap.json || echo "::warning::no execution map was saved: the merge failed"
+          else
+            echo "::warning::no execution map was saved: no shard recorded one"
+          fi
+      - name: save the execution map
+        if: ${{ github.event_name != 'pull_request' && hashFiles('testmap.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: testmap.json
+          key: testmap-${{ runner.os }}-${{ github.sha }}

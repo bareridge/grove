@@ -267,6 +267,7 @@ def test_secrets_are_redacted_and_the_body_is_capped(tmp_path, sent):
 def test_silence_notifies_once_until_the_log_speaks_again(tmp_path, sent):
     log, s, c, st = watched(tmp_path, silence=5)
     try:
+        c.last -= 10   # the watch began before `now`: new output must be later than that on any clock, even one that has not ticked
         now = time.time()
         assert gs.console_look(None, s, c, st, now + 60) == []
         out = gs.console_look(None, s, c, st, now + 301)
@@ -406,8 +407,11 @@ def test_progress_without_a_newline_is_not_silence(tmp_path, sent):
     try:
         now = time.time()
         gs.console_look(None, s, c, st, now)
+        # Start both clocks at 0.0, not at `now`: where the clock ticks coarsely (Windows) the progress can be stamped
+        # with the very same time as `now`, and "later than now" would then never hold.
+        c.last = st["last"] = 0.0
         append(log, "....")
-        assert wait_for(lambda: c.last > now)
+        assert wait_for(lambda: c.last > 0.0)
         assert gs.console_look(None, s, c, st, c.last + 200) == []
         assert len(gs.console_look(None, s, c, st, c.last + 400)) == 1
     finally:
@@ -717,3 +721,38 @@ def test_pr_head_and_bot_head_use_the_fork_repo_from_pr_home(sb, repo):
     assert any("pr list" in c and "-R fork/demo" in c for c in after_calls)
     assert any("pr view 42" in c and "-R fork/demo" in c for c in after_calls)
     assert all("upstream/demo" not in c for c in after_calls)
+
+
+def test_pr_head_waits_for_a_job_no_runner_picked_up_and_queues_the_head_once_it_ran(sb, gh_repo):
+    """GH-187: a job cancelled with no step run is not a finished CI: the head is not queued (and so not marked seen) until it ran."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
+    sb.grove("schedule", "tick")  # the first look only records
+    stuck = head_pr(2, "b" * 40, checks=("SUCCESS", "CANCELLED"))
+    stuck["statusCheckRollup"][1]["detailsUrl"] = "https://github.com/acme/demo/actions/runs/5/job/777"
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40), stuck])
+    (sb.bin / "jobs.json").write_text(json.dumps({"777": {"steps": []}}), encoding="utf-8")
+    assert "PR #2" not in sb.grove("schedule", "tick").out and not runs(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40), head_pr(2, "b" * 40)])  # rerun: the job ran and passed
+    assert "new head bbbbbbbb on PR #2" in sb.grove("schedule", "tick").out
+
+
+def test_pr_head_queues_one_more_review_when_a_head_seen_failing_has_passed(sb, gh_repo):
+    """GH-187: a head seen with failing checks gets one more review (`--again`), once, when every check has passed; never while one is pending, failed or not run, and not for a head seen green."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [head_pr(9, "9" * 40)])
+    sb.grove("schedule", "tick")  # the first look only records
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("FAILURE",)), head_pr(2, "b" * 40)])
+    assert "new head aaaaaaaa on PR #1" in sb.grove("schedule", "tick").out
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "")), head_pr(2, "b" * 40, checks=("SUCCESS", "SUCCESS"))])
+    assert sb.grove("schedule", "tick").out.count("PR #") == 0  # one check still pending
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "FAILURE")), head_pr(2, "b" * 40, checks=("SUCCESS",))])
+    assert sb.grove("schedule", "tick").out.count("PR #") == 0  # one failed
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "SUCCESS")), head_pr(2, "b" * 40, checks=("SUCCESS",))])
+    out = sb.grove("schedule", "tick").out
+    assert "checks passed on aaaaaaaa, PR #1" in out and "PR #2" not in out  # PR #2 was never red
+    assert runs(sb)[-1]["ctx"]["again"] is True
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("FAILURE",))])
+    sb.grove("schedule", "tick")
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS",))])
+    assert "PR #1" not in sb.grove("schedule", "tick").out  # once per head

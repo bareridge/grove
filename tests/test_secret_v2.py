@@ -111,6 +111,29 @@ def test_ask_does_not_offer_v2_when_switched_off(sock, monkeypatch):
         b.close()
 
 
+def test_ask_falls_back_to_v1_when_ml_kem_keys_cannot_be_made(sock, monkeypatch):
+    """GH-188: an OpenSSL without ML-KEM imports fine and fails at key generation."""
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+
+    def boom():
+        raise UnsupportedAlgorithm("no ML-KEM in this OpenSSL")
+    monkeypatch.setattr(mlkem.MLKEM768PrivateKey, "generate", staticmethod(boom))
+    assert not gs.pq_available()
+    seen = []
+
+    def phone(q):
+        seen.append(q)
+        blob = gs.seal("typed-value", b64(q["pubkey"]), "req-1", "non-1")
+        return [{"ok": True, "ciphertext": base64.b64encode(blob).decode(), "request": "req-1", "nonce": "non-1"}]
+    b = FakeBridge(sock, phone)
+    try:
+        assert gs.ask("TOKEN", sock=sock) == "typed-value"
+        assert "pubkey2" not in seen[0]
+    finally:
+        b.close()
+
+
 def test_a_v2_answer_to_an_ask_that_did_not_offer_it_is_refused(sock, monkeypatch):
     monkeypatch.setenv("GROVE_NO_PQ", "1")
     _, _, pub, ek = keys()

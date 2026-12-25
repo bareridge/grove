@@ -8,7 +8,7 @@ It is a contract like grove's JSON: the bridge and its clients change independen
 
 Where this file and the code disagree, the code is right and this file has a bug.
 
-Contents: [Connecting](#connecting) · [Messages](#messages) · [The bridge itself](#the-bridge-itself) · [Sessions and panes](#sessions-and-panes) · [The live pane view](#the-live-pane-view) · [Keys and text](#keys-and-text) · [Attachments](#attachments) · [Chat](#chat) · [Spaces](#spaces) · [The Grove board](#the-grove-board) · [Grove actions](#grove-actions) · [Epics](#epics) · [Tickets and repos](#tickets-and-repos) · [Notifications](#notifications) · [Secrets](#secrets) · [The vault](#the-vault) · [Schedules](#schedules) · [MCP](#mcp) · [Share links](#share-links) · [Updates](#updates) · [Replies and errors](#replies-and-errors) · [HTTP endpoints](#http-endpoints) · [Versioning](#versioning) · [Errors and edge cases](#errors-and-edge-cases) · [Building a client](#building-a-client)
+Contents: [Connecting](#connecting) · [Messages](#messages) · [The bridge itself](#the-bridge-itself) · [Sessions and panes](#sessions-and-panes) · [The live pane view](#the-live-pane-view) · [Keys and text](#keys-and-text) · [Attachments](#attachments) · [Chat](#chat) · [Spaces](#spaces) · [The Grove board](#the-grove-board) · [Grove actions](#grove-actions) · [Epics](#epics) · [Tickets and repos](#tickets-and-repos) · [Inbox](#inbox) · [Notifications](#notifications) · [Secrets](#secrets) · [The vault](#the-vault) · [Schedules](#schedules) · [MCP](#mcp) · [Share links](#share-links) · [Updates](#updates) · [Replies and errors](#replies-and-errors) · [HTTP endpoints](#http-endpoints) · [Versioning](#versioning) · [Errors and edge cases](#errors-and-edge-cases) · [Building a client](#building-a-client)
 
 ## Connecting
 
@@ -73,6 +73,7 @@ Who the bridge is and how it is. Always the **first message** on a new connectio
 | `bridge.herdr` | `{connected: boolean, version: string, error: string}` | Its own herdr: answering now, herdr's version, and why not (`""` when it answers) |
 | `bridge.groves` | `GroveInfo[]` | Every grove it serves, as `grove`'s `groves` ([GroveInfo](#grove-from-the-bridge)) |
 | `bridge.extensions` | `string[]` | The [extensions](#extensions) it runs, like `"mobile"`. A client sends an extension's messages only to a bridge that lists it. A bridge from before extensions doesn't send it: treat it as `["mobile"]` |
+| `bridge.bigUploads` | `{max: number, chunk: number}?` | Present when the bridge takes [big uploads](#post-uploadbig): `max` the largest file in bytes, `chunk` the most bytes one chunk may carry. Absent: it doesn't, and `POST /upload` (25 MB) is the way |
 
 A grove's board is read only while some connection watches the board (`grove.watch`), so a grove can say `read: false` here before that; the `grove` messages that follow carry the same `GroveInfo`s, kept current. A client showing several bridges' health keeps each one's `bridge`, and marks a bridge offline (with when it last heard from it) while its connection is down.
 
@@ -523,6 +524,8 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `remove` | `repo`, `folder`, `closeHolders?: true` | `grove remove <repo> <folder> [--close-holders]` |
 | `model` | `repo`, `folder`, `model` | `grove model <model> <repo> <folder>` |
 | `switch-agent` | `repo`, `folder`, `agent` (an agent kind: letters, digits, hyphens, up to 30), `model?` | `grove switch-agent <repo> <folder> <agent> [--model <model>]`: grove stops the worktree's agent and starts `agent` with a note of what was done (never `--force`, never `--note-only`). Up to 120 s. Which agents exist, and whether this one can switch now (busy, a review checkout, no herdr), is grove's to say: its refusal comes back as it is |
+| `switch` | `repo`, `folder` (or `desk: true` for the Desk), `to` (an agent kind), `account?` (an account name from the grove's `config.json`), `model?` | `grove switch <repo>/<folder> --to <to> [--account <account>] [--model <model>]` (`grove switch desk --to ...`): carries the session across agents or accounts with a handoff note. grove waits for the old agent to settle (refusing when it is still working or waiting at a prompt after the wait, unless it shows a usage limit), sends it Escape to cancel an automatic continue, then closes its pane and starts the new agent. Only `grove failover` goes further and confirms the old agent stopped before starting the new one. Never `--yes`. Up to 180 s |
+| `switch-bulk` | `from`, `to` (agent kinds), `limited?` (default true: only sessions whose agent shows a real usage limit; `false` for all), `scope?`, `repo?`, `account?` | `grove switch --from <from> --to <to> [--limited] [--scope <scope>] [--repo <repo>] [--account <account>]`. Not tied to a worktree: no `folder`. Up to 300 s |
 | `mode` | `repo`, `folder`, `mode` (`ask`, `edits`, `auto` or `full`) | `grove mode <repo> <folder> <mode>`: the worktree's agent in that permission mode. Whether this agent can take it (the nearest safer one, a restart it can't do on Windows) is grove's to say |
 | `nudge` | `repo`, `number`, `message` (1–2,000) | `grove nudge <repo> <number> --message <message>`: a comment on the PR |
 | `prune` | (none) | `grove remove` for every `done` and `reviewed` worktree, one at a time. With no `grove` on a bridge with several, in every grove |
@@ -535,7 +538,7 @@ Everything that changes a grove is one message, `grove.do`, with an `action`. Th
 | `handoff` | `repo`, `folder`, `note?` (up to 2,000) | `grove handoff <repo> <folder> --json [--note=<note>]`: checks the worktree is clean and its branch pushed, changes nothing. `grove.result` carries `handoff` |
 | `continue` | `command` (a `handoff`'s `command`, as it came) | That command, checked and rebuilt: `grove new-ticket\|new-quick <repo> ... --from-branch [--base <branch>] [--agent <kind>] [--note=<note>]` |
 
-The bridge refuses, without running grove, any action in an `unsupported` grove (with its `error`), an `epic-*` action in a grove without epics (`Epics aren't available here: <why>`, or `in <grove>` with several), `switch-agent` with an `agent` that isn't a name (`That isn't an agent name.`) or a `model` that isn't one (`That isn't a model name.`), `mode` with a `mode` that isn't one of the four (`That isn't a permission mode.`), `handoff` or `continue` in a grove without `handoff` (`Continuing work on another machine isn't available here: <why>`), a `continue` command that isn't a hand-over or names a repo that grove doesn't have, a `repo` grove doesn't list (`Unknown repo.`), a `folder` not on that grove's board (`That worktree isn't on the board.`), an epic not on its board, a step not in the epic's plan, and any field that doesn't fit; the refusal comes back as `grove.result` with `ok: false`.
+The bridge refuses, without running grove, any action in an `unsupported` grove (with its `error`), an `epic-*` action in a grove without epics (`Epics aren't available here: <why>`, or `in <grove>` with several), `switch` or `switch-bulk` with an agent that isn't a name (`That isn't an agent name.`), an `account` that isn't one (`That isn't an account name.`) or a `scope` that isn't one (`That isn't a scope.`), `switch-bulk` with a `repo` grove doesn't list (`Unknown repo.`), `switch-agent` with an `agent` that isn't a name (`That isn't an agent name.`) or a `model` that isn't one (`That isn't a model name.`), `mode` with a `mode` that isn't one of the four (`That isn't a permission mode.`), `handoff` or `continue` in a grove without `handoff` (`Continuing work on another machine isn't available here: <why>`), a `continue` command that isn't a hand-over or names a repo that grove doesn't have, a `repo` grove doesn't list (`Unknown repo.`), a `folder` not on that grove's board (`That worktree isn't on the board.`), an epic not on its board, a step not in the epic's plan, and any field that doesn't fit; the refusal comes back as `grove.result` with `ok: false`.
 
 ```json
 {"t":"grove.do","id":"1764322200000","action":"remove","grove":"local","repo":"app","folder":"quick-Example"}
@@ -736,6 +739,33 @@ An epic is a big task whose steps merge into one integration branch. A board row
 
 Steps are changed through `grove.do` (`epic-add`, `epic-start`, `epic-merge`, `epic-done`). When grove refuses one it would do with `--anyway`, `out` says so; show the refusal first, then offer to send the same action again with `anyway: true`.
 
+## Switching agents
+
+`grove switch` carries a Desk or worktree session from one agent to another, or to another account, with a handoff note; `grove failover` does it by itself, when the owner's own `config.json` says so, after an agent hits a usage limit. Both leave one line each in a timeline that `grove timeline --json` reads: one thread per Desk or worktree, across providers. Additive: a bridge that doesn't know `switch.get` answers `unknown message switch.get`, and an older grove answers `switch` with an `error`.
+
+### `switch.get` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `grove` | `string?` | The grove to read. Required with several groves |
+
+### `switch` (from the bridge)
+
+`grove: string` (as asked, `""` if none), and either `threads: SwitchThread[]` or `error: string` (`Which grove? ...`, or grove's own last line, as `grove timeline` isn't in an older grove). The threads come from `grove timeline --json`, newest thread first; the shared vector `protocol/v1/vectors/switch-timeline.json` holds grove's output and the threads read from it, byte for byte.
+
+`SwitchThread`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `target` | `string` | `<repo>/<folder>`, or `desk` |
+| `owner` | `string` | The agent that has it now, when failover knows; otherwise `""` |
+| `phase` | `string` | failover's state for it: `switching`, `failed-over`, `handing-back`, `returned`, `exhausted`, or `""` |
+| `events` | `SwitchEvent[]` | Oldest first |
+
+`SwitchEvent`: `at: number` (epoch seconds), `event: string` (`switch`, `failover`, `handBack`, `stopped`, `refused`, `settled`, `abandoned`, `dropped`; show one you don't know as its name), `from`, `to`, `account`, `via` (`manual` for a `switch`), `why`, `agent`, `owner`: all `string`, `""` when grove gave none. Show `why` as it is: it is grove's own reason.
+
+Switching is changed through `grove.do` (`switch`, `switch-bulk`); a switch that grove refuses (an agent still working after the wait, no herdr, an unknown account) comes back as `grove.result` with `ok: false`.
+
 ## Tickets and repos
 
 ### `tickets.list` (to the bridge)
@@ -910,6 +940,17 @@ An agent or a script tells the user something itself (`grove notify "<title>" ["
 
 **The socket.** A process sends one JSON line on a Unix socket on the bridge's machine (`GM_NOTIFY_SOCKET`; by default `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, beside the secrets socket, else `notify.sock` in `GM_NOTIFY_DIR`) and gets one line back. It is guarded like the [secrets socket](#secrets): `0600` in a `0700` folder, the `pid` must be a process of this machine's user, and its working directory is read from `/proc`, not taken from the message (on Windows the message's `cwd`). The bridge finds the worktree, the agent and the pane from the herdr pane whose directory holds the process. `GM_AGENT_NOTIFY=off` turns the socket off; the rest of the extension runs as before.
 
+**The loopback listener (Windows).** Python on Windows has no Unix sockets, so there (and with `GM_LOOPBACK=on`; `off` disables it) the bridge also takes the same lines on `127.0.0.1`, on a free port of its own that `tailscale serve` is never pointed at. `<socket path>.tcp` holds `{"port", "token", "pid"}` and is readable by this user only (`0600`; on Windows the inherited ACL is removed and only this user is granted). Anyone on the machine can connect to a loopback port and a stale file can name a port something else took, so nothing trusts the other side's word and the token is never sent. One line in, one out, on a new connection each time:
+
+```
+-> {"op":"hello","cn":"<hex nonce, 8-64>"}   <- {"ok":true,"sn":"<hex>","proof":"<hex HMAC-SHA256(token, "server\ncn\nsn")>"}
+-> {"sn":"<sn>","req":"<the request line, as a string>","mac":"<hex HMAC-SHA256(token, "client\nsn\nreq")>"}   <- the request's answer
+```
+
+The client checks `proof` before it sends `req`. A challenge (`sn`) works once, for 10 seconds; any other line is answered `{"ok":false,"error":"Not authorized..."}` and never handled. A bridge without the listener has no `.tcp` file, and the client says so and to restart the bridge.
+
+A request may add `"sign":true`. Every line answered is then `{"rep":"<the answer line, as a string>","mac":"<hex HMAC-SHA256(token, "reply\nsn\nrep")>"}`, the `{"pending":true,...}` line of a secrets ask included, and the client believes nothing that is not signed. `grove secret` and `grove approve` always ask for it, because a forged answer would be a secret or an approval; the agent-message client does not need it (nothing in an answer there is acted on) and an older client simply never sends it.
+
 ```
 -> {"op":"notify","title":"Tests pass","body":"42 of 42","priority":"high","link":"https://example.test/run/1","tag":"ci","pid":1234,"cwd":"/path"}
 <- {"ok":true,"id":"msg:...","devices":1}
@@ -941,7 +982,7 @@ The answer comes as soon as the message is taken, not when it has been delivered
 - **Typed input** (the default): the user types or pastes the value on a paired phone, which seals it to the one process that asked. The bridge relays ciphertext it cannot open. Nothing stores the value: not the bridge, not the phone.
 - **1Password** (off unless `GM_SECRETS_OP=on`): a phone approves, and the bridge reads the value with a service account limited to one vault (`GM_SECRETS_VAULT`, default `Grove`), through the `op` CLI. With it off, `read` is answered with an error at once.
 
-**The request socket.** An agent's process asks on a Unix socket on the bridge's machine (`GM_SECRETS_SOCKET`; by default `$XDG_RUNTIME_DIR/grove-bridge/secrets.sock`), one JSON line in and one out, the answer held until the phone has answered: `{"op":"read","ref":"op://Grove/item/field","reason":"why","pid":1234,"cwd":"/path"}`, answered `{"ok":true,"value":"..."}` or `{"ok":false,"error":"..."}`. The socket is `0600` in a `0700` folder, so only this machine's user reaches it (on Windows, which has Unix sockets but no mode bits, the folder under the user's profile is the guard, and with no `/proc` the message's own `cwd` is used); the `pid` must be a process of that user, and its working directory and command line are read from `/proc`, not taken from the message. The bridge finds the worktree (`<repo>/<folder>`) and the agent from the herdr pane whose directory holds the process. When several agent panes share that directory, it is the one running the process (herdr's pane pids against the process's parents in `/proc`), else the first. The worktree is named only when grove's board lists a worktree holding that directory, so an agent started in the dev root names none. A request waits 2 minutes; no answer is a denial. A process that goes away takes its request with it. `{"op":"pair"}` answers a one-time pairing code (5 minutes) for `secrets.register`. An `ask` that carries `"link": true` is first answered with one line, `{"pending":true,"id":"<request id>","url":"https://<the bridge>/secret/<request id>"}` (`url` only when the bridge knows its address: `GM_PUBLIC_URL`, `tailscale serve`'s name, or the machine's tailnet name), and then with the answer as before; a client that doesn't send `link` sees one line, as it always did. `{"op":"pair-browser"}` answers a one-time code (5 minutes, the same kind as `pair`) with `url` of the page that registers a passkey; `{"op":"pending"}` answers `{"ok":true,"requests":[{"id","name","label","worktree","agent","expires","url"?}]}`, the typed-input requests waiting, with no `pubkey` or value (grove tui shows them and opens the `url`); `{"op":"passkeys"}` answers `{"ok":true,"passkeys":[{"id","name","created"}]}`; `{"op":"passkey-remove","id":"<passkey id>"}` removes one (a phone's id is refused).
+**The request socket.** (On Windows, where Python has no Unix sockets, the same lines go to the [loopback listener](#agent-messages) of its own, `secrets.sock.tcp`, with its own token and signed answers; it exists only where its token file could be limited to the user.) An agent's process asks on a Unix socket on the bridge's machine (`GM_SECRETS_SOCKET`; by default `$XDG_RUNTIME_DIR/grove-bridge/secrets.sock`), one JSON line in and one out, the answer held until the phone has answered: `{"op":"read","ref":"op://Grove/item/field","reason":"why","pid":1234,"cwd":"/path"}`, answered `{"ok":true,"value":"..."}` or `{"ok":false,"error":"..."}`. The socket is `0600` in a `0700` folder, so only this machine's user reaches it (on Windows, which has Unix sockets but no mode bits, the folder under the user's profile is the guard, and with no `/proc` the message's own `cwd` is used); the `pid` must be a process of that user, and its working directory and command line are read from `/proc`, not taken from the message. The bridge finds the worktree (`<repo>/<folder>`) and the agent from the herdr pane whose directory holds the process. When several agent panes share that directory, it is the one running the process (herdr's pane pids against the process's parents in `/proc`), else the first. The worktree is named only when grove's board lists a worktree holding that directory, so an agent started in the dev root names none. A request waits 2 minutes; no answer is a denial. A process that goes away takes its request with it. `{"op":"pair"}` answers a one-time pairing code (5 minutes) for `secrets.register`. An `ask` that carries `"link": true` is first answered with one line, `{"pending":true,"id":"<request id>","url":"https://<the bridge>/secret/<request id>"}` (`url` only when the bridge knows its address: `GM_PUBLIC_URL`, `tailscale serve`'s name, or the machine's tailnet name), and then with the answer as before; a client that doesn't send `link` sees one line, as it always did. `{"op":"pair-browser"}` answers a one-time code (5 minutes, the same kind as `pair`) with `url` of the page that registers a passkey; `{"op":"pending"}` answers `{"ok":true,"requests":[{"id","name","label","worktree","agent","expires","url"?}]}`, the typed-input requests waiting, with no `pubkey` or value (grove tui shows them and opens the `url`); `{"op":"passkeys"}` answers `{"ok":true,"passkeys":[{"id","name","created"}]}`; `{"op":"passkey-remove","id":"<passkey id>"}` removes one (a phone's id is refused).
 
 **Typed input.** `{"op":"ask","name":"TOKEN","label":"Deploy token","reason":"why","pid":1234,"cwd":"/path","pubkey":"<base64>"}` asks for a value to be typed, with the same peer checks as `read`. `name` is the environment variable the value is for (letters, digits, `_`; at most 64), `label` what the phone calls it (up to 60 characters, default the name), and `pubkey` the raw 32-byte **X25519** public key (base64) of a key pair the asker made for this one request. The request waits **5 minutes**. It is answered `{"ok":true,"ciphertext":"<base64>","fingerprint":"A1B2-C3D4-E5F6-0789","device":"pixel","request":"<id>","nonce":"<nonce>"}` (`request` and `nonce` are the request's id and nonce, which the seal binds into its key and additional data, so the asker can open the value) or `{"ok":false,"error":"..."}` (denied, no answer in time, a bad name or key, no phone paired, cancelled).
 
@@ -1004,7 +1045,9 @@ The push for it is a `waiting` notice like any request (`what: "secret requested
 
 - **The capability.** A bridge that takes files says `files: true` in `secrets.pending` and in `vault.status` (the places a phone already reads). A phone shows its file picker only for a bridge that says so; a bridge without it gets a UTF-8 text file of at most 4096 bytes as an ordinary text value, which every bridge takes.
 - **A file value.** `secrets.provide` (and the browser's `POST /secret/<id>/provide`, and a linked bridge's) may carry `kind: "file"` and `filename: string` next to `ciphertext`. `filename` is a base name only: 1 to 255 bytes of UTF-8, no `/`, `\` or control characters, not `.` or `..`. It is shown to the person and never used as a path. Without `kind` the value is text, as before. `kind` with any other value, or `filename` without `kind: "file"`, is refused.
-- **The seal.** The same `grove-input-v1` box; the sealed bytes are the file's raw bytes, **1 to 65536 bytes** (a text value is at most 4096). The ciphertext on the wire is therefore at most 32 + 12 + 65536 + 16 bytes before base64. The bridge refuses a bigger one with `The ciphertext isn't a sealed file (... a file of at most 64 KiB).`; so does the vault.
+- **The seal.** The same `grove-input-v1` box; the sealed bytes are the file's raw bytes, **1 to 5242880 bytes (5 MiB)** (a text value is at most 4096). The ciphertext on the wire is therefore at most 32 + 12 + 5242880 + 16 bytes before base64 (and 1088 more for `grove-input-v2`). The bridge refuses a bigger one with `The ciphertext isn't a sealed file (... a file of at most 5 MiB).`. The vault's limit is its own, below.
+- **The limits are told.** A bridge that says `files: true` also says `fileMax: number` (bytes) in `secrets.pending`: the most a one-off file may be. A phone sends no file bigger than the `fileMax` it was told; with `files: true` and no `fileMax` (a bridge from before the limit was told) it keeps to 65536, and a bridge that doesn't say `files: true` takes no file. A newer bridge still takes the 64 KiB files an older phone sends. The desktop page's `POST /secret/<id>/provide` takes a body only as large as that limit needs (about 7 MiB: base64, the hybrid key, the assertion); a bigger one is refused while it is read, not after, with `413` and `{"error":"That is bigger than this bridge takes (5 MiB for a file)."}`, and at most two such bodies are read at once (a third gets `429` and `{"error":"This bridge is taking other large answers: try again in a moment."}`). The pages check a picked file's size before reading it, and show these two messages as they are; every other refusal of a passkey answer stays one fixed line. The answer to `ask` and `vault-read` on the local socket is one line of up to about 7 MB for such a file; the bridge writes it as the reader takes it and closes after the last byte.
+- **The vault's limit is its own.** `vault.status` says `vaultFileMax` (5242880) for what the vault remembers, as `secrets.pending` says `fileMax` for a one-off file; a phone uses the one that belongs to what it is doing, and 65536 for either when it is not told. It was measured, not assumed: the vault's own build (PebbleDB, KV v2, the shipped config) stores and reads back a file of 8 MiB (base64 in a request of about 11 MB; the server's request limit is 32 MiB) with no limit hit, in under a second on a Raspberry Pi, so 5 MiB leaves room. The bridge still keeps its own: a `vault.unseal` that carries both a value and a waiting input (`together`) is two sealed files, about 14 MB, inside the 16 MiB a WebSocket message may be.
 - **The signature.** For a file the signed text is the lines above plus two more: `file` and the `filename`, joined by `\n` like the rest (`grove-input-v1`, id, name, nonce, expires, fingerprint, hash, `file`, `<filename>`). A text value's signed text is unchanged. So a relay can't turn a text into a file, or rename one.
 - **What the asker is told.** The answer to `ask` carries `"kind":"file","filename":"<name>"` next to `ciphertext`; the asker opens the box to the file's exact bytes.
 - **What the asker may want.** `{"op":"ask", ..., "want":"file"}` says the asker wants a file; the request in `secrets.pending` has `want: "file"` and a phone leads with "Choose file" rather than the secure field. It is a hint: a phone may still send text, and the asker takes either.
@@ -1050,7 +1093,7 @@ A request with a `ref` outside the vault, a malformed `ref`, no phone paired, or
 
 ### `secrets.pending` (from the bridge)
 
-`requests: PendingRequest[]`: every request waiting for an answer (empty when none). `files?: true`: the bridge takes [files as secrets](#secrets) (`kind: "file"` on `secrets.provide`, up to 64 KiB).
+`requests: PendingRequest[]`: every request waiting for an answer (empty when none). `files?: true`: the bridge takes [files as secrets](#secrets) (`kind: "file"` on `secrets.provide`). `fileMax?: number`: with `files`, the most bytes a one-off file may be (5242880); absent, 65536.
 
 ### `secrets.decide` (to the bridge)
 
@@ -1161,7 +1204,7 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.status` (from the bridge)
 
-`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so), `files?: true` (the bridge takes a `store` of a file, and `reveal` gives one back; [files as secrets](#secrets)).
+`id`, `installed: boolean` (the `bao` binary is there and is the one that was installed), `setup: boolean` (the vault has been set up here), `together?: true` (the bridge takes a `store` with an `input`, below; a phone sends that form only to a bridge that says so), `reveal?: true` (the bridge takes the `reveal` op; a phone offers it only to a bridge that says so), `files?: true` (the bridge takes a `store` of a file, and `reveal` gives one back; [files as secrets](#secrets)), `vaultFileMax?: number` (with `files`: the most bytes a file may be to be remembered, 5242880; absent, 65536).
 
 ### `vault.request` (to the bridge)
 
@@ -1173,7 +1216,7 @@ A passkey registered with the bridge can be enabled, once, by a paired phone, to
 
 ### `vault.unseal` (to the bridge)
 
-`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `kind?: "file"`, `filename?: string` (the `store`'s value is a file of at most 64 KiB; the vault text gains the lines `file` and the name, as for `secrets.provide`), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `recipient2?: string` (with `recipient`: its ML-KEM-768 encapsulation key, base64) and `seal?: "grove-vault-v2"` (`key` and `value` are the hybrid boxes, only for a request that offered `vaultKey2`; [above](#secrets)), `input?: { request: string, ciphertext: string, kind?: "file", filename?: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them, a file's `kind` and `filename` too), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
+`id`, `request: string`, `device: string`, `key?: string` (the unseal key, sealed), `value?: string` (a `store`'s value, sealed), `kind?: "file"`, `filename?: string` (the `store`'s value is a file of at most `vaultFileMax` bytes, 5 MiB; the vault text gains the lines `file` and the name, as for `secrets.provide`), `recipient?: string` (a `setup`'s or `reveal`'s one-time X25519 public key, base64), `recipient2?: string` (with `recipient`: its ML-KEM-768 encapsulation key, base64) and `seal?: "grove-vault-v2"` (`key` and `value` are the hybrid boxes, only for a request that offered `vaultKey2`; [above](#secrets)), `input?: { request: string, ciphertext: string, kind?: "file", filename?: string }` (a `store` only: the waiting typed-input request, `kind` `input`, and its sealed value, as `secrets.provide` carries them, a file's `kind` and `filename` too), `signature: string` (base64 Ed25519 over the lines above). Runs the operation (start, unseal, do it, seal, stop: a second or two on a Pi) and is answered by `vault.result`, or `error` when it is refused before anything starts (`That request isn't waiting...`, `That device isn't registered.`, `The signature doesn't match this request.`, `The key couldn't be opened...`).
 
 With `input`, the one `signature` covers both: it is over `grove-together-v1`, the vault text above and the input text of `secrets.provide`, joined by `\n`, each built exactly as it is alone from its own request. Everything is checked before anything runs: both requests waiting and not lapsed, the input ciphertext well formed, the signature. Any failure is an `error` and nothing is stored or handed over. Then the `store` runs, and only if it succeeded the ciphertext goes to the input's asker, as `secrets.provide` does (the audit trail has `unsealed`, then `provided`). If the store fails nothing is handed over and the input request stays waiting, so the phone can still send it with `secrets.provide`. Without `input`, nothing changes.
 
@@ -1218,6 +1261,82 @@ It fails safe. A grove without `grove schedule` is asked again only every 30 min
 ### `schedules.approve` (to the bridge)
 
 `id?`, `grove?: string` (required when the bridge serves more than one grove), `run: number`, `decision?: "approve" | "deny"` (default `approve`). Runs `grove schedule approve|deny <run>`; an approval carries on with the run's next steps (which may start an agent, so it can take a while). Answered by `ok`, or `error` with grove's reason (`Run #7 is not waiting for an answer.`).
+
+## Inbox
+
+*The `inbox` extension.* Files shared from the phone to this machine through Tailscale's own file sending (Taildrop: the Android share sheet's Tailscale target, or `tailscale file cp` from another device). The bridge receives them into one folder, tells the phones what arrived, and the user, in a client, picks the agent a file is for: only then is it copied into that worktree as an [attachment](#attachments). Sending the other way is `grove send` (a command of grove's, not a message here).
+
+**Off unless the machine turns it on.** Without `GM_INBOX=1` (grove's `config.json`: `"bridge": {"inbox": true}`) the extension isn't loaded, `bridge.extensions` doesn't list `inbox`, the messages below are `unknown message`, and Taildrop is left entirely to whoever uses it. Taildrop has one inbox per machine, so turning this on takes it over: the bridge runs `tailscale file get --wait` into a folder of its own, and what that command takes out of Tailscale's inbox is the bridge's from then on. Turning it off (and restarting the bridge) gives the inbox back; what is not yet fetched stays in Tailscale's inbox for whatever uses it next. Needs Tailscale's command line, and the user to be the Tailscale operator (`sudo tailscale set --operator=$USER`, once).
+
+**Where, and what a file becomes.** `GM_INBOX_DIR` (default `~/.grove/inbox`, mode `0700`). Tailscale writes into `.incoming/` there; the bridge runs it in *rounds*, never with `--loop` (which never exits, and prints its errors to standard output for ever): a round waits for files, copies them and exits `0` once every one is whole, and then the next starts. Only after that clean exit are the files taken out of `.incoming/`, never while a round runs, and moved into the folder under a name of its own making: `<yyyymmddHHMMSS>-<4 random characters>-<name>`, where `<name>` is the sent name made safe (only letters, digits, `.`, `_` and `-` are kept; never a leading dot; at most 100 characters; a name that is nothing but that becomes `file`). Nothing is ever overwritten and a name never reaches outside the folder. The file is mode `0600` (never executable), and only a regular file is taken: a link, a folder or a device is deleted from `.incoming/`.
+
+**Data from outside.** A file that arrives is never opened, run, rendered or given to an agent by the bridge. Not by MCP, not by a notification, not because of its name or type. The only way it reaches an agent is `inbox.assign`, which a client sends when the user picks a worktree for it, and which copies it as an attachment (so an attachment's rules apply: images, PDFs and text, up to 10 MB; anything else is refused and stays here).
+
+**Limits.** `GM_INBOX_MAX_FILE_MB` (default 100) for one file and `GM_INBOX_MAX_MB` (default 1000) for the folder. A file over either is deleted at once instead of kept (the sender still has it), and the phone is told so. Files older than `GM_INBOX_DAYS` (default 14) are deleted while the inbox is on; turning it off deletes nothing. When the disk's free space is under `GM_INBOX_MIN_FREE_MB` (default 500), or Tailscale fails writing (a full disk), the bridge stops receiving and says so in `state` (`low-disk`): files then wait in Tailscale's own inbox, not lost, and it tries again every minute.
+
+**Several bridges on one machine.** Only one receives: `.lock` in the inbox folder names the bridge process that does, and when it started (so a process id reused after a reboot is not taken for it). Another bridge reports `state: "other-bridge"` and looks again every minute. A lock whose process is gone, or that is empty or cut short, is taken over. **Grove or the bridge not running:** files wait in Tailscale's inbox and are fetched when the bridge starts. **A round that doesn't finish** (Tailscale exits with an error, the bridge is stopped or the disk runs low while a file is arriving): what is left in `.incoming/` may be cut short. The rule is one: everything in `.incoming/` is incomplete unless the round started with that folder empty and Tailscale exited `0`, so a leftover that could not be kept is never taken as whole later. It is never listed as whole and never silently deleted: it is kept, listed with `incomplete: true`, and the phone is told (`File may be incomplete: <name>`). The mark is saved before the file is listed; if it can't be saved (a full disk or quota: `state: "low-disk"`), the file stays in `.incoming/`, unlisted, and is tried again. The user decides: check it, assign it or remove it. Like any file it is deleted after `GM_INBOX_DAYS`. What an earlier run left in `.incoming/` is treated the same way at the next start.
+
+**Nothing here keeps the bridge from starting.** A folder that can't be made, an unreadable lock or no `tailscale` command is `state: "error"` with a `reason`, and the bridge tries again (every minute; after a failed round, 5 seconds doubling to a minute, and the wait starts again at 5 seconds after a healthy round). An `error` or `low-disk` state stays until a round has run for a couple of seconds, so it doesn't flip back and forth at every retry. Tailscale's own message is mapped to the `reason` (not running or logged out, not the operator, no space); the disk running low while a round runs stops it (`low-disk`) and receiving resumes by itself when there is room.
+
+**Told to phones.** Each file that is taken is an agent message to the paired phones (the [mobile extension's](#agent-messages), `kind: "agent"`): title `File received: <name>`, body its size, tag `inbox:<file>`. No contents ever.
+
+`InboxFile`: `file: string` (its name in the folder, and its id in every message below), `name: string` (the name as sent, made safe), `bytes: number`, `type: string` (what the bytes are by sniffing, never by name: `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `application/pdf`, `text/plain`, else `application/octet-stream`), `image: boolean`, `at: number` (ms since the epoch, when it was taken), `incomplete?: true` (only when set: receiving stopped before it was known to be whole, so it may be cut short).
+
+### `inbox.watch` (to the bridge)
+
+`id?`. Answered by `inbox`, and the connection gets a new `inbox` whenever the folder or `state` changes, until `inbox.unwatch` or it closes.
+
+```json
+{"t":"inbox.watch","id":40}
+```
+
+### `inbox.unwatch` (to the bridge)
+
+`id?`. Stops the updates. Answered by `ok`.
+
+```json
+{"t":"inbox.unwatch","id":41}
+```
+
+### `inbox` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any?` | The `inbox.watch`'s, on its answer only |
+| `state` | `string` | `receiving`, `other-bridge` (another bridge on this machine has the inbox), `low-disk` (waiting for space), or `error` (`reason` says why: no Tailscale, not the operator) |
+| `reason` | `string?` | Why, when `state` is not `receiving` |
+| `files` | `InboxFile[]` | Newest first |
+| `bytes` | `number` | Their total size |
+| `limit` | `number` | The folder's limit in bytes (`GM_INBOX_MAX_MB`) |
+| `maxFile` | `number` | The limit for one file, in bytes |
+
+```json
+{"t":"inbox","id":40,"state":"receiving","files":[{"file":"20261213093000-1a2b-report.pdf","name":"report.pdf","bytes":48211,"type":"application/pdf","image":false,"at":1797154200000}],"bytes":48211,"limit":1048576000,"maxFile":104857600}
+```
+
+### `inbox.assign` (to the bridge)
+
+`id?`, `file: string` (an `InboxFile`'s `file`), `grove?: string` (required when the bridge serves more than one), `repo: string`, `folder: string` (the worktree, as [`files.upload`](#filesupload-to-the-bridge) names it). The user's choice, never the bridge's: copies the file as an attachment in that worktree (the inbox keeps its own copy until `inbox.remove`). Answered by `inbox.assigned`, or `error`: `No such file in the inbox.`, `That worktree isn't on the board.`, `Which grove? This bridge serves more than one.`, and `files.upload`'s refusals for the file's type, size and the worktree's folder.
+
+```json
+{"t":"inbox.assign","id":42,"file":"20261213093000-1a2b-report.pdf","grove":"local","repo":"demo","folder":"quick-Thing"}
+```
+
+### `inbox.assigned` (from the bridge)
+
+`id?`, `file: string`, and [`files.uploaded`](#filesuploaded-from-the-bridge)'s fields (`grove`, `repo`, `folder`, `path`, `relative`, `name`, `bytes`, `type`, `image`).
+
+```json
+{"t":"inbox.assigned","id":42,"file":"20261213093000-1a2b-report.pdf","grove":"local","repo":"demo","folder":"quick-Thing","path":"/home/me/dev/demo/quick-Thing/.grove/attachments/20261213093001-9f3c-report.pdf","relative":".grove/attachments/20261213093001-9f3c-report.pdf","name":"20261213093001-9f3c-report.pdf","bytes":48211,"type":"application/pdf","image":false}
+```
+
+### `inbox.remove` (to the bridge)
+
+`id?`, `file: string`. Deletes the file from the inbox. Answered by `ok` (also when it was already gone); `error` `No such file in the inbox.` only for a name that is not a file name.
+
+```json
+{"t":"inbox.remove","id":43,"file":"20261213093000-1a2b-report.pdf"}
+```
 
 ## Previews
 
@@ -1475,6 +1594,72 @@ A file or photo from the phone, saved on the bridge's machine so the agent can r
 
 Uploads are kept for 7 days in `~/.cache/grove-mobile/uploads` (`GM_UPLOAD_DIR`; the folder keeps its name from before the bridge had its own repository).
 
+### `POST /upload/big`
+
+Starts a **big upload**: a file too large for `POST /upload` (25 MB) or `files.upload` (10 MB), sent in chunks that can stop and continue (a screen recording, a log bundle, a build). Additive: `POST /upload` and `files.upload` are unchanged. A bridge that takes big uploads says so in `bridge.bigUploads` (`{max, chunk}`, see [`bridge`](#bridge-from-the-bridge)); with no `bigUploads` the paths below answer `404`, and a client uses `POST /upload` for files up to 25 MB.
+
+The steps: `POST /upload/big` (start) → `PUT /upload/big?id=` for each chunk, at its offset → `POST /upload/big/finish?id=`. After a dropped connection, a client asks [`GET /upload/big?id=`](#get-uploadbig) how far the bridge got and sends on from there; the same after the bridge restarted. Nothing is held in memory: chunks are written straight to disk in a staging folder (`.big/` inside the upload folder), and the file appears under its name only at `finish`, after its size (and its hash, when the client gave one) were checked.
+
+Body: JSON (`content-type: application/json`), at most 4096 bytes.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | `string` | The file's name. The bridge keeps letters, digits, `.`, `_` and `-` of it and puts a timestamp and 4 random characters in front; it never sets or changes the extension and never looks at the bytes |
+| `size` | `number` | The file's size in bytes: a whole number from 1 to `bridge.bigUploads.max` |
+| `sha256` | `string?` | The file's SHA-256, 64 hex characters, when the client knows it: `finish` refuses a file that doesn't match |
+| `pane` | `string?` | Where the file goes: the agent's worktree, as for [`files.upload`](#files-upload-to-the-bridge) (`.grove/attachments/`) |
+| `grove`, `repo`, `folder` | `string?` | Instead of `pane`, a worktree as [`grove.do`](#grove-actions) names its row |
+
+With none of `pane`, `grove`, `repo` and `folder`, the file goes in the bridge's upload folder, like `POST /upload`. The destination is checked here, and again at `finish` (a worktree removed in between is refused then). Only a worktree on a grove's board can be written to, as for `files.upload`; a WSL grove's file is written inside WSL. A worktree on another machine is that machine's bridge's: a client starts the upload there.
+
+`200`: `{"id": string, "name": string, "size": number, "offset": 0, "chunk": number, "expires": number, "done": false}`. `id` is 32 hex characters that only this bridge and this client know, and only the login that started the upload can use it (another login gets `404`). `chunk` is the most bytes one `PUT` may carry. `expires` is when (milliseconds since 1970) an unfinished upload is removed; every chunk that brings bytes moves it a day on, even one cut short. The bridge also removes expired uploads on its own (when it starts, every hour, and before it accepts a new one), so an abandoned upload stops counting against the total.
+
+Refusals, each `{"error": string}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `That isn't a JSON object.`, `name is a text.`, `size is a whole number of bytes, at least 1.`, `sha256 is 64 hex characters.`, the destination's, as for `files.upload`: `no such pane`, `That pane isn't in a worktree on the board.`, `That worktree isn't on the board.`, `Which grove? This bridge serves more than one.` |
+| `403` | an `Origin` the bridge doesn't trust |
+| `413` | `That file is over <max>.` (`<max>` like `1 GiB`) |
+| `429` | `Too many unfinished uploads: finish or cancel one.` (the unfinished uploads' sizes together, with this one, are over the bridge's total) |
+| `507` | `Not enough free disk space for that file.` (the disk would be left with less than the bridge's reserve; nothing is written) |
+
+### `GET /upload/big`
+
+`?id=<id>`. How far an upload got: `200`, `{"id": string, "name": string, "size": number, "offset": number, "chunk": number, "expires": number, "done": boolean}`. `offset` is the number of bytes the bridge has, read from the file on disk, so it is right after a restart. `done` is false until the upload was finished, then true (`finish` answers again, see below). `404`: `No such upload (it may have expired).`
+
+### `PUT /upload/big`
+
+`?id=<id>`: one chunk. The body is the bytes as they are (not multipart); `Content-Length` is needed; header `Upload-Offset: <n>` says where the chunk starts and must be the upload's current `offset`: a chunk is never written anywhere else, so a repeated or reordered chunk can't damage the file.
+
+`200`: `{"offset": number}`, the new offset. Refusals, each `{"error": string}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `Upload-Offset is a whole number of bytes.` |
+| `403` | an `Origin` the bridge doesn't trust |
+| `404` | `No such upload (it may have expired).` (also an id that isn't 32 hex characters, and another login's upload) |
+| `409` | `That chunk doesn't start where the upload is.` `Another chunk of this upload is still being written.` or `That upload is being finished.`, with `offset`: the bridge's current offset; resend from there. |
+| `410` | `That upload is finished.` |
+| `411` | `Content-Length is needed.` |
+| `413` | `That chunk is over <chunk> bytes.`, or `That chunk goes past the end of the file.` |
+
+A connection that drops in a chunk keeps the bytes that arrived; ask `GET /upload/big` and continue from `offset`.
+
+### `POST /upload/big/finish`
+
+`?id=<id>`, no body. Checks that the upload has all `size` bytes and, when `sha256` was given, that it matches; then puts the file under its name (never over an existing file; mode `0600`, never executable) and removes the upload's staging files.
+
+`200`: `{"path": string, "name": string, "bytes": number, "image": boolean}` as for `POST /upload`, and for a worktree also `relative` (`.grove/attachments/<name>`), `grove`, `repo` and `folder` as in [`files.uploaded`](#files-uploaded-from-the-bridge). `path` is where it is, as the agent's machine names it: put `@<path>` in a [`send`](#send-to-the-bridge). The same answer is given again if `finish` is repeated within a day (a lost answer is not a lost file), and a `finish` repeated while the first still runs waits for it and gets its answer. `finish` of a big file can take a while (it hashes the file and moves it, perhaps through `wsl.exe`): the bridge doesn't cut the request off, so a client waits for it.
+
+Refusals, each `{"error": string}`: `403` (as above); `404` (as above); `409` `That upload isn't all there yet.` with `offset`; `422` `That file's SHA-256 isn't the one it was started with.` (the upload is removed: start again); `400` the destination's refusals, as for `files.upload` (`That worktree's folder isn't there.`, `This worktree's .grove isn't a folder: nothing was saved.`); the upload is kept: a client finishes again once the destination is there, or cancels it.
+
+### `DELETE /upload/big`
+
+`?id=<id>`. Cancels an upload and removes its bytes: `200`, `{"ok": true}` (also for an upload that is already gone). Cancelling while a chunk or a `finish` is running stops it (a chunk at once, even while it waits for the client's bytes; a `finish` between hashing and placing) and the bridge removes the bytes as it ends; that chunk's request gets `404`. The answer comes only when the bytes are gone, so a `DELETE` during a long `finish` waits for it (the bridge sets no idle timeout on it): a client sets its own timeout to match. A `finish` that had already placed the file keeps it. `500` `The upload couldn't be removed: <why>`: the files are still there, and are removed a day after the last chunk. A finished upload's file is not touched.
+
+**Limits** (the bridge's settings, `bridge/README.md`): per file `bridge.bigUploads.max` (default 1 GiB; `GM_BIG_UPLOAD_MAX`, `0` turns big uploads off); all unfinished uploads together (default 4 GiB); a reserve of free disk space that an upload may not use (default 1 GiB). Unfinished uploads are removed a day after their last chunk; finished files follow the 7-day rule of the upload folder. From a page on a trusted origin the answers carry the CORS headers of `POST /upload`, and on these paths only also the methods `GET`, `PUT` and `DELETE` and the header `upload-offset`; every other endpoint keeps the methods and headers it had. Staging files are never served by [`GET /file`](#get-file), whatever their name or the link or `..` that leads to them.
+
 ### `GET /healthz`
 
 `200`, `{"ok": true, "herdr": boolean}`: the bridge is up, and whether its own herdr answers. Cheap; a client can poll it to show a bridge's health without opening a WebSocket.
@@ -1566,7 +1751,7 @@ A web app's files, from the folder `GM_WEB_ROOT` names (`/` is `/index.html`), s
 - **herdr unavailable.** For the bridge's own herdr, `session` comes with `connected: false`, `error`, and its last known panes; typing into one then fails with herdr's error. A grove's own herdr that can't be reached (no WSL, no `python3` in it, herdr not running there) takes its panes out of `session`, shows `connected: false` and `error` in `herdrs`, and its grove's `herdrError` says why; its rows stay on the board. The bridge keeps trying (the relay every few seconds) and sends `session` again when a herdr is back.
 - **A grove unavailable.** Its `GroveInfo.error` says why, and the others' rows keep coming. An `unsupported` grove is answering, in a contract this bridge doesn't read: updating the bridge or grove fixes it, not retrying. With every grove failing, `grove` has `board: null` and `error`. Ticket and repo reads report each grove's failure in `errors` / `error`.
 - **A pane that goes away.** A watched pane ends with `closed`; an open chat with `chat.unavailable` (`The pane closed.`); `send`, `keys` and `choose` answer `no such pane`.
-- **Limits.** `send` text up to 65,536 characters; `keys` 1 to 32; space names 1 to 80 characters; uploads 25 MB (`POST /upload`), attachments 10 MB (`files.upload`); a chat opens with at most its last 400 items; a tool's detail and result are cut at 6,000 characters; `grove.result`'s `out` at the last 1,500. There are no rate limits, but every `grove.do` runs a real command and every forced read asks GitHub and Jira: don't send them in loops.
+- **Limits.** `send` text up to 65,536 characters; `keys` 1 to 32; space names 1 to 80 characters; uploads 25 MB (`POST /upload`), attachments 10 MB (`files.upload`), big uploads `bridge.bigUploads.max` (1 GiB by default); a chat opens with at most its last 400 items; a tool's detail and result are cut at 6,000 characters; `grove.result`'s `out` at the last 1,500. There are no rate limits, but every `grove.do` runs a real command and every forced read asks GitHub and Jira: don't send them in loops.
 - **Slow answers.** grove actions can take minutes; the bridge gives up on a grove command after 45 s by default, and up to 5 minutes for those that clone or install (`add-repo`, starting work). Reads (`tickets.list`, `repos.list`, `epic.get`) can take several seconds.
 - **Several clients.** Two phones, or a phone and a desktop browser, each have their own connection and see the same session and board. Actions from either run in the same grove; there are no locks, as there are none at the desktop.
 

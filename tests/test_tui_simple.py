@@ -210,3 +210,10 @@ def test_add_a_machine_is_in_the_menu_not_the_footer():
     finally:
         del grove_tui.BoardScreen.tui
         grove_tui.BoardScreen.tui = property(lambda self: self.app)
+
+
+def test_the_classic_boards_help_does_not_advertise_the_simple_boards_switch_keys():
+    for key in ("S", "L", "T"):
+        assert any(l.startswith(f"{key} ") for l in grove_tui.board_help(False).splitlines())
+        assert not any(l.startswith(f"{key} ") for l in grove_tui.board_help(True).splitlines())
+    assert grove_tui.board_help(True).count("\n") < grove_tui.board_help(False).count("\n")

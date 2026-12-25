@@ -30,6 +30,12 @@ def test_settings_become_variables_and_a_variable_wins():
     assert env["GM_MANAGED"] == "1"
 
 
+def test_the_inbox_setting_is_opt_in():
+    assert "GM_INBOX" not in gb.bridge_env({}, {})
+    assert gb.bridge_env({"inbox": True}, {})["GM_INBOX"] == "1"
+    assert gb.bridge_env({"inbox": False}, {})["GM_INBOX"] == "0"
+
+
 def test_no_section_changes_nothing_but_the_managed_flag():
     assert gb.bridge_env({}, {"X": "1"}) == {"X": "1", "GM_MANAGED": "1"}
 
@@ -583,4 +589,24 @@ def test_a_child_process_writing_across_a_rotation_leaves_no_gap(tmp_path):
         data = (tmp_path / name).read_bytes()
         assert b"\x00" not in data, name
     assert log.stat().st_size <= 600 + 100
-    assert b"line 59" in log.read_bytes()
+    # The child may exit slowly enough for one more rotation to follow its last line: that line is then in a kept copy
+    # and bridge.log is empty, which is correct. Look for it across the file and its copies.
+    assert any(b"line 59" in (tmp_path / name).read_bytes()
+               for name in ("bridge.log", "bridge.log.1", "bridge.log.2") if (tmp_path / name).exists())
+
+
+# grove bridge logs: the tail of bridge.log (-f across a rotation is test_bridge_logs_follow_restarts_after_a_rotation).
+
+def test_logs_without_a_log_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(gb, "LOG", tmp_path / "bridge.log")
+    with pytest.raises(gb.Problem, match="No log yet"):
+        gb.logs(None, SimpleNamespace(follow=False))
+
+
+def test_logs_prints_the_last_20000_bytes_from_a_whole_line(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "bridge.log"
+    log.write_text("first\n" + "x" * 25000 + "\nlast line\n", encoding="utf-8")  # the cut falls inside the long line
+    monkeypatch.setattr(gb, "LOG", log)
+    gb.logs(None, SimpleNamespace(follow=False))
+    assert capsys.readouterr().out.splitlines() == ["last line"]  # print ends a line with \r\n on Windows
+

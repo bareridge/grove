@@ -717,7 +717,7 @@ def test_parse_timeout():
     assert [grove_secret.parse_timeout(t) for t in ("90", "90s", "10m", "1h", " 15 M ")] == [90, 90, 600, 3600, 900]
 
 
-# --- files as secrets (GH-113): kind "file" beside the ciphertext, up to 64 KiB, exact bytes ---
+# --- files as secrets (GH-113): kind "file" beside the ciphertext, up to 5 MiB, exact bytes ---
 
 BINARY = b"-----BEGIN KEY-----\n\x00\x01\x02\xff\xfe\n-----END KEY-----\n"
 
@@ -769,16 +769,28 @@ def test_run_puts_a_text_file_in_the_environment_and_refuses_a_binary_one(sb, tm
     assert not marker.exists() and "BEGIN KEY" not in r.out + r.err
 
 
-def test_a_file_over_64_kib_is_refused(sb, tmp_path, sockdir, bridge):
+def test_a_file_over_5_mib_is_refused(sb, tmp_path, sockdir, bridge):
     dest = tmp_path / "big"
-    cur = [file_phone(b"x" * (64 * 1024))]
+    cur = [file_phone(b"x" * (5 * 1024 * 1024))]
     bridge(lambda q: cur[0](q))
     assert grove_secret(sb, sockdir, "get", "BIG", "--file", "--to-file", str(dest)).code == 0
-    assert len(dest.read_bytes()) == 64 * 1024
+    assert len(dest.read_bytes()) == 5 * 1024 * 1024
     dest2 = tmp_path / "bigger"
-    cur[0] = file_phone(b"x" * (64 * 1024 + 1))
+    cur[0] = file_phone(b"x" * (5 * 1024 * 1024 + 1))
     r = grove_secret(sb, sockdir, "get", "BIG", "--file", "--to-file", str(dest2))
-    assert r.code == 1 and "64 KiB" in r.err and not dest2.exists()
+    assert r.code == 1 and "5 MiB" in r.err and not dest2.exists()
+
+
+def test_run_puts_a_text_file_in_the_environment_only_up_to_64_kib(sb, tmp_path, sockdir, bridge):
+    cur = [file_phone(b"x" * (64 * 1024))]
+    bridge(lambda q: cur[0](q))
+    out = tmp_path / "seen"
+    cmd = ("run", "--env", "APP_KEY", "--file", "--", sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(str(len(os.environ['APP_KEY'])))")
+    assert grove_secret(sb, sockdir, *cmd).code == 0 and out.read_text() == str(64 * 1024)
+    cur[0] = file_phone(b"x" * (64 * 1024 + 1))
+    marker = tmp_path / "ran"
+    r = grove_secret(sb, sockdir, "run", "--env", "APP_KEY", "--file", "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+    assert r.code == 1 and "64 KiB" in r.err and "get APP_KEY --to-file" in r.err and not marker.exists()
 
 
 def test_get_reads_a_remembered_file_from_the_vault_byte_for_byte(sb, tmp_path, sockdir, bridge, vault):

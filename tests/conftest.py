@@ -34,6 +34,7 @@ and grove tui's tests run on a world that is data (fake_board), with no git.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -81,6 +82,11 @@ if args[:2] == ["api", "-X"] and "/labels" in args[3]:  # the review bot's label
         sys.exit(1)
     print("{}")
     sys.exit(0)
+if args[0] == "api" and "/actions/jobs/" in args[1] and (here / "jobs.json").exists():  # one Actions job, by id
+    jobs = json.loads((here / "jobs.json").read_text(encoding="utf-8"))
+    if args[1].rsplit("/", 1)[1] in jobs:
+        print(json.dumps(jobs[args[1].rsplit("/", 1)[1]]))
+        sys.exit(0)
 if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
     print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
     sys.exit(0)
@@ -137,6 +143,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove.py", self.tool / "grove.py")
         shutil.copy2(CHECKOUT / "grove_secret.py", self.tool / "grove_secret.py")
         shutil.copy2(CHECKOUT / "grove_notify.py", self.tool / "grove_notify.py")
+        shutil.copy2(CHECKOUT / "grove_send.py", self.tool / "grove_send.py")
         shutil.copy2(CHECKOUT / "grove_schedule.py", self.tool / "grove_schedule.py")
         shutil.copy2(CHECKOUT / "grove_bridge.py", self.tool / "grove_bridge.py")
         shutil.copy2(CHECKOUT / "grove_device.py", self.tool / "grove_device.py")
@@ -144,6 +151,8 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_fs.py", self.tool / "grove_fs.py")
         shutil.copy2(CHECKOUT / "grove_release.py", self.tool / "grove_release.py")
         shutil.copy2(CHECKOUT / "grove_update.py", self.tool / "grove_update.py")
+        shutil.copy2(CHECKOUT / "grove_winswap.py", self.tool / "grove_winswap.py")
+        shutil.copy2(CHECKOUT / "grove_limits.py", self.tool / "grove_limits.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
         # pack: the sandbox's grove has a team's settings (jira:PROJ by default,
@@ -276,8 +285,12 @@ class Sandbox:
         repo fixture's); fakes and anything in memory are the caller's to set
         up each time, after."""
         tpl = template("world", name)
+        rec = sys.modules.get("recorder")  # the execution map's recorder (.github/scripts/testmap/), only while recording:
+        if rec:  # a world's build is recorded once, for the world, and credited to every test that uses it
+            rec.use_template(f"world:{name}")
         if tpl is None:
-            build()
+            with rec.template_build(f"world:{name}") if rec else contextlib.nullcontext():
+                build()
             keep_template("world", name, {"dev": self.dev, "origin": self.origin, "home": self.home, "tool": self.tool,
                                            "bin": self.bin}, root=self.root)
             return

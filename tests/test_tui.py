@@ -404,10 +404,14 @@ def test_tui_pane_keeps_each_link_whole_when_a_line_is_cut(sb, grove_mod, fakes,
         ids = [k.value for k in app.query_one(grove_tui.DataTable).rows]
         feature = sb.dev / "demo" / "PROJ-9-Feature"
         app.query_one(grove_tui.DataTable).move_cursor(row=ids.index(f"demo\0{feature}"), animate=False)
-        await pilot.pause(0.1)
         detail = app.query_one("#detail")
-        w, h = detail.size
-        seen["lines"] = [strip.text for strip in detail.render_lines(Region(0, 0, w, h))]
+        # The pane fills in when the board's lookups land: wait for the lines, with a limit.
+        for _ in range(100):
+            await pilot.pause(0.1)
+            w, h = detail.size
+            seen["lines"] = [strip.text for strip in detail.render_lines(Region(0, 0, w, h))]
+            if any("Ticket" in ln for ln in seen["lines"]) and any(ln.lstrip().startswith("PR ") for ln in seen["lines"]):
+                break
 
     drive(grove_mod, [look], size=(100, 50))
     ticket = next(line for line in seen["lines"] if "Ticket" in line)

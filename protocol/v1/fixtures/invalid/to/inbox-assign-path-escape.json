@@ -1,0 +1,7 @@
+{
+  "t": "inbox.assign",
+  "id": 1,
+  "file": "../../etc/passwd",
+  "repo": "demo",
+  "folder": "quick-Thing"
+}

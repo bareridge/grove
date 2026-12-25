@@ -2,7 +2,7 @@
 export const VERSION: "grove-input-v1";
 export const VERSION_V2: "grove-input-v2";
 export const MAX_VALUE: 4096;
-export const MAX_FILE: 65536;
+export const MAX_FILE: 5242880;
 export function b64(bytes: Uint8Array): string;
 export function unb64(text: string): Uint8Array;
 export function b64url(bytes: Uint8Array): string;

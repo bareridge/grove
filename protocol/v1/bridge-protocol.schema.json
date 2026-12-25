@@ -330,6 +330,23 @@
           "items": {
             "type": "string"
           }
+        },
+        "bigUploads": {
+          "type": "object",
+          "properties": {
+            "max": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "chunk": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "max",
+            "chunk"
+          ]
         }
       },
       "required": [
@@ -3181,6 +3198,21 @@
         },
         {
           "$ref": "#/$defs/to.task.run"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.watch"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.unwatch"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.assign"
+        },
+        {
+          "$ref": "#/$defs/to.inbox.remove"
+        },
+        {
+          "$ref": "#/$defs/to.switch.get"
         }
       ]
     },
@@ -3312,6 +3344,15 @@
         },
         {
           "$ref": "#/$defs/from.task.end"
+        },
+        {
+          "$ref": "#/$defs/from.inbox"
+        },
+        {
+          "$ref": "#/$defs/from.inbox.assigned"
+        },
+        {
+          "$ref": "#/$defs/from.switch"
         }
       ]
     },
@@ -3564,6 +3605,10 @@
         },
         "files": {
           "type": "boolean"
+        },
+        "fileMax": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -4804,6 +4849,10 @@
         },
         "files": {
           "type": "boolean"
+        },
+        "vaultFileMax": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -5502,6 +5551,482 @@
         "match"
       ],
       "description": "secrets extension, only with GM_SECRETS_TRUST: the state of a passkey's trust ask."
+    },
+    "BigUploadStart": {
+      "type": "object",
+      "description": "POST /upload/big's body.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "size"
+      ]
+    },
+    "BigUploadState": {
+      "type": "object",
+      "description": "The answer of POST /upload/big and of GET /upload/big: done is false until the upload was finished.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "chunk": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "size",
+        "offset",
+        "chunk",
+        "expires",
+        "done"
+      ]
+    },
+    "BigUploadChunk": {
+      "type": "object",
+      "description": "The answer of PUT /upload/big.",
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset"
+      ]
+    },
+    "BigUploadDone": {
+      "type": "object",
+      "description": "The answer of POST /upload/big/finish.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "relative": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "bytes",
+        "image"
+      ]
+    },
+    "BigUploadError": {
+      "type": "object",
+      "description": "Every refusal of the /upload/big paths; a 409 says where the upload is.",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "error"
+      ]
+    },
+    "InboxFile": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string"
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "name",
+        "bytes",
+        "type",
+        "image",
+        "at"
+      ],
+      "description": "inbox extension. One received file; incomplete: true when it may have been cut short."
+    },
+    "to.inbox.watch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.watch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "inbox extension. Subscribes to the inbox: answered by inbox, and again on every change."
+    },
+    "to.inbox.unwatch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.unwatch"
+        },
+        "id": {}
+      },
+      "required": [
+        "t"
+      ],
+      "description": "inbox extension. Stops the updates."
+    },
+    "to.inbox.assign": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.assign"
+        },
+        "id": {},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "file",
+        "repo",
+        "folder"
+      ],
+      "description": "inbox extension. The user's choice of worktree for a received file: copies it there as an attachment."
+    },
+    "to.inbox.remove": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.remove"
+        },
+        "id": {},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+        }
+      },
+      "required": [
+        "t",
+        "file"
+      ],
+      "description": "inbox extension. Deletes a received file."
+    },
+    "from.inbox": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox"
+        },
+        "id": {},
+        "state": {
+          "enum": [
+            "receiving",
+            "other-bridge",
+            "low-disk",
+            "error"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InboxFile"
+          }
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxFile": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "t",
+        "state",
+        "files",
+        "bytes",
+        "limit",
+        "maxFile"
+      ],
+      "description": "inbox extension. The inbox: its state and files, newest first."
+    },
+    "from.inbox.assigned": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "inbox.assigned"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "relative": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "type": {
+          "type": "string"
+        },
+        "image": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "file",
+        "id",
+        "grove",
+        "repo",
+        "folder",
+        "path",
+        "relative",
+        "name",
+        "bytes",
+        "type",
+        "image"
+      ],
+      "description": "inbox extension. A received file was copied to a worktree as an attachment: files.uploaded's fields, and the inbox file."
+    },
+    "to.switch.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "switch.get"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Reads the moves between agents and accounts, one thread per Desk or worktree."
+    },
+    "SwitchEvent": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "number"
+        },
+        "event": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "event",
+        "from",
+        "to",
+        "account",
+        "via",
+        "why",
+        "agent",
+        "owner"
+      ],
+      "description": "One move of a Desk or worktree between agents or accounts."
+    },
+    "SwitchThread": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SwitchEvent"
+          }
+        }
+      },
+      "required": [
+        "target",
+        "owner",
+        "phase",
+        "events"
+      ],
+      "description": "Everything that happened to one Desk or worktree's agent, across providers, oldest first."
+    },
+    "from.switch": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "switch"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "threads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SwitchThread"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "grove"
+      ],
+      "description": "The switch timeline, or why not.",
+      "oneOf": [
+        {
+          "required": [
+            "threads"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
     }
   }
 }

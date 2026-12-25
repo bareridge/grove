@@ -1,0 +1,22 @@
++    r"usage limit|rate limit|quota exceeded|hit your limit",
+-    raise RateLimitError("usage limit reached")
+> why does the CLI say you've hit your usage limit when I haven't?
+- handle the usage limit reached case in retry()
+    if "rate limit exceeded" in body:
+        return backoff(429)
+def test_usage_limit_reached():
+# Claude usage limit reached is shown once per session
+● I reworded the usage limit reached message so it reads better.
+● Usage limit reached · is what the CLI prints, so the test needs it
+❯ please change "Usage limit reached · set to continue" in the docs
+› Usage limit reached · limit resets 2:50am is the line to match
+  the CLI prints Usage limit reached · set to continue automatically at
+  Usage limit reached · wrapped from the line above, still the agent's prose
+● The agent said: ⚠ Usage limit reached · limit resets 2:50am
+  Continuing automatically at 2:50am is what the banner says, I wrote it down
+● I renamed the rate_limit_exceeded error code
+    if code == 'rate_limit_exceeded':
+● Usage limit reached again · continuing automatically at 2:50am is what it printed
+❯ You've hit your weekly limit · resets Dec 9, 11pm (America/New_York)
+  the CLI says: You've hit your weekly limit · resets 5am (UTC) and stops
+● Individual quota reached. Please upgrade is the AGY message

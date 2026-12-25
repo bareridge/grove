@@ -4,5 +4,7 @@
   "installed": true,
   "setup": true,
   "together": true,
-  "reveal": true
+  "reveal": true,
+  "files": true,
+  "vaultFileMax": 5242880
 }
