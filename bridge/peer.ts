@@ -6,7 +6,9 @@
 // processes of this user reach it. A message names its process (`pid`), which is checked
 // against /proc: it must be this user's, and its working directory and command line are
 // read from there, not taken from the message.
-import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, unlinkSync } from "node:fs";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, sep } from "node:path";
 import type { BridgeHost } from "./extension";
 import type { PaneView } from "./state";
@@ -157,10 +159,26 @@ export interface LineSocketOptions {
  * profile is the guard.
  */
 export function listenLines(o: LineSocketOptions): { stop(): void } {
-  const max = o.maxLine ?? 8192;
   mkdirSync(dirname(o.path), { recursive: true, mode: 0o700 });
   chmodSync(dirname(o.path), 0o700);
   if (existsSync(o.path)) unlinkSync(o.path);
+  const server = serveLines(o, { unix: o.path });
+  try {
+    chmodSync(o.path, 0o600);
+  } catch {}
+  return {
+    stop() {
+      server.stop(true);
+      try {
+        unlinkSync(o.path);
+      } catch {}
+    },
+  };
+}
+
+/** The line server itself, on a Unix socket or a TCP address. */
+function serveLines(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine">, bind: { unix: string } | { hostname: string; port: number }) {
+  const max = o.maxLine ?? 8192;
   /** What a socket still has to write, in order: Bun's `write` takes only what the kernel will, and says how much. */
   type Out = { buf: string; cancel?: () => void; out: Buffer[]; endAfter: boolean };
   const flush = (s: { write(b: Buffer): number; end(): void; data: Out }) => {
@@ -181,8 +199,8 @@ export function listenLines(o: LineSocketOptions): { stop(): void } {
     if (end) s.data.endAfter = true;
     flush(s);
   };
-  const server = Bun.listen<Out>({
-    unix: o.path,
+  return Bun.listen<Out>({
+    ...bind,
     socket: {
       open(s) {
         s.data = { buf: "", out: [], endAfter: false };
@@ -215,14 +233,76 @@ export function listenLines(o: LineSocketOptions): { stop(): void } {
       },
     },
   });
+}
+
+/** Where a socket's loopback twin writes its port and token. */
+export const loopbackFile = (socketPath: string) => `${socketPath}.tcp`;
+
+/**
+ * Python on Windows has no Unix sockets, so there the bridge also listens on 127.0.0.1 (a port of its own, which
+ * `tailscale serve` never forwards to). On elsewhere only when asked (GM_LOOPBACK=on); GM_LOOPBACK=off turns it off.
+ */
+export const loopbackWanted = (env: Record<string, string | undefined>, platform: string = process.platform) =>
+  env.GM_LOOPBACK ? !/^(off|0|false|no)$/i.test(env.GM_LOOPBACK) : platform === "win32";
+
+/** The file readable by this user alone. chmod does nothing on Windows: there the inherited ACL is cut and only this user is granted. */
+export function restrictToUser(path: string) {
+  if (process.platform !== "win32") return void chmodSync(path, 0o600);
+  const who = `${process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : ""}${userInfo().username}`;
+  const r = Bun.spawnSync(["icacls", path, "/inheritance:r", "/grant:r", `${who}:(F)`]);
+  if (r.exitCode !== 0) throw new Error(`icacls failed: ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
+}
+
+/**
+ * The same one-line requests on 127.0.0.1, behind a handshake, for a client that can't open the Unix socket. The
+ * port is any free one, written with a token to `file` (this user only). Anyone can connect to a loopback port, and
+ * a stale file can point at a port something else took, so neither side takes the other's word:
+ *   -> {"op":"hello","cn":"<client nonce>"}   <- {"ok":true,"sn":"<server nonce>","proof":HMAC(token,"server\ncn\nsn")}
+ *   -> {"sn","req":"<the request line>","mac":HMAC(token,"client\nsn\nreq")}   <- the request's answer
+ * The client checks `proof` before it sends a request; the token itself is never sent; a challenge works once, for 10 s.
+ */
+export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string }): { stop(): void } {
+  const token = randomBytes(32).toString("hex");
+  const mac = (...parts: string[]) => createHmac("sha256", token).update(parts.join("\n")).digest("hex");
+  const same = (a: unknown, b: string) => typeof a === "string" && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  const open = new Map<string, number>();
+  const refuse = (error: string) => ({ ok: false, error });
+  const handle: LineSocketOptions["handle"] = async (text, cancelOn, notify) => {
+    let m: any;
+    try {
+      m = JSON.parse(text);
+    } catch {
+      return refuse("Send one JSON object per line.");
+    }
+    const now = Date.now();
+    for (const [k, t] of open) if (t < now) open.delete(k);
+    if (m?.op === "hello") {
+      if (typeof m.cn !== "string" || !/^[0-9a-f]{8,64}$/i.test(m.cn) || open.size >= 64) return refuse("Say hello with a hex nonce `cn`.");
+      const sn = randomBytes(16).toString("hex");
+      open.set(sn, now + 10_000);
+      return { ok: true, sn, proof: mac("server", m.cn, sn) };
+    }
+    const sn = typeof m?.sn === "string" ? m.sn : "";
+    const valid = open.delete(sn) && typeof m.req === "string" && same(m.mac, mac("client", sn, m.req));
+    if (!valid) return refuse("Not authorized: start with hello, and sign the request with the token in the bridge's .tcp file.");
+    return o.handle(m.req, cancelOn, notify);
+  };
+  mkdirSync(dirname(o.file), { recursive: true, mode: 0o700 });
+  chmodSync(dirname(o.file), 0o700);
+  const server = serveLines({ ...o, handle, maxLine: (o.maxLine ?? 8192) * 2 }, { hostname: "127.0.0.1", port: 0 });
   try {
-    chmodSync(o.path, 0o600);
-  } catch {}
+    writeFileSync(o.file, "", { mode: 0o600 });
+    restrictToUser(o.file); // the token goes in only once nobody else can read the file
+    writeFileSync(o.file, JSON.stringify({ port: server.port, token, pid: process.pid }));
+  } catch (e) {
+    server.stop(true);
+    throw e;
+  }
   return {
     stop() {
       server.stop(true);
       try {
-        unlinkSync(o.path);
+        unlinkSync(o.file);
       } catch {}
     },
   };
