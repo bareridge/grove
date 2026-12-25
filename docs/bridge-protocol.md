@@ -940,6 +940,15 @@ An agent or a script tells the user something itself (`grove notify "<title>" ["
 
 **The socket.** A process sends one JSON line on a Unix socket on the bridge's machine (`GM_NOTIFY_SOCKET`; by default `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, beside the secrets socket, else `notify.sock` in `GM_NOTIFY_DIR`) and gets one line back. It is guarded like the [secrets socket](#secrets): `0600` in a `0700` folder, the `pid` must be a process of this machine's user, and its working directory is read from `/proc`, not taken from the message (on Windows the message's `cwd`). The bridge finds the worktree, the agent and the pane from the herdr pane whose directory holds the process. `GM_AGENT_NOTIFY=off` turns the socket off; the rest of the extension runs as before.
 
+**The loopback listener (Windows).** Python on Windows has no Unix sockets, so there (and with `GM_LOOPBACK=on`; `off` disables it) the bridge also takes the same lines on `127.0.0.1`, on a free port of its own that `tailscale serve` is never pointed at. `<socket path>.tcp` holds `{"port", "token", "pid"}` and is readable by this user only (`0600`; on Windows the inherited ACL is removed and only this user is granted). Anyone on the machine can connect to a loopback port and a stale file can name a port something else took, so nothing trusts the other side's word and the token is never sent. One line in, one out, on a new connection each time:
+
+```
+-> {"op":"hello","cn":"<hex nonce, 8-64>"}   <- {"ok":true,"sn":"<hex>","proof":"<hex HMAC-SHA256(token, "server\ncn\nsn")>"}
+-> {"sn":"<sn>","req":"<the request line, as a string>","mac":"<hex HMAC-SHA256(token, "client\nsn\nreq")>"}   <- the request's answer
+```
+
+The client checks `proof` before it sends `req`. A challenge (`sn`) works once, for 10 seconds; any other line is answered `{"ok":false,"error":"Not authorized..."}` and never handled. A bridge without the listener has no `.tcp` file, and the client says so and to restart the bridge.
+
 ```
 -> {"op":"notify","title":"Tests pass","body":"42 of 42","priority":"high","link":"https://example.test/run/1","tag":"ci","pid":1234,"cwd":"/path"}
 <- {"ok":true,"id":"msg:...","devices":1}

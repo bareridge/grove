@@ -123,6 +123,7 @@ The mobile extension's own, read only while it is on:
 | `GM_PUSH_CONTACT` | this repository's URL | The contact Web Push services are given (a `mailto:` or `https:` URL) |
 | `GM_RELEASE_REPO` | `bareridge/grove-mobile` | GitHub repository (`owner/repo`) whose Android releases `/app-release` and `/app-release/apk` proxy via `gh` |
 | `GM_UNIFIEDPUSH` | edge channel on, stable off | `on` or `off` turns [UnifiedPush](#notifications) delivery on or off on either channel (not yet tested on a real phone, so the stable channel leaves it off) |
+| `GM_LOOPBACK` | `on` on Windows, else off | `on`: agent messages are also taken on a `127.0.0.1` port of their own, behind a handshake, for Python on Windows (which has no Unix sockets); the port and a token are in `<notify socket>.tcp`, readable by this user only. `off` turns it off |
 | `GM_AGENT_NOTIFY` | on | `off`: no socket for [agent messages](#agent-messages) (the rest of the extension runs as before) |
 | `GM_NOTIFY_SOCKET` | `$XDG_RUNTIME_DIR/grove-bridge/notify.sock`, else `GM_NOTIFY_DIR/notify.sock` | The socket agents and scripts send messages on |
 | `GM_NOTIFY_FORWARD` | none | Comma-separated linked bridges (`host.tailnet.ts.net`, `wss://host/ws`) every agent message sent here is also forwarded to |
@@ -231,6 +232,7 @@ Agents and scripts tell you things themselves: `grove notify "Tests pass" "42 of
 - **Limits.** A looping agent can't bury the phone: 5 at once per worktree, then one each 30 s; 20 at once for the whole bridge, then one each 6 s. The same message within 10 minutes is told once.
 - **History.** The last 200 agent messages of 7 days are kept (`GM_NOTIFY_DIR/messages.json`), so the app's list (`notices.history`) and an app woken by a push show what it missed.
 - **Linked machines.** A machine whose phone is subscribed on another bridge lists it in `GM_NOTIFY_FORWARD`; each message sent here is passed on (`notify.forward`, as this machine's Tailscale login, so the other bridge's `GM_ALLOW_USERS` must allow it). A forwarded message is never forwarded again, and a phone that hears it from both shows it once.
+- **Windows.** The Python client cannot open a Unix socket there, so the bridge also listens on a loopback port of its own (never the web port, so `tailscale serve` never reaches it). Its port and a token are in `notify.sock.tcp` beside the socket, a file only this user can read (its ACL is cut to this user), and each side proves it knows the token (HMAC over a fresh challenge) before the client sends a request: [the protocol](../docs/bridge-protocol.md#agent-messages). Restart the bridge once after updating to get it.
 - **Fails alone.** The sender gets its answer when the message is taken, never waits on a push service, and a bridge that can't make the socket says so in its log and runs on.
 
 The socket's lines are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#agent-messages).

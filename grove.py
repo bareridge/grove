@@ -4425,6 +4425,8 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
     mode = worktree_mode(repo, path, mode)
     step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else "")
          + (f", mode {mode}" if mode else ""))
+    brief = wid = None
+    launched = False  # the agent's command has been given to herdr: from then on it may be running
     try:
         existing = herdr_workspaces(label)
         if existing:
@@ -4437,6 +4439,16 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         entry = find_repo(repo) if accounts_config() else None  # no "accounts": the repo list is not read
         account = account_env(entry, agent_kind) if entry else []  # refuses an account that is not signed in
         trust_folder(path, agent_kind, claude_account_dir(entry))
+        if prompt and re.search(r"[\r\n]", prompt):  # herdr refuses a multi-line argument: the agent reads it from a private file
+            brief = STATE_DIR / "briefs" / f"open-{repo}-{path.name}.md"
+            for old in brief.parent.glob("open-*.md"):  # earlier ones, long read
+                try:
+                    if time.time() - old.stat().st_mtime > 86400:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            write_private(brief, prompt.rstrip() + "\n")
+            prompt = f"Read your prompt at {brief} and follow it."
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
         agent_env = [*account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
@@ -4452,6 +4464,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             command = spec["custom"]["command"]
             if not spec["custom"]["herdrKind"]:
                 # herdr knows no such kind: the pane's shell runs it, and herdr reports no state for it.
+                launched = True
                 herdr("pane", "run", pane, shell_line([*command, *agent_args]))
                 print(f"  {agent_kind} started there ({' '.join(command)}; herdr reports no state for it, so the board shows -)")
                 if not focus:
@@ -4459,21 +4472,58 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                 return True
             # herdr starts its kind's own program: the command's arguments go after it.
             agent_args = [*command[1:], *agent_args]
+        launched = True
         try:
             herdr("agent", "start", name, "--kind", herdr_start_kind(agent_kind), "--pane", pane,
                   *(["--", *agent_args] if agent_args else []), timeout=60)
             print(f"  {agent_kind} started there (agent {name}" + (f", on {model}" if model else "") + ")")
         except HerdrError as e:
-            if e.code != "agent_not_ready":
-                raise
-            # In a folder it has not seen, the agent may wait at an interactive prompt.
-            note(f"  {agent_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
+            if e.code == "agent_not_ready":
+                # In a folder it has not seen, the agent may wait at an interactive prompt.
+                note(f"  {agent_kind} started (agent {name}) and is waiting at a prompt: answer it in workspace {wid}.")
+            else:
+                running = herdr_pane_runs_agent(pane)
+                if running is None:
+                    warn(f"herdr: {e}. It is unknown whether the prompt was sent (and whether the {agent_kind} started): "
+                         f"look in workspace {wid} before trying again.")
+                    return False
+                if not running:
+                    herdr_discard(wid, brief, f"herdr: {e}. The {agent_kind} did not start and the prompt was not sent")
+                    return False
+                note(f"  herdr: {e}, but the {agent_kind} did start (agent {name})" + (" with the prompt." if prompt else "."))
         if not focus:
             print(f"  Switch to it in the herdr sidebar, or: herdr workspace focus {wid}")
         return True
     except HerdrError as e:
-        warn(f"herdr: {e}")
+        if launched and e.code == "cli":  # a timeout: the command may be running already
+            warn(f"herdr: {e}. It is unknown whether the prompt was sent (and whether the {agent_kind} started)"
+                 + (f": look in workspace {wid} before trying again." if wid else "."))
+        elif wid:
+            herdr_discard(wid, brief, f"herdr: {e}. Nothing was started and the prompt was not sent")
+        else:
+            if brief:
+                brief.unlink(missing_ok=True)
+            warn(f"herdr: {e}" + (". The prompt was not sent." if prompt else ""))
         return False
+
+
+def herdr_discard(wid: str, brief: Path | None, why: str) -> None:
+    """Close the workspace herdr_open just made, with nothing running in it, and drop the prompt file; say so."""
+    try:
+        herdr("workspace", "close", wid)
+        warn(f"{why}; the workspace was closed.")
+    except HerdrError as e:
+        warn(f"{why}; closing workspace {wid} failed too ({e}): close it yourself (herdr workspace close {wid}).")
+    if brief:
+        brief.unlink(missing_ok=True)
+
+
+def herdr_pane_runs_agent(pane_id: str) -> bool | None:
+    """Whether an agent runs in the pane now; None when herdr cannot say."""
+    try:
+        return any(p["pane_id"] == pane_id and p.get("agent") for p in herdr_panes())
+    except HerdrError:
+        return None
 
 
 def herdr_scan(repo: str, path: Path) -> tuple[list[dict], list[dict]] | None:
@@ -6896,10 +6946,21 @@ def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, fo
         scan = herdr_scan(repo, path)
         now = [p for p in (scan[1] if scan else []) if p["pane_id"] == pane["pane_id"]]
         pane = now[0] if now else pane
-    herdr("pane", "send-text", pane["pane_id"], prompt)
-    herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    try:
+        herdr("pane", "send-text", pane["pane_id"], prompt)
+    except HerdrError as e:
+        if e.code == "cli":  # a timeout or a broken call: the text may be in the pane already
+            raise Fail(f"herdr: {e}: it is unknown whether the prompt was sent: look in the pane before trying again.") from None
+        raise Fail(f"herdr: {e}: nothing was sent.") from None
+    try:
+        herdr("pane", "send-keys", pane["pane_id"], "Enter")
+    except HerdrError as e:
+        raise Fail(f"herdr: {e}: the prompt was typed, but it is unknown whether the prompt was sent: look in the pane before trying again.") from None
     if focus:
-        herdr("workspace", "focus", pane["workspace_id"])
+        try:
+            herdr("workspace", "focus", pane["workspace_id"])
+        except HerdrError as e:
+            warn(f"herdr could not switch to the workspace: {e}")  # the prompt went; nothing to retry
     ok(f"Sent the prompt to the {pane['agent']} in {pane['workspace'] or pane['pane_id']} ({path.name}).")
     return True
 
@@ -14797,8 +14858,8 @@ def secrets_hint() -> str:
     """The start prompt's line about grove secret, only where the bridge's secret
     broker is set up here (its socket exists): elsewhere the prompt is as it was."""
     try:
-        if not secret_module().socket_path().exists():
-            return ""
+        if not secret_module().socket_path().exists() or notify_module().no_unix_sockets():
+            return ""  # on Windows grove secret cannot connect yet, whatever file the bridge left
     except Exception:
         return ""
     return " " + SECRETS_HINT
@@ -14812,19 +14873,19 @@ def notify_module():
 
 
 def notify_hint() -> str:
-    """The start prompt's line about grove notify, only where the bridge's notify socket is here
-    (it exists): elsewhere the prompt is as it was."""
+    """The start prompt's line about grove notify, only where it can reach the bridge (its notify socket, or on Windows
+    its loopback file, is there); the approve sentence only where grove approve can too (not on Windows yet): elsewhere the prompt is as it was."""
     try:
-        if not notify_module().socket_path().exists():
+        if not notify_module().reachable():
             return ""
+        return " " + NOTIFY_HINT + (" " + APPROVE_HINT if not notify_module().no_unix_sockets() else "")
     except Exception:
         return ""
-    return " " + NOTIFY_HINT
 
 
 NOTIFY_HINT = ("To reach the user's phone (a long task finished, you need their input, a result): "
-               "`grove notify \"<title>\" \"<body>\"`; it never blocks you. "
-               "Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
+               "`grove notify \"<title>\" \"<body>\"`; it never blocks you.")
+APPROVE_HINT = ("Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
                "`grove approve \"<what>\" --detail \"<the command, source, size>\" && <step>`; "
                "it waits for Approve on the phone and exits non-zero on deny or timeout.")
 
