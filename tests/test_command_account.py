@@ -431,13 +431,38 @@ def test_restart_agent_refuses_before_it_touches_the_pane(sb, grove_mod, fakes, 
     assert not [c for c in fakes.calls if c[:2] == ("herdr", "pane") and c[2] in ("send-text", "send-keys")]
 
 
-def test_restart_agent_continues_in_its_own_state_folder(sb, grove_mod, fakes, worktree_env, monkeypatch):
-    configure(sb, accounts={"client": {"agent": "agy", "command": "gw", "isolate": "agy-state"}, "default": {}},
+def restart_setup(sb, grove_mod, monkeypatch, **extra):
+    configure(sb, accounts={"client": {"agent": "agy", "command": "agy-gateway", "isolate": "agy-state", **extra}, "default": {}},
               accountFor={"repos": {"demo": "client"}})
+    fake_program(sb, "bwrap", "true\n")
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
     monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
     monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+
+
+def test_restart_agent_puts_the_start_script_first_again_and_continues_in_its_own_state(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    """A pane opened before the command was configured has no start script on its PATH: the restart exports it."""
+    fake_agy(sb)
+    wrapper(sb)
+    restart_setup(sb, grove_mod, monkeypatch)
     grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
+    typed = [c[4] for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")]
+    assert any(t.startswith(f"export PATH={bindir(sb)}:") for t in typed), typed
     assert "--continue" in started(fakes)
+
+
+def test_restart_agent_refuses_before_quitting_when_the_command_is_gone_or_the_shell_would_win(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    fake_agy(sb)
+    restart_setup(sb, grove_mod, monkeypatch)   # agy-gateway does not exist
+    pane = {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}
+    with pytest.raises(grove_mod.Fail, match="agy-gateway was not found.*Nothing was changed"):
+        grove_mod.restart_agent(worktree_env, pane, "ask")
+    wrapper(sb)
+    rc(sb, "alias agy='other'\n")
+    with pytest.raises(grove_mod.Fail, match="alias for agy.*Nothing was changed"):
+        grove_mod.restart_agent(worktree_env, pane, "ask")
+    assert not [c for c in fakes.calls if c[:2] == ("herdr", "pane") and c[2] in ("send-text", "send-keys")]
+    assert not starts(fakes)
 
 
 def test_agy_under_a_bash_parent_is_still_the_agent(grove_mod, monkeypatch):

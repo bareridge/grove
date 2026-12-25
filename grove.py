@@ -4456,6 +4456,14 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
         raise restart_refused(kind, pane.get("workspace") or pid, path.parent.name, path.name, mode)
     if why := resume_unsafe(account_for_path(path), kind):
         raise Fail(f"The {kind} in {pane.get('workspace') or pid} was not restarted ({why}): nothing was changed. Set {mode} in the session itself.")
+    account: list[str] = []
+    if (acct := account_for_path(path)) and acct.get("command"):
+        # The pane may have opened before the command was set: its start script goes first on the pane's PATH again,
+        # and a command that is gone, or a shell that would run the plain agent, refuses now, before the agent quits.
+        try:
+            account = account_env(find_repo(path.parent.name), kind)
+        except Fail as e:
+            raise Fail(f"The {kind} in {pane.get('workspace') or pid} was not restarted: {e} Nothing was changed.") from None
     model, resume = None, ["--continue"]
     if kind == "claude":
         # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
@@ -4484,6 +4492,7 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     else:
         raise Fail(f"The {kind} in {pane['workspace'] or pid} did not quit on /exit: switch it there.")
     args, env = agent_command(kind, model, None, mode, resume)
+    env = [*account, *env]
     import shlex
     for kv in env:  # the workspace's environment was set when it opened: these replace it in its shell
         k, _, v = kv.partition("=")
