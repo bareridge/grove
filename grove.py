@@ -14842,8 +14842,8 @@ def secrets_hint() -> str:
     """The start prompt's line about grove secret, only where the bridge's secret
     broker is set up here (its socket exists): elsewhere the prompt is as it was."""
     try:
-        if not secret_module().socket_path().exists():
-            return ""
+        if not secret_module().socket_path().exists() or notify_module().no_unix_sockets():
+            return ""  # on Windows grove secret cannot connect yet, whatever file the bridge left
     except Exception:
         return ""
     return " " + SECRETS_HINT
@@ -14857,19 +14857,19 @@ def notify_module():
 
 
 def notify_hint() -> str:
-    """The start prompt's line about grove notify, only where the bridge's notify socket is here
-    (it exists): elsewhere the prompt is as it was."""
+    """The start prompt's line about grove notify, only where it can reach the bridge (its notify socket, or on Windows
+    its loopback file, is there); the approve sentence only where grove approve can too (not on Windows yet): elsewhere the prompt is as it was."""
     try:
-        if not notify_module().socket_path().exists():
+        if not notify_module().reachable():
             return ""
+        return " " + NOTIFY_HINT + (" " + APPROVE_HINT if not notify_module().no_unix_sockets() else "")
     except Exception:
         return ""
-    return " " + NOTIFY_HINT
 
 
 NOTIFY_HINT = ("To reach the user's phone (a long task finished, you need their input, a result): "
-               "`grove notify \"<title>\" \"<body>\"`; it never blocks you. "
-               "Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
+               "`grove notify \"<title>\" \"<body>\"`; it never blocks you.")
+APPROVE_HINT = ("Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
                "`grove approve \"<what>\" --detail \"<the command, source, size>\" && <step>`; "
                "it waits for Approve on the phone and exits non-zero on deny or timeout.")
 
