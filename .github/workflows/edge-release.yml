@@ -4,7 +4,7 @@ name: Edge release
 # without committing a version bump back to git. The base X.Y.Z comes from
 # package.json (where `edge` keeps X.Y.Z-edge.0), and N is one more than the
 # highest existing vX.Y.Z-edge.* tag for that base (1 for a new X.Y.Z), so it
-# resets when X.Y.Z bumps. Stable releases are release.yml.
+# resets when X.Y.Z bumps, except 1.2.4, which starts at 91 (drop that floor once 1.2.4 is out). Stable releases are release.yml.
 on:
   push:
     branches: [edge]

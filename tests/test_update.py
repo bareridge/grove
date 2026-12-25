@@ -291,6 +291,25 @@ def test_update_edge_prefers_edge_head_over_older_higher_semver(sb):
     assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.2-edge.74"
 
 
+def test_update_edge_with_an_untagged_head_does_not_go_back_to_an_old_tag(sb):
+    """GH-188: v1.3.0-edge.40 sorts above v1.2.4-edge.N, but a checkout that already contains it stays put."""
+    pack, engine, work = _channel_world(sb, {"channel": "edge"})
+    sb.git("checkout", "-q", "-b", "edge", "v1.2.0", cwd=work)
+    sb.commit(work, {"old.txt": "130\n"}, "old 1.3.0 edge")
+    sb.git("tag", "-a", "v1.3.0-edge.40", "-m", "old 1.3.0 edge", cwd=work)
+    sb.commit(work, {"new.txt": "124\n"}, "edge 1.2.4")
+    sb.git("tag", "-a", "v1.2.4-edge.5", "-m", "edge 5", cwd=work)
+    sb.git("push", "-q", "origin", "edge", "refs/tags/v1.3.0-edge.40", "refs/tags/v1.2.4-edge.5", cwd=work)
+    sb.git("fetch", "-q", "--tags", "origin", cwd=engine)
+    sb.git("checkout", "-q", "--detach", "v1.2.4-edge.5", cwd=engine)
+    sb.commit(work, {"next.txt": "untagged\n"}, "edge head, not yet released")
+    sb.git("push", "-q", "origin", "edge", cwd=work)
+
+    r = _run_script(sb, engine / "grove.py", "update")
+    assert "Checked out" not in r.stdout, r.stdout
+    assert sb.git("tag", "--points-at", "HEAD", cwd=engine) == "v1.2.4-edge.5"
+
+
 def test_update_check_is_read_only(sb):
     pack, engine, _ = _channel_world(sb, {"channel": "stable"})
     r = _run_script(sb, engine / "grove.py", "update", "--check")

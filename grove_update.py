@@ -589,6 +589,10 @@ def main(g, a) -> int:
         orig_rel = pending_for_here.get("from_rel", old_rel) if pending_for_here else old_rel
         pending_data = dict(pending_for_here) if pending_for_here else None
     else:
+        if not (to_arg or held or pending) and _git_run(["merge-base", "--is-ancestor", new_sha, old_sha], cwd=engine_dir).returncode == 0:
+            # With no tag at edge's head the newest tag by number can be an old one this checkout already contains.
+            g.ok(f"Already up to date ({old_rel or old_sha[:7]} contains {target_tag}).")
+            return 0
         if pending and pending.get("to_sha") == old_sha:
             installed_sha = pending.get("installed_sha") or (
                 pending["from_sha"] if pending.get("reinstall") and pending.get("from_sha") else old_sha
