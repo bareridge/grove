@@ -14839,11 +14839,11 @@ def secret_module():
 
 
 def secrets_hint() -> str:
-    """The start prompt's line about grove secret, only where the bridge's secret
-    broker is set up here (its socket exists): elsewhere the prompt is as it was."""
+    """The start prompt's line about grove secret, only where the bridge's secret broker is set up here and grove can
+    reach it (its socket exists, or on Windows its loopback file): elsewhere the prompt is as it was."""
     try:
-        if not secret_module().socket_path().exists() or notify_module().no_unix_sockets():
-            return ""  # on Windows grove secret cannot connect yet, whatever file the bridge left
+        if not secret_module().reachable():
+            return ""
     except Exception:
         return ""
     return " " + SECRETS_HINT
@@ -14858,11 +14858,11 @@ def notify_module():
 
 def notify_hint() -> str:
     """The start prompt's line about grove notify, only where it can reach the bridge (its notify socket, or on Windows
-    its loopback file, is there); the approve sentence only where grove approve can too (not on Windows yet): elsewhere the prompt is as it was."""
+    its loopback file, is there); the approve sentence only where grove approve can too (elsewhere as before; on Windows when the secrets loopback file is there): elsewhere the prompt is as it was."""
     try:
         if not notify_module().reachable():
             return ""
-        return " " + NOTIFY_HINT + (" " + APPROVE_HINT if not notify_module().no_unix_sockets() else "")
+        return " " + NOTIFY_HINT + (" " + APPROVE_HINT if not notify_module().no_unix_sockets() or secret_module().reachable() else "")
     except Exception:
         return ""
 

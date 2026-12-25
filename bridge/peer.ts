@@ -260,8 +260,10 @@ export function restrictToUser(path: string) {
  *   -> {"op":"hello","cn":"<client nonce>"}   <- {"ok":true,"sn":"<server nonce>","proof":HMAC(token,"server\ncn\nsn")}
  *   -> {"sn","req":"<the request line>","mac":HMAC(token,"client\nsn\nreq")}   <- the request's answer
  * The client checks `proof` before it sends a request; the token itself is never sent; a challenge works once, for 10 s.
+ * A request may add `"sign":true`: every line answered is then `{"rep":"<the line as a string>","mac":HMAC(token,"reply\nsn\nrep")}`, so a
+ * client that cannot afford a forged answer (an approval, a secret) checks it too. Without it the lines are as the Unix socket's.
  */
-export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string }): { stop(): void } {
+export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string; /** Tests make locking the file down fail. */ lock?: (path: string) => void }): { stop(): void } {
   const token = randomBytes(32).toString("hex");
   const mac = (...parts: string[]) => createHmac("sha256", token).update(parts.join("\n")).digest("hex");
   const same = (a: unknown, b: string) => typeof a === "string" && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -285,14 +287,19 @@ export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "l
     const sn = typeof m?.sn === "string" ? m.sn : "";
     const valid = open.delete(sn) && typeof m.req === "string" && same(m.mac, mac("client", sn, m.req));
     if (!valid) return refuse("Not authorized: start with hello, and sign the request with the token in the bridge's .tcp file.");
-    return o.handle(m.req, cancelOn, notify);
+    if (m.sign !== true) return o.handle(m.req, cancelOn, notify);
+    const signed = (x: unknown) => {
+      const rep = JSON.stringify(x);
+      return { rep, mac: mac("reply", sn, rep) };
+    };
+    return signed(await o.handle(m.req, cancelOn, (x) => notify(signed(x))));
   };
   mkdirSync(dirname(o.file), { recursive: true, mode: 0o700 });
   chmodSync(dirname(o.file), 0o700);
   const server = serveLines({ ...o, handle, maxLine: (o.maxLine ?? 8192) * 2 }, { hostname: "127.0.0.1", port: 0 });
   try {
     writeFileSync(o.file, "", { mode: 0o600 });
-    restrictToUser(o.file); // the token goes in only once nobody else can read the file
+    (o.lock ?? restrictToUser)(o.file); // the token goes in only once nobody else can read the file; if that fails there is no listener at all
     writeFileSync(o.file, JSON.stringify({ port: server.port, token, pid: process.pid }));
   } catch (e) {
     server.stop(true);

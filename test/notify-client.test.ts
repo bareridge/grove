@@ -14,6 +14,8 @@ import { startFakeHerdr, type FakeHerdr } from "./fake-herdr";
 import { GROVE_DOC } from "./grove-fixture";
 
 const haveUv = Bun.which("uv") !== null && existsSync(join(import.meta.dir, "..", ".venv"));
+const KEYS = ["GM_NOTIFY_SOCKET", "GROVE_NOTIFY_SOCKET", "XDG_RUNTIME_DIR", "GM_NOTIFY_DIR", "GM_LOOPBACK"];
+const saved: Record<string, string | undefined> = {};
 const target = { endpoint: "https://push.example.test/device-1", keys: { p256dh: "made-up", auth: "made-up" } };
 
 describe.skipIf(!haveUv && !process.env.CI)("grove notify against the real bridge", () => {
@@ -47,8 +49,11 @@ describe.skipIf(!haveUv && !process.env.CI)("grove notify against the real bridg
     // A throwaway home for both sides: the bridge and grove work out the same default paths from it. Only off Windows is the
     // loopback listener asked for; on Windows it must come up by default.
     env = { HOME: home, USERPROFILE: home, ...(process.platform === "win32" ? {} : { GM_LOOPBACK: "on" }) };
-    for (const k of ["GM_NOTIFY_SOCKET", "GROVE_NOTIFY_SOCKET", "XDG_RUNTIME_DIR", "GM_NOTIFY_DIR", "GM_LOOPBACK"]) delete process.env[k];
-    if (process.platform === "win32") delete process.env.GM_LOOPBACK;
+    // The child runs with these unset (a developer's own would point it at their real bridge); put back after.
+    for (const k of KEYS) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
     fake = await startFakeHerdr();
     const delivery: Delivery = {
       target: (t: any) => (t?.endpoint?.startsWith("https://") ? t : null),
@@ -75,6 +80,7 @@ describe.skipIf(!haveUv && !process.env.CI)("grove notify against the real bridg
     await done;
   });
   afterAll(() => {
+    for (const k of KEYS) saved[k] === undefined ? delete process.env[k] : (process.env[k] = saved[k]);
     bridge?.stop();
     fake?.close();
     rmSync(home, { recursive: true, force: true });

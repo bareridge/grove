@@ -218,3 +218,9 @@ def test_grove_notify_loads_from_beside_grove_on_an_old_install(sb, grove_mod, m
     monkeypatch.setitem(sys.modules, "grove_notify", None)
     mod = grove_mod.notify_module()
     assert os.path.samefile(mod.__file__, sb.tool / "grove_notify.py")
+
+
+def test_an_answer_that_is_not_an_object_is_unreachable_like_over_loopback(sb, sockdir, bridge):
+    bridge(lambda q: [1])
+    r = notify(sb, sockdir, "--strict", "x", ok=None)
+    assert r.code == 22 and "cannot read" in r.err

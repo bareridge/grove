@@ -11,7 +11,8 @@ import { Broker, LINK_TRUST_WHAT, type AuditEntry, type PendingRequest } from ".
 import { DeviceKeys } from "./keys";
 import { opReader, tokenFile, type RunOp, runOp } from "./op";
 import { locateOnHost, worktreeName, type Where } from "../peer";
-import { listenSecrets } from "./socket";
+import { listenLoopback, loopbackFile, loopbackWanted } from "../peer";
+import { listenSecrets, secretsHandle } from "./socket";
 import { secretWeb } from "./web";
 import { MAX_FILE } from "./input";
 import { linkMessages, LinkTrust, trustList } from "./link";
@@ -70,6 +71,8 @@ export interface SecretsConfig {
   linkWS?: typeof WebSocket;
   /** Tests give their own view of /proc. */
   peer?: Parameters<typeof listenSecrets>[0]["peer"];
+  /** Also take the requests on 127.0.0.1 behind a handshake, for Python on Windows (GM_LOOPBACK; on by default there only). */
+  loopback?: boolean;
 }
 
 const defaultDir = (env: Record<string, string | undefined>) => env.GM_SECRETS_DIR || join(env.HOME || homedir(), ".config", "grove-bridge", "secrets");
@@ -166,6 +169,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
       for (const p of linkClient?.peers ?? []) if (p.connected && p.origin) void p.ask("secrets.link.untrust", { origin: p.origin, credentialId });
     };
     let socket: { stop(): void } | null = null;
+    let loopback: { stop(): void } | null = null;
     const stopWatching = (conn: Conn) => void watchers.delete(conn);
 
     return {
@@ -224,7 +228,18 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         for (const bad of trustList(host.env.GM_SECRETS_TRUST).bad) host.log(`secrets: GM_SECRETS_TRUST: "${bad.slice(0, 60)}" isn't an https origin; ignored`);
         for (const bad of linkTargets(host.env.GM_SECRETS_LINKS).bad) host.log(`secrets: GM_SECRETS_LINKS: "${bad.slice(0, 60)}" isn't a bridge address; ignored`);
         linkClient?.start();
-        socket = listenSecrets({ path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere });
+        const asking: Parameters<typeof listenSecrets>[0] = { path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere };
+        socket = listenSecrets(asking);
+        // Python on Windows has no Unix sockets: the same requests on a loopback port, behind a handshake (bridge/peer.ts).
+        // If its token file cannot be locked down to this user the listener is not made: there is no weaker way in.
+        if (cfg.loopback ?? loopbackWanted(host.env)) {
+          try {
+            loopback = listenLoopback({ file: loopbackFile(socketPath), handle: secretsHandle(asking), name: "secrets", log: host.log });
+            host.log(`secrets: and on loopback, port and token in ${loopbackFile(socketPath)}`);
+          } catch (e: any) {
+            host.log(`secrets: no loopback listener: ${e?.message ?? e}`);
+          }
+        }
         host.log(`secrets: asking on ${socketPath}; ${keys.list.length} paired device${keys.list.length === 1 ? "" : "s"}`);
       },
       stop: () => {
@@ -233,6 +248,8 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         vaultPart?.stop();
         socket?.stop();
         socket = null;
+        loopback?.stop();
+        loopback = null;
       },
       close: (conn) => (stopWatching(conn), link?.close(conn)),
     };

@@ -127,8 +127,8 @@ def _line(port: int, text: str, wait: float) -> dict:
     return reply
 
 
-def loopback_session(path: Path, wait: float):
-    """Checks the listener on the loopback port knows the token, then gives (port, frame): `frame(line)` signs a request line."""
+def loopback_session(path: Path, wait: float) -> "LoopbackSession":
+    """Checks the listener on the loopback port knows the token, then gives the session that signs requests for it."""
     fix = "Update the grove bridge and restart it (it writes that file when it starts)."
     try:
         info = json.loads(loopback_file(path).read_text("utf-8"))
@@ -142,7 +142,34 @@ def loopback_session(path: Path, wait: float):
     sn, proof = hello.get("sn"), hello.get("proof")
     if not (hello.get("ok") is True and isinstance(sn, str) and isinstance(proof, str) and hmac.compare_digest(proof, _mac(token, "server", cn, sn))):
         raise NotifyError(f"Whatever listens on 127.0.0.1:{port} did not prove it is this user's grove bridge, so nothing was sent.", EXIT_UNREACHABLE)
-    return port, lambda req: json.dumps({"sn": sn, "req": req, "mac": _mac(token, "client", sn, req)})
+    return LoopbackSession(port, token, sn)
+
+
+class LoopbackSession:
+    """A bridge that proved it knows the token: signs requests for it, and checks the answers it signed."""
+
+    def __init__(self, port: int, token: str, sn: str):
+        self.port, self.token, self.sn = port, token, sn
+
+    def frame(self, req: str, sign: bool = False) -> str:
+        """A request line, signed. `sign` asks for every answer line to be signed too (open() checks them)."""
+        out = {"sn": self.sn, "req": req, "mac": _mac(self.token, "client", self.sn, req)}
+        if sign:
+            out["sign"] = True
+        return json.dumps(out)
+
+    def open(self, line: dict) -> dict:
+        """The answer inside a signed line, or a NotifyError when it was not signed with the token: nothing in it is believed."""
+        rep, mac = line.get("rep"), line.get("mac")
+        if not (isinstance(rep, str) and isinstance(mac, str) and hmac.compare_digest(mac, _mac(self.token, "reply", self.sn, rep))):
+            raise NotifyError("An answer on the loopback port was not signed by this user's bridge, and was ignored.", EXIT_UNREACHABLE)
+        try:
+            inner = json.loads(rep)
+        except ValueError:
+            inner = None
+        if not isinstance(inner, dict):
+            raise NotifyError("The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE)
+        return inner
 
 
 def cut(text: str, limit: int) -> str:
@@ -175,8 +202,10 @@ def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dic
     """One request line, one answer line: the bridge's reply, or a NotifyError."""
     path = sock or socket_path()
     if use_loopback():
-        port, frame = loopback_session(path, wait)
-        return _checked(_line(port, frame(json.dumps(msg)), wait))
+        session = loopback_session(path, wait)
+        return _checked(_line(session.port, session.frame(json.dumps(msg)), wait))
+    if not hasattr(socket, "AF_UNIX"):
+        raise NotifyError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.settimeout(wait)
@@ -207,7 +236,7 @@ def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dic
 
 def _checked(reply) -> dict:
     if not isinstance(reply, dict):
-        raise NotifyError("The bridge sent an answer grove cannot read.")
+        raise NotifyError("The bridge sent an answer grove cannot read.", EXIT_UNREACHABLE)
     if reply.get("ok") is not True:
         error = str(reply.get("error") or "no reason given")[:300]
         raise NotifyError(f"The bridge refused the message: {error}", EXIT_REFUSED)
