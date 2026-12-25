@@ -103,6 +103,21 @@ function Show-Procs($list) {
     return ($lines -join "`n")
 }
 
+# Before the engine checkout moves (an editable install runs whatever is checked out): refuse early when
+# something of the person's runs from grove's environment.
+function Assert-GroveToolFree {
+    $ErrorActionPreference = "Continue"
+    $toolDir = [string](uv tool dir | Select-Object -First 1)
+    $binDir = [string](uv tool dir --bin | Select-Object -First 1)
+    $ErrorActionPreference = "Stop"
+    $envDir = Join-Path $toolDir "grove"
+    if (-not (Test-Path $envDir)) { return }
+    $h = Get-Holders $envDir $binDir
+    if ($h.Others.Count -gt 0) {
+        Die ("These are running from grove's own environment, and Windows cannot replace it while they run:`n" + (Show-Procs $h.Others) + "`nClose them and run this again. Nothing was stopped and nothing was changed.")
+    }
+}
+
 function Install-GroveTool($EngineDir) {
     $constraints = Join-Path $EngineDir "constraints.txt"
     $ErrorActionPreference = "Continue"
@@ -234,6 +249,7 @@ function Ensure-Engine($Dir, $PackJson) {
         if ($LASTEXITCODE -ne 0) { Die "could not check out the engine release $ref in $Dir" }
     }
 }
+if (-not $DryRun) { Assert-GroveToolFree }
 Ensure-Engine $EngineDir (Join-Path $PackDir "pack.json")
 
 Say "Installing the grove command"
