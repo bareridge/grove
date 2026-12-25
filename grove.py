@@ -3772,7 +3772,7 @@ def restart_refused(kind: str, where: str, repo: str, folder: str, mode: str) ->
 # which runs the command, never the agent itself (command_shim). Without it nothing changes.
 # Without "accounts" nothing here does anything.
 
-ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login", "command")
+ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login", "command", "state")
 # isolate: how the account's agent is kept apart from the others.
 #   claude-config: its own CLAUDE_CONFIG_DIR (sign-in, history, memory), linked to the shared rules
 #   agy-state:     Antigravity's state folder bound over ~/.gemini/antigravity-cli under bwrap, no D-Bus (Linux)
@@ -3814,6 +3814,15 @@ def accounts_config() -> dict:
                 raise Fail(f'{where}, "{name}": "command" needs "agent", the one it stands for ({", ".join(AGENTS)}): grove starts the command whenever that agent starts.')
             if "login" in acct:
                 raise Fail(f'{where}, "{name}": "login" is for the sign-in grove runs; with a "command" the command signs in itself.')
+        if "state" in acct:
+            st = acct["state"]
+            if "command" not in acct:
+                raise Fail(f'{where}, "{name}": "state" goes with "command" (an isolated account has its own folder already).')
+            st = os.path.expanduser(st) if isinstance(st, str) and (st == "~" or st.startswith("~/")) else st
+            if not isinstance(st, str) or not os.path.isabs(st):
+                raise Fail(f'{where}, "{name}": "state" is the absolute folder (~ allowed) that takes the place of the agent\'s own: '
+                           "~/.gemini/antigravity-cli for Antigravity, CLAUDE_CONFIG_DIR for Claude Code.")
+            acct["state"] = st
         if "dir" in acct and (not isinstance(acct["dir"], str) or not Path(acct["dir"]).is_absolute()):
             raise Fail(f'{where}, "{name}": "dir" is an absolute folder path.')
         if "login" in acct and not (isinstance(acct["login"], list) and all(isinstance(x, str) for x in acct["login"])):
@@ -4430,7 +4439,7 @@ def resume_unsafe(acct: dict | None, kind: str) -> str | None:
     An account with a command that keeps no state folder of its own shares the agent's with the person's own
     account, so "--continue" could pick up a conversation of another: Claude Code alone is resumed by its
     recorded session id, which belongs to one conversation."""
-    if not acct or not acct.get("command") or kind == "claude":
+    if not acct or not acct.get("command") or kind == "claude" or acct.get("state"):
         return None
     if account_isolation(acct) == "agy-state" and kind == "agy":
         return None
@@ -4553,7 +4562,41 @@ def _update_json(cfg: Path, change) -> bool:
     return True
 
 
-def trust_folder(path: Path, kind: str = "claude", claude_dir: Path | None = None) -> None:
+def account_state_dir(acct: dict, kind: str) -> Path | None:
+    """The folder an account's agent keeps its state in when that is not the person's own: an account's
+    "state" (a command that keeps its state where only its wrapper knows), else the folder of its isolation
+    (agy-state, claude-config). None when it uses the person's own."""
+    if acct.get("state"):
+        return Path(acct["state"])
+    iso = account_isolation(acct)
+    if iso == "agy-state" and kind == "agy":
+        return agy_state(acct)
+    if iso == "claude-config" and kind == "claude":
+        return account_claude_dir(acct)
+    return None
+
+
+def trust_for_account(path: Path, kind: str, acct: dict | None) -> None:
+    """trust_folder for the worktree path, in the state folder of the agent's account when it has one of its
+    own (the person's own folders are not what that agent reads). An account with a command and no known state
+    folder gets no trust written anywhere, and is told once that the agent may ask. Never a parent folder."""
+    if acct and acct.get("command") and not account_state_dir(acct, kind):
+        if kind in ("claude", "agy", "codex"):
+            warn_once(f"account {acct['name']}: its command keeps {agent_name_of(kind)}'s state where only it knows, so its "
+                      f'worktrees are not pre-trusted and the agent may ask; name that folder in the account\'s "state" to have them trusted.')
+        return
+    st = account_state_dir(acct, kind) if acct else None
+    if st is None:
+        trust_folder(path, kind, account_claude_dir(acct) if acct else None)
+    elif acct.get("state") and not st.is_dir():
+        warn_once(f"account {acct['name']}: its \"state\" folder {st} does not exist yet, so {path} is not pre-trusted and the agent may ask.")
+    elif kind == "claude":
+        trust_folder(path, kind, st)
+    else:
+        trust_folder(path, kind, agy_dir=st)
+
+
+def trust_folder(path: Path, kind: str = "claude", claude_dir: Path | None = None, agy_dir: Path | None = None) -> None:
     """Pre-trust a worktree for the agent grove starts there, so it starts
     without the folder trust prompt: Claude Code's .claude.json
     (hasTrustDialogAccepted; in CLAUDE_CONFIG_DIR when it is set, else the home
@@ -4580,7 +4623,7 @@ def trust_folder(path: Path, kind: str = "claude", claude_dir: Path | None = Non
     if kind == "claude":
         cfg, change = (claude_dir or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())) / ".claude.json", claude
     elif kind == "agy":
-        cfg, change = AGY_SETTINGS, agy
+        cfg, change = (agy_dir / "settings.json") if agy_dir else AGY_SETTINGS, agy
     elif kind == "codex":
         codex_trust(path)
         return
@@ -4659,7 +4702,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             return True
         entry = find_repo(repo) if accounts_config() else None  # no "accounts": the repo list is not read
         account = account_env(entry, agent_kind) if entry else []  # refuses an account that is not signed in
-        trust_folder(path, agent_kind, claude_account_dir(entry))
+        trust_for_account(path, agent_kind, account_for(entry) if entry else None)
         if prompt and re.search(r"[\r\n]", prompt):  # herdr refuses a multi-line argument: the agent reads it from a private file
             brief = STATE_DIR / "briefs" / f"open-{repo}-{path.name}.md"
             for old in brief.parent.glob("open-*.md"):  # earlier ones, long read
@@ -5659,7 +5702,7 @@ def cmd_switch_agent(a) -> None:
     account = account_env(entry, to_kind) if entry else []  # refuses an account that is not signed in
     agent_args, agent_env = agent_command(to_kind, model, prompt)
     agent_env = [*account, *agent_env]
-    trust_folder(path, to_kind, claude_account_dir(entry))
+    trust_for_account(path, to_kind, account_for(entry) if entry else None)
     try:
         # A new pane beside the old one first, so the workspace (and any other
         # pane in it, a server say) stays open while the old agent goes.
@@ -6278,7 +6321,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     target_model = model or (default_model() if to_kind == default_agent() else None)
     mode = worktree_mode(repo, path) if repo else None
-    trust_folder(where, to_kind, account_claude_dir(acct) if acct else None)
+    trust_for_account(where, to_kind, acct)
     resumed = bool(resume_session) and to_kind == "claude" and claude_session_there(resume_session, acct)
     if resumed:
         # The original conversation, with its own context; the one-line prompt points it at what happened meanwhile.

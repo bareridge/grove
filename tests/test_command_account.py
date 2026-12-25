@@ -497,3 +497,69 @@ def test_a_wrapper_with_an_argument_that_runs_a_second_wrapper_that_calls_agy(sb
     out = subprocess.run(["agy", "--continue"], env={**sb.env, "PATH": workspace_path(fakes)}, capture_output=True, text=True, cwd=sb.root, timeout=20)
     assert out.stdout.strip() == f"REAL-AGY key={KEY} args=--continue", out.stderr
     assert "who=client" in out.stderr and str(bindir(sb)) not in out.stderr
+
+
+# --- folder trust goes where the account's agent reads it ------------------------------------------------
+
+def trusted(settings) -> list:
+    return json.loads(settings.read_text(encoding="utf-8")).get("trustedWorkspaces", []) if settings.exists() else []
+
+
+def test_an_agy_state_account_is_trusted_in_its_own_settings_not_the_persons(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    configure(sb, accounts={"org": {"agent": "agy", "isolate": "agy-state"}, "default": {}}, accountFor={"repos": {"demo": "org"}})
+    fake_program(sb, "agy", "echo agy\n")
+    fake_program(sb, "bwrap", "true\n")
+    state = sb.home / ".grove" / "accounts" / "org" / "antigravity-cli"
+    state.mkdir(parents=True)
+    (state / "antigravity-oauth-token").write_text("marker", encoding="utf-8")
+    (state / "settings.json").write_text(json.dumps({"model": "m", "trustedWorkspaces": ["/old"]}), encoding="utf-8")
+    sb.grove("new-quick", "demo", "Plain")
+    path = sb.dev / "demo" / "quick-Plain"
+    assert grove_mod.herdr_open("demo", path, "1/1")
+    data = json.loads((state / "settings.json").read_text(encoding="utf-8"))
+    assert data["trustedWorkspaces"] == ["/old", str(path)] and data["model"] == "m"   # only the worktree, the rest kept
+    assert (state / "antigravity-oauth-token").read_text(encoding="utf-8") == "marker"   # the sign-in is not touched
+    assert not (sb.home / ".gemini" / "antigravity-cli" / "settings.json").exists()      # the person's own is not written
+
+
+def test_a_command_account_with_a_state_folder_is_trusted_there_and_may_resume(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    state = sb.root / "gw-state"
+    state.mkdir()
+    client(sb, state=str(state))
+    assert grove_mod.resume_unsafe({"name": "client", **grove_mod.accounts_config()["accounts"]["client"]}, "agy") is None
+    assert open_demo(sb, grove_mod)
+    path = sb.dev / "demo" / "quick-Plain"
+    assert trusted(state / "settings.json") == [str(path)]                                # the worktree only, not its parent
+    assert not (sb.home / ".gemini" / "antigravity-cli" / "settings.json").exists()
+
+
+def test_a_command_account_without_a_state_folder_writes_no_trust_and_says_so_once(sb, repo, grove_mod, fakes, bash_shell, capsys):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    sb.grove("new-quick", "demo", "Second")
+    assert grove_mod.herdr_open("demo", sb.dev / "demo" / "quick-Second", "1/1", focus=False) is not None
+    assert not (sb.home / ".gemini" / "antigravity-cli" / "settings.json").exists()
+    err = capsys.readouterr().err
+    assert err.count("may ask") == 1
+
+
+def test_a_state_folder_that_does_not_exist_is_not_created(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb, state="~/gw-state")
+    assert open_demo(sb, grove_mod)
+    assert not (sb.home / "gw-state").exists()
+    assert grove_mod.accounts_config()["accounts"]["client"]["state"] == str(sb.home / "gw-state")
+
+
+@pytest.mark.parametrize("acct,why", [({"agent": "agy", "state": "/x"}, 'goes with "command"'),
+                                      ({"agent": "agy", "command": "gw", "state": "rel/x"}, "absolute folder"),
+                                      ({"agent": "agy", "command": "gw", "state": 3}, "absolute folder")])
+def test_a_bad_state_is_refused(sb, repo, acct, why):
+    configure(sb, accounts={"client": acct}, accountFor={})
+    assert why in sb.grove("policy", ok=False).text
