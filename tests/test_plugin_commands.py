@@ -10,6 +10,8 @@ import os
 import stat
 import sys
 
+from pathlib import Path
+
 import pytest
 
 from test_board import board_world, fakes, grove_mod  # noqa: F401 (fixtures)
@@ -166,7 +168,7 @@ def test_open_prompt_goes_to_an_idle_agent_or_starts_one(sb, repo, grove_mod, fa
 
 def open_args(repo_, target, **kw):
     return argparse.Namespace(repo=repo_, target=target, prompt=kw.get("prompt"), prompt_file=None, wait=0,
-                              no_focus=kw.get("no_focus", False), model=None, mode=None, agent=None,
+                              no_focus=kw.get("no_focus", False), model=None, mode=None, agent=kw.get("agent"),
                               machine=kw.get("machine"))
 
 
@@ -309,3 +311,159 @@ def test_unknown_qualified_plugin_command_fails_without_traceback(sb, repo):
 
 def test_without_plugins_qualified_name_is_unknown_command(sb, repo):
     assert sb.grove("foo:bar", ok=None).code == 2
+
+
+# --- grove open with a prompt herdr cannot pass as an argument (GH-211) -------
+
+def herdr_with(fakes, grove_mod, refuse=None, after=None):
+    """The fake herdr, but `agent start` first runs refuse(args) (it may raise); after(args) runs once the start is done."""
+    real = fakes.herdr
+
+    def herdr(*args, timeout=15):
+        if args[:2] == ("agent", "start") and refuse:
+            refuse(args)
+        out = real(*args, timeout=timeout)
+        if args[:2] == ("agent", "start") and after:
+            after(args)
+        return out
+    return herdr
+
+
+def refuse_multiline(grove_mod):
+    def refuse(args):
+        if any("\n" in x for x in args):
+            raise grove_mod.HerdrError("invalid_agent_args", "agent arguments cannot be encoded safely for the target shell")
+    return refuse
+
+
+def test_a_multiline_prompt_starts_the_agent_with_a_private_file(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(grove_mod, "herdr", herdr_with(fakes, grove_mod, refuse=refuse_multiline(grove_mod)))
+    text = "first line\nsecond line"
+    grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt=text))
+    start = [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+    assert len(start) == 1 and not any("\n" in x for x in start[0])
+    path = Path(start[0][-1].split("prompt at ")[1].split(" and follow")[0])
+    assert path.read_text(encoding="utf-8").strip() == text
+    if os.name != "nt":  # Windows has no POSIX modes
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_one_line_prompt_is_still_passed_as_it_was(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="just one line"))
+    assert [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")][-1][-1] == "just one line"
+
+
+def test_a_refused_start_closes_the_workspace_it_opened_and_says_nothing_was_sent(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+
+    def refuse(args):
+        raise grove_mod.HerdrError("invalid_agent_args", "agent arguments cannot be encoded safely for the target shell")
+    monkeypatch.setattr(grove_mod, "herdr", herdr_with(fakes, grove_mod, refuse=refuse))
+    with pytest.raises(grove_mod.Fail, match="would not open a workspace"):
+        grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="x"))
+    assert "quick-Integration (demo)" not in [w["label"] for w in fakes.workspaces]
+    assert "prompt was not sent" in capsys.readouterr().err
+
+
+def test_a_start_that_timed_out_but_began_is_not_a_failure(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+
+    def late(args):
+        raise grove_mod.HerdrError("timeout", "timed out waiting for agent startup")
+    monkeypatch.setattr(grove_mod, "herdr", herdr_with(fakes, grove_mod, after=late))
+    grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="do the thing"))  # no Fail: the agent runs, prompt in hand
+    assert "quick-Integration (demo)" in [w["label"] for w in fakes.workspaces]
+
+
+def test_a_start_whose_outcome_is_unknown_leaves_the_workspace_and_says_so(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    real = fakes.herdr
+
+    def herdr(*args, timeout=15):
+        if args[:2] == ("agent", "start"):
+            raise grove_mod.HerdrError("timeout", "timed out waiting for agent startup")
+        if args[:2] == ("api", "snapshot") and any(c[:2] == ("herdr", "agent") for c in fakes.calls):
+            raise grove_mod.HerdrError("cli", "herdr is restoring")
+        return real(*args, timeout=timeout)
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    with pytest.raises(grove_mod.Fail, match="would not open a workspace"):
+        grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="x"))
+    assert "quick-Integration (demo)" in [w["label"] for w in fakes.workspaces]
+    assert "unknown whether the prompt was sent" in capsys.readouterr().err
+
+
+def test_a_herdr_error_while_typing_says_whether_the_prompt_was_sent(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    fakes.panes[0]["agent_status"] = "idle"
+    real = fakes.herdr
+
+    def failing(which):
+        def herdr(*args, timeout=15):
+            if args[:2] == which:
+                raise grove_mod.HerdrError("pane_not_found", "pane p1 not found")
+            return real(*args, timeout=timeout)
+        return herdr
+    monkeypatch.setattr(grove_mod, "herdr", failing(("pane", "send-text")))
+    with pytest.raises(grove_mod.Fail, match="pane p1 not found.*nothing was sent"):
+        grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume"))
+    monkeypatch.setattr(grove_mod, "herdr", failing(("pane", "send-keys")))
+    with pytest.raises(grove_mod.Fail, match="unknown whether the prompt was sent"):
+        grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume"))
+
+
+def test_a_failure_before_the_agent_is_launched_closes_the_workspace(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    real = fakes.herdr
+
+    def herdr(*args, timeout=15):
+        if args[:2] == ("agent", "list"):
+            raise grove_mod.HerdrError("server_busy", "busy")
+        return real(*args, timeout=timeout)
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    with pytest.raises(grove_mod.Fail, match="would not open a workspace"):
+        grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="x"))
+    assert "quick-Integration (demo)" not in [w["label"] for w in fakes.workspaces]
+    assert "workspace was closed" in capsys.readouterr().err
+
+
+def test_a_timed_out_pane_run_keeps_the_workspace_and_the_prompt_file(sb, repo, grove_mod, fakes, monkeypatch, capsys):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    (sb.tool / "config.json").write_text(json.dumps({"customAgents": {"kiro": {
+        "name": "Kiro", "command": ["kiro-cli", "chat"], "herdrKind": None, "prompt": []}}}), encoding="utf-8")
+    real = fakes.herdr
+
+    def herdr(*args, timeout=15):
+        if args[:2] == ("pane", "run"):
+            raise grove_mod.HerdrError("cli", "timed out")
+        return real(*args, timeout=timeout)
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    with pytest.raises(grove_mod.Fail, match="would not open a workspace"):
+        grove_mod.cmd_open(open_args("demo", "quick-Integration", prompt="a\nb", agent="kiro"))
+    assert "quick-Integration (demo)" in [w["label"] for w in fakes.workspaces]
+    assert "unknown whether the prompt was sent" in capsys.readouterr().err
+    assert (grove_mod.STATE_DIR / "briefs" / "open-demo-quick-Integration.md").exists()
+
+
+def test_a_send_text_timeout_is_unknown_not_unsent(sb, repo, grove_mod, fakes, monkeypatch):
+    board_world(sb, repo, fakes)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    fakes.panes[0]["agent_status"] = "idle"
+    real = fakes.herdr
+
+    def herdr(*args, timeout=15):
+        if args[:2] == ("pane", "send-text"):
+            raise grove_mod.HerdrError("cli", "timed out")
+        return real(*args, timeout=timeout)
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    with pytest.raises(grove_mod.Fail, match="unknown whether the prompt was sent"):
+        grove_mod.cmd_open(open_args("demo", "PROJ-9", prompt="resume"))
