@@ -115,6 +115,24 @@ def test_a_pane_that_stays_open_after_close_stops_the_new_agent(sb, grove_mod, f
     assert real is not always_open
 
 
+def test_a_pane_that_will_not_close_does_not_leave_the_new_split_pane_behind(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.herdr
+
+    def stuck(*args, **kw):   # the old pane's close is refused; the new pane's is not
+        if args[:3] == ("pane", "close", "w1:p1"):
+            raise grove_mod.HerdrError("busy", "pane busy")
+        return real(*args, **kw)
+    monkeypatch.setattr(grove_mod, "herdr", stuck)
+    before = [p["pane_id"] for p in fakes.panes]
+    res = sweep(grove_mod)
+    assert res["failedOver"] == [] and res["errors"]
+    split = [c for c in fakes.calls if c[:3] == ("herdr", "pane", "split")]
+    assert len(split) == 1
+    assert [p["pane_id"] for p in fakes.panes] == before
+
+
 def test_no_ping_pong_the_next_agent_limited_too_stops_with_one_notification(sb, grove_mod, fakes, worktree_env, monkeypatch):
     configure(sb, failover={"rules": [RULE, {"from": "agy", "to": "claude"}]})
     limited(monkeypatch, grove_mod)

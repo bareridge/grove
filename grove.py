@@ -6084,9 +6084,16 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                          *[x for kv in full_env for x in ("--env", kv)])
             new_pane = (made.get("pane") or made)["pane_id"]
             if old and not mine:
-                herdr("pane", "close", old["pane_id"])
-                if verify_stopped:
-                    confirm_pane_gone(old["pane_id"], label)
+                try:
+                    herdr("pane", "close", old["pane_id"])
+                    if verify_stopped:
+                        confirm_pane_gone(old["pane_id"], label)
+                except (HerdrError, Fail):
+                    try:   # the old pane is not confirmed closed: the empty split pane must not stay for the next retry to add to
+                        herdr("pane", "close", new_pane)
+                    except HerdrError:
+                        pass
+                    raise
             taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
