@@ -6171,7 +6171,7 @@ def cmd_switch(a) -> None:
 # back once the limit has had time to reset:
 #   "failover": {"rules": [{"from": "claude", "to": "agy", "scope": "work", "repo": "demo",
 #                           "account": "other", "model": "m", "handBack": true, "handBackAfter": 300}]}
-# (scope, repo, account, model: optional; handBack off unless true; handBackAfter in
+# (scope, repo, account, model: optional; handBack and notify off unless true; handBackAfter in
 # minutes, default 300.) Without "failover" nothing here does anything, and no provider
 # or account outside a rule is ever used. grove failover sweeps once, or with --watch
 # every --interval seconds, and moves a session only when grove_limits sees a real limit
@@ -6206,7 +6206,7 @@ def failover_rules() -> list[dict]:
         if not isinstance(r, dict):
             raise Fail(f"{here}: must be an object.")
         for k in r:
-            if k not in ("from", "to", "scope", "repo", "account", "model", "handBack", "handBackAfter"):
+            if k not in ("from", "to", "scope", "repo", "account", "model", "handBack", "handBackAfter", "notify"):
                 raise Fail(f'{here}: unknown key "{k}".')
         for k in ("from", "to"):
             if not isinstance(r.get(k), str):
@@ -6222,9 +6222,10 @@ def failover_rules() -> list[dict]:
                 raise Fail(f'{here}: "{k}" must be text.')
         if r.get("account") and r["account"] != "default" and r["account"] not in accounts:
             raise Fail(f'{here}: no account "{r["account"]}" in "accounts" ({", ".join(accounts) or "none"}).')
-        if "handBack" in r and not isinstance(r["handBack"], bool):
-            raise Fail(f'{here}: "handBack" is true or false.')
-        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after})
+        for k in ("handBack", "notify"):
+            if k in r and not isinstance(r[k], bool):
+                raise Fail(f'{here}: "{k}" is true or false.')
+        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after, "notify": r.get("notify", False)})
     return out
 
 
@@ -6370,6 +6371,9 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             item["phase"], item["owner"] = ("returned", item["from"]) if back else ("failed-over", item["to"])
             item["at"] = now if back else item["at"]
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
+            if item.get("notify") and not dry_run:   # the interrupted move did happen: said once, as a move is
+                failover_notify(f"{label}: " + (f"back on {agent_name_of(item['owner'])}" if back else f"moved to {agent_name_of(item['owner'])}"),
+                                "A move that was cut short went through; the agent carries on from the handoff.")
         elif stayed and back:
             item["phase"], item["owner"] = "failed-over", item["to"]   # the hand-back did not happen: it will be tried again
             log_it = {"event": "settled", "target": label, "owner": item["owner"]}
@@ -6451,7 +6455,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                 failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now, rule["from"])
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
                           "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
-                          "handBack": rule["handBack"], "account": account, "resetsAt": resets,
+                          "handBack": rule["handBack"], "notify": rule["notify"], "account": account, "resetsAt": resets,
                           "session": failover_session(spaces, panes, c_repo, c_path, rule["from"]),
                           "fromAccount": ((account_for_path(c_path) or {}).get("name") or "default") if c_kind == "worktree" and accounts_config() else None,
                           "outPane": failover_out_panes(spaces, panes, c_repo, c_path, rule["from"])}
@@ -6472,6 +6476,10 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             res["failedOver"].append(label)
             just.add(key)
             failover_log({"event": "failover", "target": label, "from": rule["from"], "to": rule["to"], "account": r.get("account")})
+            if rule["notify"]:
+                failover_notify(f"{label}: moved to {agent_name_of(rule['to'])}",
+                                f"{agent_name_of(rule['from'])} hit its limit. {agent_name_of(rule['to'])} carries on from the handoff"
+                                + (f"; it goes back after the reset." if rule["handBack"] else "."))
 
     for key, item in list(state.items()):
         due = max(item["at"] + item["after"] * 60, item.get("resetsAt") or 0)  # never before the reset the CLI named
@@ -6509,6 +6517,9 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         persist()
         res["handedBack"].append(label)
         failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"], "resumed": back.get("resumed", False)})
+        if item.get("notify"):
+            failover_notify(f"{label}: back on {agent_name_of(item['from'])}",
+                            "The limit has reset: " + ("the first conversation is resumed." if back.get("resumed") else "a fresh session carries on from the handoff."))
     persist()
     return res
 

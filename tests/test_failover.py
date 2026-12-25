@@ -692,3 +692,69 @@ def test_an_unreadable_herdr_ends_the_sweep_releases_the_lock_and_moves_nothing(
         run_failover(grove_mod)
     assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
     assert state(grove_mod) == {}
+
+
+# --- notifications: one per move and per hand-back, when the rule says "notify": true (GH-212) ---
+
+def test_notify_is_true_or_false_and_off_by_default(sb, grove_mod):
+    configure(sb, failover={"rules": [{**RULE, "notify": "yes"}]})
+    with pytest.raises(grove_mod.Fail, match='"notify" is true or false'):
+        grove_mod.failover_rules()
+    configure(sb, failover={"rules": [RULE]})
+    assert grove_mod.failover_rules()[0]["notify"] is False
+
+
+def test_one_notification_per_move_and_per_hand_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append((t, b)))
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    sweep(grove_mod, now=1000.0)
+    assert len(sent) == 1 and "moved to" in sent[0][0] and "demo/PROJ-5-Thing" in sent[0][0]
+    sweep(grove_mod, now=1000.0)   # nothing new: no second one
+    assert len(sent) == 1
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1000.0 + 120)
+    assert len(sent) == 2 and "back on" in sent[1][0]
+    assert all("secret" not in t.lower() + b.lower() for t, b in sent)
+
+
+def test_no_notification_unless_the_rule_asks(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1}]})
+    limited(monkeypatch, grove_mod)
+    sweep(grove_mod, now=1000.0)
+    assert sent == []
+
+
+def test_a_notification_that_fails_never_stops_the_sweep_or_undoes_the_move(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [{**RULE, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    monkeypatch.setattr(grove_mod, "notify_module", lambda: (_ for _ in ()).throw(RuntimeError("no phone")))
+    assert sweep(grove_mod, now=1000.0)["failedOver"] == ["demo/PROJ-5-Thing"]
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+
+
+def test_a_move_cut_short_and_settled_later_is_notified_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    configure(sb, failover={"rules": [{**RULE, "notify": True}]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod.switch_one
+    def crash(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(grove_mod, "switch_one", crash)
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=1000.0)
+    assert sent == []
+    monkeypatch.setattr(grove_mod, "switch_one", real)
+    # it died after agy had started and the old pane closed: the panes say agy has it
+    fakes.panes[:] = [{"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "agy", "agent_status": "idle", "cwd": str(worktree_env)}]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    sweep(grove_mod, now=1100.0)
+    sweep(grove_mod, now=1200.0)
+    assert len(sent) == 1 and "moved to" in sent[0]
