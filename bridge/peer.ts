@@ -177,7 +177,7 @@ export function listenLines(o: LineSocketOptions): { stop(): void } {
 }
 
 /** The line server itself, on a Unix socket or a TCP address. */
-function serveLines(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine">, bind: { unix: string } | { hostname: string; port: number }) {
+function serveLines(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine">, bind: { unix: string } | { hostname: string; port: number }): { stop(force?: boolean): void; port: number } {
   const max = o.maxLine ?? 8192;
   /** What a socket still has to write, in order: Bun's `write` takes only what the kernel will, and says how much. */
   type Out = { buf: string; cancel?: () => void; out: Buffer[]; endAfter: boolean };
@@ -200,7 +200,7 @@ function serveLines(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxL
     flush(s);
   };
   return Bun.listen<Out>({
-    ...bind,
+    ...(bind as { unix: string }), // or the TCP address: Bun takes either, its types only one at a time
     socket: {
       open(s) {
         s.data = { buf: "", out: [], endAfter: false };
@@ -232,7 +232,7 @@ function serveLines(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxL
         o.log?.(`${o.name}: socket error: ${e.message}`);
       },
     },
-  });
+  }) as unknown as { stop(force?: boolean): void; port: number };
 }
 
 /** Where a socket's loopback twin writes its port and token. */
@@ -250,7 +250,7 @@ export function restrictToUser(path: string) {
   if (process.platform !== "win32") return void chmodSync(path, 0o600);
   const who = `${process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : ""}${userInfo().username}`;
   const r = Bun.spawnSync(["icacls", path, "/inheritance:r", "/grant:r", `${who}:(F)`]);
-  if (r.exitCode !== 0) throw new Error(`icacls failed: ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
+  if (r.exitCode !== 0) throw new Error(`icacls failed: ${r.stderr?.toString().trim() || r.stdout?.toString().trim()}`);
 }
 
 /**
@@ -296,6 +296,9 @@ export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "l
     writeFileSync(o.file, JSON.stringify({ port: server.port, token, pid: process.pid }));
   } catch (e) {
     server.stop(true);
+    try {
+      unlinkSync(o.file); // never leave a file that says "listening" for a listener that is not
+    } catch {}
     throw e;
   }
   return {

@@ -205,7 +205,9 @@ def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dic
     return _checked(reply)
 
 
-def _checked(reply: dict) -> dict:
+def _checked(reply) -> dict:
+    if not isinstance(reply, dict):
+        raise NotifyError("The bridge sent an answer grove cannot read.")
     if reply.get("ok") is not True:
         error = str(reply.get("error") or "no reason given")[:300]
         raise NotifyError(f"The bridge refused the message: {error}", EXIT_REFUSED)

@@ -86,10 +86,11 @@ describe.skipIf(!haveUv && !process.env.CI)("grove notify against the real bridg
     if (process.platform !== "win32") return;
     const acl = Bun.spawnSync(["icacls", file]).stdout.toString();
     // Every entry names this user, the administrators or the system: nobody else, and no "everyone" group.
-    const entries = acl.split(/\r?\n/).slice(0).map((l) => l.match(/^\S.*?(?=:\()/)?.[0] ?? l.match(/^\s+(.+?):\(/)?.[1] ?? "").filter(Boolean);
-    expect(entries.length).toBeGreaterThan(0);
-    for (const e of entries) expect(e.toLowerCase()).toMatch(new RegExp(`${userInfo().username.toLowerCase()}$|^(nt authority\\\\system|builtin\\\\administrators)$`));
-    expect(acl).not.toMatch(/Everyone|Users|Authenticated/i);
+    const who = acl.replace(file, "").split(/\r?\n/).map((l) => l.trim().match(/^(.+?):\(/)?.[1]?.toLowerCase()).filter(Boolean) as string[];
+    expect(who.length).toBeGreaterThan(0);
+    // (the first line starts with the file's path, so each ends with the name)
+    for (const w of who) expect(["nt authority\\system", "builtin\\administrators", `\\${userInfo().username.toLowerCase()}`].some((n) => w.endsWith(n))).toBe(true);
+    expect(who.some((w) => w.endsWith(`\\${userInfo().username.toLowerCase()}`))).toBe(true);
     expect(JSON.parse(readFileSync(file, "utf8")).port).toBeGreaterThan(0);
   });
 
