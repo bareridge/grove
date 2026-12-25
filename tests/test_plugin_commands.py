@@ -346,7 +346,8 @@ def test_a_multiline_prompt_starts_the_agent_with_a_private_file(sb, repo, grove
     assert len(start) == 1 and not any("\n" in x for x in start[0])
     path = Path(start[0][-1].split("prompt at ")[1].split(" and follow")[0])
     assert path.read_text(encoding="utf-8").strip() == text
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows has no POSIX modes
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_a_one_line_prompt_is_still_passed_as_it_was(sb, repo, grove_mod, fakes, monkeypatch):
