@@ -228,7 +228,7 @@ export function secrets(cfg: SecretsConfig = {}): ExtensionFactory {
         for (const bad of trustList(host.env.GM_SECRETS_TRUST).bad) host.log(`secrets: GM_SECRETS_TRUST: "${bad.slice(0, 60)}" isn't an https origin; ignored`);
         for (const bad of linkTargets(host.env.GM_SECRETS_LINKS).bad) host.log(`secrets: GM_SECRETS_LINKS: "${bad.slice(0, 60)}" isn't a bridge address; ignored`);
         linkClient?.start();
-        const asking = { path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere };
+        const asking: Parameters<typeof listenSecrets>[0] = { path: socketPath, broker, keys, locate, peer: cfg.peer, ops: vaultPart?.socketOps, baseUrl: cfg.baseUrl, log: host.log, linkPending: linkClient ? () => linkClient.peers.map((p) => ({ key: p.key, requests: p.connected ? p.requests : [] })) : undefined, linkedPasskeys: linkTrust ? () => linkTrust.summary() : undefined, removeLinked: linkTrust ? async (id) => ((await linkTrust.remove(id)) ? (link?.changed(), true) : false) : undefined, passkeyRemoved: untrustEverywhere };
         socket = listenSecrets(asking);
         // Python on Windows has no Unix sockets: the same requests on a loopback port, behind a handshake (bridge/peer.ts).
         // If its token file cannot be locked down to this user the listener is not made: there is no weaker way in.
