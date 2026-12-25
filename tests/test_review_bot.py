@@ -2107,3 +2107,67 @@ def test_review_is_not_made_while_a_job_has_not_run(sb, pr):
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not run" in r.err and "suite complete (macos-latest)" in r.err
     assert "**grove review" not in r.text and not (sb.bin / "posted.md").exists()
+
+
+# --- a head whose review came while CI was red is reviewed once more when CI has passed (GH-187) -------------
+
+JOB = "pytest (ubuntu-latest)"
+RED = {"__typename": "CheckRun", "name": JOB, "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/5/job/9"}
+GREEN = {**RED, "conclusion": "SUCCESS"}
+
+
+def agent_says(sb, verdict_lines):
+    agent = sb.root / "items_agent.py"
+    agent.write_text("import re, sys\nbrief = sys.stdin.read()\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                     f"print('Result: ' + {verdict_lines!r}.replace('SHA', sha[:12]))\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent}"
+
+
+CHANGES = "changes at SHA\nFix before merging:\n1. feature.py:1 f returns 1 instead of 2\nVerified:\n- x\nLater:\n- none"
+MERGE = "approve at SHA\nFix before merging:\n- none\nVerified:\n- x\nLater:\n- none"
+SINCE = "Since the last review:\n- "  # the second review answers each earlier item
+MERGE_AGAIN = MERGE.replace("Fix before", SINCE + "fixed: 1\nFix before")
+CHANGES_AGAIN = CHANGES.replace("Fix before", SINCE + "open: 1 still returns 1\nFix before")
+
+
+def ci_now(sb, pr, rollup):
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=rollup)
+
+
+def reviewed_while_red(sb, pr, says=CHANGES):
+    ci_now(sb, pr, [RED])
+    agent_says(sb, says)
+    sb.grove("review", "demo", "12", "--post")
+
+
+def test_again_gives_the_head_one_more_full_review_and_a_real_review_decides(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post").out and len(post_calls(app)) == 1  # not without --again
+    agent_says(sb, MERGE_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "APPROVE"
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 2  # once per head
+
+
+def test_again_finding_the_code_blocker_again_stays_a_refusal(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    agent_says(sb, CHANGES_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "REQUEST_CHANGES"
+
+
+@pytest.mark.parametrize("rollup", [[RED], [GREEN, {"conclusion": ""}], [GREEN, dict(NOT_RUN)], []])
+def test_again_waits_until_every_check_has_passed(sb, pr, app, rollup):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, rollup)
+    sb.grove("review", "demo", "12", "--post", "--again", ok=None)
+    assert len(post_calls(app)) == 1
+
+
+def test_again_does_not_add_a_review_to_an_approved_head(sb, pr, app):
+    reviewed_while_red(sb, pr, MERGE)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 1

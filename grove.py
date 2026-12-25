@@ -9164,7 +9164,10 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
         at_head = [r for r in mine if (r.get("commit_id") or "") == head]
         light_upgrade = bool(at_head) and "full-review" in pr_labels and all(gr.is_light_review(r.get("body") or "") for r in at_head)
-        if at_head and not light_upgrade:
+        # `--again` (the watcher: every check has passed on a head whose review asked for changes while CI was not green) allows one more, full review of the head.
+        passed, failed, pending = pr_checks(pr)
+        again = bool(getattr(a, "again", False)) and len(at_head) == 1 and at_head[0].get("state") == "CHANGES_REQUESTED" and passed > 0 and not (failed or pending)
+        if at_head and not light_upgrade and not again:
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
             # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted
             rules = gr.load_rules(path)
@@ -15381,6 +15384,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--post", action="store_true", help="post the review (default: a dry run that prints it): as the GitHub App when config.json has reviewApp, else a plain comment")
     sp.add_argument("--pr-repo", metavar="<owner>/<name>", help="the GitHub repo the PR is on, when not the repo's PRs'")
     sp.add_argument("--expect-head", metavar="<sha>", help="review only if the PR is at this commit (the schedule watcher passes the head its run was queued for)")
+    sp.add_argument("--again", action="store_true", help="the schedule watcher's second look: a head whose one review asked for changes while CI was not green, and whose checks have all passed since, gets one more full review")
     sp = add("remove-review", cmd_remove_review, "the same as remove, by PR number")
     sp.add_argument("repo", help=repo_help); sp.add_argument("pr", help="the PR's number")
     sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
