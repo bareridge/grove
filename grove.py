@@ -5602,6 +5602,21 @@ def worktree_handoff_path(path: Path) -> Path:
     return Path(gitdir) / "handoff.md"
 
 
+def instruction_files(folder: Path) -> list[Path]:
+    """The instruction files that exist for an agent working in folder: its CLAUDE.md and AGENTS.md, and the user's global
+    CLAUDE.md. The next provider may not load them by itself, so the handoff names them."""
+    found = [folder / "CLAUDE.md", folder / "AGENTS.md", Path.home() / ".claude" / "CLAUDE.md"]
+    return [f for f in found if f.is_file()]
+
+
+def carry_on_rules(folder: Path) -> str:
+    """The lines every handoff's "Carry on" ends with: the instruction files to read, and what did not survive the move."""
+    files = instruction_files(folder)
+    return (("Read the instruction files that apply here, the new agent may not load them by itself: " + ", ".join(f"`{f}`" for f in files) + ".\n")
+            if files else "") + \
+        "The previous agent's background tasks, timers and scheduled wake-ups are gone with it: start again any that are still needed.\n"
+
+
 def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kind: str,
                             to_acct: dict | None, conv: dict | None, screen: str,
                             budget: int, transcript: Path | None = None) -> str:
@@ -5647,14 +5662,15 @@ def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kin
         "## Carry on\n\n"
         "1. Commits and uncommitted changes in this worktree are untouched; inspect `git status` / `git diff` / `git log` as needed.\n"
         "2. Continue directly from where the previous agent left off without asking the user to repeat themselves.\n"
-        "3. Follow the repo's conventions (`CLAUDE.md` / `AGENTS.md`)."
+        "3. Follow the repo's conventions (`CLAUDE.md` / `AGENTS.md`).\n"
+        + carry_on_rules(path)
     )
     return "\n\n".join(sections).rstrip() + "\n"
 
 
 def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None,
                        conv: dict | None, screen: str, budget: int,
-                       transcript: Path | None = None) -> tuple[Path, Path]:
+                       transcript: Path | None = None, folder: Path | None = None) -> tuple[Path, Path]:
     """Write ~/.grove/desk/state.md and ~/.grove/desk/handoff.md for a Desk session."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -5702,8 +5718,9 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
         state_parts.append(f"## Notes\n\n{existing_notes}")
     state_path.write_text("\n\n".join(state_parts).rstrip() + "\n", encoding="utf-8")
 
+    folder = folder or DESK_ROOT   # where the session runs: a Desk session may be somewhere else, with its own instructions
     handoff_parts = [
-        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Instructions: {DESK_ROOT / 'CLAUDE.md'}",
+        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Folder: {folder}",
     ]
     if (conv or {}).get("turns"):
         handoff_parts.append(f"## Session context\n\n{conversation_text(conv, '', from_name, budget, transcript)}")
@@ -5712,8 +5729,9 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
         handoff_parts.append(f"## Outgoing pane tail\n\n```\n{tail}\n```")
     handoff_parts.append(
         "## Carry on\n\n"
-        f"1. Read `{state_path}` and `{DESK_ROOT / 'CLAUDE.md'}`.\n"
-        "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves."
+        f"1. Read `{state_path}`.\n"
+        "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves.\n"
+        + carry_on_rules(folder)
     )
     handoff_path.write_text("\n\n".join(handoff_parts).rstrip() + "\n", encoding="utf-8")
     try:
@@ -5834,6 +5852,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         agents.sort(key=lambda p: AGENT_RANK.index(p["status"]) if p["status"] in AGENT_RANK else len(AGENT_RANK))
         old = agents[-1]
 
+    # The new agent starts where the old one ran: a Desk session may run in any folder, and its instructions and memory go with it.
+    where = next((Path(c) for c in (old or {}).get("cwds") or [] if kind == "desk" and Path(c).is_dir()), path)
     mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
     if mine and verify_stopped:
         raise Fail("The agent to fail over is the one running this command: run grove failover outside it, so it can be confirmed stopped.")
@@ -5867,7 +5887,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     conv, transcript = None, None
     if from_kind in (None, "claude"):
-        transcript = claude_transcript_any(path, old.get("session") if old else None)
+        transcript = claude_transcript_any(where, old.get("session") if old else None)
         if transcript:
             conv = read_claude_conversation(transcript)
     if old:
@@ -5890,18 +5910,18 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         )
         prompt = f"Read {handoff_path} and continue from where the previous agent left off."
     else:
-        state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript)
+        state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript, folder=where)
         prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off."
 
     target_model = model or (default_model() if to_kind == default_agent() else None)
     mode = worktree_mode(repo, path) if repo else None
-    trust_folder(path, to_kind, account_claude_dir(acct) if acct else None)
+    trust_folder(where, to_kind, account_claude_dir(acct) if acct else None)
     agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode)
     full_env = [*acct_env, *agent_env]
 
     try:
         if not spaces:
-            made = herdr("workspace", "create", "--cwd", str(path), "--label", label,
+            made = herdr("workspace", "create", "--cwd", str(where), "--label", label,
                          *[x for kv in full_env for x in ("--env", kv)])
             wid, new_pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
             taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
@@ -5914,7 +5934,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             if anchor is None:
                 raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}.")
             wid = spaces[0]["workspace_id"]
-            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(path), "--no-focus",
+            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(where), "--no-focus",
                          *[x for kv in full_env for x in ("--env", kv)])
             new_pane = (made.get("pane") or made)["pane_id"]
             if old and not mine:

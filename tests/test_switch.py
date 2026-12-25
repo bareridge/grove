@@ -449,3 +449,51 @@ def test_bulk_switch_from_own_pane_defers_closing_own_pane_last(sb, repo, grove_
     assert len(starts) == 2
     assert all(s < own_close_idx for s in starts)
     assert fakes.calls[-1] == ("herdr", "pane", "close", "w1:p1")
+
+
+def test_desk_switch_starts_the_new_agent_in_the_old_ones_folder_and_names_its_instructions(sb, repo, grove_mod, fakes, monkeypatch):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "launcher:p1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    elsewhere = sb.home / "projects" / "elsewhere"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+    (elsewhere / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+    (sb.home / ".claude").mkdir(exist_ok=True)
+    (sb.home / ".claude" / "CLAUDE.md").write_text("# mine\n", encoding="utf-8")
+    fakes.workspaces = [{"workspace_id": "wd", "label": "desk"}]
+    fakes.panes = [{"pane_id": "wd:p1", "workspace_id": "wd", "tab_id": "wd:t1", "agent": "claude",
+                    "agent_status": "idle", "cwd": str(elsewhere)}]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok")
+
+    run_switch(grove_mod, "desk", "--to", "agy")
+
+    split = next(c for c in fakes.calls if c[:3] == ("herdr", "pane", "split"))
+    assert split[split.index("--cwd") + 1] == str(elsewhere)
+    text = (sb.home / ".grove" / "desk" / "handoff.md").read_text(encoding="utf-8")
+    assert f"Folder: {elsewhere}" in text
+    for f in (elsewhere / "CLAUDE.md", elsewhere / "AGENTS.md", sb.home / ".claude" / "CLAUDE.md"):
+        assert f"`{f}`" in text
+    assert "background tasks, timers" in text
+
+
+def test_desk_switch_falls_back_to_the_desk_folder_when_the_pane_folder_is_gone(sb, repo, grove_mod, fakes, monkeypatch):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "launcher:p1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    grove_mod.DESK_ROOT.mkdir(parents=True, exist_ok=True)
+    fakes.workspaces = [{"workspace_id": "wd", "label": "desk"}]
+    fakes.panes = [{"pane_id": "wd:p1", "workspace_id": "wd", "tab_id": "wd:t1", "agent": "claude",
+                    "agent_status": "idle", "cwd": str(sb.home / "deleted")}]
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok")
+    run_switch(grove_mod, "desk", "--to", "agy")
+    split = next(c for c in fakes.calls if c[:3] == ("herdr", "pane", "split"))
+    assert split[split.index("--cwd") + 1] == str(grove_mod.DESK_ROOT)
+
+
+def test_worktree_handoff_names_the_instruction_files_and_the_lost_background_tasks(sb, grove_mod, fakes, worktree_env):
+    (worktree_env / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "agy")
+    text = (git_dir_of(sb, worktree_env) / "handoff.md").read_text(encoding="utf-8")
+    assert f"`{worktree_env / 'AGENTS.md'}`" in text
+    assert "background tasks, timers" in text
