@@ -4237,6 +4237,8 @@ def shim_wins(bindir: Path, kind: str, env: dict) -> str | None:
             shell = ""
     shell = shell if shell and os.path.exists(shell) else shutil.which("sh") or "/bin/sh"
     name, tag = Path(shell).name, f"GROVE-ASK-{os.urandom(6).hex()}"
+    # The pane's shell does not have the caller's mise or direnv state, which would rebuild PATH from the caller's own.
+    env = {k: v for k, v in env.items() if not k.startswith(("__MISE_", "DIRENV_"))}
     if name not in ("bash", "zsh", "sh", "dash", "ksh", "mksh"):
         return (f"grove can only ask bash or zsh (and the POSIX shells) which {kind} they would run, and this shell is {name}: "
                 f"without that answer the plain {kind} might run instead (set SHELL to one of them for grove)")

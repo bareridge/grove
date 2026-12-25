@@ -620,3 +620,20 @@ def test_a_shell_the_check_does_not_cover_is_refused(sb, repo, grove_mod, fakes,
     with pytest.raises(grove_mod.Fail, match="can only ask bash or zsh .* this shell is fish"):
         open_demo(sb, grove_mod)
     assert nothing_started(fakes)
+
+
+def test_the_callers_mise_state_is_not_given_to_the_shell_that_is_asked(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
+    """grove open run from a shell where mise is active: its __MISE_* variables would make the asked shell rebuild PATH
+    from the caller's (the real agy first). The pane does not have them, so neither does the check."""
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, f'if [ -n "$__MISE_ORIG_PATH" ]; then PATH="$__MISE_ORIG_PATH:{bindir(sb)}"; fi\n')   # imitates mise's hook
+    monkeypatch.setenv("__MISE_ORIG_PATH", str(sb.bin))
+    monkeypatch.setenv("DIRENV_DIFF", "x")
+    assert open_demo(sb, grove_mod)
+    # what the asked shell is left with: everything else is kept
+    env = {**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}", "__MISE_ORIG_PATH": str(sb.bin), "KEEP_ME": "1"}
+    assert grove_mod.shim_wins(bindir(sb), "agy", env) is None
+    rc(sb, f'if [ -n "$__MISE_ORIG_PATH" ]; then PATH="$__MISE_ORIG_PATH:{bindir(sb)}"; fi\n[ "$KEEP_ME" = 1 ] || alias agy=x\n')
+    assert grove_mod.shim_wins(bindir(sb), "agy", env) is None   # KEEP_ME reached the shell
