@@ -9079,6 +9079,22 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         mine = [r for r in mine if r.get("state") != "DISMISSED"]  # a review someone dismissed was withdrawn: it neither blocks a new one nor is built on
         at_head = [r for r in mine if (r.get("commit_id") or "") == head]
         light_upgrade = bool(at_head) and "full-review" in pr_labels and all(gr.is_light_review(r.get("body") or "") for r in at_head)
+        prev = gr.last_bot_review(at_head)  # the one narrow exception to one verdict per head: its only objections were CI items, and every check has since passed
+        if (len(at_head) == 1 and at_head[0].get("state") == "CHANGES_REQUESTED" and not light_upgrade and not prev.get("unreadable")
+                and gr.ci_all_succeeded(pr.get("statusCheckRollup")) and gr.ci_only_items(prev.get("blockers") or [], pr.get("statusCheckRollup"))):
+            parsed = gr.settled_review()
+            body = gr.format_review(parsed, head, fixed=[f"fixed: {b}" for b in prev["blockers"]])
+            print(body)
+            if not a.post:
+                dim("  dry run: nothing was posted (--post posts it as a review).")
+                return
+            try:
+                posted = poster.post(where, n, head, parsed, body, [])
+            except (gr.GitHubError, ValueError) as e:
+                raise Fail(f"The App could not post the review: {e}. The review is printed above.")
+            bot_review_remember(where, n, head, [])
+            ok(f"Posted as the App on PR #{n} at {head[:8]}: {gr.event_for(parsed)}{' ' + posted['html_url'] if posted.get('html_url') else ''}: its CI items were settled by CI passing on the same head.")
+            return
         if at_head and not light_upgrade:
             ok(f"PR #{n} was already reviewed at {head[:8]} by the App: never two reviews for one commit.")
             # a rerun still retries the labels (an earlier run may have been refused or cut off); no review is posted

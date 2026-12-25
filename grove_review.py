@@ -849,6 +849,31 @@ def ci_all_succeeded(rollup: list[dict] | None) -> bool:
     return bool(results) and all(r == "SUCCESS" for r in results)
 
 
+# Words an item may still hold once the job names and links are taken out and it is only a report of a failed job.
+CI_ITEM_WORDS = {"failed", "failing", "failure", "fails", "ci", "job", "jobs", "check", "checks", "red", "the", "a", "is", "run", "log", "open",
+                 "and", "name", "test", "link", "on", "this", "head", "did", "not", "pass", "passed", "see"}
+
+
+def ci_only_items(items: list[str], rollup: list[dict] | None) -> bool:
+    """True when there are items and each says only that a CI job failed: it names a job or has a link, and anything else it says is
+    in CI_ITEM_WORDS. Anything more (a file, a line, a command, a reason) is a code blocker, and so is what this cannot tell."""
+    names = sorted({c.get("name") or c.get("context") or "" for c in rollup or []} - {""}, key=len, reverse=True)
+    for item in items:
+        text, named = re.sub(r"https?://\S+", " ", item), bool(re.search(r"https?://", item))
+        for n in names:
+            if n in text:
+                named, text = True, text.replace(n, " ")
+        if not named or not set(re.findall(r"[a-z0-9_]+", text.lower())) <= CI_ITEM_WORDS:
+            return False
+    return bool(items)
+
+
+def settled_review() -> dict:
+    """The approval for a head whose only objections were CI items and whose CI has since passed: no agent, no code read again."""
+    return {"verdict": "MERGE", "blockers": [], "followups": [],
+            "checked": ["Every CI check has passed on this head, and the earlier review's items were only failed CI jobs: settled without a new commit (the code was not read again)."]}
+
+
 # --- posting as a GitHub App (GH-92) ------------------------------------------------------
 #
 # Opt-in: config.json's "reviewApp": {"appId": ..., "installationId": ...} (plain ids; "apiUrl"

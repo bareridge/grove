@@ -2107,3 +2107,59 @@ def test_review_is_not_made_while_a_job_has_not_run(sb, pr):
     r = sb.grove("review", "demo", "12", "--post", ok=False)
     assert "not run" in r.err and "suite complete (macos-latest)" in r.err
     assert "**grove review" not in r.text and not (sb.bin / "posted.md").exists()
+
+
+# --- CI-only objections settle on the same head (GH-187, point 3) -------------------------
+
+JOB = "pytest (ubuntu-latest)"
+RED = {"__typename": "CheckRun", "name": JOB, "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/5/job/9"}
+GREEN = {**RED, "conclusion": "SUCCESS"}
+
+
+def request_changes(sb, *items):
+    agent = sb.root / "items_agent.py"
+    agent.write_text("import re, sys\nbrief = sys.stdin.read()\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
+                     "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n" + "\\n".join(f"{i}. {t}" for i, t in enumerate(items, 1)) +
+                     "\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+    sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent}"
+
+
+def set_ci(sb, sha, rollup):
+    sb.set_pr(12, title="Add f", headRefOid=sha, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+              labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=rollup)
+
+
+def first_review_with(sb, pr, *items, ci=(RED,)):
+    set_ci(sb, pr, list(ci))
+    request_changes(sb, *items)
+    sb.grove("review", "demo", "12", "--post")
+
+
+def test_a_ci_only_objection_is_settled_when_ci_turns_green_on_the_same_head(sb, pr, app):
+    first_review_with(sb, pr, f"{JOB} failed https://github.com/o/r/actions/runs/5/job/9")
+    set_ci(sb, pr, [GREEN, OK])
+    r = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews" not in r.out and len(post_calls(app)) == 2
+    second = post_calls(app)[1][3]
+    assert second["event"] == "APPROVE" and second["commit_id"] == pr and "Since the last review" in second["body"] and "fixed" in second["body"]
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post").out and len(post_calls(app)) == 2  # once per head
+
+
+@pytest.mark.parametrize("items", [
+    ["feature.py:1 f returns 1 instead of 2"],                                         # a code blocker
+    [f"{JOB} failed", "feature.py:1 f returns 1 instead of 2"],                         # a CI item with a code blocker
+    [f"{JOB} failed: feature.py:1 returns 1 instead of 2"],                             # a code blocker that names the job
+])
+def test_a_code_blocker_is_never_lifted_by_green_ci(sb, pr, app, items):
+    first_review_with(sb, pr, *items)
+    set_ci(sb, pr, [GREEN, OK])
+    r = sb.grove("review", "demo", "12", "--post")
+    assert "never two reviews for one commit" in r.out and len(post_calls(app)) == 1
+
+
+@pytest.mark.parametrize("rollup", [[RED], [GREEN, {"conclusion": ""}], [GREEN, dict(NOT_RUN)], [GREEN, {"conclusion": "SKIPPED", "name": "x"}], []])
+def test_green_means_every_check_really_passed(sb, pr, app, rollup):
+    first_review_with(sb, pr, f"{JOB} failed")
+    set_ci(sb, pr, rollup)
+    sb.grove("review", "demo", "12", "--post", ok=None)
+    assert len(post_calls(app)) == 1
