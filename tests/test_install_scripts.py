@@ -189,3 +189,33 @@ def test_existing_engine_is_put_at_the_pinned_tag_again(engine, tmp_path):
     assert ensure().returncode == 0 and head() == "v1.2.2"
     pj.write_text(json.dumps({"engine": {"tag": "v9.9.9"}}))
     assert ensure().returncode != 0  # a tag that does not exist stops the run
+
+
+@POSIX
+@pytest.mark.parametrize("tags, want", [
+    (["v1.2.4-edge.11"], "1.2.4-edge.91"),  # past v1.2.3-edge.90, which an engine from before GH-149 ranks by its counter
+    (["v1.2.4-edge.95"], "1.2.4-edge.96"),
+    (["v1.2.5-edge.1"], "1.2.5-edge.2"),  # the floor is 1.2.4's alone: other bases still reset
+])
+def test_edge_counter_for_1_2_4_starts_above_the_old_engines_last(tmp_path, tags, want):
+    """GH-188: run the workflow's own version step against a throwaway repo."""
+    import re
+    wf = (CHECKOUT / ".github/workflows/edge-release.yml").read_text()
+    step = re.search(r"- name: Compute edge version\n\s+run: \|\n((?:\s{10}.*\n)+)", wf).group(1)
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "package.json").write_text(json.dumps({"version": want.split("-")[0] + "-edge.0"}))
+    git(repo, "add", "package.json")
+    git(repo, "commit", "-q", "-m", "x")
+    for t in tags:
+        git(repo, "tag", t)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "jq").write_text('#!/bin/sh\npython3 -c "import json;print(json.load(open(\'package.json\'))[\'version\'])"\n')
+    (bin_ / "jq").chmod(0o755)
+    out = tmp_path / "env"
+    r = subprocess.run(["bash", "-e", "-c", step], cwd=repo, capture_output=True, text=True,
+                       env={"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(tmp_path), "GITHUB_ENV": str(out)})
+    assert r.returncode == 0, r.stderr
+    assert f"VERSION={want}\n" in out.read_text()
