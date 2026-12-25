@@ -324,7 +324,7 @@ def test_a_shell_that_cannot_be_asked_is_a_refusal_too(sb, repo, grove_mod, fake
     fake_agy(sb)
     wrapper(sb)
     client(sb)
-    odd = sb.root / "oddshell"
+    odd = sb.root / "bash"  # named like a covered shell, but it ends before answering
     odd.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
     odd.chmod(0o755)
     monkeypatch.setenv("SHELL", str(odd))
@@ -584,7 +584,39 @@ def test_a_state_folder_that_does_not_exist_is_not_created(sb, repo, grove_mod, 
 
 @pytest.mark.parametrize("acct,why", [({"agent": "agy", "state": "/x"}, 'goes with "command"'),
                                       ({"agent": "agy", "command": "gw", "state": "rel/x"}, "absolute folder"),
-                                      ({"agent": "agy", "command": "gw", "state": 3}, "absolute folder")])
+                                      ({"agent": "agy", "command": "gw", "state": 3}, "absolute folder"),
+                                      ({"agent": "agy", "command": "gw", "state": "/x", "isolate": "agy-state"}, "name the folder themselves"),
+                                      ({"agent": "codex", "command": "gw", "state": "/x"}, "Claude Code or Antigravity")])
 def test_a_bad_state_is_refused(sb, repo, acct, why):
     configure(sb, accounts={"client": acct}, accountFor={})
     assert why in sb.grove("policy", ok=False).text
+
+
+def test_a_claude_command_account_with_state_resumes_its_own_session_on_a_mode_restart(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    wrapper(sb, name="claude-gateway")
+    state = sb.root / "claude-state"
+    sid = "33333333-3333-3333-3333-333333333333"
+    (state / "projects" / "x").mkdir(parents=True)
+    (state / "projects" / "x" / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
+    configure(sb, accounts={"client": {"agent": "claude", "command": "claude-gateway", "state": str(state)}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+    monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
+    monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+    assert state in grove_mod.claude_homes() and grove_mod.claude_home_for(worktree_env) == state
+    grove_mod.restart_agent(worktree_env, {"agent": "claude", "pane_id": "w1:p1", "workspace": "w", "session": sid}, "ask")
+    call = started(fakes)
+    assert list(call[call.index("--") + 1:call.index("--") + 3]) == ["--resume", sid]
+
+
+def test_a_shell_the_check_does_not_cover_is_refused(sb, repo, grove_mod, fakes, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    fish = sb.root / "fish"
+    fish.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fish.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(fish))
+    with pytest.raises(grove_mod.Fail, match="can only ask bash or zsh .* this shell is fish"):
+        open_demo(sb, grove_mod)
+    assert nothing_started(fakes)

@@ -3819,6 +3819,9 @@ def accounts_config() -> dict:
             if "command" not in acct:
                 raise Fail(f'{where}, "{name}": "state" goes with "command" (an isolated account has its own folder already).')
             st = os.path.expanduser(st) if isinstance(st, str) and (st == "~" or st.startswith("~/")) else st
+            if acct.get("agent") not in ("claude", "agy") or acct.get("isolate") in ("agy-state", "claude-config"):
+                raise Fail(f'{where}, "{name}": "state" is for a command of Claude Code or Antigravity that keeps its own folder, '
+                           'and not with "isolate": "agy-state" or "claude-config" (those name the folder themselves).')
             if not isinstance(st, str) or not os.path.isabs(st):
                 raise Fail(f'{where}, "{name}": "state" is the absolute folder (~ allowed) that takes the place of the agent\'s own: '
                            "~/.gemini/antigravity-cli for Antigravity, CLAUDE_CONFIG_DIR for Claude Code.")
@@ -3925,7 +3928,9 @@ def account_dir(acct: dict) -> Path:
 
 
 def account_claude_dir(acct: dict) -> Path | None:
-    """The CLAUDE_CONFIG_DIR of an account that has one, else None."""
+    """The CLAUDE_CONFIG_DIR of an account that has one (its isolation's, or the "state" a Claude Code command keeps its own in), else None."""
+    if acct.get("state") and acct.get("agent") == "claude":
+        return Path(acct["state"])
     return account_dir(acct) / "claude" if account_isolation(acct) == "claude-config" else None
 
 
@@ -4232,6 +4237,9 @@ def shim_wins(bindir: Path, kind: str, env: dict) -> str | None:
             shell = ""
     shell = shell if shell and os.path.exists(shell) else shutil.which("sh") or "/bin/sh"
     name, tag = Path(shell).name, f"GROVE-ASK-{os.urandom(6).hex()}"
+    if name not in ("bash", "zsh", "sh", "dash", "ksh", "mksh"):
+        return (f"grove can only ask bash or zsh (and the POSIX shells) which {kind} they would run, and this shell is {name}: "
+                f"without that answer the plain {kind} might run instead (set SHELL to one of them for grove)")
     script = (f"printf '\\n{tag}-1\\n'; command -v {kind}; printf '{tag}-2\\n'; unalias {kind} 2>/dev/null; "
               f"unset -f {kind} 2>/dev/null; command -v {kind}; printf '{tag}-3\\n'")
     try:
