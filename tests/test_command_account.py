@@ -240,15 +240,74 @@ def test_a_path_line_in_the_rc_file_that_puts_the_real_agy_first_is_refused(sb, 
     assert nothing_started(fakes)
 
 
-def test_an_alias_for_the_agent_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+def test_an_alias_that_only_adds_an_option_is_allowed_and_the_option_reaches_the_agent(sb, repo, grove_mod, fakes, bash_shell):
+    """The person's rc has a PATH line (no agent in that folder) and alias agy='agy --some-flag'."""
     fake_agy(sb)
     wrapper(sb)
     client(sb)
-    rc(sb, "alias agy='agy --some-flag'\n")
-    with pytest.raises(grove_mod.Fail) as e:
+    local = sb.home / ".local" / "bin"
+    local.mkdir(parents=True)
+    rc(sb, 'export PATH="$HOME/.local/bin:$PATH"\nalias agy=\'agy --some-flag\'\necho "rc says hello"\n')
+    assert open_demo(sb, grove_mod)
+    out = subprocess.run(["bash", "-i", "-c", "agy go"], env={**sb.env, "PATH": workspace_path(fakes)}, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, cwd=sb.root, timeout=30)
+    assert f"REAL-AGY key={KEY} args=--some-flag go" in out.stdout   # through the command, the option passed on
+
+
+def test_the_same_with_an_agent_in_the_path_folder_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    local = sb.home / ".local" / "bin"
+    local.mkdir(parents=True)
+    shutil.copy(sb.bin / "agy", local / "agy")
+    rc(sb, 'export PATH="$HOME/.local/bin:$PATH"\nalias agy=\'agy --some-flag\'\n')
+    with pytest.raises(grove_mod.Fail, match="puts .*first") as e:
         open_demo(sb, grove_mod)
-    assert "alias for agy" in str(e.value) and "No agent was started" in str(e.value)
-    assert nothing_started(fakes)
+    assert str(local) in str(e.value) and nothing_started(fakes)
+
+
+@pytest.mark.parametrize("alias", ["alias agy='other-agy --some-flag'", "alias agy='agy; echo hi'", "alias agy='agy $(id)'",
+                                   "alias agy='agy sub'", "alias agy='env agy -x'", "alias agy='agy -x | cat'"])
+def test_any_other_alias_for_the_agent_is_refused(sb, repo, grove_mod, fakes, bash_shell, alias):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, alias + "\n")
+    with pytest.raises(grove_mod.Fail, match="alias for agy") as e:
+        open_demo(sb, grove_mod)
+    assert "No agent was started" in str(e.value) and nothing_started(fakes)
+
+
+def test_what_the_rc_file_prints_is_not_taken_for_the_answer(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, f'echo "{sb.bin}/agy"\necho "alias agy=\'x\'"\nPROMPT_COMMAND=\'echo "{sb.bin}/agy"\'\n')
+    assert open_demo(sb, grove_mod)
+    rc(sb, f'export PATH="{sb.bin}:$PATH"\n')   # and a real fault is still found among noise
+    why = grove_mod.shim_wins(bindir(sb), "agy", {**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}"})
+    assert why and "puts" in why
+
+
+def test_a_slow_rc_file_ends_in_a_clear_reason(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, "sleep 20\n")
+    monkeypatch.setattr(grove_mod, "SHIM_CHECK_TIMEOUT", 1)
+    with pytest.raises(grove_mod.Fail, match="did not say which agy it would run within 1 seconds") as e:
+        open_demo(sb, grove_mod)
+    assert "startup files are slow" in str(e.value) and nothing_started(fakes)
+
+
+def test_a_shell_that_ends_before_answering_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, "exit 0\n")
+    with pytest.raises(grove_mod.Fail, match="did not answer which agy"):
+        open_demo(sb, grove_mod)
 
 
 def test_a_shell_function_for_the_agent_is_refused(sb, repo, grove_mod, fakes, bash_shell):
@@ -256,7 +315,7 @@ def test_a_shell_function_for_the_agent_is_refused(sb, repo, grove_mod, fakes, b
     wrapper(sb)
     client(sb)
     rc(sb, 'agy() { command agy --some-flag "$@"; }\n')
-    with pytest.raises(grove_mod.Fail, match="resolves agy to agy, not grove's start script"):
+    with pytest.raises(grove_mod.Fail, match="function or command for agy"):
         open_demo(sb, grove_mod)
     assert nothing_started(fakes)
 
@@ -269,7 +328,7 @@ def test_a_shell_that_cannot_be_asked_is_a_refusal_too(sb, repo, grove_mod, fake
     odd.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
     odd.chmod(0o755)
     monkeypatch.setenv("SHELL", str(odd))
-    with pytest.raises(grove_mod.Fail, match="resolves agy to nothing"):
+    with pytest.raises(grove_mod.Fail, match="did not answer which agy"):
         open_demo(sb, grove_mod)
     assert nothing_started(fakes)
 

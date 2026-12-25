@@ -4188,10 +4188,32 @@ def command_shim(acct: dict, kind: str) -> Path:
     return bindir
 
 
+SHIM_CHECK_TIMEOUT = 30  # seconds the person's shell has to answer which agent it would run
+
+
+def option_alias(text: str, kind: str) -> bool:
+    """True for the alias line `alias agy='agy --flag ...'` a shell prints: its first word is the agent's own
+    name and only options follow, with nothing a shell would run or expand (; & | < > ( ) $ ` or a line break)."""
+    import shlex
+    m = re.fullmatch(r"alias " + re.escape(kind) + r"=(.*)", text.strip())
+    if not m:
+        return False
+    try:
+        (value,) = shlex.split(m.group(1))
+        words = shlex.split(value)
+    except ValueError:
+        return False
+    return (not re.search(r"[;&|<>()$`\n\r]", value) and words[:1] == [kind]
+            and all(w.startswith("-") and len(w) > 1 for w in words[1:]))
+
+
 def shim_wins(bindir: Path, kind: str, env: dict) -> str | None:
     """None when kind, typed in the person's own interactive shell (its startup files read, with env the
-    workspace gets), runs the start script in bindir; else why not (an alias, a PATH line in a startup
-    file that puts another folder first, a shell grove cannot ask). The plain agent must never start in its place."""
+    workspace gets), runs the start script in bindir; else why not. Asked twice in one shell, between marker lines
+    (whatever the startup files print is not an answer): what `command -v` says, and what it says once an alias and
+    a function of that name are set aside, which is what PATH finds. The script must be that second answer; an
+    alias that only adds options after the agent's own name still runs whatever PATH finds, so it is allowed.
+    A function, another alias, a PATH entry that wins, a shell that does not answer: refused with the reason."""
     shell = os.environ.get("SHELL") or ""
     if not shell:
         try:
@@ -4200,21 +4222,36 @@ def shim_wins(bindir: Path, kind: str, env: dict) -> str | None:
         except (ImportError, KeyError, OSError):
             shell = ""
     shell = shell if shell and os.path.exists(shell) else shutil.which("sh") or "/bin/sh"
+    name, tag = Path(shell).name, f"GROVE-ASK-{os.urandom(6).hex()}"
+    script = (f"printf '\\n{tag}-1\\n'; command -v {kind}; printf '{tag}-2\\n'; unalias {kind} 2>/dev/null; "
+              f"unset -f {kind} 2>/dev/null; command -v {kind}; printf '{tag}-3\\n'")
     try:
-        out = subprocess.run([shell, "-i", "-c", f"command -v {kind}"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, timeout=30).stdout.strip().splitlines()
+        out = subprocess.run([shell, "-i", "-c", script], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=SHIM_CHECK_TIMEOUT).stdout
+    except subprocess.TimeoutExpired:
+        return (f"{name} did not say which {kind} it would run within {SHIM_CHECK_TIMEOUT} seconds "
+                "(its startup files are slow, or wait for input)")
     except (OSError, subprocess.SubprocessError) as e:
-        return f"{Path(shell).name} could not be asked which {kind} it would run ({e})"
-    got = out[-1].strip() if out else ""
+        return f"{name} could not be asked which {kind} it would run ({e})"
+    lines = [ln.strip() for ln in out.splitlines()]
+    try:
+        i1, i2, i3 = (lines.index(f"{tag}-{n}") for n in (1, 2, 3))
+    except ValueError:
+        return f"{name} did not answer which {kind} it would run (its startup files may have ended it or printed over the answer)"
+    typed = next((ln for ln in reversed(lines[i1 + 1:i2]) if ln), "")
+    found = next((ln for ln in reversed(lines[i2 + 1:i3]) if ln), "")
     want = str(bindir / kind)
-    if got and os.path.exists(got) and os.path.realpath(got) == os.path.realpath(want):
+    if not (found and os.path.isabs(found) and os.path.exists(found) and os.path.realpath(found) == os.path.realpath(want)):
+        if found and os.path.isabs(found):
+            return (f"{name} runs {found} when {kind} is typed, not grove's start script ({want}): a PATH line in its startup "
+                    f"file puts {Path(found).parent} first. Put it after grove's folder, or leave that folder out of the line")
+        return f"{name} resolves {kind} to {found or 'nothing'}, not grove's start script ({want})"
+    if typed == found or option_alias(typed, kind):
         return None
-    if got.startswith("alias ") or "aliased" in got:
-        return f"{Path(shell).name} has an alias for {kind} ({got[:80]}), which runs before anything on PATH: remove it, or give it another name"
-    if got and os.path.isabs(got):
-        return (f"{Path(shell).name} runs {got} when {kind} is typed, not grove's start script ({want}): a PATH line in its startup "
-                f"file puts {Path(got).parent} first. Put it after grove's folder, or leave that folder out of the line")
-    return f"{Path(shell).name} resolves {kind} to {got or 'nothing'}, not grove's start script ({want})"
+    if typed.startswith("alias ") or "aliased" in typed:
+        return (f"{name} has an alias for {kind} ({typed[:80]}), which runs before anything on PATH: only one that keeps "
+                f"the name and adds options (alias {kind}='{kind} --flag') is allowed; remove it, or give it another name")
+    return f"{name} has a function or command for {kind} ({typed[:80] or 'nothing'}) that runs before grove's start script"
 
 
 def command_env(acct: dict, kind: str, subject: str) -> list[str]:
