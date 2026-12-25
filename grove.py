@@ -5484,6 +5484,7 @@ def cmd_switch_agent(a) -> None:
 
 SWITCH_POLL_INTERVAL = 0.5
 SWITCH_SETTLE_TIMEOUT = 30.0
+SWITCH_BULK_TIME = 200.0   # seconds: a bulk switch starts no further session after this (the bridge ends it at 300), the rest is said
 
 
 def desk_state_dir() -> Path:
@@ -6084,9 +6085,16 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                          *[x for kv in full_env for x in ("--env", kv)])
             new_pane = (made.get("pane") or made)["pane_id"]
             if old and not mine:
-                herdr("pane", "close", old["pane_id"])
-                if verify_stopped:
-                    confirm_pane_gone(old["pane_id"], label)
+                try:
+                    herdr("pane", "close", old["pane_id"])
+                    if verify_stopped:
+                        confirm_pane_gone(old["pane_id"], label)
+                except (HerdrError, Fail):
+                    try:   # the old pane is not confirmed closed: the empty split pane must not stay for the next retry to add to
+                        herdr("pane", "close", new_pane)
+                    except HerdrError:
+                        pass
+                    raise
             taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
@@ -6198,7 +6206,11 @@ def cmd_switch(a) -> None:
         candidates.sort(key=lambda c: c[0])
         switched, cancelled, failed = 0, 0, []
         deferred_close: list[str] = []
+        began, left = time.monotonic(), 0
         for _, c_kind, c_repo, c_path in candidates:
+            if switched + cancelled + len(failed) and time.monotonic() - began > SWITCH_BULK_TIME:
+                left += 1
+                continue
             try:
                 res = switch_one(c_kind, c_repo, c_path, to_kind, asked_account=a.account, model=a.model,
                                  yes=a.yes, wait=wait, budget=budget, expected_from=from_kind,
@@ -6213,6 +6225,8 @@ def cmd_switch(a) -> None:
                 label = f"{c_repo}/{c_path.name}" if c_repo else "desk"
                 warn(f"  {label}: {e}")
                 failed.append((label, str(e)))
+        if left:
+            failed.append(("bulk switch", f"out of time, {left} left: run it again for them"))
         ok(f"Bulk switch complete: {switched} switched, {cancelled} cancelled, {len(failed)} failed.")
         if deferred_close:
             sys.stdout.flush()
@@ -6570,9 +6584,19 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             except Fail as e:
                 warn(f"  {label}: {e}")
                 res["errors"].append(f"{label}: {e}")
-                failover_log({"event": "refused", "target": label, "why": str(e)})
+                last = next((x for x in reversed(failover_timeline(200)) if x.get("target") == label), {})
+                if (last.get("event"), last.get("why")) != ("refused", str(e)):   # a refusal that repeats is written once
+                    failover_log({"event": "refused", "target": label, "why": str(e)})
                 if "not switching" in str(e) or "Could not confirm" in str(e):
                     del state[key]  # nothing was touched: the next sweep may try again
+                else:
+                    try:   # the old pane still there and no new agent beside it: nothing moved (a herdr that cannot be read says nothing)
+                        found = _failover_panes(state[key])
+                        old = set(state[key].get("outPane") or [])
+                        if any(p["pane_id"] in old for p in found) and not any(p["agent"] == rule["to"] and p["pane_id"] not in old for p in found):
+                            del state[key]
+                    except HerdrError:
+                        pass
                 persist()  # else it stays "switching": the next sweep settles it from the panes
                 continue
             state[key].update(phase="failed-over", owner=rule["to"], at=now)

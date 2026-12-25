@@ -1,7 +1,7 @@
 // The bridge's failover timer: it asks grove, it does not decide. A grove with no "failover" costs one
 // status read; one already sweeping is left alone; a sweep is never cut short; a failing grove is said once.
 import { describe, expect, test } from "bun:test";
-import { failoverConfigFromEnv, scopeArgs, startFailover, type Launch } from "../bridge/failover";
+import { failoverConfigFromEnv, launchSweep, scopeArgs, startFailover, type Launch } from "../bridge/failover";
 
 type Script = { rules?: unknown[]; running?: boolean; status?: string; sweep?: string | Error };
 function fakeGrove(s: Script = {}) {
@@ -118,6 +118,15 @@ describe("the failover timer", () => {
   test("a sweep is started in a scope outside the caller's cgroup, with the grove's own command", () => {
     expect(scopeArgs(["grove", "failover", "--json"])).toEqual(["--user", "--scope", "--quiet", "--collect", "--", "grove", "failover", "--json"]);
     expect(scopeArgs(["uv", "run", "grove", "failover"]).slice(4)).toEqual(["--", "uv", "run", "grove", "failover"]);
+  });
+
+  test("a grove reached through wsl.exe is swept by its own run, never in a scope of this machine", async () => {
+    const seen: { args: string[]; opts: any }[] = [];
+    const e = { spec: { command: ["wsl.exe", "grove"] }, run: async (args: string[], opts: any) => (seen.push({ args, opts }), "swept") } as any;
+    expect(await launchSweep(e, ["failover", "--json"])).toBe("swept");
+    expect(seen.length).toBe(1);
+    expect(seen[0].args).toEqual(["failover", "--json"]);
+    expect(seen[0].opts.timeoutMs).toBeGreaterThan(0);
   });
 
   test("off by GM_FAILOVER=off, and never faster than every 15 seconds", async () => {
