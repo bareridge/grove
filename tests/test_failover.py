@@ -133,6 +133,28 @@ def test_a_pane_that_will_not_close_does_not_leave_the_new_split_pane_behind(sb,
     assert [p["pane_id"] for p in fakes.panes] == before
 
 
+def test_a_repeating_refusal_is_logged_once_until_its_reason_changes(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    why = ["not switching: still open"]
+
+    def refuse(pane_id, label):
+        raise grove_mod.Fail(why[0])
+    monkeypatch.setattr(grove_mod, "confirm_pane_gone", refuse)
+    real = grove_mod.herdr
+    monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: {} if a[:3] == ("pane", "close", "w1:p1") else real(*a, **k))  # the old pane stays
+
+    def refused():
+        return [e["why"] for e in grove_mod.failover_timeline() if e["event"] == "refused"]
+    sweep(grove_mod)
+    sweep(grove_mod)
+    assert refused() == ["not switching: still open"]
+    why[0] = "not switching: something else"
+    sweep(grove_mod)
+    sweep(grove_mod)
+    assert refused() == ["not switching: still open", "not switching: something else"]
+
+
 def test_no_ping_pong_the_next_agent_limited_too_stops_with_one_notification(sb, grove_mod, fakes, worktree_env, monkeypatch):
     configure(sb, failover={"rules": [RULE, {"from": "agy", "to": "claude"}]})
     limited(monkeypatch, grove_mod)

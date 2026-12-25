@@ -6577,7 +6577,9 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             except Fail as e:
                 warn(f"  {label}: {e}")
                 res["errors"].append(f"{label}: {e}")
-                failover_log({"event": "refused", "target": label, "why": str(e)})
+                last = next((x for x in reversed(failover_timeline(200)) if x.get("target") == label), {})
+                if (last.get("event"), last.get("why")) != ("refused", str(e)):   # a refusal that repeats is written once
+                    failover_log({"event": "refused", "target": label, "why": str(e)})
                 if "not switching" in str(e) or "Could not confirm" in str(e):
                     del state[key]  # nothing was touched: the next sweep may try again
                 persist()  # else it stays "switching": the next sweep settles it from the panes
