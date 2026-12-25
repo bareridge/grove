@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeExtension, Conn, ExtensionFactory } from "../extension";
-import { listenLines, locateOnHost, peerOf } from "../peer";
+import { listenLines, listenLoopback, locateOnHost, loopbackFile, loopbackWanted, peerOf } from "../peer";
 import type { Channel } from "../update";
 import { AppReleaseProxy, toPublicRelease, type DownloadAsset } from "./app-release";
 import { AgentGate, agentNotice, cleanMessage, forwardedNotice, type Limits } from "./agent";
@@ -47,6 +47,8 @@ export interface MobileConfig {
   downloadReleaseAsset?: DownloadAsset;
   /** The local socket agents send messages on (GM_NOTIFY_SOCKET); none without it (GM_AGENT_NOTIFY=off, and the tests unless they ask). */
   notifySocket?: string;
+  /** Also take the same requests on 127.0.0.1 behind a handshake, for Python on Windows (GM_LOOPBACK; on by default there only). */
+  notifyLoopback?: boolean;
   /** The rate limits and de-duplication of agent messages (tests make them small). */
   agentLimits?: Limits;
   /** Linked bridges every agent message sent here is forwarded to (GM_NOTIFY_FORWARD). */
@@ -95,6 +97,7 @@ export function mobileConfigFromEnv(env: Record<string, string | undefined> = pr
     releaseRepo: env.GM_RELEASE_REPO || undefined,
     // GM_AGENT_NOTIFY=off: no socket for agent messages (the rest of the extension runs as before).
     notifySocket: /^(off|0|false|no)$/i.test(env.GM_AGENT_NOTIFY ?? "") ? undefined : notifySocketPath(env),
+    notifyLoopback: loopbackWanted(env),
     forward: forwardTargets(env.GM_NOTIFY_FORWARD).urls,
   };
 }
@@ -191,6 +194,7 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
       return tell(agentNotice(msg, { machine, worktree: where.worktree, agent: where.agent, pane: where.pane?.pane_id, grove: where.pane ? notifier.groveOfPane(where.pane) : null }), true);
     };
     let socket: { stop(): void } | null = null;
+    let loopback: { stop(): void } | null = null;
 
     return {
       name: "mobile",
@@ -328,6 +332,14 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
         try {
           socket = listenLines({ path: cfg.notifySocket, handle: onLine, name: "notify", log: host.log });
           host.log(`notify: agent messages on ${cfg.notifySocket}${forwardTo.length ? `, forwarded to ${forwardTo.join(", ")}` : ""}`);
+          if (cfg.notifyLoopback) {
+            try {
+              loopback = listenLoopback({ file: loopbackFile(cfg.notifySocket), handle: onLine, name: "notify", log: host.log });
+              host.log(`notify: and on loopback, port and token in ${loopbackFile(cfg.notifySocket)}`);
+            } catch (e: any) {
+              host.log(`notify: no loopback listener: ${e?.message ?? e}`);
+            }
+          }
         } catch (e: any) {
           host.log(`notify: no agent messages: couldn't listen on ${cfg.notifySocket}: ${e?.message ?? e}`);
         }
@@ -336,6 +348,8 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
         notifier.stop();
         socket?.stop();
         socket = null;
+        loopback?.stop();
+        loopback = null;
       },
       close: stopNotices,
     };
