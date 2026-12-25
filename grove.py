@@ -5874,12 +5874,14 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                asked_account: str | None = None, model: str | None = None,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
-               defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual") -> dict:
+               defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual",
+               resume_session: str | None = None) -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account).
     verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
     continue cancelled, before the new one starts, and its pane checked gone after; when
     that cannot be confirmed nothing is switched. log: how this move is recorded in the timeline
-    ("manual", or None when the caller records it, as failover does)."""
+    ("manual", or None when the caller records it, as failover does). resume_session (failover's hand-back): the
+    Claude Code session to bring back, when the new agent is claude and its transcript is there; else a fresh one."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5988,7 +5990,12 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
     target_model = model or (default_model() if to_kind == default_agent() else None)
     mode = worktree_mode(repo, path) if repo else None
     trust_folder(where, to_kind, account_claude_dir(acct) if acct else None)
-    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode)
+    resumed = bool(resume_session) and to_kind == "claude" and claude_session_there(resume_session, acct)
+    if resumed:
+        # The original conversation, with its own context; the one-line prompt points it at what happened meanwhile.
+        prompt = (f"You are back after a usage limit: another agent carried on meanwhile. Read {handoff_path} for what it did, "
+                  "and check git before you go on." + state_prompt())
+    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode, ["--resume", resume_session] if resumed else None)
     full_env = [*acct_env, *agent_env]
 
     try:
@@ -6037,8 +6044,20 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                 herdr("pane", "close", old["pane_id"])
             except HerdrError as e:
                 warn(f"herdr: {e}: close pane {old['pane_id']} yourself.")
-    return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind,
+    return {"status": "switched", "target": target_label, "from": from_kind, "to": to_kind, "resumed": resumed,
             "account": acct["name"] if acct else None, "handoff": str(handoff_path), "close_pane": close_pane}
+
+
+def claude_session_there(session: str, acct: dict | None) -> bool:
+    """A Claude Code transcript for session exists in the home the new claude will run in (its account's, else the launcher's):
+    only then can it be resumed."""
+    if not re.match(r"^[0-9a-fA-F-]{36}$", session or ""):
+        return False
+    home = (account_claude_dir(acct) if acct else None) or claude_homes()[0]
+    try:
+        return any(p.is_file() for p in (home / "projects").glob(f"*/{session}.jsonl"))
+    except OSError:
+        return False
 
 
 def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[dict], *, repo: str | None = None,
@@ -6296,6 +6315,15 @@ def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, pat
                      if p["workspace_id"] in ws and switch_from_matches(p, agent, None))
 
 
+def failover_session(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str | None:
+    """The Claude Code session id of the pane running agent (claude) in a worktree's or the Desk's workspace, for a hand-back to resume."""
+    if agent != "claude":
+        return None
+    label = herdr_label(repo, path.name) if repo else "desk"
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    return next((p["session"] for p in panes if p["workspace_id"] in ws and p.get("session") and switch_from_matches(p, agent, None)), None)
+
+
 def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
     """One pass. Returns {"failedOver", "handedBack", "stopped", "unclear", "errors"}: lists of labels
     (errors: messages). dry_run says what would move and writes nothing."""
@@ -6423,6 +6451,8 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
                           "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
                           "handBack": rule["handBack"], "account": account, "resetsAt": resets,
+                          "session": failover_session(spaces, panes, c_repo, c_path, rule["from"]),
+                          "fromAccount": ((account_for_path(c_path) or {}).get("name") or "default") if c_kind == "worktree" and accounts_config() else None,
                           "outPane": failover_out_panes(spaces, panes, c_repo, c_path, rule["from"])}
             persist()
             try:
@@ -6465,8 +6495,8 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         item["outPane"] = [p["pane_id"] for p in cur]   # the panes the move closes: how a same-agent hand-back is settled
         persist()
         try:
-            switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
-                       expected_from=item["to"], verify_stopped=True, log=None)
+            back = switch_one(item["kind"], item["repo"], Path(item["path"]), item["from"], yes=True, wait=wait,
+                              expected_from=item["to"], verify_stopped=True, log=None, resume_session=item.get("session"))
         except Fail as e:
             warn(f"  {label}: {e}")
             res["errors"].append(f"{label}: {e}")
@@ -6477,7 +6507,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         item.update(phase="returned", owner=item["from"], at=now)
         persist()
         res["handedBack"].append(label)
-        failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"]})
+        failover_log({"event": "handBack", "target": label, "from": item["to"], "to": item["from"], "resumed": back.get("resumed", False)})
     persist()
     return res
 

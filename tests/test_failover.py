@@ -546,3 +546,54 @@ def test_a_claude_to_claude_hand_back_is_settled_by_the_outgoing_pane_before_and
     monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("settling does not switch"))
     sweep(grove_mod, now=1000.0 + 3602)                  # after: the old pane is gone and a claude runs
     assert next(iter(state(grove_mod).values()))["phase"] == "returned"
+
+
+def _failed_over(sb, g, fakes, monkeypatch, with_transcript):
+    from test_switch_agent import transcript
+    if with_transcript:
+        transcript(sb, sb.dev / "demo" / "PROJ-5-Thing", [("user", "Build it."), ("assistant", "Done half.")])
+    configure(sb, failover={"rules": [{**RULE, "handBack": True, "handBackAfter": 1}]})
+    limited(monkeypatch, g)
+    sweep(g, now=1000.0)
+    new = next(p for p in fakes.panes if p["pane_id"] not in ("w1:p2",))
+    new.update(pane_id="w1:p9", agent="agy", agent_status="idle")
+    monkeypatch.setattr(g, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+
+
+def test_hand_back_resumes_the_first_conversation_with_a_one_line_prompt(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    from test_switch_agent import SESSION
+    _failed_over(sb, grove_mod, fakes, monkeypatch, True)
+    (item,) = state(grove_mod).values()
+    assert item["session"] == SESSION   # recorded at the failover, from the outgoing pane
+    assert sweep(grove_mod, now=1000.0 + 120)["handedBack"] == ["demo/PROJ-5-Thing"]
+    call = started(fakes)
+    assert kind(call) == "claude"
+    assert call[call.index("--resume") + 1] == SESSION
+    assert "handoff.md" in call[-1] and "\n" not in call[-1]
+    assert grove_mod.failover_timeline()[-1]["resumed"] is True
+
+
+def test_hand_back_without_the_old_transcript_starts_a_fresh_session(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    _failed_over(sb, grove_mod, fakes, monkeypatch, False)
+    assert sweep(grove_mod, now=1000.0 + 120)["handedBack"] == ["demo/PROJ-5-Thing"]
+    call = started(fakes)
+    assert kind(call) == "claude" and "--resume" not in call
+    assert call[-1].startswith("Read ") and "handoff.md" in call[-1]
+    assert grove_mod.failover_timeline()[-1]["resumed"] is False
+
+
+def test_a_session_id_that_is_not_one_is_never_passed_to_resume(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    _failed_over(sb, grove_mod, fakes, monkeypatch, True)
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["session"] = "--dangerously-skip-permissions"
+    grove_mod.save_failover_state(items)
+    sweep(grove_mod, now=1000.0 + 120)
+    assert "--resume" not in started(fakes)
+
+
+def test_only_a_claude_pane_gives_a_session_to_resume(sb, grove_mod, fakes, worktree_env):
+    spaces = [{"workspace_id": "w1", "label": "PROJ-5-Thing (demo)"}]
+    assert grove_mod.claude_session_there("not-an-id", None) is False
+    assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "claude") is not None
+    assert grove_mod.failover_session(spaces, grove_mod.herdr_panes(), "demo", worktree_env, "agy") is None
