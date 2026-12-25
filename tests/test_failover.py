@@ -858,3 +858,108 @@ def test_a_handbackafter_the_user_set_still_holds_and_no_known_reset_uses_the_wi
     grove_mod.save_failover_state(items)
     assert sweep(grove_mod, now=1000.0 + 60 * 60)["handedBack"] == []          # the user said 120 minutes
     assert sweep(grove_mod, now=1000.0 + 121 * 60)["handedBack"] == ["demo/PROJ-5-Thing"]
+
+
+# --- a sweep whose reader is gone (a scoped sweep outliving the bridge that started it) finishes its move (GH-212) ---
+
+@pytest.mark.parametrize("which", ["stdout", "stderr"])
+def test_a_sweep_whose_output_is_closed_mid_move_still_completes_and_records_it(sb, grove_mod, fakes, worktree_env, monkeypatch, which):
+    import os, sys
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    r, w = os.pipe()
+    stream = os.fdopen(w, "w")
+    monkeypatch.setattr(sys, which, stream)
+    real = grove_mod._start_switched_agent
+
+    def start_after_the_reader_left(*a, **k):
+        os.close(r)   # the bridge exited: nobody reads the pipe any more, in the middle of the move
+        return real(*a, **k)   # prints "agy started ..." into the closed pipe
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", start_after_the_reader_left)
+    monkeypatch.setattr(grove_mod, "warn", lambda m: print(m, file=sys.stderr, flush=True))
+    run_failover(grove_mod, "--json")   # no BrokenPipeError
+    assert kind(started(fakes)) == "agy"
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+    assert [e["event"] for e in grove_mod.failover_timeline()] == ["failover"]
+    assert not (grove_mod.STATE_DIR / "locks" / "failover.lock").exists()
+    assert sys.stdout is stream or which == "stderr"   # the process's own streams are put back after the sweep
+
+
+def test_a_restart_with_a_closed_output_is_not_taken_for_a_failed_start(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import os, sys, time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    r, w = os.pipe()
+    os.close(r)
+    monkeypatch.setattr(sys, "stdout", os.fdopen(w, "w"))
+    run_failover(grove_mod, "--json")
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy" and sent == []
+
+
+# --- a restart keeps the rule's model and a Desk session's folder (GH-212) ---
+
+def test_a_cut_short_move_restarts_on_the_rules_model(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    item = _cut_short_failover(sb, grove_mod, fakes, monkeypatch, {"model": "big-model"})
+    assert item["model"] == "big-model"   # stored before the move
+    seen = {}
+    real = grove_mod.agent_command
+    def spy(kind_, model, *a, **k):
+        seen["model"] = model
+        return real(kind_, model, *a, **k)
+    monkeypatch.setattr(grove_mod, "agent_command", spy)
+    sweep(grove_mod, now=_t.time())
+    assert seen["model"] == "big-model"
+    (item,) = state(grove_mod).values()
+    assert item["owner"] == "agy"
+
+
+def test_a_cut_short_desk_move_restarts_in_the_folder_the_session_ran_in(sb, grove_mod, fakes, monkeypatch):
+    import time as _t
+    elsewhere = sb.home / "projects" / "elsewhere"
+    elsewhere.mkdir(parents=True)
+    grove_mod.DESK_ROOT.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", False)
+    fakes.workspaces = [{"workspace_id": "wd", "label": "desk"}]
+    fakes.panes = [{"pane_id": "wd:p1", "workspace_id": "wd", "tab_id": "wd:t1", "agent": "claude", "agent_status": "idle", "cwd": str(elsewhere)},
+                   {"pane_id": "wd:p2", "workspace_id": "wd", "tab_id": "wd:t1", "agent": None, "agent_status": "unknown", "cwd": str(elsewhere)}]
+    configure(sb, failover={"rules": [RULE]})
+    limited(monkeypatch, grove_mod)
+    real = grove_mod._start_switched_agent
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(grove_mod, now=_t.time())
+    monkeypatch.setattr(grove_mod, "_start_switched_agent", real)
+    (item,) = state(grove_mod).values()
+    assert item["folder"] == str(elsewhere)
+    # the old pane is gone, and the shell pane that was beside it now sits elsewhere: only the record knows
+    fakes.panes[:] = [{**p, "cwd": str(grove_mod.DESK_ROOT)} for p in fakes.panes if p["agent"] is None]
+    fakes.calls.clear()
+    sweep(grove_mod, now=_t.time())
+    split = next(c for c in fakes.calls if c[:3] == ("herdr", "pane", "split"))
+    assert split[split.index("--cwd") + 1] == str(elsewhere)
+    assert kind(started(fakes)) == "agy"
+
+
+# --- private files (GH-212) ---
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="no modes on Windows")
+def test_handoff_and_state_files_are_for_the_user_only_from_the_first_byte(sb, grove_mod, worktree_env, monkeypatch):
+    import os, stat
+    seen = []
+    real_open = os.open
+    def spy(path, flags, mode=0o777, **k):
+        if str(path).endswith(".tmp"):
+            seen.append(mode)
+        return real_open(path, flags, mode, **k)
+    monkeypatch.setattr(os, "open", spy)
+    from test_switch import run_switch, git_dir_of
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "ok\n> ")
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "agy")
+    assert 0o600 in seen
+    h = git_dir_of(sb, worktree_env) / "handoff.md"
+    assert stat.S_IMODE(h.stat().st_mode) == 0o600

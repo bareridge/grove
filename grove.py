@@ -5611,9 +5611,11 @@ def write_private(path: Path, text: str) -> None:
     """Written whole and swapped in (a crash leaves the old file or the new), readable by the user only."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # 0600 from the start: never readable, even for a moment
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
     try:
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, 0o600)   # a leftover .tmp from a crash keeps its old mode otherwise
     except OSError:
         pass
     os.replace(tmp, path)
@@ -5805,7 +5807,7 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
         "2. Continue the Desk session from where the previous agent left off without asking the user to repeat themselves.\n"
         + carry_on_rules(folder)
     )
-    handoff_path.write_text("\n\n".join(handoff_parts).rstrip() + "\n", encoding="utf-8")
+    write_private(handoff_path, "\n\n".join(handoff_parts).rstrip() + "\n")   # it holds the state file's text: for the user only
     try:
         (ddir / "agent").write_text(to_kind + "\n", encoding="utf-8")
     except OSError:
@@ -5875,7 +5877,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
                defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual",
-               resume_session: str | None = None, reuse_handoff: bool = False) -> dict:
+               resume_session: str | None = None, reuse_handoff: bool = False, folder: str | None = None) -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account).
     verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
     continue cancelled, before the new one starts, and its pane checked gone after; when
@@ -5883,7 +5885,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
     ("manual", or None when the caller records it, as failover does). resume_session (failover's hand-back): the
     Claude Code session to bring back, when the new agent is claude and its transcript is there; else a fresh one.
     reuse_handoff (failover finishing a move that was cut short): the handoff the cut-short move wrote is kept, not
-    rewritten from a pane that is gone."""
+    rewritten from a pane that is gone. folder (a Desk session's, recorded before the move): where the new agent starts when
+    the old pane, which would say, is gone."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5929,7 +5932,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         old = agents[-1]
 
     # The new agent starts where the old one ran: a Desk session may run in any folder, and its instructions and memory go with it.
-    where = next((Path(c) for c in (old or {}).get("cwds") or [] if kind == "desk" and Path(c).is_dir()), path)
+    where = next((Path(c) for c in [*((old or {}).get("cwds") or []), folder or ""] if kind == "desk" and c and Path(c).is_dir()), path)
     mine = bool(old) and old["pane_id"] == os.environ.get("HERDR_PANE_ID")
     if mine and verify_stopped:
         raise Fail("The agent to fail over is the one running this command: run grove failover outside it, so it can be confirmed stopped.")
@@ -5981,10 +5984,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
     if kind == "worktree":
         handoff_path = worktree_handoff_path(path)
         if not (reuse_handoff and handoff_path.is_file()):
-            handoff_path.write_text(
-                render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
-                encoding="utf-8",
-            )
+            write_private(handoff_path, render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript))
         prompt = f"Read {handoff_path} and continue from where the previous agent left off." + state_prompt()
     else:
         if reuse_handoff and (desk_state_dir() / "handoff.md").is_file():
@@ -6316,6 +6316,12 @@ def failover_out_panes(spaces: list[dict], panes: list[dict], repo: str | None, 
     return [p["pane_id"] for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None)]
 
 
+def failover_folder(spaces: list[dict], panes: list[dict], path: Path, agent: str) -> str | None:
+    """Where a Desk session's agent runs (its pane's folder), to start its successor there even when the pane is gone."""
+    ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == "desk"}
+    return next((c for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None) for c in p.get("cwds") or [] if Path(c).is_dir()), None)
+
+
 def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> str:
     """The tail of the panes running agent in a worktree's (or the Desk's) workspace."""
     label = herdr_label(repo, path.name) if repo else "desk"
@@ -6345,7 +6351,8 @@ def failover_revive(item: dict, agent: str, back: bool, wait: float, now: float)
         if not handoff.is_file() or not 0 <= now - handoff.stat().st_mtime <= FAILOVER_REVIVE_WITHIN:
             return False
         switch_one(item["kind"], item["repo"], path, agent, asked_account=None if back else item.get("account"), yes=True, wait=wait,
-                   log=None, reuse_handoff=True, resume_session=item.get("session") if back else None)
+                   log=None, reuse_handoff=True, resume_session=item.get("session") if back else None,
+                   model=None if back else item.get("model"), folder=item.get("folder"))
         return True
     except (Fail, HerdrError, OSError) as e:
         warn(f"  {failover_label(item)}: could not restart {agent}: {e}")
@@ -6492,6 +6499,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                           "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"], "afterSet": rule["afterSet"],
                           "handBack": rule["handBack"], "notify": rule["notify"], "account": account, "resetsAt": resets,
                           "session": failover_session(spaces, panes, c_repo, c_path, rule["from"]),
+                          "model": rule.get("model"), "folder": failover_folder(spaces, panes, c_path, rule["from"]) if c_kind == "desk" else None,
                           "fromAccount": ((account_for_path(c_path) or {}).get("name") or "default") if c_kind == "worktree" and accounts_config() else None,
                           "outPane": failover_out_panes(spaces, panes, c_repo, c_path, rule["from"])}
             persist()
@@ -6562,6 +6570,33 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
     return res
 
 
+class _Survivor:
+    """A stream that goes quiet when its reader is gone (a sweep started by a bridge that has since exited, its output pipe
+    closed): a message nobody reads must never stop a move halfway, nor make a started agent look like a failed start."""
+    def __init__(self, stream):
+        self._s = stream
+
+    def _guard(self, name, *a):
+        if self._s is not None:
+            try:
+                return getattr(self._s, name)(*a)
+            except (BrokenPipeError, OSError, ValueError):
+                self._s = None
+        return 0 if name == "write" else None
+
+    def write(self, text):
+        return self._guard("write", text)
+
+    def flush(self):
+        return self._guard("flush")
+
+    def isatty(self):
+        return bool(self._s and getattr(self._s, "isatty", lambda: False)())
+
+    def __getattr__(self, name):
+        return getattr(self._s, name) if self._s is not None else (lambda *a, **k: None)
+
+
 class SweepBusy(Exception):
     """Another sweep holds the lock: this one does not run (never two at once)."""
 
@@ -6622,6 +6657,17 @@ def cmd_failover(a) -> None:
         for e in log[-10:]:
             note(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['at']))} {e['event']} {e.get('target', '')}")
         return
+    if not a.dry_run:
+        out, err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Survivor(out), _Survivor(err)
+        try:
+            return cmd_failover_sweeps(a)
+        finally:
+            sys.stdout, sys.stderr = out, err
+    return cmd_failover_sweeps(a)
+
+
+def cmd_failover_sweeps(a) -> None:
     if not failover_rules():
         raise Fail(f'{CONFIG_PATH} has no "failover": add {{"failover": {{"rules": [{{"from": "claude", "to": "agy"}}]}}}} to turn it on.')
     interval = max(5.0, a.interval)
