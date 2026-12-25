@@ -137,6 +137,13 @@ function Install-GroveTool($EngineDir) {
     if ($h.Others.Count -gt 0) {
         Die ("These are running from grove's own environment, and Windows cannot replace it while they run:`n" + (Show-Procs $h.Others) + "`nClose them and run this again. Nothing was stopped and nothing was changed.")
     }
+    $up = @{}; $q = $PID
+    $procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+    while ($q -and -not $up.ContainsKey($q)) { $up[$q] = $true; $row = $procs | Where-Object { $_.ProcessId -eq $q } | Select-Object -First 1; if ($row) { $q = $row.ParentProcessId } else { $q = $null } }
+    $above = @($h.Bridge | Where-Object { $up.ContainsKey($_.ProcessId) })
+    if ($above.Count -gt 0) {
+        Die ("This shell was started by the bridge service, and stopping the bridge would stop this installer with it:`n" + (Show-Procs $above) + "`nRun this again from a terminal the bridge did not start. Nothing was stopped and nothing was changed.")
+    }
     if ($h.Bridge.Count -gt 0) {
         Say "Stopping the bridge service for the reinstall"
         $script:BridgeStopped = $true
@@ -154,6 +161,18 @@ function Install-GroveTool($EngineDir) {
             Die ("Could not stop the bridge service; still running:`n" + (Show-Procs ($h.Bridge + $h.Others)) + "`n$hint Nothing was changed.")
         }
     }
+    if ((Test-Path $envDir) -and (Test-Path $backup)) {   # an earlier run died while installing: keep whichever one works
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 1
+        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null } catch { }
+        $works = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = "Stop"
+        if (-not $works) {
+            Remove-Item -Recurse -Force $envDir -ErrorAction SilentlyContinue
+            if (Test-Path $envDir) { Die "$envDir (left by an earlier run) does not work and cannot be removed: remove it by hand and run this again. Nothing was changed." }
+            Rename-Item $backup $envDir
+        }
+    }
     if (Test-Path $backup) { Remove-Item -Recurse -Force $backup -ErrorAction SilentlyContinue }
     if (Test-Path $backup) { Die "$backup (left by an earlier run) cannot be removed: remove it by hand and run this again. Nothing was changed." }
     try { Rename-Item $envDir $backup -ErrorAction Stop }
@@ -165,7 +184,8 @@ function Install-GroveTool($EngineDir) {
         & uv @uvArgs
         if ($LASTEXITCODE -ne 0) { continue }
         $ErrorActionPreference = "Continue"
-        & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null
+        $global:LASTEXITCODE = 1   # a python that cannot start leaves it as it was: not a pass
+        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null } catch { }
         $good = ($LASTEXITCODE -eq 0)
         $ErrorActionPreference = "Stop"
         if ($good) { $ok = $true; break }

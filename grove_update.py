@@ -543,6 +543,12 @@ def _swap_prepare(g, engine_dir: Path, state: dict) -> dict:
             "These are running from grove's own environment, and Windows cannot replace it while they run:\n"
             f"{lines}\nClose them and run `grove update` again. Nothing was stopped and nothing was changed."
         )
+    if plan["bridge_above"]:
+        raise g.Fail(
+            "This command was started by the bridge service (" + ws.describe(plan["bridge_above"][0]) + "), and stopping "
+            "the bridge for the reinstall would stop this command with it. Run `grove update` from a terminal the bridge "
+            "did not start (open a new one on the machine). Nothing was stopped and nothing was changed."
+        )
     if plan["bridge"]:
         g.step("Stopping the bridge service for the reinstall")
         state["restart_bridge"] = True
@@ -554,7 +560,7 @@ def _swap_prepare(g, engine_dir: Path, state: dict) -> dict:
     return {"uv": uv, "base": base, "env": env_dir, "bin": bin_dir, "self_chain": plan["mine"]}
 
 
-def _swap_hand_over(g, engine_dir: Path, swap: dict, state: dict, new_sha: str, reasons: list[str]) -> str:
+def _swap_hand_over(g, engine_dir: Path, swap: dict, state: dict, new_sha: str, reasons: list[str], restore_sha: str = "") -> str:
     """Start the helper that replaces the environment once this command has exited; returns what to tell the person."""
     ws = g.sibling_module("grove_winswap")
     log = Path(g.STATE_DIR) / "engine-update.log"
@@ -567,7 +573,7 @@ def _swap_hand_over(g, engine_dir: Path, swap: dict, state: dict, new_sha: str, 
     ws.spawn_helper({
         "python": swap["base"], "env": swap["env"], "uv": uv_cmd, "cwd": str(engine_dir),
         "verify": [sys.executable, grove_py, "--version"], "setup": [sys.executable, grove_py, "setup", "install"],
-        "wait_pids": swap["self_chain"], "log": str(log), "to_sha": new_sha,
+        "wait_pids": swap["self_chain"], "log": str(log), "to_sha": new_sha, "restore_sha": restore_sha,
         "pending": str(pending) if pending.is_file() else "", "restart_bridge": bool(state.get("restart_bridge")),
     })
     state["handed_off"] = True
@@ -641,6 +647,7 @@ def _main(g, a, state: dict) -> int:
         raise g.Fail(f"Release tag {target_tag} on origin ({remote_tags[target_tag][:7]}) did not match fetched tag.")
 
     swap: dict | None = None
+    restore_sha = ""
     pending = _read_pending(g, engine_dir)
     real_engine = os.path.realpath(engine_dir)
 
@@ -683,6 +690,7 @@ def _main(g, a, state: dict) -> int:
             orig_sha = old_sha
             orig_rel = old_rel
         reinstall_reasons = needs_reinstall(g, engine_dir, installed_sha, new_sha)
+        restore_sha = installed_sha
         if reinstall_reasons and _swap_capable():
             swap = _swap_prepare(g, engine_dir, state)
 
@@ -696,7 +704,7 @@ def _main(g, a, state: dict) -> int:
             "from_sha": orig_sha,
             "from_rel": orig_rel,
             "installed_sha": installed_sha,
-            "to_sha": new_sha,
+            "to_sha": new_sha, "restore_sha": restore_sha,
             "to_tag": target_tag,
             "reinstall": bool(reinstall_reasons),
             "reinstall_reasons": reinstall_reasons,
@@ -708,28 +716,28 @@ def _main(g, a, state: dict) -> int:
 
     handed_off = False
     if reinstall_reasons and swap:
-        handed_off = _swap_hand_over(g, engine_dir, swap, state, new_sha, reinstall_reasons)
+        handed_off = _swap_hand_over(g, engine_dir, swap, state, new_sha, reinstall_reasons, restore_sha)
     elif reinstall_reasons:
-            g.step("Reinstalling grove command (" + ", ".join(reinstall_reasons[:3]) + ")")
-            uv = shutil.which("uv")
-            if not uv:
-                raise g.Fail(
-                    f"uv is not on PATH, so grove could not reinstall itself. Run:\n  {_reinstall_display(engine_dir)}"
-                )
-            cmd = [uv, *_reinstall_cmd(engine_dir)[1:]]
-            ri_r = subprocess.run(cmd, cwd=engine_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace")
-            if ri_r.returncode != 0:
-                msg = (ri_r.stderr or ri_r.stdout).strip()
-                raise g.Fail(
-                    f"Reinstall failed: {msg}\nRun manually:\n  {_reinstall_display(engine_dir)}"
-                )
-            if pending_data is not None:
-                pending_data["installed_sha"] = new_sha
-                pending_data["reinstall"] = False
-                pending_data["reinstall_reasons"] = []
-                _write_pending(g, engine_dir, pending_data)
-            g.ok("Reinstalled grove command.")
+        g.step("Reinstalling grove command (" + ", ".join(reinstall_reasons[:3]) + ")")
+        uv = shutil.which("uv")
+        if not uv:
+            raise g.Fail(
+                f"uv is not on PATH, so grove could not reinstall itself. Run:\n  {_reinstall_display(engine_dir)}"
+            )
+        cmd = [uv, *_reinstall_cmd(engine_dir)[1:]]
+        ri_r = subprocess.run(cmd, cwd=engine_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+        if ri_r.returncode != 0:
+            msg = (ri_r.stderr or ri_r.stdout).strip()
+            raise g.Fail(
+                f"Reinstall failed: {msg}\nRun manually:\n  {_reinstall_display(engine_dir)}"
+            )
+        if pending_data is not None:
+            pending_data["installed_sha"] = new_sha
+            pending_data["reinstall"] = False
+            pending_data["reinstall_reasons"] = []
+            _write_pending(g, engine_dir, pending_data)
+        g.ok("Reinstalled grove command.")
 
     if need_setup and not handed_off:
         g.step("Running grove setup install")

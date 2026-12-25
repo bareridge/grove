@@ -72,8 +72,10 @@ def classify(procs: list[dict], env_dir: str, shims: list[str], self_pid: int, t
     mine, pid, seen = set(), self_pid, set()
     while pid in by_pid and pid not in seen:
         seen.add(pid)
-        if pid == self_pid or pid in locked:
-            mine.add(pid)
+        if pid == self_pid or (pid in locked and re.search(r"\bupdate\b", by_pid[pid]["cmd"])):
+            mine.add(pid)   # this command and what launched it (grove.exe, the venv's python launcher): they exit first
+        else:
+            break           # anything above that, a `grove tui` that ran this, is the person's
         pid = by_pid[pid]["ppid"]
     rest = locked - mine
     bridge = {i for i in rest if task_installed and BRIDGE_RE.search(by_pid[i]["cmd"])}
@@ -84,7 +86,13 @@ def classify(procs: list[dict], env_dir: str, shims: list[str], self_pid: int, t
             if by_pid[i]["ppid"] in bridge:
                 bridge.add(i)
                 grew = True
-    return {"mine": sorted(mine), "bridge": [by_pid[i] for i in sorted(bridge)],
+    above, pid, seen = [], by_pid.get(self_pid, {}).get("ppid"), set()
+    while pid in by_pid and pid not in seen:   # a bridge above this command (it started the shell or agent we run in)
+        seen.add(pid)
+        if pid in bridge:
+            above.append(by_pid[pid])
+        pid = by_pid[pid]["ppid"]
+    return {"mine": sorted(mine), "bridge": [by_pid[i] for i in sorted(bridge)], "bridge_above": above,
             "others": [by_pid[i] for i in sorted(rest - bridge)]}
 
 
@@ -181,8 +189,12 @@ def _rmtree(path: Path, tries: int = 10) -> bool:
 
 
 def _run(cmd: list[str], log: _Log, cwd: str | None = None) -> int:
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       stdin=subprocess.DEVNULL)
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL)
+    except OSError as e:  # a program that cannot start (missing, blocked) is a failed step, not a crash
+        log(f"$ {' '.join(cmd)}  -> could not run: {e}")
+        return 127
     tail = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.strip()][-12:]
     log(f"$ {' '.join(cmd)}  -> exit {r.returncode}" + "".join(f"\n    {ln}" for ln in tail))
     return r.returncode
@@ -200,6 +212,24 @@ def _settle_pending(job: dict, log: _Log) -> None:
         log(f"could not update the pending record {path}: {e}")
 
 
+def _put_back(env: Path, backup: Path, job: dict, log: _Log) -> None:
+    """The old environment (and the engine checkout it was built for) back in place of whatever is there."""
+    try:
+        if env.exists() and not _rmtree(env):
+            log(f"COULD NOT PUT BACK: {env} cannot be removed; the old environment is {backup}: rename it to {env} by hand")
+            return
+        os.rename(backup, env)
+        log("the old environment is back")
+    except OSError as e:
+        log(f"COULD NOT PUT BACK {backup}: {e}; rename it to {env} by hand")
+        return
+    sha = job.get("restore_sha")
+    if sha and _run(["git", "checkout", "--detach", sha], log, cwd=job.get("cwd")) == 0:
+        log(f"the engine is back at {sha[:7]}")
+        if job.get("pending") and Path(job["pending"]).exists():
+            Path(job["pending"]).unlink()
+
+
 def run_job(job: dict, restart=start_bridge) -> bool:
     """The swap. True when the new environment is in place (setup install is then tried: its failure leaves
     the pending record for the next grove update, it does not undo the install)."""
@@ -214,6 +244,18 @@ def run_job(job: dict, restart=start_bridge) -> bool:
         deadline = time.time() + job.get("wait", 180)
         while any(_alive(p) for p in job.get("wait_pids", [])) and time.time() < deadline:
             time.sleep(0.5)
+        if any(_alive(p) for p in job.get("wait_pids", [])):
+            log("FAILED: grove update did not exit in time; nothing was changed, the old version keeps working")
+            return False
+        if env.exists() and backup.exists():  # an earlier run died while installing: keep whichever one works
+            if _run(job["verify"], log, cwd=job.get("cwd")) == 0:
+                log("the environment an earlier run built works: the one it moved aside is not needed")
+            else:
+                log("the environment an earlier run was building does not work: putting the old one back")
+                if not _rmtree(env):
+                    log(f"FAILED: {env} cannot be removed; nothing was changed")
+                    return False
+                os.rename(backup, env)
         if backup.exists() and not _rmtree(backup):
             log(f"FAILED: {backup} from an earlier run cannot be removed; nothing was changed")
             return False
@@ -235,9 +277,8 @@ def run_job(job: dict, restart=start_bridge) -> bool:
                 ok = True
                 break
         if not ok:
-            _rmtree(env)
-            os.rename(backup, env)
-            log("FAILED: the new environment did not install or did not run; the old one is back and works. "
+            _put_back(env, backup, job, log)
+            log("FAILED: the new environment did not install or did not run; the old one is back. "
                 "Fix what the lines above show and run `grove update` again.")
             return False
         swapped = True
@@ -253,12 +294,8 @@ def run_job(job: dict, restart=start_bridge) -> bool:
         return True
     except Exception as e:  # noqa: BLE001  whatever happens, the old version must come back
         log(f"FAILED: {type(e).__name__}: {e}")
-        if not swapped and not env.exists() and backup.exists():
-            try:
-                os.rename(backup, env)
-                log("the old environment is back")
-            except OSError as e2:
-                log(f"COULD NOT PUT BACK {backup}: {e2}; rename it to {env} by hand")
+        if not swapped and backup.exists():
+            _put_back(env, backup, job, log)
         return swapped
     finally:
         if job.get("restart_bridge"):
@@ -269,7 +306,9 @@ def run_job(job: dict, restart=start_bridge) -> bool:
 
 def main(argv: list[str]) -> int:
     job = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-    return 0 if run_job(job) else 1
+    ok = run_job(job)
+    shutil.rmtree(Path(argv[1]).parent, ignore_errors=True)  # this helper's own copy
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

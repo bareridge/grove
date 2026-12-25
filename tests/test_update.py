@@ -741,3 +741,73 @@ def test_classify_names_what_blocks_and_spares_this_command():
     # no service set up: a bridge run by hand is the person's
     plan = ws.classify(procs, env, ["C:\\bin\\grove.exe"], 11, False)
     assert [p["pid"] for p in plan["others"]] == [20, 21, 30]
+
+
+def test_swap_a_verify_that_cannot_start_is_a_failure_and_the_old_environment_comes_back(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path)
+    job["verify"] = [str(tmp_path / "no-such-python")]
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert not Path(str(env) + ".old").exists()
+
+
+def test_swap_keeps_the_working_one_of_a_half_built_environment_and_an_old_one(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    # an earlier run died during uv: a half-built env beside the good one it moved aside
+    os.rename(env, str(env) + ".old")
+    (env / "half").mkdir(parents=True)
+    ok = tmp_path / "ok.py"
+    ok.write_text(f"import sys, pathlib; sys.exit(0 if (pathlib.Path({str(env)!r}) / 'Scripts' / 'marker').exists() else 3)\n", encoding="utf-8")
+    assert not ws.run_job(job, restart=lambda: (True, ""))  # uv fails again
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert not (env / "half").exists()
+
+
+def test_swap_puts_the_engine_back_at_the_release_the_old_environment_was_built_for(tmp_path):
+    ws = _winswap()
+    repo = tmp_path / "engine"
+    repo.mkdir()
+    for cmd in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "one"]):
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    old = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "two"], cwd=repo, check=True)
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    job.update(cwd=str(repo), restore_sha=old)
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip() == old
+    assert not Path(job["pending"]).exists()  # nothing half-done to resume
+
+
+def test_classify_does_not_treat_a_tui_that_started_the_update_as_this_command():
+    ws = _winswap()
+    env = "C:\\t\\grove"
+    P = lambda pid, ppid, name, exe, cmd="": {"pid": pid, "ppid": ppid, "name": name, "exe": exe, "cmd": cmd}
+    procs = [P(40, 1, "python.exe", env + "\\Scripts\\python.exe", "python grove.py tui"),
+             P(41, 40, "grove.exe", "C:\\bin\\grove.exe", "grove update"),
+             P(42, 41, "python.exe", env + "\\Scripts\\python.exe", "python grove.py update")]
+    plan = ws.classify(procs, env, ["C:\\bin\\grove.exe"], 42, False)
+    assert plan["mine"] == [41, 42]
+    assert [p["pid"] for p in plan["others"]] == [40]
+
+
+def test_classify_reports_a_bridge_that_started_this_command():
+    ws = _winswap()
+    env = "C:\\t\\grove"
+    P = lambda pid, ppid, name, exe, cmd="": {"pid": pid, "ppid": ppid, "name": name, "exe": exe, "cmd": cmd}
+    procs = [P(50, 1, "python.exe", env + "\\Scripts\\python.exe", "python grove.py bridge run"),
+             P(51, 50, "pwsh.exe", "C:\\pwsh.exe", "pwsh"),
+             P(52, 51, "python.exe", env + "\\Scripts\\python.exe", "python grove.py update")]
+    plan = ws.classify(procs, env, [], 52, True)
+    assert [p["pid"] for p in plan["bridge_above"]] == [50]
+    assert ws.classify(procs, env, [], 52, False)["bridge_above"] == []
+
+
+def test_swap_gives_up_with_nothing_changed_when_grove_update_does_not_exit(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path)
+    job.update(wait_pids=[os.getpid()], wait=1)
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
+    assert "nothing was changed" in Path(job["log"]).read_text(encoding="utf-8")

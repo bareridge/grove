@@ -19,7 +19,6 @@ function Check($ok, $what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $scr
 function Last($x) { ($x | Out-String).Trim() -split "`r?`n" | Select-Object -Last 1 }
 function Grove-Works { $o = grove --version 2>&1; return ($LASTEXITCODE -eq 0), (Last $o) }
 function Start-HandBridge { Start-Process grove -ArgumentList "bridge", "run" -WindowStyle Hidden; Start-Sleep 25 }
-function Bridge-Up { $o = (grove bridge status 2>&1 | Out-String); return ($o -match "(?i)running|healthy|ok|up") -and ($LASTEXITCODE -eq 0) }
 function Stop-All { schtasks /End /TN grove-bridge 2>&1 | Out-Null
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "bridge.? .?run|bridge/main.ts|time.sleep\(900\)" -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep 2 }
 
@@ -56,7 +55,6 @@ $works, $v = Grove-Works; "FROM installed: $v"; if (-not $works) { "cannot insta
 if ($Way -notmatch "no-bridge") { grove bridge setup --allow someone@example.com 2>&1 | Select-Object -Last 2; Start-HandBridge; "bridge: $(Last (grove bridge status 2>&1))" }
 $envDir = Join-Path (uv tool dir | Select-Object -First 1) "grove"
 $envPython = Join-Path $envDir "Scripts\python.exe"
-$tool = "$env:USERPROFILE\.local\bin\grove.exe"
 $installer = "$env:GITHUB_WORKSPACE\install.ps1"
 $ps5 = { param($a) powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Pack file:///C:/packs/my-pack.git -Dev C:\dev -EngineUrl $Origin -NoClaude 2>&1 }
 $gitLog = "$env:USERPROFILE\.grove\engine-update.log"; Remove-Item $gitLog -ErrorAction SilentlyContinue
@@ -109,6 +107,9 @@ switch ($Way) {
         Wait-Helper
         $works, $v = Grove-Works; Check $works "the old grove works after the failed reinstall: $v"
         Check ((Get-Content $gitLog -Raw) -match "FAILED") "the log says it failed"
+        Check ((Get-Content $gitLog -Raw) -match "the old environment is back") "the log says the old environment is back"
+        Check ((Get-Content $gitLog -Raw) -match "the bridge service is started again|could not start the bridge service") "the helper tried to start the bridge service again"
+        Check ((git -C grove describe --tags --exact-match) -match "edge.900") "the engine is back at the old release"
         Check (-not (Test-Path "$envDir.old")) "no environment is left aside"
       }
       default {
