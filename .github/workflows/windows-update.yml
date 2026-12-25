@@ -1,0 +1,32 @@
+# GH-223: the real upgrade on Windows, with the bridge service running (the thing a stable user does first).
+# One job per way; see .github/scripts/windows-update.ps1.
+name: windows update
+on:
+  pull_request:
+    paths: ["grove_update.py", "grove_winswap.py", "install.ps1", ".github/scripts/windows-update.ps1", ".github/workflows/windows-update.yml", "pyproject.toml", "constraints.txt"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-update:
+    name: ${{ matrix.way }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [installer, installer-repair, installer-blocked, update, update-no-bridge, update-blocked, update-rolls-back]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - uses: astral-sh/setup-uv@v6
+      - name: ${{ matrix.way }}
+        shell: pwsh
+        run: ./.github/scripts/windows-update.ps1 -Way ${{ matrix.way }}
