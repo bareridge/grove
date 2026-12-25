@@ -2083,7 +2083,8 @@ OK = {"__typename": "CheckRun", "name": "lint", "conclusion": "SUCCESS"}
 
 
 def test_a_cancelled_job_that_ran_no_step_is_not_run_not_failed(grove_mod, monkeypatch):
-    jobs = {"/actions/jobs/777": {"steps": []}, "/actions/jobs/778": {"steps": [{"name": "Set up job", "conclusion": "success"}]}}
+    # 777 is the real job that never started (run 51703164116, attempt 1) as the jobs API returned it
+    jobs = {"/actions/jobs/777": {"id": 159833883088, "status": "completed", "conclusion": "cancelled", "runner_id": None, "runner_name": "", "steps": []}, "/actions/jobs/778": {"steps": [{"name": "Set up job", "conclusion": "success"}]}}
     monkeypatch.setattr(grove_mod, "gh_json", lambda args, cwd=None: (jobs[args[1][args[1].index("/actions"):]], ""))
     rollup = [OK, dict(NOT_RUN), dict(RAN)]
     grove_mod.mark_not_run("o/r", rollup)
