@@ -162,8 +162,9 @@ def test_desk_switch_writes_state_and_handoff_and_carries_session(sb, repo, grov
     ddir = sb.home / ".grove" / "desk"
     state_md = ddir / "state.md"
     handoff_md = ddir / "handoff.md"
-    assert state_md.is_file() and handoff_md.is_file()
-    assert "2026-12-24-queue.md" in state_md.read_text(encoding="utf-8")
+    assert handoff_md.is_file()
+    assert not state_md.exists()   # state.md is the agent's: grove writes only handoff.md
+    assert "2026-12-24-queue.md" in handoff_md.read_text(encoding="utf-8")
     assert "Desk summary ready." in handoff_md.read_text(encoding="utf-8")
     assert ("herdr", "pane", "send-keys", "wd:p1", "Escape") in fakes.calls
     assert ("herdr", "pane", "close", "wd:p1") in fakes.calls

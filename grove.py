@@ -4665,7 +4665,7 @@ def write_grove_brief(name: str, text: str) -> Path:
 
 
 def brief_prompt(path: Path) -> str:
-    return f"Read your brief at {path} and follow it."
+    return f"Read your brief at {path} and follow it." + state_prompt()
 
 
 def no_code_brief(repo: str, key: str, folder: str, notes_rel: str, tracker: dict, moved: bool, direct: bool,
@@ -5602,6 +5602,91 @@ def worktree_handoff_path(path: Path) -> Path:
     return Path(gitdir) / "handoff.md"
 
 
+def state_file_path(kind: str, path: Path) -> Path:
+    """The state file the agent that has the work keeps: <worktree git dir>/state.md, ~/.grove/desk/state.md for the Desk."""
+    return desk_state_dir() / "state.md" if kind == "desk" else worktree_handoff_path(path).with_name("state.md")
+
+
+def write_private(path: Path, text: str) -> None:
+    """Written whole and swapped in (a crash leaves the old file or the new), readable by the user only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def age_text(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    for unit, n in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= n:
+            return f"{seconds // n} {unit}{'s' if seconds // n != 1 else ''}"
+    return "under a minute"
+
+
+def state_section(kind: str, folder: Path, transcript: Path | None, now: float | None = None) -> str:
+    """The handoff's first section: the agent's state.md as it is, how old it is, and whether the work moved on after it
+    (a later commit or message): then the new agent checks it against git before acting."""
+    now = time.time() if now is None else now
+    try:
+        p = state_file_path(kind, folder)
+        text = p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+        written = p.stat().st_mtime if text else None
+    except (OSError, Fail):
+        text, written = "", None
+    if not text:
+        return ("## State\n\nThe previous agent kept no state file, so nothing here says what it decided or planned: "
+                "rely on the sections below, and ask the user when a decision is unclear.")
+    seen = []
+    last_commit = None
+    if kind != "desk":
+        out = git_out("log", "-1", "--format=%ct", cwd=folder)
+        last_commit = float(out) if out and out.strip().isdigit() else None
+        if last_commit:
+            seen.append(f"last commit {age_text(now - last_commit)} ago")
+    last_msg = None
+    try:
+        last_msg = transcript.stat().st_mtime if transcript else None
+    except OSError:
+        pass
+    if last_msg:
+        seen.append(f"last message {age_text(now - last_msg)} ago")
+    stale = any(t and t > written for t in (last_commit, last_msg))
+    line = f"State written {age_text(now - written)} ago" + (f" ({', '.join(seen)})" if seen else "") + "."
+    if stale:
+        line += " The work moved on after it was written: check it against git before acting."
+    return f"## State (kept by the previous agent)\n\n{line}\n\n{text}"
+
+
+STATE_PROMPT = ("Keep your state file current: `grove state set` replaces it from stdin (the whole text), `grove state show` reads it. It holds the goal, "
+                "the user's decisions and limits in their own words, what is done, what runs now, the next step, what must not be touched, "
+                "open questions; update it after a decision, a finished step and before a long wait. Never put a secret in it.")
+
+
+def state_prompt() -> str:
+    """STATE_PROMPT while config.json has "failover", else nothing: grove tells no agent about it for a user without failover."""
+    return (" " + STATE_PROMPT) if config_data().get("failover") is not None else ""
+
+
+def cmd_state(a) -> None:
+    """grove state [show|path|set] [--target <worktree|desk>]: the state file the agent that has the work keeps up to date."""
+    kind, _, path = resolve_switch_target(a.target)
+    p = state_file_path(kind, path)
+    if a.action == "path":
+        print(p)
+    elif a.action == "set":
+        text = sys.stdin.read()
+        if not text.strip():
+            raise Fail("grove state set: the text is empty; not replacing the state file.")
+        write_private(p, text.rstrip() + "\n")
+        ok(f"State written to {p}.")
+    else:
+        print(p.read_text(encoding="utf-8") if p.is_file() else f"(no state file yet: {p})", end="")
+
+
 def instruction_files(folder: Path) -> list[Path]:
     """The instruction files that exist for an agent working in folder: its CLAUDE.md and AGENTS.md, and the user's global
     CLAUDE.md. The next provider may not load them by itself, so the handoff names them."""
@@ -5649,6 +5734,7 @@ def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kin
     sections = [
         f"# Handoff: {path.name} ({repo})\n\n"
         f"- From: {from_name}\n- To: {to_name}{acct_line}\n- Branch: {branch} (base: {target})\n- Updated: {now}",
+        state_section("worktree", path, transcript),
         f"## Issue & PR state\n\n{worktree_issue_pr_state(repo, path, branch)}",
         f"## Git status\n\n{status_block}",
         f"## Recent commits\n\n{commits_block}{edited_block}",
@@ -5671,22 +5757,14 @@ def render_worktree_handoff(repo: str, path: Path, from_kind: str | None, to_kin
 def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None,
                        conv: dict | None, screen: str, budget: int,
                        transcript: Path | None = None, folder: Path | None = None) -> tuple[Path, Path]:
-    """Write ~/.grove/desk/state.md and ~/.grove/desk/handoff.md for a Desk session."""
+    """Write ~/.grove/desk/handoff.md for a Desk session: the agent's state.md first, then what grove found out.
+    state.md itself is the agent's: grove never writes it (grove state)."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ddir = desk_state_dir()
     ddir.mkdir(parents=True, exist_ok=True)
     state_path = ddir / "state.md"
     handoff_path = ddir / "handoff.md"
-
-    existing_notes = ""
-    if state_path.is_file():
-        try:
-            old_text = state_path.read_text(encoding="utf-8", errors="replace")
-            if "## Notes" in old_text:
-                existing_notes = old_text.split("## Notes", 1)[1].strip()
-        except OSError:
-            pass
 
     notes_dir = DESK_ROOT / "notes"
     recent_notes: list[str] = []
@@ -5705,23 +5783,17 @@ def write_desk_handoff(from_kind: str | None, to_kind: str, to_acct: dict | None
     from_name = agent_name_of(from_kind) if from_kind else "previous agent"
     to_name = agent_name_of(to_kind)
     acct_name = to_acct["name"] if to_acct and to_acct.get("name") else "default"
+    folder = folder or DESK_ROOT   # where the session runs: a Desk session may be somewhere else, with its own instructions
 
     qs = open_questions((conv or {}).get("turns") or [])
-    state_parts = [
-        f"# Desk State\n\n- Updated: {now}\n- Active agent: {to_name} ({to_kind})\n- Account: {acct_name}\n- Desk folder: {DESK_ROOT}",
+    handoff_parts = [
+        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Folder: {folder}",
+        state_section("desk", folder, transcript),
         "## Recent desk notes\n\n" + ("\n".join(recent_notes) if recent_notes else "- (none)"),
         "## Open worktrees\n\n" + ("\n".join(open_trees[:30]) if open_trees else "- (none)"),
     ]
     if qs:
-        state_parts.append("## Open questions from last session\n\n" + "\n".join(f"- {q}" for q in qs))
-    if existing_notes:
-        state_parts.append(f"## Notes\n\n{existing_notes}")
-    state_path.write_text("\n\n".join(state_parts).rstrip() + "\n", encoding="utf-8")
-
-    folder = folder or DESK_ROOT   # where the session runs: a Desk session may be somewhere else, with its own instructions
-    handoff_parts = [
-        f"# Desk Handoff\n\n- From: {from_name}\n- To: {to_name}\n- Account: {acct_name}\n- Updated: {now}\n- State: {state_path}\n- Folder: {folder}",
-    ]
+        handoff_parts.append("## Open questions from last session\n\n" + "\n".join(f"- {q}" for q in qs))
     if (conv or {}).get("turns"):
         handoff_parts.append(f"## Session context\n\n{conversation_text(conv, '', from_name, budget, transcript)}")
     if screen.strip():
@@ -5908,10 +5980,10 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
             encoding="utf-8",
         )
-        prompt = f"Read {handoff_path} and continue from where the previous agent left off."
+        prompt = f"Read {handoff_path} and continue from where the previous agent left off." + state_prompt()
     else:
         state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript, folder=where)
-        prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off."
+        prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off." + state_prompt()
 
     target_model = model or (default_model() if to_kind == default_agent() else None)
     mode = worktree_mode(repo, path) if repo else None
@@ -14968,6 +15040,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="say what would move; touch nothing")
     sp.add_argument("--status", action="store_true", help="the open hand-backs and the last failovers (the timeline)")
     sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
+    sp = add("state", cmd_state, "the state file the agent that has the work keeps up to date: show, path, or set (replace it from stdin)")
+    sp.add_argument("action", nargs="?", choices=["show", "path", "set"], default="show")
+    sp.add_argument("--target", metavar="worktree|desk", help="another one than the one this runs in (<repo>/<folder>, path or 'desk')")
     sp = add("timeline", cmd_timeline, "the moves between agents and accounts, one thread per Desk or worktree")
     sp.add_argument("target", nargs="?", metavar="worktree|desk", help="only this one (<repo>/<folder>, unique folder/key, path or 'desk')")
     sp.add_argument("--json", action="store_true", help="as JSON, for the TUI or Bridge")
