@@ -37,7 +37,7 @@ function New-Release($tag, $mutate) {
     git -C $w commit -qam $tag; git -C $w push -q origin "HEAD:refs/heads/ci-$tag"; git -C $w tag $tag; git -C $w push -q origin $tag
 }
 New-Release "v1.2.5-edge.1" { param($w) Add-Content "$w\pyproject.toml" "`n# release check: a changed file makes grove update reinstall`n" }
-New-Release "v1.2.5-edge.2" { param($w) Add-Content "$w\constraints.txt" "`ngrove-release-check-no-such-package==9.9.9`n"; Add-Content "$w\pyproject.toml" "`n# release check`n" }
+New-Release "v1.2.5-edge.2" { param($w) (Get-Content "$w\pyproject.toml" -Raw).Replace('dependencies = ["psutil>=6",', 'dependencies = ["grove-release-check-no-such-package>=9", "psutil>=6",') | Set-Content "$w\pyproject.toml" -NoNewline }
 
 New-Item -ItemType Directory -Force C:\packs, C:\dev | Out-Null
 $pack = "C:\dev\my-pack\main"
