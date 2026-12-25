@@ -85,6 +85,32 @@ describe("the loopback listener", () => {
     expect(seen).toEqual([]);
   });
 
+  test("a client that asks for signed replies gets every line signed, the pending notice too", async () => {
+    const lines: any[] = [];
+    const two = listenLoopback({
+      file: loopbackFile(join(root, "signed", "s.sock")),
+      name: "s",
+      handle: async (text, _c, notify) => (notify({ pending: true, id: "r1" }), { ok: true, value: "answer:" + text }),
+    });
+    try {
+      const i = JSON.parse(readFileSync(loopbackFile(join(root, "signed", "s.sock")), "utf8"));
+      const { sn } = await line(i.port, JSON.stringify({ op: "hello", cn: "dd00dd00dd00dd00" }));
+      const req = JSON.stringify({ op: "read" });
+      const text: string = await new Promise((resolve) => {
+        let buf = "";
+        const c = connect(i.port, "127.0.0.1", () => c.write(JSON.stringify({ sn, mac: mac(i.token, "client", sn, req), req, sign: true }) + "\n"));
+        c.on("data", (d) => (buf += d));
+        c.on("end", () => resolve(buf));
+      });
+      for (const l of text.split("\n").filter(Boolean)) lines.push(JSON.parse(l));
+      expect(lines.length).toBe(2);
+      for (const l of lines) expect(l.mac).toBe(mac(i.token, "reply", sn, l.rep));
+      expect(lines.map((l) => JSON.parse(l.rep))).toEqual([{ pending: true, id: "r1" }, { ok: true, value: "answer:" + req }]);
+    } finally {
+      two.stop();
+    }
+  });
+
   test("restrictToUser leaves a file the user can still read", () => {
     restrictToUser(file);
     expect(JSON.parse(readFileSync(file, "utf8")).port).toBe(info.port);

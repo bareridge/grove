@@ -260,6 +260,8 @@ export function restrictToUser(path: string) {
  *   -> {"op":"hello","cn":"<client nonce>"}   <- {"ok":true,"sn":"<server nonce>","proof":HMAC(token,"server\ncn\nsn")}
  *   -> {"sn","req":"<the request line>","mac":HMAC(token,"client\nsn\nreq")}   <- the request's answer
  * The client checks `proof` before it sends a request; the token itself is never sent; a challenge works once, for 10 s.
+ * A request may add `"sign":true`: every line answered is then `{"rep":"<the line as a string>","mac":HMAC(token,"reply\nsn\nrep")}`, so a
+ * client that cannot afford a forged answer (an approval, a secret) checks it too. Without it the lines are as the Unix socket's.
  */
 export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "log" | "maxLine"> & { file: string }): { stop(): void } {
   const token = randomBytes(32).toString("hex");
@@ -285,7 +287,12 @@ export function listenLoopback(o: Pick<LineSocketOptions, "handle" | "name" | "l
     const sn = typeof m?.sn === "string" ? m.sn : "";
     const valid = open.delete(sn) && typeof m.req === "string" && same(m.mac, mac("client", sn, m.req));
     if (!valid) return refuse("Not authorized: start with hello, and sign the request with the token in the bridge's .tcp file.");
-    return o.handle(m.req, cancelOn, notify);
+    if (m.sign !== true) return o.handle(m.req, cancelOn, notify);
+    const signed = (x: unknown) => {
+      const rep = JSON.stringify(x);
+      return { rep, mac: mac("reply", sn, rep) };
+    };
+    return signed(await o.handle(m.req, cancelOn, (x) => notify(signed(x))));
   };
   mkdirSync(dirname(o.file), { recursive: true, mode: 0o700 });
   chmodSync(dirname(o.file), 0o700);
