@@ -164,7 +164,7 @@ function Install-GroveTool($EngineDir) {
     if ((Test-Path $envDir) -and (Test-Path $backup)) {   # an earlier run died while installing: keep whichever one works
         $ErrorActionPreference = "Continue"
         $global:LASTEXITCODE = 1
-        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null } catch { }
+        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null; if ($LASTEXITCODE -eq 0) { & (Join-Path $envDir "Scripts\python.exe") -c "import psutil, colorama, textual, websockets, pyte, cryptography" | Out-Null } } catch { }
         $works = ($LASTEXITCODE -eq 0)
         $ErrorActionPreference = "Stop"
         if (-not $works) {
@@ -185,7 +185,7 @@ function Install-GroveTool($EngineDir) {
         if ($LASTEXITCODE -ne 0) { continue }
         $ErrorActionPreference = "Continue"
         $global:LASTEXITCODE = 1   # a python that cannot start leaves it as it was: not a pass
-        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null } catch { }
+        try { & (Join-Path $envDir "Scripts\python.exe") (Join-Path $EngineDir "grove.py") --version | Out-Null; if ($LASTEXITCODE -eq 0) { & (Join-Path $envDir "Scripts\python.exe") -c "import psutil, colorama, textual, websockets, pyte, cryptography" | Out-Null } } catch { }
         $good = ($LASTEXITCODE -eq 0)
         $ErrorActionPreference = "Stop"
         if ($good) { $ok = $true; break }
@@ -193,7 +193,7 @@ function Install-GroveTool($EngineDir) {
     if (-not $ok) {
         if (Test-Path $envDir) { Remove-Item -Recurse -Force $envDir -ErrorAction SilentlyContinue }
         Rename-Item $backup $envDir
-        Die "The new grove did not install or did not run: the old one is back and works. Fix what uv printed above and run this again."
+        Die "The new grove did not install or did not run: the old environment is back (the engine checkout stays at the new release). Fix what uv printed above and run this again."
     }
     Remove-Item -Recurse -Force $backup -ErrorAction SilentlyContinue
 }

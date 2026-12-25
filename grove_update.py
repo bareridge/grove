@@ -560,6 +560,16 @@ def _swap_prepare(g, engine_dir: Path, state: dict) -> dict:
     return {"uv": uv, "base": base, "env": env_dir, "bin": bin_dir, "self_chain": plan["mine"]}
 
 
+def _dependency_modules(engine_dir: Path) -> list[str]:
+    """The import names of the engine's dependencies (they equal the distribution names for the ones grove has)."""
+    try:
+        import tomllib
+        deps = tomllib.loads((engine_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+        return [m.group(0).replace("-", "_") for d in deps if (m := re.match(r"[A-Za-z0-9_.-]+", d))]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _swap_hand_over(g, engine_dir: Path, swap: dict, state: dict, new_sha: str, reasons: list[str], restore_sha: str = "") -> str:
     """Start the helper that replaces the environment once this command has exited; returns what to tell the person."""
     ws = g.sibling_module("grove_winswap")
@@ -572,7 +582,7 @@ def _swap_hand_over(g, engine_dir: Path, swap: dict, state: dict, new_sha: str, 
     grove_py = str(engine_dir / "grove.py")
     ws.spawn_helper({
         "python": swap["base"], "env": swap["env"], "uv": uv_cmd, "cwd": str(engine_dir),
-        "verify": [sys.executable, grove_py, "--version"], "setup": [sys.executable, grove_py, "setup", "install"],
+        "verify": [sys.executable, grove_py, "--version"], "imports": _dependency_modules(engine_dir), "setup": [sys.executable, grove_py, "setup", "install"],
         "wait_pids": swap["self_chain"], "log": str(log), "to_sha": new_sha, "restore_sha": restore_sha,
         "pending": str(pending) if pending.is_file() else "", "restart_bridge": bool(state.get("restart_bridge")),
     })
@@ -662,6 +672,7 @@ def _main(g, a, state: dict) -> int:
         if dep_warning and dep_warning not in reinstall_reasons:
             reinstall_reasons.append(dep_warning)
         need_setup = bool(pending_for_here and pending_for_here.get("setup")) or bool(reinstall_reasons)
+        restore_sha = (pending_for_here or {}).get("installed_sha") or ""
         if reinstall_reasons and _swap_capable():
             swap = _swap_prepare(g, engine_dir, state)
         if not reinstall_reasons and not need_setup:

@@ -212,8 +212,25 @@ def _settle_pending(job: dict, log: _Log) -> None:
         log(f"could not update the pending record {path}: {e}")
 
 
+def _verify(job: dict, log: _Log) -> int:
+    """The environment runs grove and has its packages (a venv killed before uv installed them does neither)."""
+    rc = _run(job["verify"], log, cwd=job.get("cwd"))
+    if rc == 0 and job.get("imports"):
+        rc = _run([job["verify"][0], "-c", "import " + ", ".join(job["imports"])], log, cwd=job.get("cwd"))
+    return rc
+
+
+def _restore_engine(job: dict, log: _Log) -> None:
+    """The engine checkout back at the release the old environment was built for."""
+    sha = job.get("restore_sha")
+    if sha and _run(["git", "checkout", "--detach", sha], log, cwd=job.get("cwd")) == 0:
+        log(f"the engine is back at {sha[:7]}")
+        if job.get("pending") and Path(job["pending"]).exists():
+            Path(job["pending"]).unlink()
+
+
 def _put_back(env: Path, backup: Path, job: dict, log: _Log) -> None:
-    """The old environment (and the engine checkout it was built for) back in place of whatever is there."""
+    """The old environment (and the engine it was built for) back in place of whatever is there."""
     try:
         if env.exists() and not _rmtree(env):
             log(f"COULD NOT PUT BACK: {env} cannot be removed; the old environment is {backup}: rename it to {env} by hand")
@@ -223,11 +240,7 @@ def _put_back(env: Path, backup: Path, job: dict, log: _Log) -> None:
     except OSError as e:
         log(f"COULD NOT PUT BACK {backup}: {e}; rename it to {env} by hand")
         return
-    sha = job.get("restore_sha")
-    if sha and _run(["git", "checkout", "--detach", sha], log, cwd=job.get("cwd")) == 0:
-        log(f"the engine is back at {sha[:7]}")
-        if job.get("pending") and Path(job["pending"]).exists():
-            Path(job["pending"]).unlink()
+    _restore_engine(job, log)
 
 
 def run_job(job: dict, restart=start_bridge) -> bool:
@@ -245,10 +258,11 @@ def run_job(job: dict, restart=start_bridge) -> bool:
         while any(_alive(p) for p in job.get("wait_pids", [])) and time.time() < deadline:
             time.sleep(0.5)
         if any(_alive(p) for p in job.get("wait_pids", [])):
-            log("FAILED: grove update did not exit in time; nothing was changed, the old version keeps working")
+            _restore_engine(job, log)
+            log("FAILED: grove update did not exit in time; the install was not touched, the old version keeps working")
             return False
         if env.exists() and backup.exists():  # an earlier run died while installing: keep whichever one works
-            if _run(job["verify"], log, cwd=job.get("cwd")) == 0:
+            if _verify(job, log) == 0:
                 log("the environment an earlier run built works: the one it moved aside is not needed")
             else:
                 log("the environment an earlier run was building does not work: putting the old one back")
@@ -265,7 +279,8 @@ def run_job(job: dict, restart=start_bridge) -> bool:
                 break
             except OSError as e:
                 if time.time() > deadline:
-                    log(f"FAILED: {env} is still in use ({e}); nothing was changed, the old version keeps working")
+                    _restore_engine(job, log)
+                    log(f"FAILED: {env} is still in use ({e}); the install was not touched, the old version keeps working")
                     return False
                 time.sleep(1)
         ok = False
@@ -273,7 +288,7 @@ def run_job(job: dict, restart=start_bridge) -> bool:
             if attempt:
                 time.sleep(3)
             _rmtree(env)
-            if _run(job["uv"], log, cwd=job.get("cwd")) == 0 and _run(job["verify"], log, cwd=job.get("cwd")) == 0:
+            if _run(job["uv"], log, cwd=job.get("cwd")) == 0 and _verify(job, log) == 0:
                 ok = True
                 break
         if not ok:

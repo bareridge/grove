@@ -810,4 +810,15 @@ def test_swap_gives_up_with_nothing_changed_when_grove_update_does_not_exit(tmp_
     job.update(wait_pids=[os.getpid()], wait=1)
     assert not ws.run_job(job, restart=lambda: (True, ""))
     assert (env / "Scripts" / "marker").read_text() == "old"
-    assert "nothing was changed" in Path(job["log"]).read_text(encoding="utf-8")
+    assert "install was not touched" in Path(job["log"]).read_text(encoding="utf-8")
+
+
+def test_swap_a_half_built_environment_without_its_packages_is_not_kept(tmp_path):
+    ws = _winswap()
+    env, job = _swap_job(tmp_path, uv_ok=False)
+    os.rename(env, str(env) + ".old")
+    (env / "Scripts").mkdir(parents=True)   # a venv killed before uv installed anything
+    job["verify"] = [sys.executable, "-c", "pass"]       # it starts
+    job["imports"] = ["grove_no_such_dependency"]        # but lacks its packages
+    assert not ws.run_job(job, restart=lambda: (True, ""))
+    assert (env / "Scripts" / "marker").read_text() == "old"
