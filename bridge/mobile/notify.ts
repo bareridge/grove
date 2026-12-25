@@ -11,6 +11,7 @@
 // - Notifier: runs the reads only while someone has subscribed, batches what the
 //   detector finds, sends each subscription what it asked for, and tells every open
 //   client that asked (the `notices` event) about each batch.
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -536,6 +537,7 @@ export class Notifier {
     if (mem?.v === 1 && Date.now() - (mem.at || 0) < STALE_MS) this.detector.memory = { ...mem, recent: mem.recent ?? {} };
     const kept = await readJson(join(this.o.dir, KEPT_FILE));
     if (Array.isArray(kept)) this.kept = this.trimKept(kept.filter((n) => n && n.kind === "agent" && typeof n.id === "string" && typeof n.at === "number"));
+    this.stopped = false;
     this.loaded = true;
     this.reconsider(false);
   }
@@ -545,6 +547,8 @@ export class Notifier {
     this.stopReads = null;
     if (this.batchTimer) clearTimeout(this.batchTimer);
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.stopped = true;
+    this.flushKeptSync();
   }
 
   /** Someone wants notices: a subscription that isn't quiet, or a client listening to the event. */
@@ -632,6 +636,7 @@ export class Notifier {
     const messages = batch.filter((n) => n.kind === "agent");
     if (messages.length) {
       this.kept = this.trimKept([...this.kept, ...messages]);
+      this.keptRev++;
       void this.saveKept();
     }
     for (const fn of this.streams) fn(batch);
@@ -651,9 +656,35 @@ export class Notifier {
     return this.saving;
   }
   private async writeKept() {
+    if (this.stopped) return; // stop() has written what there was
+    const rev = this.keptRev;
+    const path = join(this.o.dir, KEPT_FILE);
+    const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`;
     try {
       await mkdir(this.o.dir, { recursive: true, mode: 0o700 });
-      await writeJson(join(this.o.dir, KEPT_FILE), this.kept);
+      await writeFile(tmp, JSON.stringify(this.kept), { mode: 0o600 });
+      if (this.stopped) return void unlinkSync(tmp); // not a stale list over the one stop() wrote
+      renameSync(tmp, path); // not awaited: no rename is ever under way while stop() runs, and none is left to finish after it
+      this.savedRev = Math.max(this.savedRev, rev);
+    } catch (e: any) {
+      this.o.log?.(`notify: couldn't save the agent messages: ${e?.message ?? e}`);
+    }
+  }
+
+  private keptRev = 0;
+  private savedRev = 0;
+  private stopped = false;
+
+  /** For stop(): writes the kept list if the last save hasn't put it in place. */
+  private flushKeptSync() {
+    if (this.savedRev >= this.keptRev) return;
+    const path = join(this.o.dir, KEPT_FILE);
+    const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`;
+    try {
+      mkdirSync(this.o.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify(this.kept), { mode: 0o600 });
+      renameSync(tmp, path);
+      this.savedRev = this.keptRev;
     } catch (e: any) {
       this.o.log?.(`notify: couldn't save the agent messages: ${e?.message ?? e}`);
     }
