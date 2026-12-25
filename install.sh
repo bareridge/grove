@@ -83,9 +83,9 @@ if isinstance(e, dict):
 
 # The release to check out, as `grove update` would: the pack's "engine" wins ({"tag"} is
 # held, {"channel": "edge"} is the edge tag at origin/edge's head, else the newest edge
-# tag); otherwise the newest vX.Y.Z, never a -edge pre-release.
+# tag the newest release does not contain); otherwise the newest vX.Y.Z, never a -edge pre-release.
 pick_engine_ref() {  # pick_engine_ref <engine repo> <pack.json>
-  local repo="$1" kind="" val="" head tags t
+  local repo="$1" kind="" val="" head tags t stable
   read -r kind val <<<"$(engine_setting "$2")" || true
   if [ "$kind" = tag ]; then printf '%s\n' "$val"; return 0; fi
   if [ "$kind" = channel ] && [ "$val" = edge ]; then
@@ -96,6 +96,12 @@ pick_engine_ref() {  # pick_engine_ref <engine repo> <pack.json>
         if [ "$(git -C "$repo" rev-parse "$t^{commit}")" = "$head" ]; then printf '%s\n' "$t"; return 0; fi
       done
     fi
+    # No tag at the head: the newest edge tag the newest release does not already contain
+    # (old v1.3.0-edge.* tags sort above v1.2.x-edge.N but predate v1.2.3).
+    stable="$(git -C "$repo" tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+    for t in $tags; do
+      if [ -z "$stable" ] || ! git -C "$repo" merge-base --is-ancestor "$t" "$stable" 2>/dev/null; then printf '%s\n' "$t"; return 0; fi
+    done
     printf '%s\n' "$tags" | head -n1
     return 0
   fi

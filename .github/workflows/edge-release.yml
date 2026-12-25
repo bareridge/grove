@@ -4,7 +4,7 @@ name: Edge release
 # without committing a version bump back to git. The base X.Y.Z comes from
 # package.json (where `edge` keeps X.Y.Z-edge.0), and N is one more than the
 # highest existing vX.Y.Z-edge.* tag for that base (1 for a new X.Y.Z), so it
-# resets when X.Y.Z bumps. Stable releases are release.yml.
+# resets when X.Y.Z bumps, except 1.2.4, which starts at 91 (drop that floor once 1.2.4 is out). Stable releases are release.yml.
 on:
   push:
     branches: [edge]
@@ -37,6 +37,9 @@ jobs:
           base="$(jq -r .version package.json | sed 's/-edge\.[0-9]*$//')"
           last="$(git tag -l "v${base}-edge.*" | sed -n 's/.*-edge\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)"
           build=$(( ${last:-0} + 1 ))
+          # Engines from before GH-149 compare the counter first, so they read v1.2.3-edge.90 as newer
+          # than 1.2.4-edge.1..90 and would stop updating: 1.2.4's counter starts above it (GH-188).
+          if [ "$base" = 1.2.4 ] && [ "$build" -lt 91 ]; then build=91; fi
           version="${base}-edge.${build}"
           py_version="${base}a${build}"
           echo "VERSION=$version" >> "$GITHUB_ENV"

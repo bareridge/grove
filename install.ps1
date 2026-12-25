@@ -25,7 +25,7 @@ function Refresh-Path {
 }
 
 # The release to check out, as `grove update` would: pack.json's "engine" wins ({"tag"} is held,
-# {"channel": "edge"} is the edge tag at origin/edge's head, else the newest edge tag); otherwise
+# {"channel": "edge"} is the edge tag at origin/edge's head, else the newest edge tag the newest release does not contain); otherwise
 # the newest vX.Y.Z, never a -edge pre-release.
 function Pick-EngineRef($Repo, $PackJson) {
     $ErrorActionPreference = "Continue"   # 5.1: redirected native stderr must not terminate
@@ -37,6 +37,13 @@ function Pick-EngineRef($Repo, $PackJson) {
         $edge = @($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+-edge\.\d+$' })
         $head = (git -C $Repo rev-parse --verify -q origin/edge 2>$null)
         if ($head) { foreach ($t in $edge) { if ((git -C $Repo rev-parse "$t^{commit}") -eq $head) { return $t } } }
+        # No tag at the head: the newest edge tag the newest release does not already contain.
+        $stable = $tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1
+        foreach ($t in $edge) {
+            if (-not $stable) { return $t }
+            git -C $Repo merge-base --is-ancestor $t $stable 2>$null
+            if ($LASTEXITCODE -ne 0) { return $t }
+        }
         return ($edge | Select-Object -First 1)
     }
     return ($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
