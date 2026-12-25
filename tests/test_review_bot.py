@@ -2109,64 +2109,65 @@ def test_review_is_not_made_while_a_job_has_not_run(sb, pr):
     assert "**grove review" not in r.text and not (sb.bin / "posted.md").exists()
 
 
-# --- CI-only objections settle on the same head (GH-187, point 3) -------------------------
+# --- a head whose review came while CI was red is reviewed once more when CI has passed (GH-187) -------------
 
 JOB = "pytest (ubuntu-latest)"
 RED = {"__typename": "CheckRun", "name": JOB, "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/5/job/9"}
 GREEN = {**RED, "conclusion": "SUCCESS"}
 
 
-def request_changes(sb, *items):
+def agent_says(sb, verdict_lines):
     agent = sb.root / "items_agent.py"
     agent.write_text("import re, sys\nbrief = sys.stdin.read()\nsha = re.search(r'head ([0-9a-f]{40})', brief).group(1)\n"
-                     "print('Result: changes at ' + sha[:12] + '\\nFix before merging:\\n" + "\\n".join(f"{i}. {t}" for i, t in enumerate(items, 1)) +
-                     "\\nVerified:\\n- x\\nLater:\\n- none')\n", encoding="utf-8")
+                     f"print('Result: ' + {verdict_lines!r}.replace('SHA', sha[:12]))\n", encoding="utf-8")
     sb.env["GROVE_REVIEW_AGENT"] = f"{sys.executable} {agent}"
 
 
-def set_ci(sb, sha, rollup):
-    sb.set_pr(12, title="Add f", headRefOid=sha, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
+CHANGES = "changes at SHA\nFix before merging:\n1. feature.py:1 f returns 1 instead of 2\nVerified:\n- x\nLater:\n- none"
+MERGE = "approve at SHA\nFix before merging:\n- none\nVerified:\n- x\nLater:\n- none"
+SINCE = "Since the last review:\n- "  # the second review answers each earlier item
+MERGE_AGAIN = MERGE.replace("Fix before", SINCE + "fixed: 1\nFix before")
+CHANGES_AGAIN = CHANGES.replace("Fix before", SINCE + "open: 1 still returns 1\nFix before")
+
+
+def ci_now(sb, pr, rollup):
+    sb.set_pr(12, title="Add f", headRefOid=pr, body="Adds f.", baseRefName="main", author={"login": "someone"}, isCrossRepository=False,
               labels=[], files=[{"path": "feature.py"}], additions=2, deletions=0, statusCheckRollup=rollup)
 
 
-def first_review_with(sb, pr, *items, ci=(RED,)):
-    set_ci(sb, pr, list(ci))
-    request_changes(sb, *items)
+def reviewed_while_red(sb, pr, says=CHANGES):
+    ci_now(sb, pr, [RED])
+    agent_says(sb, says)
     sb.grove("review", "demo", "12", "--post")
 
 
-def test_a_ci_only_objection_is_settled_when_ci_turns_green_on_the_same_head(sb, pr, app):
-    first_review_with(sb, pr, f"{JOB} failed https://github.com/o/r/actions/runs/5/job/9")
-    set_ci(sb, pr, [GREEN, OK])
-    r = sb.grove("review", "demo", "12", "--post")
-    assert "never two reviews" not in r.out and len(post_calls(app)) == 2
-    second = post_calls(app)[1][3]
-    assert second["event"] == "APPROVE" and second["commit_id"] == pr and "Since the last review" in second["body"] and "fixed" in second["body"]
-    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post").out and len(post_calls(app)) == 2  # once per head
+def test_again_gives_the_head_one_more_full_review_and_a_real_review_decides(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post").out and len(post_calls(app)) == 1  # not without --again
+    agent_says(sb, MERGE_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "APPROVE"
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 2  # once per head
 
 
-@pytest.mark.parametrize("items", [
-    ["feature.py:1 f returns 1 instead of 2"],                                         # a code blocker
-    [f"{JOB} failed", "feature.py:1 f returns 1 instead of 2"],                         # a CI item with a code blocker
-    [f"{JOB} failed: feature.py:1 returns 1 instead of 2"],                             # a code blocker that names the job
-])
-def test_a_code_blocker_is_never_lifted_by_green_ci(sb, pr, app, items):
-    first_review_with(sb, pr, *items)
-    set_ci(sb, pr, [GREEN, OK])
-    r = sb.grove("review", "demo", "12", "--post")
-    assert "never two reviews for one commit" in r.out and len(post_calls(app)) == 1
+def test_again_finding_the_code_blocker_again_stays_a_refusal(sb, pr, app):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, [GREEN, OK])
+    agent_says(sb, CHANGES_AGAIN)
+    sb.grove("review", "demo", "12", "--post", "--again")
+    assert len(post_calls(app)) == 2 and post_calls(app)[1][3]["event"] == "REQUEST_CHANGES"
 
 
-@pytest.mark.parametrize("rollup", [[RED], [GREEN, {"conclusion": ""}], [GREEN, dict(NOT_RUN)], [GREEN, {"conclusion": "SKIPPED", "name": "x"}], []])
-def test_green_means_every_check_really_passed(sb, pr, app, rollup):
-    first_review_with(sb, pr, f"{JOB} failed")
-    set_ci(sb, pr, rollup)
-    sb.grove("review", "demo", "12", "--post", ok=None)
+@pytest.mark.parametrize("rollup", [[RED], [GREEN, {"conclusion": ""}], [GREEN, dict(NOT_RUN)], []])
+def test_again_waits_until_every_check_has_passed(sb, pr, app, rollup):
+    reviewed_while_red(sb, pr)
+    ci_now(sb, pr, rollup)
+    sb.grove("review", "demo", "12", "--post", "--again", ok=None)
     assert len(post_calls(app)) == 1
 
 
-def test_ci_only_items_reads_only_a_plain_report_of_a_failed_job():
-    roll = [RED, OK]
-    assert gr.ci_only_items([f"{JOB} failed", "lint failing: see https://x/job/1", "https://x/job/1 failed"], roll)
-    for bad in ([], [""], ["CI failed"], [f"{JOB} failed in feature.py:3"], [f"{JOB} failed; run `uv run pytest` and fix f()"], ["feature.py:1 returns 1"]):
-        assert not gr.ci_only_items(bad, roll)
+def test_again_does_not_add_a_review_to_an_approved_head(sb, pr, app):
+    reviewed_while_red(sb, pr, MERGE)
+    ci_now(sb, pr, [GREEN, OK])
+    assert "never two reviews for one commit" in sb.grove("review", "demo", "12", "--post", "--again").out and len(post_calls(app)) == 1

@@ -737,18 +737,21 @@ def test_pr_head_waits_for_a_job_no_runner_picked_up_and_queues_the_head_once_it
     assert "new head bbbbbbbb on PR #2" in sb.grove("schedule", "tick").out
 
 
-def test_pr_head_looks_once_more_when_a_head_seen_failing_turns_green(sb, gh_repo):
-    """GH-187: a head seen with failing checks is queued once more when every check passes on it; a head seen green, or a skipped check, is not."""
+def test_pr_head_queues_one_more_review_when_a_head_seen_failing_has_passed(sb, gh_repo):
+    """GH-187: a head seen with failing checks gets one more review (`--again`), once, when every check has passed; never while one is pending, failed or not run, and not for a head seen green."""
     watcher(sb)
     answer(sb, "pr-list.json", [head_pr(9, "9" * 40)])
     sb.grove("schedule", "tick")  # the first look only records
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("FAILURE",)), head_pr(2, "b" * 40)])
     assert "new head aaaaaaaa on PR #1" in sb.grove("schedule", "tick").out
-    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "SKIPPED")), head_pr(2, "b" * 40, checks=("SUCCESS", "SUCCESS"))])
-    assert sb.grove("schedule", "tick").out.count("PR #") == 0  # a skipped check is not a pass
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "")), head_pr(2, "b" * 40, checks=("SUCCESS", "SUCCESS"))])
+    assert sb.grove("schedule", "tick").out.count("PR #") == 0  # one check still pending
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "FAILURE")), head_pr(2, "b" * 40, checks=("SUCCESS",))])
+    assert sb.grove("schedule", "tick").out.count("PR #") == 0  # one failed
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS", "SUCCESS")), head_pr(2, "b" * 40, checks=("SUCCESS",))])
     out = sb.grove("schedule", "tick").out
-    assert "checks passed on aaaaaaaa, PR #1" in out and "PR #2" not in out
+    assert "checks passed on aaaaaaaa, PR #1" in out and "PR #2" not in out  # PR #2 was never red
+    assert runs(sb)[-1]["ctx"]["again"] is True
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("FAILURE",))])
     sb.grove("schedule", "tick")
     answer(sb, "pr-list.json", [head_pr(1, "a" * 40, checks=("SUCCESS",))])
