@@ -16,3 +16,7 @@ def test_usage_limit_reached():
   Continuing automatically at 2:50am is what the banner says, I wrote it down
 ● I renamed the rate_limit_exceeded error code
     if code == 'rate_limit_exceeded':
+● Usage limit reached again · continuing automatically at 2:50am is what it printed
+❯ You've hit your weekly limit · resets Dec 9, 11pm (America/New_York)
+  the CLI says: You've hit your weekly limit · resets 5am (UTC) and stops
+● Individual quota reached. Please upgrade is the AGY message
