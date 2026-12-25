@@ -82,6 +82,11 @@ if args[:2] == ["api", "-X"] and "/labels" in args[3]:  # the review bot's label
         sys.exit(1)
     print("{}")
     sys.exit(0)
+if args[0] == "api" and "/actions/jobs/" in args[1] and (here / "jobs.json").exists():  # one Actions job, by id
+    jobs = json.loads((here / "jobs.json").read_text(encoding="utf-8"))
+    if args[1].rsplit("/", 1)[1] in jobs:
+        print(json.dumps(jobs[args[1].rsplit("/", 1)[1]]))
+        sys.exit(0)
 if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
     print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
     sys.exit(0)

@@ -721,3 +721,17 @@ def test_pr_head_and_bot_head_use_the_fork_repo_from_pr_home(sb, repo):
     assert any("pr list" in c and "-R fork/demo" in c for c in after_calls)
     assert any("pr view 42" in c and "-R fork/demo" in c for c in after_calls)
     assert all("upstream/demo" not in c for c in after_calls)
+
+
+def test_pr_head_waits_for_a_job_no_runner_picked_up_and_queues_the_head_once_it_ran(sb, gh_repo):
+    """GH-187: a job cancelled with no step run is not a finished CI: the head is not queued (and so not marked seen) until it ran."""
+    watcher(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40)])
+    sb.grove("schedule", "tick")  # the first look only records
+    stuck = head_pr(2, "b" * 40, checks=("SUCCESS", "CANCELLED"))
+    stuck["statusCheckRollup"][1]["detailsUrl"] = "https://github.com/acme/demo/actions/runs/5/job/777"
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40), stuck])
+    (sb.bin / "jobs.json").write_text(json.dumps({"777": {"steps": []}}), encoding="utf-8")
+    assert "PR #2" not in sb.grove("schedule", "tick").out and not runs(sb)
+    answer(sb, "pr-list.json", [head_pr(1, "a" * 40), head_pr(2, "b" * 40)])  # rerun: the job ran and passed
+    assert "new head bbbbbbbb on PR #2" in sb.grove("schedule", "tick").out
