@@ -454,6 +454,20 @@ def test_restart_agent_puts_the_start_script_first_again_and_continues_in_its_ow
     assert "--continue" in started(fakes)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Antigravity's isolation (bwrap) is Linux only")
+def test_restart_agent_of_an_agy_state_command_account_continues_in_its_own_state(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    fake_program(sb, "bwrap", "true\n")
+    configure(sb, accounts={"client": {"agent": "agy", "command": "agy-gateway", "isolate": "agy-state"}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+    monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
+    monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+    grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
+    assert "--continue" in started(fakes)
+
+
 def test_restart_agent_refuses_before_quitting_when_the_command_is_gone_or_the_shell_would_win(sb, grove_mod, fakes, worktree_env, monkeypatch):
     fake_agy(sb)
     restart_setup(sb, grove_mod, monkeypatch)   # agy-gateway does not exist
