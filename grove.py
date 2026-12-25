@@ -3767,9 +3767,12 @@ def restart_refused(kind: str, where: str, repo: str, folder: str, mode: str) ->
 # "default": {}}, "accountFor": {"scopes": {"work": "org"}, "repos": {"<repo>": "org"}}}.
 # A repo's own entry wins over its scope's, as in "identities"; a repo with none uses
 # "default" (today's behaviour). Each agent is kept apart its own way (ISOLATIONS).
+# "command" (needs "agent"): the program that stands for that agent on this account, a gateway or wrapper
+# of the person's own: grove puts a start script named like the agent first on the workspace's PATH,
+# which runs the command, never the agent itself (command_shim). Without it nothing changes.
 # Without "accounts" nothing here does anything.
 
-ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login")
+ACCOUNT_KEYS = ("agent", "isolate", "dir", "env", "login", "command")
 # isolate: how the account's agent is kept apart from the others.
 #   claude-config: its own CLAUDE_CONFIG_DIR (sign-in, history, memory), linked to the shared rules
 #   agy-state:     Antigravity's state folder bound over ~/.gemini/antigravity-cli under bwrap, no D-Bus (Linux)
@@ -3803,6 +3806,14 @@ def accounts_config() -> dict:
                 check_agent("", f'{where}, "{name}": "agent"')
         if "isolate" in acct and acct["isolate"] not in ISOLATIONS:
             raise Fail(f'{where}, "{name}": "isolate" is one of {", ".join(ISOLATIONS)}, not {json.dumps(acct["isolate"])}.')
+        if "command" in acct:
+            acct["command"] = check_command(acct["command"], f'{where}, "{name}": "command"')
+            if name == "default":
+                raise Fail(f'{where}, "default": no "command": it is the sign-in of every repo with no account of its own, which a command would take over. Give the command its own account.')
+            if "agent" not in acct or acct["agent"] not in AGENTS:
+                raise Fail(f'{where}, "{name}": "command" needs "agent", the one it stands for ({", ".join(AGENTS)}): grove starts the command whenever that agent starts.')
+            if "login" in acct:
+                raise Fail(f'{where}, "{name}": "login" is for the sign-in grove runs; with a "command" the command signs in itself.')
         if "dir" in acct and (not isinstance(acct["dir"], str) or not Path(acct["dir"]).is_absolute()):
             raise Fail(f'{where}, "{name}": "dir" is an absolute folder path.')
         if "login" in acct and not (isinstance(acct["login"], list) and all(isinstance(x, str) for x in acct["login"])):
@@ -3816,6 +3827,8 @@ def accounts_config() -> dict:
             raise Fail(f'{where}, "{name}": "isolate": "env" needs an "env".')
         if env and "isolate" in acct and acct["isolate"] != "env":
             raise Fail(f'{where}, "{name}": "env" goes with "isolate": "env".')
+        if acct.get("command") and acct.get("isolate") in ISOLATIONS and ISOLATIONS[acct["isolate"]] not in (None, acct["agent"]):
+            raise Fail(f'{where}, "{name}": "isolate": "{acct["isolate"]}" keeps {agent_name_of(ISOLATIONS[acct["isolate"]])} apart, not {agent_name_of(acct["agent"])}.')
         accounts[name] = acct
     wherefor = f'{CONFIG_PATH}: "accountFor"'
     pick = data.get("accountFor") or {}
@@ -3831,6 +3844,40 @@ def accounts_config() -> dict:
                 raise Fail(f'{wherefor}, "{part}", "{k}": no account "{name}" in "accounts" ({", ".join(accounts) or "none"}).')
             out[part][k.lower() if part == "repos" else k] = name
     return out
+
+
+def check_command(raw, where: str) -> list[str]:
+    """A "command" as the list of words to run: a string is the one program (a name on PATH or an
+    absolute path, spaces and all), a list its arguments after it. No shell reads either: nothing is
+    expanded but a leading ~ (the program's, or an argument's ~/). Raises Fail naming where."""
+    shape = (f'{where} is the program to run, "agy-gateway" or "~/bin/agy-gateway", or a list with its arguments, '
+             '["agy-gateway", "--profile", "work"]: grove runs it as it is, with no shell, and keeps no key in it (the command holds its own).')
+    if isinstance(raw, str):
+        words = [raw]
+        if raw.strip() and re.search(r"\s", raw.strip()) and "/" not in raw:
+            raise Fail(f'{where}: "{raw}" is one program name with a space in it. Arguments go in a list: ["{raw.split()[0]}", ...].')
+    elif isinstance(raw, list) and raw and all(isinstance(x, str) for x in raw):
+        words = list(raw)
+    else:
+        raise Fail(shape)
+    if not words[0].strip() or any(re.search(r"[\0\r\n]", w) for w in words):
+        raise Fail(f"{where} names no program, or has a line break in it. " + shape)
+    words = [os.path.expanduser(w) if w.startswith("~/") or (i == 0 and w == "~") else w for i, w in enumerate(words)]
+    prog = words[0]
+    if ("/" in prog or "\\" in prog) and not os.path.isabs(prog):
+        raise Fail(f'{where}: "{prog}" is neither a name on PATH nor an absolute path (a leading ~ counts): a relative one would mean another program from every folder.')
+    return words
+
+
+def command_program(acct: dict) -> list[str]:
+    """The account's command with its program resolved to a file (a name is looked up on PATH, past every
+    account's generated programs). Raises Fail, naming the account and what to do, when there is none."""
+    prog, *args = acct["command"]
+    found = prog if os.sep in prog or "/" in prog else real_program(prog)
+    if not (found and os.path.isfile(found) and os.access(found, os.X_OK)):
+        raise Fail(f"Account {acct['name']}: its command {Path(prog).name} was not found or is not executable"
+                   + ("" if os.sep in prog or "/" in prog else " (it is not on PATH)") + ". No agent was started, and none uses another account.")
+    return [found, *args]
 
 
 def bad_keys(d: dict, allowed: tuple) -> list:
@@ -3859,7 +3906,7 @@ def account_isolation(acct: dict) -> str | None:
         return acct["isolate"]
     if acct.get("env"):
         return "env"
-    if acct["name"] == "default":
+    if acct["name"] == "default" or acct.get("command"):  # a command signs itself in: nothing is kept apart unless asked
         return None
     return {"claude": "claude-config", "agy": "agy-state"}.get(acct.get("agent") or default_agent())
 
@@ -3936,6 +3983,8 @@ def account_signed_in(acct: dict) -> tuple[bool, str]:
     """(signed in, what to do when not) for an account, read from files only: never a token's value."""
     iso = account_isolation(acct)
     login = f"grove account login {acct['name']}"
+    if acct.get("command"):
+        return True, ""  # the command's own business: grove reads no sign-in of it
     if iso == "claude-config":
         home = account_claude_dir(acct)
         if (home / ".credentials.json").is_file():
@@ -3958,6 +4007,12 @@ def account_signed_in(acct: dict) -> tuple[bool, str]:
 
 def isolation_refusal(acct: dict, kind: str) -> str | None:
     """Why an account cannot start this agent kind, or None."""
+    if acct.get("command"):
+        if kind != acct["agent"]:
+            return (f"runs only {agent_name_of(acct['agent'])}, through its own command, not {agent_name_of(kind)}: "
+                    f"start {agent_name_of(acct['agent'])}, or give the repo another account")
+        if ON_WINDOWS or os.name == "nt":
+            return "has a command, which needs a POSIX shell, and Windows has not"
     iso = account_isolation(acct)
     if iso is None:
         return None
@@ -4061,12 +4116,14 @@ def account_env_for_account(acct: dict | None, kind: str, subject: str) -> list[
     """The KEY=VALUE environment for an explicit account dict and agent kind:
     [] when acct is None or has no isolation. Raises Fail naming subject when
     the account cannot start kind or is not signed in."""
-    if not acct or account_isolation(acct) is None:
+    if not acct or (account_isolation(acct) is None and not acct.get("command")):
         return []
     refusal = isolation_refusal(acct, kind)
     if refusal:
         raise Fail(f"{subject}, but {refusal}.")
     iso = account_isolation(acct)
+    if acct.get("command"):
+        return command_env(acct, kind, subject)
     if iso == "env":  # no value is read here: the shim asks for them as the agent starts
         return [f"PATH={env_shim(acct, kind)}{os.pathsep}{os.environ.get('PATH', '')}"]
     if iso == "claude-config":
@@ -4079,13 +4136,112 @@ def account_env_for_account(acct: dict | None, kind: str, subject: str) -> list[
     return [f"PATH={agy_shim(acct)}{os.pathsep}{os.environ.get('PATH', '')}"]
 
 
+def command_shim(acct: dict, kind: str) -> Path:
+    """Write <account>/bin/<kind>: the start script that runs the account's command where the agent would
+    start, and return its folder. It takes this account's folder and every other account's off PATH first, so a
+    command that calls the agent by name (command agy "$@") finds the real one and never this script again;
+    one that still ends up here is stopped (exit 97) rather than looping. Under the account's isolation, if it
+    has one. Private to the person (0700): the command may hold what it needs. Rewritten only when it differs."""
+    import shlex
+    argv = command_program(acct)
+    iso = account_isolation(acct)
+    bindir = account_dir(acct) / "bin"
+    skip = []
+    for d in [*account_bin_dirs(), bindir]:
+        for form in (os.path.abspath(d), os.path.realpath(d)):
+            if form not in skip:
+                skip.append(form)
+    name = acct["name"]
+    loop_note = (f"grove account {name}: its command ran {kind} and found grove's start script again, which would never end. "
+                 f"The command must run the real {kind} (by name: grove leaves its own folders off PATH for it, or by its full path).")
+    lines = ["#!/bin/sh", f"# grove account {name}: runs its command in place of {kind}. Written by grove, rewritten at every start.",
+             f'if [ "${{GROVE_ACCOUNT_COMMAND:-}}" = {shlex.quote(name)} ]; then',
+             f"  echo {shlex.quote(loop_note)} >&2",
+             "  exit 97", "fi",
+             f"GROVE_ACCOUNT_COMMAND={shlex.quote(name)}; export GROVE_ACCOUNT_COMMAND",
+             "grove_path=; grove_ifs=$IFS; IFS=:", "for grove_d in $PATH; do", '  case "${grove_d%/}" in',
+             f"    {'|'.join(shlex.quote(d) for d in skip)}) ;;", '    *) grove_path="${grove_path:+$grove_path:}$grove_d" ;;', "  esac", "done",
+             "IFS=$grove_ifs; PATH=$grove_path; export PATH; unset grove_path grove_ifs grove_d"]
+    if iso == "env":
+        prefix = [sys.executable, str(Path(__file__).resolve()), "secret", "run"]
+        for var, src in acct["env"].items():
+            prefix += ["--env", f"{var}={src['secret']}"]
+        lines.append(f'exec {shlex.join(prefix)} -- {shlex.join(argv)} "$@"')
+    elif iso == "agy-state":
+        state, gemini = agy_state(acct), Path.home() / ".gemini" / "antigravity-cli"
+        state.mkdir(parents=True, exist_ok=True)
+        gemini.mkdir(parents=True, exist_ok=True)
+        bw = shlex.join(["bwrap", "--dev-bind", "/", "/", "--bind", str(state), str(gemini)])
+        lines += ['if [ -n "$XDG_RUNTIME_DIR" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then',
+                  f'  exec {bw} --ro-bind /dev/null "$XDG_RUNTIME_DIR/bus" --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.join(argv)} "$@"',
+                  "fi", f'exec {bw} --unsetenv DBUS_SESSION_BUS_ADDRESS --chdir "$PWD" -- {shlex.join(argv)} "$@"']
+    else:
+        lines.append(f'exec {shlex.join(argv)} "$@"')
+    text = "\n".join([*lines, ""])
+    shim = bindir / kind
+    bindir.mkdir(parents=True, exist_ok=True)
+    if not shim.exists() or shim.read_text(encoding="utf-8") != text:
+        shim.unlink(missing_ok=True)
+        fd = os.open(shim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    return bindir
+
+
+def shim_wins(bindir: Path, kind: str, env: dict) -> str | None:
+    """None when kind, typed in the person's own interactive shell (its startup files read, with env the
+    workspace gets), runs the start script in bindir; else why not (an alias, a PATH line in a startup
+    file that puts another folder first, a shell grove cannot ask). The plain agent must never start in its place."""
+    shell = os.environ.get("SHELL") or ""
+    if not shell:
+        try:
+            import pwd
+            shell = pwd.getpwuid(os.getuid()).pw_shell
+        except (ImportError, KeyError, OSError):
+            shell = ""
+    shell = shell if shell and os.path.exists(shell) else shutil.which("sh") or "/bin/sh"
+    try:
+        out = subprocess.run([shell, "-i", "-c", f"command -v {kind}"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=30).stdout.strip().splitlines()
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{Path(shell).name} could not be asked which {kind} it would run ({e})"
+    got = out[-1].strip() if out else ""
+    want = str(bindir / kind)
+    if got and os.path.exists(got) and os.path.realpath(got) == os.path.realpath(want):
+        return None
+    if got.startswith("alias ") or "aliased" in got:
+        return f"{Path(shell).name} has an alias for {kind} ({got[:80]}), which runs before anything on PATH: remove it, or give it another name"
+    if got and os.path.isabs(got):
+        return (f"{Path(shell).name} runs {got} when {kind} is typed, not grove's start script ({want}): a PATH line in its startup "
+                f"file puts {Path(got).parent} first. Put it after grove's folder, or leave that folder out of the line")
+    return f"{Path(shell).name} resolves {kind} to {got or 'nothing'}, not grove's start script ({want})"
+
+
+def command_env(acct: dict, kind: str, subject: str) -> list[str]:
+    """The workspace environment of an account with a command: its start script's folder first on PATH, and the
+    config folder of a claude-config isolation. Raises Fail when the command is missing, or when the person's shell
+    would run the plain agent instead of the script: no agent is started then, and none uses another account."""
+    if ON_WINDOWS or os.name == "nt":
+        raise Fail(f"{subject}, but an account with a command needs a POSIX shell, which Windows has not.")
+    iso = account_isolation(acct)
+    if iso == "claude-config":
+        link_shared_claude(acct)
+    bindir = command_shim(acct, kind)
+    env = [f"PATH={bindir}{os.pathsep}{os.environ.get('PATH', '')}"]
+    if iso == "claude-config":
+        env.append(f"CLAUDE_CONFIG_DIR={account_claude_dir(acct)}")
+    if why := shim_wins(bindir, kind, {**os.environ, **dict(kv.split("=", 1) for kv in env)}):
+        raise Fail(f"{subject}, but {why}. No agent was started (it would have run without the command), and none uses another account.")
+    return env
+
+
 def account_env(entry: dict, kind: str) -> list[str]:
     """The KEY=VALUE environment an agent of kind starts with on a repo's account:
     [] without "accounts" or on "default". Raises Fail, naming why and what to do,
     when the account cannot start the agent or is not signed in: never another
     account's sign-in instead. Creates the account's folders and links."""
     acct = account_for(entry)
-    if not acct or account_isolation(acct) is None:
+    if not acct or (account_isolation(acct) is None and not acct.get("command")):
         return []
     return account_env_for_account(acct, kind, f"{entry['name']} runs on account {acct['name']} ({acct['from']})")
 
@@ -4097,6 +4253,19 @@ def resolve_switch_account(entry: dict | None, to_kind: str, asked_account: str 
     """Resolve the target account for `grove switch`: explicit --account, else
     the repo's configured account if compatible with to_kind, else default."""
     cfg = accounts_config()
+    own = account_for(entry, cfg) if entry and cfg else None
+    if own and own.get("command"):
+        # A repo on an account with a command keeps to it: its work never goes out through another account, and
+        # is never moved to an agent the command does not stand for (no fallback to "default").
+        if asked_account is not None and asked_account.strip() != own["name"]:
+            raise Fail(f"{entry['name']} is set to account {own['name']} ({own['from']}), whose command its agent runs through: "
+                       f"nothing was moved, and its work does not go out through account {asked_account.strip()}. "
+                       'Change "accountFor" first, if it should.')
+        if asked_account is None:
+            if refusal := isolation_refusal(own, to_kind):
+                raise Fail(f"{entry['name']} is set to account {own['name']} ({own['from']}), which {refusal}: nothing was moved, "
+                           "and its work does not go to another account.")
+            return own, cfg
     if asked_account is not None:
         name = asked_account.strip()
         if name == "default":
@@ -4219,6 +4388,19 @@ def confirm_cross_scope(entry: dict, acct_name: str, repo_scope: str, acct_scope
     return "proceed"
 
 
+def resume_unsafe(acct: dict | None, kind: str) -> str | None:
+    """Why the newest conversation of a folder must not be continued for an agent on this account, else None.
+    An account with a command that keeps no state folder of its own shares the agent's with the person's own
+    account, so "--continue" could pick up a conversation of another: Claude Code alone is resumed by its
+    recorded session id, which belongs to one conversation."""
+    if not acct or not acct.get("command") or kind == "claude":
+        return None
+    if account_isolation(acct) == "agy-state" and kind == "agy":
+        return None
+    return (f"account {acct['name']} has a command and no state folder of its own, so continuing the newest {agent_name_of(kind)} "
+            f"conversation could continue another account's" + ('; "isolate": "agy-state" gives it one' if kind == "agy" else ""))
+
+
 def restart_agent(path: Path, pane: dict, mode: str) -> None:
     """Quit the idle agent in pane (/exit) and start it again in the same pane
     in mode, continuing its session, on the model it ran. Never on Windows
@@ -4226,6 +4408,8 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     kind, pid = pane["agent"], pane["pane_id"]
     if ON_WINDOWS:
         raise restart_refused(kind, pane.get("workspace") or pid, path.parent.name, path.name, mode)
+    if why := resume_unsafe(account_for_path(path), kind):
+        raise Fail(f"The {kind} in {pane.get('workspace') or pid} was not restarted ({why}): nothing was changed. Set {mode} in the session itself.")
     model, resume = None, ["--continue"]
     if kind == "claude":
         # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
@@ -6272,6 +6456,19 @@ FAILOVER_RESET_MARGIN = 300     # seconds after a known reset before the hand-ba
 FAILOVER_RETURN_COOLDOWN = 60   # minutes after a hand-back before a limit may move the worktree again
 
 
+def failover_command_account(kind: str, repo: str | None) -> dict | None:
+    """The account of a worktree's repo when it has a command, else None (a Desk session, no accounts, a repo with none)."""
+    if kind != "worktree" or not repo:
+        return None
+    try:
+        cfg = accounts_config()
+        entry = find_repo(repo) if cfg else None
+        acct = account_for(entry, cfg) if entry else None
+    except Fail:
+        return None
+    return acct if acct and acct.get("command") else None
+
+
 def failover_rules() -> list[dict]:
     """config.json's "failover" rules, checked ([] when there is no "failover")."""
     raw = config_data().get("failover")
@@ -6564,10 +6761,27 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                 elif held["phase"] != "exhausted" and label not in res["stopped"]:
                     res["stopped"].append(label)
                 continue
+            account = rule.get("account") or ("default" if accounts_config() else None)
+            own = failover_command_account(c_kind, c_repo)
+            if own:
+                # A repo on an account with a command keeps to it: no rule moves its work to another account or to an
+                # agent the command does not stand for. Said once (the same refusal is not written again).
+                if rule.get("account") and rule["account"] != own["name"]:
+                    why = f'account {own["name"]} (its command) is where {label} runs, and the rule moves it to account {rule["account"]}'
+                elif refusal := isolation_refusal(own, rule["to"]):
+                    why = f"{label} is on account {own['name']}, which {refusal}"
+                else:
+                    why, account = None, own["name"]
+                if why:
+                    why = f"{why}: not moved"
+                    last = next((x for x in reversed(failover_timeline(200)) if x.get("target") == label), {})
+                    if not dry_run and (last.get("event"), last.get("why")) != ("refused", why):
+                        warn(f"  {label}: {why}")
+                        failover_log({"event": "refused", "target": label, "why": why})
+                    continue
             if dry_run:
                 res["failedOver"].append(label)
                 continue
-            account = rule.get("account") or ("default" if accounts_config() else None)
             resets = sibling_module("grove_limits").reset_time(
                 failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now, rule["from"])
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
@@ -13352,7 +13566,7 @@ def cmd_policy(a) -> None:
         head.append("ACCOUNT")
         for p, row, r in zip(rows, body, repos):
             ac = account_for(r, acfg)
-            row.append(f"{ac['name']} ({ac['from']})")
+            row.append(f"{ac['name']} ({ac['from']})" + (f" via {Path(ac['command'][0]).name}" if ac.get("command") else ""))
     table(head, body)
     over = [r for r in repos if r.get("_overrides")]
     if over:
@@ -13375,16 +13589,19 @@ def cmd_policy(a) -> None:
 
 
 def account_rows() -> list[list[str]]:
-    """[account, agent, isolation, signed in, repos] per account in config.json."""
+    """[account, agent, isolation, signed in, repos(, command)] per account in config.json: the command (its
+    program's name, never its arguments) as a last column only when an account has one."""
     cfg = accounts_config()
     repos = load_repos()
     rows = []
+    with_command = any(a.get("command") for a in cfg["accounts"].values())
     for name, a in cfg["accounts"].items():
         acct = {"name": name, **a}
         iso = account_isolation(acct)
-        signed = "-" if iso is None else "yes" if account_signed_in(acct)[0] else "no"
+        signed = "-" if iso is None or acct.get("command") else "yes" if account_signed_in(acct)[0] else "no"
         mine = [r["name"] for r in repos if (account_for(r, cfg) or {}).get("name") == name]
-        rows.append([name, a.get("agent") or default_agent(), iso or "none", signed, ", ".join(mine) or "-"])
+        rows.append([name, a.get("agent") or default_agent(), iso or "none", signed, ", ".join(mine) or "-",
+                     *([Path(a["command"][0]).name if a.get("command") else "-"] if with_command else [])])
     return rows
 
 
@@ -13395,7 +13612,8 @@ def cmd_account(a) -> None:
     if not cfg:
         raise Fail(f'{CONFIG_PATH} has no "accounts": every agent grove starts uses the one account its agent CLI is signed in to.')
     if not a.action or a.action == "list":
-        table(["ACCOUNT", "AGENT", "ISOLATION", "SIGNED IN", "REPOS"], account_rows())
+        rows = account_rows()
+        table(["ACCOUNT", "AGENT", "ISOLATION", "SIGNED IN", "REPOS", *(["COMMAND"] if rows and len(rows[0]) > 5 else [])], rows)
         return
     if not a.name:
         raise Fail("grove account login <account>: which account to sign in.")
@@ -13404,6 +13622,8 @@ def cmd_account(a) -> None:
     acct = {"name": a.name, **cfg["accounts"].get(a.name, {})}
     iso = account_isolation(acct)
     kind = acct.get("agent") or ISOLATIONS.get(iso) or default_agent()
+    if acct.get("command"):
+        raise Fail(f"Account {a.name} runs its agent through a command, {Path(acct['command'][0]).name}, which signs in itself: grove has no sign-in of it to run.")
     if iso is None or iso == "env":
         raise Fail(f"Account {a.name} has no sign-in of its own to run: " + ("its environment comes from grove secret." if iso == "env"
                    else f"it uses the one {agent_name_of(kind)} is signed in to."))

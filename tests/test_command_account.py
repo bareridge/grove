@@ -1,0 +1,440 @@
+"""An account with a "command": the agent of its repos is started through a program of the person's own (a
+gateway, a wrapper), never directly. Everything is fake: an agy that only prints, wrapper scripts that call it
+by name the way a real wrapper does, a real interactive bash with an rc file of our own. No real agent starts
+and no gateway is contacted. Accounts without "command" are covered by test_accounts.py and stay as they are."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+
+import pytest
+
+from test_accounts import configure, fake_program
+from test_board import fakes, grove_mod  # noqa: F401 (fixtures)
+from test_limits import fixture
+from test_switch import worktree_env  # noqa: F401 (fixture)
+from test_switch_agent import kind, started
+
+pytestmark = pytest.mark.skipif(os.name == "nt" or not shutil.which("bash"), reason="the shim and the wrappers are POSIX shell scripts")
+
+KEY = "sk-fake-gateway-key-77"
+
+
+def wrapper(sb, name="agy-gateway", body='command agy "$@"\n') -> str:
+    """A wrapper as a person writes one: it sets its own sign-in, then calls the agent by name."""
+    f = sb.bin / name
+    f.write_text("#!/bin/bash\n" + f"export GATEWAY_KEY={KEY}\n" + body, encoding="utf-8")
+    f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    return name
+
+
+def fake_agy(sb) -> None:
+    fake_program(sb, "agy", 'echo "REAL-AGY key=${GATEWAY_KEY:-none} args=$*"\n')
+
+
+def client(sb, **extra) -> dict:
+    acct = {"agent": "agy", "command": "agy-gateway", **extra}
+    configure(sb, accounts={"client": acct, "default": {}}, accountFor={"repos": {"demo": "client"}})
+    return acct
+
+
+@pytest.fixture
+def bash_shell(monkeypatch):
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+
+
+def bindir(sb):
+    return sb.home / ".grove" / "accounts" / "client" / "bin"
+
+
+def open_demo(sb, g):
+    sb.grove("new-quick", "demo", "Plain")
+    return g.herdr_open("demo", sb.dev / "demo" / "quick-Plain", "1/1")
+
+
+def workspace_path(fakes) -> str:
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    return next(x for x in create if x.startswith("PATH="))[5:]
+
+
+def starts(fakes):
+    return [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+
+
+def nothing_started(fakes) -> bool:
+    return not [c for c in fakes.calls if c[:3] in (("herdr", "workspace", "create"), ("herdr", "agent", "start"))]
+
+
+# --- the setting itself (8) -------------------------------------------------------------------
+
+@pytest.mark.parametrize("acct,why", [
+    ({"agent": "agy", "command": 5}, "the program to run"),
+    ({"agent": "agy", "command": []}, "the program to run"),
+    ({"agent": "agy", "command": ["ok", 3]}, "the program to run"),
+    ({"agent": "agy", "command": ""}, "names no program"),
+    ({"agent": "agy", "command": "agy-gateway --profile x"}, "Arguments go in a list"),
+    ({"agent": "agy", "command": "bin/gateway"}, "neither a name on PATH nor an absolute path"),
+    ({"command": "gw"}, 'needs "agent"'),
+    ({"agent": "nope", "command": "gw"}, "nope"),
+    ({"agent": "agy", "command": "gw", "login": ["x"]}, "signs in itself"),
+    ({"agent": "agy", "command": "gw", "isolate": "claude-config"}, "keeps Claude Code apart"),
+])
+def test_a_bad_command_is_refused_when_the_config_is_read(sb, repo, acct, why):
+    configure(sb, accounts={"client": acct}, accountFor={})
+    assert why in sb.grove("policy", ok=False).text
+
+
+def test_the_default_account_takes_no_command(sb, repo):
+    configure(sb, accounts={"default": {"agent": "agy", "command": "gw"}}, accountFor={})
+    assert 'no "command"' in sb.grove("policy", ok=False).text
+
+
+def test_a_command_is_a_string_or_a_list_with_no_shell_and_only_a_leading_tilde(sb, repo, grove_mod):
+    configure(sb, accounts={"a": {"agent": "agy", "command": "~/bin/my gw"},
+                            "b": {"agent": "agy", "command": ["~/gw", "--profile", "$HOME", "~/x", "~", "a b;c"]},
+                            "c": {"agent": "agy", "command": "gw"}})
+    accts = grove_mod.accounts_config()["accounts"]
+    home = str(sb.home)
+    assert accts["a"]["command"] == [f"{home}/bin/my gw"]  # a string is the one program, spaces and all
+    assert accts["b"]["command"] == [f"{home}/gw", "--profile", "$HOME", f"{home}/x", "~", "a b;c"]  # nothing else is expanded
+    assert accts["c"]["command"] == ["gw"]
+
+
+def test_without_a_command_nothing_changes(sb, repo, grove_mod, fakes):
+    configure(sb, accounts={"org": {"agent": "claude"}, "default": {}}, accountFor={"repos": {"demo": "org"}})
+    assert "COMMAND" not in sb.grove("account").out and " via " not in sb.grove("policy").out
+    acct = grove_mod.account_for(grove_mod.find_repo("demo"))
+    assert "command" not in acct and grove_mod.account_isolation(acct) == "claude-config"
+
+
+def test_a_missing_command_starts_nothing_and_does_not_fall_back(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    client(sb)
+    with pytest.raises(grove_mod.Fail) as e:
+        open_demo(sb, grove_mod)
+    assert "agy-gateway was not found" in str(e.value) and "none uses another account" in str(e.value)
+    assert nothing_started(fakes)
+    (sb.bin / "agy-gateway").write_text("#!/bin/sh\n", encoding="utf-8")  # there, but not executable
+    with pytest.raises(grove_mod.Fail, match="not executable"):
+        grove_mod.herdr_open("demo", sb.dev / "demo" / "quick-Plain", "1/1")
+    assert nothing_started(fakes)
+
+
+def test_on_windows_a_command_account_is_refused_clearly(sb, repo, grove_mod, monkeypatch):
+    client(sb)
+    monkeypatch.setattr(grove_mod, "ON_WINDOWS", True)
+    with pytest.raises(grove_mod.Fail, match="needs a POSIX shell, and Windows has not"):
+        grove_mod.account_env_for_account(grove_mod.account_for(grove_mod.find_repo("demo")), "agy", "demo runs on account client")
+
+
+# --- starting through the command (1, 2, 9) -----------------------------------------------------
+
+def test_herdr_starts_agy_through_the_shim_which_runs_the_command(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    pathvar = workspace_path(fakes)
+    assert pathvar.split(os.pathsep)[0] == str(bindir(sb))
+    assert kind(started(fakes)) == "agy"
+    # what herdr's `agy` runs in that shell: the wrapper, which sets its key and reaches the real agy
+    out = subprocess.run(["agy", "--continue"], env={**sb.env, "PATH": pathvar}, capture_output=True, text=True, cwd=sb.root)
+    assert out.stdout.strip() == f"REAL-AGY key={KEY} args=--continue" and out.returncode == 0
+
+
+def test_a_wrapper_that_calls_the_agent_by_name_never_loops_back_into_the_shim(sb, repo, grove_mod, fakes, bash_shell):
+    """`command agy "$@"` in the wrapper: our folder, and every other account's, are off PATH by then."""
+    fake_agy(sb)
+    wrapper(sb, body='echo "PATH=$PATH" >&2\ncommand agy "$@"\n')
+    configure(sb, accounts={"client": {"agent": "agy", "command": "agy-gateway"},
+                            "other": {"agent": "agy", "isolate": "env", "env": {"K": {"secret": "k"}}}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    other_bin = sb.home / ".grove" / "accounts" / "other" / "bin"
+    other_bin.mkdir(parents=True)
+    fake = other_bin / "agy"
+    fake.write_text("#!/bin/sh\necho OTHER-ACCOUNTS-SHIM\n", encoding="utf-8")
+    fake.chmod(0o755)
+    assert open_demo(sb, grove_mod)
+    # a workspace of the client account that has the other's folder on its PATH too, ours spelled with a trailing slash
+    pathvar = workspace_path(fakes).replace(str(bindir(sb)), str(bindir(sb)) + "/", 1) + os.pathsep + str(other_bin)
+    out = subprocess.run(["agy", "-x"], env={**sb.env, "PATH": pathvar}, capture_output=True, text=True, cwd=sb.root, timeout=20)
+    assert out.stdout.strip() == f"REAL-AGY key={KEY} args=-x", out.stderr
+    assert str(bindir(sb)) not in out.stderr and str(other_bin) not in out.stderr
+
+
+def test_a_command_that_still_finds_the_shim_is_stopped_not_looped(sb, repo, grove_mod, fakes, bash_shell):
+    """A wrapper that puts our folder back on PATH finds the shim again: exit 97, no endless loop."""
+    fake_agy(sb)
+    wrapper(sb, body=f'PATH={bindir(sb)}:$PATH agy "$@"\n')
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    out = subprocess.run([str(bindir(sb) / "agy")], env={**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}"},
+                         capture_output=True, text=True, cwd=sb.root, timeout=20)
+    assert out.returncode == 97 and "would never end" in out.stderr and "REAL-AGY" not in out.stdout
+
+
+def test_the_shim_is_private_and_the_wrappers_key_is_never_read_or_shown(sb, repo, grove_mod, fakes, bash_shell, capsys):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    shim = bindir(sb) / "agy"
+    assert stat.S_IMODE(shim.stat().st_mode) == 0o700
+    assert KEY not in shim.read_text(encoding="utf-8")
+    seen = capsys.readouterr()
+    assert KEY not in json.dumps(fakes.calls) + seen.out + seen.err + sb.grove("account").text + sb.grove("policy").text
+
+
+def test_arguments_of_the_command_are_never_printed(sb, repo, grove_mod, fakes, bash_shell):
+    """The command's arguments are the person's: listings and messages name the program and nothing after it."""
+    fake_agy(sb)
+    wrapper(sb)
+    configure(sb, accounts={"client": {"agent": "agy", "command": ["agy-gateway", f"--key={KEY}"]}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    for cmd in ("account", "policy", "board"):
+        assert KEY not in sb.grove(cmd).text
+    assert "agy-gateway" in sb.grove("account").out and " via agy-gateway" in sb.grove("policy").out
+    configure(sb, accounts={"client": {"agent": "agy", "command": ["missing-gw", f"--key={KEY}"]}, "default": {}})
+    with pytest.raises(grove_mod.Fail) as e:
+        open_demo(sb, grove_mod)
+    assert KEY not in str(e.value)
+
+
+def test_a_command_account_may_keep_its_own_state_folder_under_bwrap(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    fake_program(sb, "bwrap", 'printf "%s\\n" "$@" > "$BWRAP_LOG"\n')
+    client(sb, isolate="agy-state")
+    assert open_demo(sb, grove_mod)
+    text = (bindir(sb) / "agy").read_text(encoding="utf-8")
+    assert "bwrap --dev-bind / /" in text and str(sb.bin / "agy-gateway") in text
+    assert (sb.home / ".grove" / "accounts" / "client" / "antigravity-cli").is_dir()
+    assert grove_mod.account_signed_in({"name": "client", **grove_mod.accounts_config()["accounts"]["client"]}) == (True, "")
+
+
+# --- the person's own shell must not win (3) ------------------------------------------------------
+
+def rc(sb, text):
+    (sb.home / ".bashrc").write_text(text, encoding="utf-8")
+
+
+def test_an_interactive_shell_that_resolves_agy_to_the_shim_is_accepted(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, "export FOO=1\nalias ll='ls -l'\n")
+    assert open_demo(sb, grove_mod)
+
+
+def test_a_path_line_in_the_rc_file_that_puts_the_real_agy_first_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, f'export PATH="{sb.bin}:$PATH"\n')  # the real agy's folder, put in front of ours
+    with pytest.raises(grove_mod.Fail) as e:
+        open_demo(sb, grove_mod)
+    assert "puts" in str(e.value) and str(sb.bin) in str(e.value) and "No agent was started" in str(e.value)
+    assert nothing_started(fakes)
+
+
+def test_an_alias_for_the_agent_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, "alias agy='agy --some-flag'\n")
+    with pytest.raises(grove_mod.Fail) as e:
+        open_demo(sb, grove_mod)
+    assert "alias for agy" in str(e.value) and "No agent was started" in str(e.value)
+    assert nothing_started(fakes)
+
+
+def test_a_shell_function_for_the_agent_is_refused(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, 'agy() { command agy --some-flag "$@"; }\n')
+    with pytest.raises(grove_mod.Fail, match="resolves agy to agy, not grove's start script"):
+        open_demo(sb, grove_mod)
+    assert nothing_started(fakes)
+
+
+def test_a_shell_that_cannot_be_asked_is_a_refusal_too(sb, repo, grove_mod, fakes, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    odd = sb.root / "oddshell"
+    odd.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    odd.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(odd))
+    with pytest.raises(grove_mod.Fail, match="resolves agy to nothing"):
+        open_demo(sb, grove_mod)
+    assert nothing_started(fakes)
+
+
+# --- other repos and other agents stay as they are -------------------------------------------------
+
+def test_other_repos_start_exactly_as_before(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    sb.add_repo("mine", scope="personal")
+    client(sb)
+    sb.grove("new-quick", "mine", "Plain")
+    assert grove_mod.herdr_open("mine", sb.dev / "mine" / "quick-Plain", "1/1")
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    assert "--env" not in create and not (sb.home / ".grove" / "accounts").exists()
+
+
+def test_the_accounts_command_runs_only_its_own_agent(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    sb.grove("new-quick", "demo", "Plain")
+    with pytest.raises(grove_mod.Fail, match="runs only Antigravity, through its own command, not Claude Code"):
+        grove_mod.herdr_open("demo", sb.dev / "demo" / "quick-Plain", "1/1", agent="claude")
+    assert grove_mod.worktree_agent(sb.dev / "demo" / "quick-Plain") == "agy"
+    assert nothing_started(fakes)
+
+
+# --- switch and failover keep to the repo's account (4) --------------------------------------------
+
+def test_switch_without_account_keeps_to_the_repos_command_account_or_refuses(sb, repo, grove_mod):
+    client(sb)
+    entry = grove_mod.find_repo("demo")
+    acct, _ = grove_mod.resolve_switch_account(entry, "agy", None)
+    assert acct["name"] == "client" and acct["command"]
+    with pytest.raises(grove_mod.Fail) as e:  # not "default" with a note: the work does not move to another account
+        grove_mod.resolve_switch_account(entry, "claude", None)
+    assert "runs only Antigravity" in str(e.value) and "does not go to another account" in str(e.value)
+    with pytest.raises(grove_mod.Fail, match="does not go out through account default"):
+        grove_mod.resolve_switch_account(entry, "agy", "default")
+    assert grove_mod.resolve_switch_account(entry, "agy", "client")[0]["name"] == "client"
+
+
+def test_a_repo_with_a_plain_account_switches_to_default_as_it_always_did(sb, repo, grove_mod):
+    configure(sb, accounts={"org": {"agent": "agy"}, "default": {}}, accountFor={"repos": {"demo": "org"}})
+    entry = grove_mod.find_repo("demo")
+    assert grove_mod.resolve_switch_account(entry, "claude", None)[0]["name"] == "default"
+    assert grove_mod.resolve_switch_account(entry, "agy", "default")[0]["name"] == "default"
+
+
+def test_failover_never_moves_a_command_repo_to_another_agent_and_says_why_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, accounts={"client": {"agent": "claude", "command": "gw"}, "default": {}}, accountFor={"repos": {"demo": "client"}},
+              failover={"rules": [{"from": "claude", "to": "agy"}]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: fixture("claude"))
+    assert grove_mod.failover_sweep(wait=0)["failedOver"] == [] and not starts(fakes)
+    (event,) = [e for e in grove_mod.failover_timeline() if e["event"] == "refused"]
+    assert "account client" in event["why"] and "not moved" in event["why"]
+    grove_mod.failover_sweep(wait=0)
+    assert len([e for e in grove_mod.failover_timeline() if e["event"] == "refused"]) == 1  # once, not at each sweep
+    assert not grove_mod.failover_state()
+    assert ("herdr", "pane", "close", "w1:p1") not in fakes.calls
+
+
+def test_failover_to_another_account_does_not_take_a_command_repos_work_out(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, accounts={"client": {"agent": "claude", "command": "gw"}, "other": {}, "default": {}},
+              accountFor={"repos": {"demo": "client"}}, failover={"rules": [{"from": "claude", "to": "claude", "account": "other"}]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: fixture("claude"))
+    assert grove_mod.failover_sweep(wait=0)["failedOver"] == [] and not starts(fakes)
+    (event,) = [e for e in grove_mod.failover_timeline() if e["event"] == "refused"]
+    assert "moves it to account other" in event["why"]
+
+
+def test_failover_of_a_repo_on_a_plain_account_still_goes_to_default_as_before(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, accounts={"org": {"agent": "claude"}, "default": {}}, accountFor={"repos": {"demo": "org"}},
+              failover={"rules": [{"from": "claude", "to": "agy"}]})
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: fixture("claude"))
+    assert grove_mod.failover_sweep(wait=0)["failedOver"] == ["demo/PROJ-5-Thing"]
+    (item,) = grove_mod.failover_state().values()
+    assert item["account"] == "default"
+
+
+# --- resume (5, 7) ------------------------------------------------------------------------------------
+
+def test_a_restart_never_continues_a_conversation_the_accounts_share(grove_mod):
+    plain = {"name": "client", "agent": "agy", "command": ["gw"]}
+    assert "could continue another account's" in grove_mod.resume_unsafe(plain, "agy")
+    assert "agy-state" in grove_mod.resume_unsafe(plain, "agy")
+    assert grove_mod.resume_unsafe({**plain, "isolate": "agy-state"}, "agy") is None  # its own state folder: its own newest conversation
+    assert grove_mod.resume_unsafe({**plain, "agent": "claude"}, "claude") is None  # by the recorded session id
+    assert grove_mod.resume_unsafe({**plain, "agent": "codex"}, "codex")  # resume --last
+    assert grove_mod.resume_unsafe({"name": "org", "agent": "agy"}, "agy") is None  # no command: as it was
+    assert grove_mod.resume_unsafe(None, "agy") is None
+
+
+def test_restart_agent_refuses_before_it_touches_the_pane(sb, grove_mod, fakes, worktree_env):
+    configure(sb, accounts={"client": {"agent": "agy", "command": "gw"}, "default": {}}, accountFor={"repos": {"demo": "client"}})
+    pane = {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}
+    with pytest.raises(grove_mod.Fail, match="was not restarted .*nothing was changed"):
+        grove_mod.restart_agent(worktree_env, pane, "plan")
+    assert not [c for c in fakes.calls if c[:2] == ("herdr", "pane") and c[2] in ("send-text", "send-keys")]
+
+
+def test_restart_agent_continues_in_its_own_state_folder(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    configure(sb, accounts={"client": {"agent": "agy", "command": "gw", "isolate": "agy-state"}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
+    monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+    grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
+    assert "--continue" in started(fakes)
+
+
+def test_agy_under_a_bash_parent_is_still_the_agent(grove_mod, monkeypatch):
+    """The wrapper is a bash script: herdr's process list holds bash and, under it, agy."""
+    info = {"process_info": {"shell_pid": 1, "foreground_processes": [
+        {"pid": 10, "name": "bash", "argv": ["/bin/bash", "/home/x/bin/agy-gateway", "--continue"]},
+        {"pid": 11, "name": "agy", "argv": ["/home/x/.local/bin/agy", "--continue"]}]}}
+    monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: info)
+    assert grove_mod.pane_runs_agent("p1", "agy")
+    only_bash = {"process_info": {"foreground_processes": [{"pid": 10, "name": "bash", "argv": ["/bin/bash", "agy-gateway"]}]}}
+    monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: only_bash)
+    assert not grove_mod.pane_runs_agent("p1", "agy")
+
+
+# --- showing it, and login (5) -------------------------------------------------------------------------
+
+def test_policy_and_account_show_the_command_but_only_when_there_is_one(sb, repo, grove_mod, fakes):
+    client(sb)
+    assert "client (repo demo) via agy-gateway" in sb.grove("policy").out
+    listing = sb.grove("account").out
+    assert "COMMAND" in listing and "agy-gateway" in listing and "client" in listing
+    assert json.loads(sb.grove("info", "--json").out)["accounts"] == {"demo": "client"}
+
+
+def test_account_login_is_refused_for_a_command_account(sb, repo):
+    client(sb)
+    assert "signs in itself" in sb.grove("account", "login", "client", ok=False).text
+
+
+# --- the usage meter (6) ---------------------------------------------------------------------------------
+
+def test_the_start_script_marks_its_sessions_for_the_status_line(sb, repo, grove_mod, fakes, bash_shell):
+    """scripts/statusline.ts reads GROVE_ACCOUNT_COMMAND, set here for the command and what it starts, and
+    keeps the person's plan limits away from that session (test/bridge.test.ts)."""
+    fake_agy(sb)
+    wrapper(sb, body='echo "marker=$GROVE_ACCOUNT_COMMAND"\n')
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    out = subprocess.run([str(bindir(sb) / "agy")], env={**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}"},
+                         capture_output=True, text=True, cwd=sb.root)
+    assert out.stdout.strip() == "marker=client"
+
+
+# --- the real shape: a list with an argument, whose wrapper runs a second wrapper (brief) -------------
+
+def test_a_wrapper_with_an_argument_that_runs_a_second_wrapper_that_calls_agy(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    fake_program(sb, "bwrap", 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n')
+    inner = sb.bin / "inner-wrapper"
+    inner.write_text(f"#!/bin/bash\nexport GATEWAY_KEY={KEY}\ncommand agy \"$@\"\n", encoding="utf-8")
+    inner.chmod(0o755)
+    outer = sb.bin / "agy-as"   # agy-as <who> ...: runs the inner wrapper in bwrap with its own state folder
+    outer.write_text('#!/bin/bash\nwho=$1; shift\necho "who=$who" >&2\nexec bwrap --bind /a /b -- inner-wrapper "$@"\n', encoding="utf-8")
+    outer.chmod(0o755)
+    configure(sb, accounts={"client": {"agent": "agy", "command": ["agy-as", "client"]}, "default": {}}, accountFor={"repos": {"demo": "client"}})
+    assert open_demo(sb, grove_mod)
+    out = subprocess.run(["agy", "--continue"], env={**sb.env, "PATH": workspace_path(fakes)}, capture_output=True, text=True, cwd=sb.root, timeout=20)
+    assert out.stdout.strip() == f"REAL-AGY key={KEY} args=--continue", out.stderr
+    assert "who=client" in out.stderr and str(bindir(sb)) not in out.stderr

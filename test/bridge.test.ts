@@ -353,6 +353,32 @@ describe("status line data", () => {
     expect((await readLive(dir, "../../etc/passwd"))?.limits.fiveHour?.pct).toBe(23.5);
     expect((await readLive(dir, "../../etc/passwd"))?.model).toBeUndefined();
   });
+
+  test("a session of an account with its own command never shows or leaves the person's plan limits", async () => {
+    const { readLive } = await import("../bridge/status");
+    const { mkdtempSync, existsSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "gm-status-"));
+    const run = async (sid: string, extra: Record<string, string>) => {
+      const p = Bun.spawn(["bun", join(import.meta.dir, "..", "scripts", "statusline.ts")], {
+        stdin: new TextEncoder().encode(JSON.stringify({ ...input, session_id: sid })),
+        env: { ...process.env, GROVE_ACCOUNT_COMMAND: "", ...extra, GM_STATUS_DIR: dir },
+        stdout: "pipe",
+      });
+      return await new Response(p.stdout).text();
+    };
+    // grove's start script sets GROVE_ACCOUNT_COMMAND: the gateway's session saves no limits, and prints none.
+    const line = await run("gate-1", { GROVE_ACCOUNT_COMMAND: "client" });
+    expect(line).not.toContain("5h");
+    expect(existsSync(join(dir, "account.json"))).toBe(false);
+    const gate = await readLive(dir, "gate-1");
+    expect(gate?.gateway).toBe(true);
+    expect(gate?.limits).toEqual({});
+    // The person's own session saves them, and the gateway's still gets none of the account's.
+    expect(await run("own-1", {})).toContain("5h 24%");
+    expect((await readLive(dir, "own-1"))?.limits.fiveHour?.pct).toBe(23.5);
+    expect((await readLive(dir, "gate-1"))?.limits).toEqual({});
+  });
 });
 
 test("agy's model and effort are read from the last lines of its screen", async () => {
