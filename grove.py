@@ -5875,13 +5875,15 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                yes: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT,
                budget: int = SWITCH_BUDGET, expected_from: str | None = None,
                defer_close_mine: bool = False, verify_stopped: bool = False, log: str | None = "manual",
-               resume_session: str | None = None) -> dict:
+               resume_session: str | None = None, reuse_handoff: bool = False) -> dict:
     """Safely switch a single worktree or Desk session to to_kind (and optional account).
     verify_stopped (failover): the outgoing agent is checked to be stopped, its automatic
     continue cancelled, before the new one starts, and its pane checked gone after; when
     that cannot be confirmed nothing is switched. log: how this move is recorded in the timeline
     ("manual", or None when the caller records it, as failover does). resume_session (failover's hand-back): the
-    Claude Code session to bring back, when the new agent is claude and its transcript is there; else a fresh one."""
+    Claude Code session to bring back, when the new agent is claude and its transcript is there; else a fresh one.
+    reuse_handoff (failover finishing a move that was cut short): the handoff the cut-short move wrote is kept, not
+    rewritten from a pane that is gone."""
     to_kind = check_agent(to_kind, "--to")
     if kind == "worktree" and re.match(r"^review-PR[0-9]+$", path.name, re.I):
         raise Fail(f"{path.name} is a review checkout: start its review again with the agent you want (grove new-review).")
@@ -5978,13 +5980,17 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
 
     if kind == "worktree":
         handoff_path = worktree_handoff_path(path)
-        handoff_path.write_text(
-            render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
-            encoding="utf-8",
-        )
+        if not (reuse_handoff and handoff_path.is_file()):
+            handoff_path.write_text(
+                render_worktree_handoff(repo, path, from_kind, to_kind, acct, conv, screen, budget, transcript),
+                encoding="utf-8",
+            )
         prompt = f"Read {handoff_path} and continue from where the previous agent left off." + state_prompt()
     else:
-        state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript, folder=where)
+        if reuse_handoff and (desk_state_dir() / "handoff.md").is_file():
+            state_path, handoff_path = desk_state_dir() / "state.md", desk_state_dir() / "handoff.md"
+        else:
+            state_path, handoff_path = write_desk_handoff(from_kind, to_kind, acct, conv, screen, budget, transcript, folder=where)
         prompt = f"Read {handoff_path} and {state_path} and continue the Desk session from where the previous agent left off." + state_prompt()
 
     target_model = model or (default_model() if to_kind == default_agent() else None)
@@ -6187,6 +6193,7 @@ FAILOVER_SWEEP = "failover-sweep.json"   # when the last sweep ended, and by wha
 FAILOVER_STATE = "failover.json"
 FAILOVER_LOG = "failover-log.jsonl"
 FAILOVER_HAND_BACK_AFTER = 300  # minutes: a 5-hour usage window
+FAILOVER_RESET_MARGIN = 300     # seconds after a known reset before the hand-back
 FAILOVER_RETURN_COOLDOWN = 60   # minutes after a hand-back before a limit may move the worktree again
 
 
@@ -6225,7 +6232,7 @@ def failover_rules() -> list[dict]:
         for k in ("handBack", "notify"):
             if k in r and not isinstance(r[k], bool):
                 raise Fail(f'{here}: "{k}" is true or false.')
-        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after, "notify": r.get("notify", False)})
+        out.append({**r, "from": frm, "to": to, "handBack": r.get("handBack", False), "handBackAfter": after, "afterSet": "handBackAfter" in r, "notify": r.get("notify", False)})
     return out
 
 
@@ -6326,6 +6333,25 @@ def failover_session(spaces: list[dict], panes: list[dict], repo: str | None, pa
     return next((p["session"] for p in panes if p["workspace_id"] in ws and p.get("session") and switch_from_matches(p, agent, None)), None)
 
 
+FAILOVER_REVIVE_WITHIN = 3600   # seconds: a cut-short move's handoff older than this is not acted on
+
+
+def failover_revive(item: dict, agent: str, back: bool, wait: float, now: float) -> bool:
+    """Start `agent` in a worktree (or the Desk) where a cut-short move left nobody, from the handoff that move wrote,
+    once. False (and nothing started) when there is no fresh handoff or the start does not go through."""
+    try:
+        path = Path(item["path"])
+        handoff = (desk_state_dir() / "handoff.md") if item["kind"] == "desk" else worktree_handoff_path(path)
+        if not handoff.is_file() or not 0 <= now - handoff.stat().st_mtime <= FAILOVER_REVIVE_WITHIN:
+            return False
+        switch_one(item["kind"], item["repo"], path, agent, asked_account=None if back else item.get("account"), yes=True, wait=wait,
+                   log=None, reuse_handoff=True, resume_session=item.get("session") if back else None)
+        return True
+    except (Fail, HerdrError, OSError) as e:
+        warn(f"  {failover_label(item)}: could not restart {agent}: {e}")
+        return False
+
+
 def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT, now: float | None = None) -> dict:
     """One pass. Returns {"failedOver", "handedBack", "stopped", "unclear", "errors"}: lists of labels
     (errors: messages). dry_run says what would move and writes nothing."""
@@ -6380,6 +6406,15 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
         elif stayed:
             del state[key]   # the failover did not happen: nothing is held, the next limit message starts it again
             log_it = {"event": "abandoned", "target": label, "owner": item["from"]}
+        elif nobody and not found and not dry_run and failover_revive(item, here, back, wait, now):
+            # Nobody had it, no agent of any kind runs there, and the handoff the cut-short move wrote is fresh: the agent
+            # it was moving to is started once, by the same steps as any move. If that fails, the notice below is all there is.
+            item["phase"], item["owner"] = ("returned", item["from"]) if back else ("failed-over", item["to"])
+            item["at"] = now
+            log_it = {"event": "settled", "target": label, "owner": item["owner"], "revived": True}
+            if item.get("notify"):
+                failover_notify(f"{label}: {agent_name_of(item['owner'])} restarted",
+                                "A move was cut short and nobody was running: grove started the agent it was moving to, from the handoff.")
         elif nobody:
             # Nobody has it: said once, and a hand-back's worktree never moved on its own again.
             if back:
@@ -6454,7 +6489,7 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
             resets = sibling_module("grove_limits").reset_time(
                 failover_screen(spaces, panes, c_repo, c_path, rule["from"]), now, rule["from"])
             state[key] = {"kind": c_kind, "repo": c_repo, "path": str(c_path), "owner": rule["from"], "from": rule["from"],
-                          "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"],
+                          "to": rule["to"], "phase": "switching", "at": now, "after": rule["handBackAfter"], "afterSet": rule["afterSet"],
                           "handBack": rule["handBack"], "notify": rule["notify"], "account": account, "resetsAt": resets,
                           "session": failover_session(spaces, panes, c_repo, c_path, rule["from"]),
                           "fromAccount": ((account_for_path(c_path) or {}).get("name") or "default") if c_kind == "worktree" and accounts_config() else None,
@@ -6482,7 +6517,10 @@ def failover_sweep(*, dry_run: bool = False, wait: float = SWITCH_SETTLE_TIMEOUT
                                 + (f"; it goes back after the reset." if rule["handBack"] else "."))
 
     for key, item in list(state.items()):
-        due = max(item["at"] + item["after"] * 60, item.get("resetsAt") or 0)  # never before the reset the CLI named
+        # The reset the CLI named, plus a margin, when it is known and the rule did not set handBackAfter itself; else the
+        # window (default 300 minutes), and never before the reset.
+        reset = item.get("resetsAt") or 0
+        due = reset + FAILOVER_RESET_MARGIN if reset and not item.get("afterSet") else max(item["at"] + item["after"] * 60, reset)
         if key in just or item["phase"] != "failed-over" or not item.get("handBack") or now < due:
             continue
         label = failover_label(item)

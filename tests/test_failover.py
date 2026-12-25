@@ -758,3 +758,103 @@ def test_a_move_cut_short_and_settled_later_is_notified_once(sb, grove_mod, fake
     sweep(grove_mod, now=1100.0)
     sweep(grove_mod, now=1200.0)
     assert len(sent) == 1 and "moved to" in sent[0]
+
+
+# --- a cut-short move with nobody running is finished once; hand-back follows a known reset (GH-212) ---
+
+def _cut_short_failover(sb, g, fakes, monkeypatch, rule=None):
+    """A failover that died after the old pane closed and before the new agent started: handoff.md is written, no agent runs."""
+    import time as _t
+    configure(sb, failover={"rules": [{**RULE, **(rule or {})}]})
+    limited(monkeypatch, g)
+    real = g._start_switched_agent
+    monkeypatch.setattr(g, "_start_switched_agent", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sweep(g, now=_t.time())
+    monkeypatch.setattr(g, "_start_switched_agent", real)
+    fakes.panes[:] = [p for p in fakes.panes if p["agent"] is None]   # nobody runs there
+    (item,) = state(g).values()
+    assert item["phase"] == "switching"
+    return item
+
+
+def test_a_cut_short_move_with_nobody_running_is_finished_once_from_its_handoff(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch, {"notify": True})
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    before = len([c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")])
+    sweep(grove_mod, now=_t.time())
+    starts = [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]
+    assert len(starts) == before + 1 and kind(starts[-1]) == "agy"
+    assert "handoff.md" in starts[-1][-1]
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "failed-over" and item["owner"] == "agy"
+    assert [e for e in grove_mod.failover_timeline() if e["event"] == "settled"][-1]["revived"] is True
+    assert len(sent) == 1 and "restarted" in sent[0]
+    # one try: the next sweep starts nothing more (the fake leaves no agy pane, so it would if it tried again)
+    sweep(grove_mod, now=_t.time())
+    assert len([c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")]) == before + 1
+
+
+def test_a_cut_short_move_is_not_finished_from_an_old_handoff_or_beside_another_agent(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    sweep(grove_mod, now=_t.time() + 2 * 3600)   # the handoff is two hours old
+    assert len(sent) == 1 and "no agent running" in sent[0]
+    assert state(grove_mod) == {}
+
+
+def test_another_agent_running_there_is_never_started_beside(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    fakes.panes.append({"pane_id": "w1:p7", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "opencode", "agent_status": "idle", "cwd": str(worktree_env)})
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    sweep(grove_mod, now=_t.time())
+
+
+def test_a_restart_that_fails_falls_back_to_the_notice_once(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    sent = []
+    monkeypatch.setattr(grove_mod, "failover_notify", lambda t, b: sent.append(t))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: (_ for _ in ()).throw(grove_mod.Fail("herdr: gone")))
+    sweep(grove_mod, now=_t.time())
+    sweep(grove_mod, now=_t.time())
+    assert len(sent) == 1 and "no agent running" in sent[0]
+
+
+def test_an_unreadable_herdr_does_not_start_anything_for_a_cut_short_move(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import time as _t
+    _cut_short_failover(sb, grove_mod, fakes, monkeypatch)
+    monkeypatch.setattr(grove_mod, "_failover_panes", lambda item: (_ for _ in ()).throw(grove_mod.HerdrError("down", "restarting")))
+    monkeypatch.setattr(grove_mod, "switch_one", lambda *a, **k: pytest.fail("must not start anything"))
+    try:
+        sweep(grove_mod, now=_t.time())
+    except grove_mod.Fail:
+        pass
+    (item,) = state(grove_mod).values()
+    assert item["phase"] == "switching"
+
+
+def test_hand_back_follows_a_known_reset_not_the_default_window(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    new = failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True})   # handBackAfter not set: 300 minutes by default
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["resetsAt"] = 1000.0 + 40 * 60   # the limit resets in 40 minutes
+    grove_mod.save_failover_state(items)
+    assert sweep(grove_mod, now=1000.0 + 41 * 60)["handedBack"] == []         # reset passed, margin not yet
+    assert sweep(grove_mod, now=1000.0 + 46 * 60)["handedBack"] == ["demo/PROJ-5-Thing"]
+
+
+def test_a_handbackafter_the_user_set_still_holds_and_no_known_reset_uses_the_window(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    failed_over(sb, grove_mod, fakes, monkeypatch, {"handBack": True, "handBackAfter": 120})
+    (key,) = state(grove_mod)
+    items = state(grove_mod)
+    items[key]["resetsAt"] = 1000.0 + 40 * 60
+    grove_mod.save_failover_state(items)
+    assert sweep(grove_mod, now=1000.0 + 60 * 60)["handedBack"] == []          # the user said 120 minutes
+    assert sweep(grove_mod, now=1000.0 + 121 * 60)["handedBack"] == ["demo/PROJ-5-Thing"]
