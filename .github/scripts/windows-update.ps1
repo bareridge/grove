@@ -62,7 +62,8 @@ $ps5 = { param($a) powershell -NoProfile -ExecutionPolicy Bypass -File $installe
 $gitLog = "$env:USERPROFILE\.grove\engine-update.log"; Remove-Item $gitLog -ErrorAction SilentlyContinue
 function Wait-Helper { foreach ($i in 1..60) { Start-Sleep 3; if ((Test-Path $gitLog) -and ((Get-Content $gitLog -Raw) -match "done: grove is updated|FAILED|setup install failed")) { break } }
     if (Test-Path $gitLog) { "--- engine-update.log"; Get-Content $gitLog | Select-Object -Last 40 } else { "no engine-update.log" } }
-function Hold-Env { Start-Process $envPython -ArgumentList "-c", "import time; time.sleep(900)" -WindowStyle Hidden; Start-Sleep 2 }
+function Hold-Env { Start-Process $envPython -ArgumentList "-c", '"import time; time.sleep(900)"' -WindowStyle Hidden; Start-Sleep 2
+    $held = Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $envPython }; "holder running: $(@($held).Count)" }
 # the pack follows the release under test
 Set-Engine '{"tag": "v1.2.4-edge.900"}'
 
