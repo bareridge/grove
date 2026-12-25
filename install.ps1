@@ -73,7 +73,7 @@ function Start-Bridge {
     $ErrorActionPreference = "Continue"
     $out = schtasks /Run /TN $BridgeTask 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) { Write-Host "  the bridge service is started again" }
-    else { Write-Host ("!! could not start the bridge service ({0}): start it with `grove bridge restart`" -f $out.Trim()) -ForegroundColor Yellow }
+    else { Write-Host ("!! could not start the bridge service ({0}): start it with: grove bridge restart" -f $out.Trim()) -ForegroundColor Yellow }
 }
 
 function Get-Holders($EnvDir, $BinDir) {
