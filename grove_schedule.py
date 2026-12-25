@@ -582,6 +582,14 @@ def events(g, s: dict, state: dict, shared: dict) -> list[tuple[str, dict]]:
                 rows[key] = ({"repo": s["repo"], "number": p["number"], "title": p["title"],
                               "url": p["url"], "sha": p["headRefOid"],
                               "author": (p.get("author") or {}).get("login", "")}, why_text)
+                # A head seen with failing checks is looked at once more if every check later passes on it (a CI-only objection settles then).
+                red, settle = f"{head_key}:red", f"{head_key}:settle"
+                protect_keys.update((red, settle))
+                if g.pr_checks(p)[1]:
+                    record_keys.add(red)
+                elif red in (state["seen"].get(name) or ()) and g.sibling_module("grove_review").ci_all_succeeded(p.get("statusCheckRollup")):
+                    record_keys.add(settle)
+                    rows[settle] = ({**rows[key][0]}, f"checks passed on {p['headRefOid'][:8]}, PR #{p['number']}")
         else:
             found, why = g.gh_json(["pr", "list", "-R", slug, "--author", "@me", "--state", "open", "--limit", "50", "--json",
                                     "number,title,url,headRefOid,statusCheckRollup"])

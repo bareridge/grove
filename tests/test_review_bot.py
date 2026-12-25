@@ -2163,3 +2163,10 @@ def test_green_means_every_check_really_passed(sb, pr, app, rollup):
     set_ci(sb, pr, rollup)
     sb.grove("review", "demo", "12", "--post", ok=None)
     assert len(post_calls(app)) == 1
+
+
+def test_ci_only_items_reads_only_a_plain_report_of_a_failed_job():
+    roll = [RED, OK]
+    assert gr.ci_only_items([f"{JOB} failed", "lint failing: see https://x/job/1", "https://x/job/1 failed"], roll)
+    for bad in ([], [""], ["CI failed"], [f"{JOB} failed in feature.py:3"], [f"{JOB} failed; run `uv run pytest` and fix f()"], ["feature.py:1 returns 1"]):
+        assert not gr.ci_only_items(bad, roll)
