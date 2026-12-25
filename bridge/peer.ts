@@ -250,7 +250,7 @@ export function restrictToUser(path: string) {
   if (process.platform !== "win32") return void chmodSync(path, 0o600);
   const who = `${process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : ""}${userInfo().username}`;
   const r = Bun.spawnSync(["icacls", path, "/inheritance:r", "/grant:r", `${who}:(F)`]);
-  if (r.exitCode !== 0) throw new Error(`icacls failed: ${r.stderr?.toString().trim() || r.stdout?.toString().trim()}`);
+  if (r.exitCode !== 0) throw new Error(`icacls failed: ${String(r.stderr ?? "").trim() || String(r.stdout ?? "").trim()}`);
 }
 
 /**
