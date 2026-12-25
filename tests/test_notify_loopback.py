@@ -218,3 +218,26 @@ def test_no_secrets_file_says_to_restart_the_bridge(secrets_home):
     with pytest.raises(grove_secret.SecretError, match="restart") as e:
         grove_secret.request("op://Grove/item/field")
     assert e.value.code == grove_secret.EXIT_UNREACHABLE
+
+
+def test_with_no_unix_sockets_and_the_loopback_off_both_say_so_and_exit_22(secrets_home, monkeypatch):
+    import grove_secret  # noqa: PLC0415
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    monkeypatch.setenv("GM_LOOPBACK", "off")
+    with pytest.raises(grove_secret.SecretError, match="GM_LOOPBACK is off") as e:
+        grove_secret.request("op://Grove/item/field")
+    assert e.value.code == grove_secret.EXIT_UNREACHABLE
+    with pytest.raises(grove_notify.NotifyError, match="GM_LOOPBACK is off") as n:
+        grove_notify.send({"op": "notify", "title": "t"})
+    assert n.value.code == grove_notify.EXIT_UNREACHABLE
+
+
+def test_a_big_signed_answer_comes_through(secrets_home):
+    import grove_secret  # noqa: PLC0415
+    big = "x" * (3 * 1024 * 1024)  # a file as a secret may be 5 MiB sealed, so base64 of that
+    b = Loopback(answer=lambda req: {"ok": True, "value": big})
+    publish(secrets_home, b)
+    try:
+        assert grove_secret.request("op://Grove/item/field") == big
+    finally:
+        b.close()

@@ -34,7 +34,6 @@ def test_the_secret_line_where_the_broker_is_set_up(sb, grove_mod, monkeypatch):
     sock = sb.root / "secrets.sock"
     sock.write_text("", encoding="utf-8")  # stands for the bridge's socket: only its presence is asked
     monkeypatch.setenv("GROVE_SECRETS_SOCKET", str(sock))
-    # Where Python has no Unix sockets (Windows) grove secret cannot connect yet, so the prompt does not name it.
     (sb.root / "secrets.sock.tcp").write_text("", encoding="utf-8")  # where Python has no Unix sockets, the loopback file is what is asked
     assert "grove secret run" in grove_mod.secrets_hint()
 

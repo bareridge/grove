@@ -371,6 +371,8 @@ def _exchange(msg: dict, what: str, sock: Path | None, wait: float, say, on_pend
             raise SecretError(f"The grove bridge is not reachable (127.0.0.1:{session.port}: {e.strerror or type(e).__name__}). Is it running, with secrets set up?", EXIT_UNREACHABLE) from None
         wire = session.frame(json.dumps(msg), sign=True)
     else:
+        if not hasattr(socket, "AF_UNIX"):
+            raise SecretError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         wire = json.dumps(msg)
     try:

@@ -204,6 +204,8 @@ def send(msg: dict, sock: Path | None = None, wait: float = ANSWER_LIMIT) -> dic
     if use_loopback():
         session = loopback_session(path, wait)
         return _checked(_line(session.port, session.frame(json.dumps(msg)), wait))
+    if not hasattr(socket, "AF_UNIX"):
+        raise NotifyError("This machine cannot reach the bridge's local socket (no Unix sockets here, and GM_LOOPBACK is off).", EXIT_UNREACHABLE)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.settimeout(wait)
