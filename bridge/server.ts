@@ -8,6 +8,7 @@ import type { ServerWebSocket } from "bun";
 import { resolveSocketPath } from "./herdr";
 import { Herdrs } from "./herdrs";
 import type { PaneView } from "./state";
+import { accountFolders } from "./chat/accounts";
 import { agyAdapter } from "./chat/agy";
 import { claudeAdapter } from "./chat/claude";
 import { openCodeAdapter } from "./chat/opencode";
@@ -271,7 +272,7 @@ export function startBridge(cfg: BridgeConfig) {
     void big.prune().catch(() => {});
     big.startTimer();
   }
-  const usage = new Usage({ env });
+  const usage = new Usage({ env, accounts: () => accountFolders(groves, herdrs.own) });
   const extensions: BridgeExtension[] = (cfg.extensions ?? []).map((make) =>
     make({ name, groves, herdrs, env, allowLocal: cfg.allowLocal, authorize: (req) => authorize(req, cfg), channel: cfg.channel ?? "stable", uploadDir: uploads, runGh: cfg.runGh, http: cfg.http, log: (l) => console.log(l) }),
   );
@@ -374,6 +375,7 @@ export function startBridge(cfg: BridgeConfig) {
         sessionPath: p.session?.kind === "path" ? p.session.value : undefined,
         cwd: p.cwd,
         env,
+        accounts: await accountFolders(groves, host),
       });
       if (c.closed || c.feed) return true;
       if (!loc) return false;

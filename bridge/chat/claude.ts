@@ -4,14 +4,16 @@
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { AccountFolders } from "./accounts";
 import { clip, MAX_DETAIL, MAX_RESULT, type ChatAdapter, type ChatCard, type ChatItem, type ChatOp, type LocatedTranscript } from "./types";
 
 const SESSION_ID = /^[A-Za-z0-9-]{8,80}$/;
 
-export function claudeProjectsDirs(env: Record<string, string | undefined>) {
+export function claudeProjectsDirs(env: Record<string, string | undefined>, accounts?: AccountFolders) {
   const dirs: string[] = [];
   if (env.CLAUDE_CONFIG_DIR) dirs.push(join(env.CLAUDE_CONFIG_DIR, "projects"));
   dirs.push(join(env.HOME || homedir(), ".claude", "projects"));
+  for (const dir of accounts?.claude ?? []) dirs.push(join(dir, "projects"));
   return [...new Set(dirs)];
 }
 
@@ -30,8 +32,9 @@ export async function locateClaude(opts: {
   sessionId?: string;
   cwd?: string;
   env: Record<string, string | undefined>;
+  accounts?: AccountFolders;
 }): Promise<LocatedTranscript | null> {
-  const roots = claudeProjectsDirs(opts.env);
+  const roots = claudeProjectsDirs(opts.env, opts.accounts);
   const id = opts.sessionId && SESSION_ID.test(opts.sessionId) ? opts.sessionId : undefined;
   if (id) {
     for (const root of roots) {
@@ -346,7 +349,7 @@ export function parseClaude(line: any, cwd?: string): ChatOp[] {
 
 export const claudeAdapter: ChatAdapter = {
   agents: ["claude"],
-  locate: ({ sessionId, cwd, env }) => locateClaude({ sessionId, cwd, env }),
+  locate: ({ sessionId, cwd, env, accounts }) => locateClaude({ sessionId, cwd, env, accounts }),
   parser: () => (line) => parseClaude(line, typeof line?.cwd === "string" ? line.cwd : undefined),
 };
 

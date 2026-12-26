@@ -8,6 +8,7 @@
 // bridge/main.ts adds it unless GM_SHARE=off.
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { accountFolders } from "../chat/accounts";
 import { agyAdapter } from "../chat/agy";
 import { claudeAdapter } from "../chat/claude";
 import { ChatFeed } from "../chat/feed";
@@ -163,7 +164,7 @@ export function share(cfg: ShareConfig = {}) {
       const tryLocate = async () => {
         const env = found.host.transcriptEnv();
         const loc = env
-          ? await adapter.locate({ sessionId: p.session?.kind === "id" ? p.session.value : undefined, sessionPath: p.session?.kind === "path" ? p.session.value : undefined, cwd: p.cwd, env })
+          ? await adapter.locate({ sessionId: p.session?.kind === "id" ? p.session.value : undefined, sessionPath: p.session?.kind === "path" ? p.session.value : undefined, cwd: p.cwd, env, accounts: await accountFolders(host.groves, found.host) })
           : null;
         if (gen !== l.gen || l.feed) return true;
         if (!loc) return false;

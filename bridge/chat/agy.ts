@@ -4,6 +4,8 @@
 //
 //   ~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl
 //
+// An account with its own state folder keeps the same layout there (accounts.ts).
+//
 // herdr's integration reports the conversation only when a prompt is sent; before
 // that, the folder's newest conversation in ~/.gemini/antigravity-cli/history.jsonl.
 //
@@ -16,6 +18,7 @@
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import type { AccountFolders } from "./accounts";
 import { clip, MAX_DETAIL, MAX_RESULT, type ChatAdapter, type ChatOp, type LocatedTranscript } from "./types";
 
 const CONVERSATION_ID = /^[A-Za-z0-9-]{8,80}$/;
@@ -40,6 +43,10 @@ export const AGY_HISTORY_TAIL = 1 << 20;
  * (conversationId missing on some). Only the file's last AGY_HISTORY_TAIL bytes are read.
  */
 export async function agyNewestForFolder(root: string, cwd: string): Promise<string | null> {
+  return (await newestPrompt(root, cwd))?.id ?? null;
+}
+
+async function newestPrompt(root: string, cwd: string): Promise<{ id: string; at: number } | null> {
   const want = cwd.replace(/\/+$/, "");
   let text = "";
   try {
@@ -72,7 +79,7 @@ export async function agyNewestForFolder(root: string, cwd: string): Promise<str
     if (!id || !CONVERSATION_ID.test(id) || ws !== want) continue;
     if (!best || at >= best.at) best = { id, at };
   }
-  return best?.id ?? null;
+  return best;
 }
 
 export async function locateAgy(opts: {
@@ -80,6 +87,7 @@ export async function locateAgy(opts: {
   sessionPath?: string;
   cwd?: string;
   env: Record<string, string | undefined>;
+  accounts?: AccountFolders;
 }): Promise<LocatedTranscript | null> {
   const home = opts.env.HOME || homedir();
   if (opts.sessionPath) {
@@ -92,7 +100,7 @@ export async function locateAgy(opts: {
   }
   if (opts.sessionId) {
     if (!CONVERSATION_ID.test(opts.sessionId)) return null;
-    for (const root of agyRoots(opts.env)) {
+    for (const root of new Set([...agyRoots(opts.env), ...(opts.accounts?.agy ?? [])])) {
       const p = agyTranscriptPath(root, opts.sessionId);
       try {
         if ((await stat(p)).isFile()) return { path: p, guessed: false };
@@ -104,15 +112,25 @@ export async function locateAgy(opts: {
   // just started or resumed has none. Use the folder's newest conversation from agy's
   // prompt history, and say it's a guess.
   if (opts.sessionPath || !opts.cwd) return null;
-  for (const root of agyRoots(opts.env)) {
-    const id = await agyNewestForFolder(root, opts.cwd);
-    if (!id) continue;
-    const p = agyTranscriptPath(root, id);
+  const newestIn = async (root: string) => {
+    const newest = await newestPrompt(root, opts.cwd!);
+    if (!newest) return null;
+    const path = agyTranscriptPath(root, newest.id);
     try {
-      if ((await stat(p)).isFile()) return { path: p, guessed: true };
-    } catch {}
+      return (await stat(path)).isFile() ? { path, at: newest.at } : null;
+    } catch {
+      return null;
+    }
+  };
+  // The person's own folders are one place, the first that has a conversation; each account's
+  // is another, and the newest prompt among them wins, so no account's older chat is shown.
+  let best: { path: string; at: number } | null = null;
+  for (const root of agyRoots(opts.env)) if ((best = await newestIn(root))) break;
+  for (const root of opts.accounts?.agy ?? []) {
+    const found = await newestIn(root);
+    if (found && (!best || found.at > best.at)) best = found;
   }
-  return null;
+  return best ? { path: best.path, guessed: true } : null;
 }
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -250,6 +268,6 @@ export function agyParser() {
 
 export const agyAdapter: ChatAdapter = {
   agents: ["agy"],
-  locate: ({ sessionId, sessionPath, cwd, env }) => locateAgy({ sessionId, sessionPath, cwd, env }),
+  locate: ({ sessionId, sessionPath, cwd, env, accounts }) => locateAgy({ sessionId, sessionPath, cwd, env, accounts }),
   parser: agyParser,
 };

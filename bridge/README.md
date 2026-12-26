@@ -164,6 +164,10 @@ The first `terminal.frame` line's `width` and `height` should match. To see how 
 
 Claude Code only hands its plan limits, cost and context to a status line command. `bun scripts/install-statusline.ts` points Claude Code's `statusLine` at `scripts/statusline.ts` (keeping a backup, and chaining any status line you had; `--remove` puts it back), which saves what it is given for the bridge to send as `status` in a Claude chat.
 
+## Accounts with their own folder
+
+An account in grove's `config.json` can keep its agent's state in a folder of its own ([AI subscription accounts](../README.md#ai-subscription-accounts)), where the bridge would not otherwise look. It asks `grove account --json` for those folders, at most every 30 seconds, and searches them for chat transcripts (chat, watch links, the MCP tools) and, for Claude Code, usage. A WSL grove's accounts apply to its own herdr's panes. With no accounts, a grove too old to answer, or a config grove can't read, the bridge looks only where it always did.
+
 ## Usage
 
 `usage.summary` answers with what this machine's agents used: tokens (input, output, cache read, cache write), the cache hit rate, an API-equivalent cost, and Claude Code's plan limit windows, for today and the last 7 days (up to 90), by day, agent, model, repo and worktree. It reads the transcripts the agents already write (Claude Code's JSONL files, OpenCode's database), and only what was added since the last read: each file keeps its offset in `GM_USAGE_DIR/usage.json`, so there are no rescans and a restart loses nothing. agy records no token counts, so it has no rows.
