@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -371,6 +372,6 @@ def test_account_json_gives_each_accounts_own_state_folder(sb, repo, grove_mod, 
     home = grove_mod.STATE_DIR / "accounts"
     assert got["org"] == ("agy", str(home / "org" / "antigravity-cli"))
     assert got["team"] == ("claude", str(home / "team" / "claude"))
-    assert got["gate"] == ("agy", os.path.expanduser("~/gate-state"))
+    assert got["gate"] == ("agy", str(Path(os.path.expanduser("~/gate-state"))))
     assert got["plain"] == ("agy", None)
     assert got["default"][1] is None
