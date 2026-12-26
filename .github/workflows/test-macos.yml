@@ -1,0 +1,38 @@
+# The test suite on macOS, after each push to edge or main, and by hand (workflow_dispatch). Not a requirement:
+# no PR, edge build or release waits for it, because GitHub often has no Mac runner free and cancels the job after
+# about 15 minutes. A failure here is still a real one to look at. The required runs are in test.yml (Linux, Windows).
+name: tests (macOS)
+
+on:
+  push:
+    branches: [edge, main]
+    paths: ["**", "!**.md", "!docs/**", "!bridge/**", "!test/**", "!protocol/**", "!python/**", "!scripts/**", "!package.json", "!bun.lock", "!tsconfig.json", "!.github/workflows/bridge-*.yml", "claude/**", "dev/**", "tests/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: tests-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: |
+          git config --global user.name "grove CI"
+          git config --global user.email "ci@example.invalid"
+      - name: the whole suite, the userspace contract included
+        run: uv run pytest -o faulthandler_timeout=240
+      - name: the example pack is valid
+        run: |
+          export GROVE_PACK="$GITHUB_WORKSPACE/examples/pack" GROVE_DEV_ROOT="$RUNNER_TEMP/dev"
+          uv run grove info --json > "$RUNNER_TEMP/info.json"
+          uv run grove policy
