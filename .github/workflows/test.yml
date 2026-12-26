@@ -1,7 +1,7 @@
 # The test suite (tests/, README: Tests), against the fixture pack, and a check
-# that the example pack is valid, on every OS grove runs on, so a
-# platform-only line cannot land unnoticed (macOS: edge pushes, PRs to main and the release; a PR into edge
-# adds it with the full-ci label). Doc-only changes skip it.
+# that the example pack is valid, on Linux and Windows. macOS has its own
+# workflow (test-macos.yml), which no PR or release waits for: GitHub often has
+# no Mac runner free. Doc-only changes skip it.
 #
 # The userspace contract (tests/contract/README.md) runs first, as its own
 # step, on every pull request this workflow tests.
@@ -39,12 +39,15 @@ jobs:
     strategy:
       fail-fast: false  # a failure on one OS is the news; see whether the others agree
       matrix:
-        # One cell per shard of the full suite: Windows (one core, the slowest) in four, Linux in two, macOS in one.
-        # macOS only where it gates a release: a pull request into edge runs ubuntu and windows (macOS arm64
-        # runners are often not free for 15+ minutes, which cancels the job and blocks the PR). Edge pushes, PRs to
-        # main, workflow_call (the release) and the full-ci label keep all three. A run that picks a subset of the
-        # tests runs it in shard 1 and leaves the other shards empty.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[{"os":"ubuntu-latest","shard":1,"of":2},{"os":"ubuntu-latest","shard":2,"of":2},{"os":"windows-latest","shard":1,"of":4},{"os":"windows-latest","shard":2,"of":4},{"os":"windows-latest","shard":3,"of":4},{"os":"windows-latest","shard":4,"of":4}]' || '[{"os":"ubuntu-latest","shard":1,"of":2},{"os":"ubuntu-latest","shard":2,"of":2},{"os":"windows-latest","shard":1,"of":4},{"os":"windows-latest","shard":2,"of":4},{"os":"windows-latest","shard":3,"of":4},{"os":"windows-latest","shard":4,"of":4},{"os":"macos-latest","shard":1,"of":1}]') }}
+        # One cell per shard of the full suite: Windows (one core, the slowest) in four, Linux in two. A run that picks
+        # a subset of the tests runs it in shard 1 and leaves the other shards empty.
+        include:
+          - {os: ubuntu-latest, shard: 1, of: 2}
+          - {os: ubuntu-latest, shard: 2, of: 2}
+          - {os: windows-latest, shard: 1, of: 4}
+          - {os: windows-latest, shard: 2, of: 4}
+          - {os: windows-latest, shard: 3, of: 4}
+          - {os: windows-latest, shard: 4, of: 4}
     name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }}/${{ matrix.of }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22  # the windows runner, one core, takes about 11 and growing
@@ -191,7 +194,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4}]' || '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4},{"os":"macos-latest","of":1}]') }}
+        include:
+          - {os: ubuntu-latest, of: 2}
+          - {os: windows-latest, of: 4}
     name: suite complete (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
