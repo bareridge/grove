@@ -13704,10 +13704,28 @@ def account_rows() -> list[list[str]]:
     return rows
 
 
+def account_folders(cfg: dict) -> list[dict]:
+    """[{"name", "agent", "state"}] per account in cfg (accounts_config): state is the folder its agent
+    keeps its own state in, None when that is the person's own."""
+    out = []
+    for name, a in (cfg.get("accounts") or {}).items():
+        acct = {"name": name, **a}
+        kind = a.get("agent") or ISOLATIONS.get(account_isolation(acct)) or default_agent()
+        folder = account_state_dir(acct, kind)
+        out.append({"name": name, "agent": kind, "state": str(folder) if folder else None})
+    return out
+
+
 def cmd_account(a) -> None:
     """grove account [login <account>]: the accounts in config.json, which repos use each and
-    whether each is signed in; login signs one in, inside its own isolation."""
+    whether each is signed in; login signs one in, inside its own isolation.
+    --json prints each account's agent and own state folder, for the bridge."""
     cfg = accounts_config()
+    if a.json:
+        if a.action == "login":
+            raise Fail("grove account --json only lists: leave --json out to sign in.")
+        print(json.dumps({"accounts": account_folders(cfg)}))
+        return
     if not cfg:
         raise Fail(f'{CONFIG_PATH} has no "accounts": every agent grove starts uses the one account its agent CLI is signed in to.')
     if not a.action or a.action == "list":
@@ -15681,6 +15699,7 @@ def parser() -> argparse.ArgumentParser:
     sp = add("account", cmd_account, "the AI subscription accounts in config.json (\"accounts\"), which repos use each and whether each is signed in; login <account> signs one in")
     sp.add_argument("action", nargs="?", choices=["list", "login"], help="list (the default), or login")
     sp.add_argument("name", nargs="?", help="the account to sign in")
+    sp.add_argument("--json", action="store_true", help="each account's agent and own state folder, as JSON")
     sp = add("check-identity", cmd_check_identity, "refuse a branch with a commit whose author or committer email is not its repo's identity (config.json \"identities\"), or that breaks its policy commitRules (sign-off, no AI trailers)")
     sp.add_argument("repo", nargs="?", help=repo_help + "; with neither argument, the worktree it runs in")
     sp.add_argument("folder", nargs="?", help="the worktree's folder")

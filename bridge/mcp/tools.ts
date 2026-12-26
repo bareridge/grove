@@ -8,6 +8,7 @@
 import { ChatFeed } from "../chat/feed";
 import { keysToChoose, parseScreenPrompt } from "../chat/prompt";
 import type { ChatAdapter, ChatItem, ChatMeta } from "../chat/types";
+import { accountFolders } from "../chat/accounts";
 import { agyAdapter } from "../chat/agy";
 import { claudeAdapter } from "../chat/claude";
 import { openCodeAdapter } from "../chat/opencode";
@@ -97,12 +98,13 @@ async function transcript(rt: Runtime, pane: PaneView): Promise<{ items: ChatIte
   const adapter = adapterFor(pane);
   const f = rt.herdrs.pane(pane.pane_id);
   const env = f?.host.transcriptEnv();
-  if (!adapter || !env) return null;
+  if (!f || !adapter || !env) return null;
   const loc = await adapter.locate({
     sessionId: pane.session?.kind === "id" ? pane.session.value : undefined,
     sessionPath: pane.session?.kind === "path" ? pane.session.value : undefined,
     cwd: pane.cwd,
     env,
+    accounts: await accountFolders(rt.groves, f.host),
   });
   if (!loc) return null;
   const feed = new ChatFeed(adapter, loc);

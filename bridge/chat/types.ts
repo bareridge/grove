@@ -1,6 +1,8 @@
 // The chat model the phone renders. Adapters turn an agent's own transcript
 // lines into these, so the app doesn't need to know any agent's format.
 
+import type { AccountFolders } from "./accounts";
+
 export type ChatKind = "user" | "assistant" | "thinking" | "tool" | "system" | "card";
 
 /** A command's output the phone draws as its own element instead of plain text. */
@@ -88,7 +90,7 @@ export interface ChatAdapter {
   /** herdr agent ids this adapter reads, like "claude". */
   agents: string[];
   /** Finds the transcript file for a pane, or null. */
-  locate(opts: { sessionId?: string; sessionPath?: string; cwd?: string; env: Record<string, string | undefined> }): Promise<LocatedTranscript | null>;
+  locate(opts: { sessionId?: string; sessionPath?: string; cwd?: string; env: Record<string, string | undefined>; accounts?: AccountFolders }): Promise<LocatedTranscript | null>;
   /** A parser for one transcript. It may keep state, such as calls waiting for results. */
   parser(): (line: any) => ChatOp[];
   /**

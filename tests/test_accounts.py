@@ -4,6 +4,7 @@ that only log, a claude that only writes a marker file. No real sign-in, keyring
 or token is read or made. Without "accounts" nothing changes."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -354,3 +355,22 @@ def test_a_named_account_without_agent_isolates_the_default_agent_agy(sb, repo, 
 
     sign_in_agy(sb)
     assert grove_mod.account_signed_in({"name": "org"}) == (True, "")
+
+
+def test_account_json_gives_each_accounts_own_state_folder(sb, repo, grove_mod, capsys):
+    run = lambda: (grove_mod.cmd_account(argparse.Namespace(action=None, name=None, json=True)), json.loads(capsys.readouterr().out))[1]
+    assert run() == {"accounts": []}
+    configure(sb, accounts={
+        "default": {},
+        "org": {"agent": "agy", "isolate": "agy-state"},
+        "team": {"agent": "claude"},
+        "gate": {"agent": "agy", "command": "agy-gateway", "state": "~/gate-state"},
+        "plain": {"agent": "agy", "command": "agy-gateway"},
+    })
+    got = {a["name"]: (a["agent"], a["state"]) for a in run()["accounts"]}
+    home = grove_mod.STATE_DIR / "accounts"
+    assert got["org"] == ("agy", str(home / "org" / "antigravity-cli"))
+    assert got["team"] == ("claude", str(home / "team" / "claude"))
+    assert got["gate"] == ("agy", os.path.expanduser("~/gate-state"))
+    assert got["plain"] == ("agy", None)
+    assert got["default"][1] is None

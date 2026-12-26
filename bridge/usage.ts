@@ -10,6 +10,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { AccountFolders } from "./chat/accounts";
 import { claudeProjectsDirs } from "./chat/claude";
 import { openCodeDb } from "./chat/opencode";
 import { priceFor, type Prices } from "./usage-prices";
@@ -90,6 +91,8 @@ export interface UsageOptions {
   dir?: string;
   now?: () => number;
   prices?: Prices;
+  /** The accounts' own folders (chat/accounts.ts); none when not given. */
+  accounts?: () => Promise<AccountFolders>;
 }
 
 export class Usage {
@@ -108,6 +111,7 @@ export class Usage {
   private readonly dir: string;
   private readonly now: () => number;
   private readonly prices?: Prices;
+  private readonly accounts?: () => Promise<AccountFolders>;
 
   constructor(o: UsageOptions = {}) {
     this.env = o.env ?? process.env;
@@ -115,6 +119,7 @@ export class Usage {
     this.dir = o.dir ?? usageDir(this.env);
     this.now = o.now ?? Date.now;
     this.prices = o.prices;
+    this.accounts = o.accounts;
   }
 
   private get statePath() {
@@ -313,7 +318,7 @@ export class Usage {
   }
 
   private async scanClaude() {
-    for (const root of claudeProjectsDirs(this.env)) {
+    for (const root of claudeProjectsDirs(this.env, await this.accounts?.())) {
       for (const f of await this.claudeFiles(root)) {
         const known = this.files.get(f.path);
         // Unchanged since it was last read: nothing to open.
