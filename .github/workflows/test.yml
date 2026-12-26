@@ -193,7 +193,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'edge' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4}]' || '[{"os":"ubuntu-latest","of":2},{"os":"windows-latest","of":4},{"os":"macos-latest","of":1}]') }}
     name: suite complete (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # The macOS check only compares lists and collects the same tests on Linux, so it doesn't wait for a scarce Mac.
+    runs-on: ${{ matrix.os == 'macos-latest' && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
