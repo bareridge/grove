@@ -36,6 +36,8 @@ SETTINGS = {"allow": "GM_ALLOW_USERS", "name": "GM_NAME", "port": "GM_PORT", "pr
             "vault": "GM_VAULT", "channel": "GM_UPDATE_CHANNEL", "groves": "GM_GROVES"}
 GROVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$")
 LOG = Path.home() / ".grove" / "bridge.log"
+START_WAIT = 10.0  # seconds grove bridge pair gives an installed bridge that is just starting
+NO_ADDRESS = 3     # bridge/mobile/pair.ts's exit when it has said there is no address to show
 
 
 class Problem(Exception):
@@ -409,13 +411,23 @@ def find_bun() -> str | None:
     return shutil.which("bun") or (str(home) if home.is_file() else None)
 
 
+def answers_within(port: int, seconds: float) -> bool:
+    until = time.monotonic() + seconds
+    while healthy(port) is None:
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.5)
+    return True
+
+
 def pair(g, a) -> None:
     """What `bun run pair` prints, from any folder, with the settings `grove bridge run` gives the bridge."""
     section = g.config_data().get("bridge")
     env = bridge_env({} if section is None else section, os.environ)
     port = port_of(section or {}, os.environ)
-    if healthy(port) is None:
-        if installed():
+    service_here = installed()
+    if not answers_within(port, START_WAIT if service_here else 0):
+        if service_here:
             raise Problem(f"The bridge is not answering on port {port}: grove bridge restart (grove bridge logs says why it stopped).")
         wsl = "\n  If it runs on Windows, run this there." if os.environ.get("WSL_DISTRO_NAME") else ""
         raise Problem(f"The bridge is not set up or not running here (nothing answers on port {port}): "
@@ -425,10 +437,12 @@ def pair(g, a) -> None:
         raise Problem("Bun is not installed or not on PATH (https://bun.sh); the QR code is made with it.")
     sys.stdout.flush()
     try:  # stdout is left to Bun, which knows the terminal's width and draws on Windows consoles
-        r = subprocess.run([bun, "bridge/mobile/pair.ts", "--fit"], cwd=HERE, env=env, stderr=subprocess.PIPE,
+        r = subprocess.run([bun, "bridge/mobile/pair.ts", "--grove"], cwd=HERE, env=env, stderr=subprocess.PIPE,
                            text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Problem(f"Bun could not show the code: {e}")
+    if r.returncode == NO_ADDRESS:
+        raise SystemExit(1)
     if r.returncode:
         said = [line.strip() for line in r.stderr.splitlines() if line.strip()]
         why = next((line for line in said if line.startswith("error:")), said[-1] if said else f"exit {r.returncode}")
