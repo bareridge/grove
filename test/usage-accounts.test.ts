@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseAccountFolders, type AccountFolders } from "../bridge/chat/accounts";
 import { agyQuota, readAgyQuota, saveStatus, summarize } from "../bridge/status";
-import { Usage } from "../bridge/usage";
+import { AGY_FULL_EVERY_MS, Usage } from "../bridge/usage";
+import { readAgyConversation, RECENT_ROWS } from "../bridge/usage-agy";
 import { makeAgyDb, putCall } from "./agy-usage-fixture";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
@@ -87,6 +88,107 @@ describe("Antigravity usage", () => {
   });
 });
 
+describe("reading only what is new in a conversation", () => {
+  const at = "2026-12-13T09:00:00Z";
+  const filled = () => {
+    const x = setup();
+    const c = x.db(x.agy);
+    // In one transaction: a commit for each row takes seconds on Windows.
+    c.transaction(() => {
+      for (let i = 0; i < RECENT_ROWS * 3; i++) putCall(c, i, { id: `r${i}`, at, input: 1, answer: 1 });
+    })();
+    return { ...x, c, path: join(x.agy, "conversations", "c1.db") };
+  };
+
+  test("gives what a full read gives after added, late, rewritten and removed rows", () => {
+    const { c, path } = filled();
+    let cache = readAgyConversation(path)!.cache;
+    const check = (full = false) => {
+      const read = readAgyConversation(path, cache)!;
+      expect(read.full).toBe(full);
+      expect(read.responses).toEqual(readAgyConversation(path)!.responses);
+      cache = read.cache;
+      return read.responses;
+    };
+    const n = RECENT_ROWS * 3;
+    // A call under way has no counts yet; they come to the same row. It has no gen_metadata row.
+    putCall(c, n, { id: "new", at, noGen: true });
+    expect(check()).toHaveLength(n);
+    putCall(c, n, { id: "new", at, input: 5, noGen: true });
+    expect(check().at(-1)).toMatchObject({ id: "new", input: 5, model: "gemini-4-neon" });
+    // A second name for the same model number: which one the compacting call had is no longer known.
+    putCall(c, n + 1, { id: "other", at, input: 2, model: "gemini-4-helium" });
+    expect(check().find((r) => r.id === "new")!.model).toBe("unknown");
+    putCall(c, n - 3, { id: `r${n - 3}`, at, input: 1, answer: 900 });
+    expect(check().find((r) => r.id === `r${n - 3}`)!.output).toBe(900);
+    c.query("DELETE FROM steps WHERE idx > ?").run(n - 10);
+    c.query("DELETE FROM gen_metadata WHERE idx > ?").run(n - 10);
+    expect(check(true)).toHaveLength(n - 9);
+    // Taken back a long way and grown past where it was, between two reads.
+    c.transaction(() => {
+      for (let i = 100; i < n + 5; i++) putCall(c, i, { id: `again${i}`, at: "2026-12-13T10:00:00Z", input: 3 });
+    })();
+    expect(check(true)).toHaveLength(n + 5);
+    c.close();
+  });
+
+  test("reads only the recent rows of both tables", () => {
+    const { c, path } = filled();
+    const { cache } = readAgyConversation(path)!;
+    // Changes no partial read should see: the first response's counts and its model's name.
+    putCall(c, 0, { id: "r0", at, input: 50, answer: 1, model: "gemini-4-helium", number: 7 });
+    const [partial, full] = [readAgyConversation(path, cache)!, readAgyConversation(path)!];
+    expect(partial.full).toBe(false);
+    expect(partial.responses[0]).toMatchObject({ input: 1, model: "gemini-4-neon" });
+    expect(full.responses[0]).toMatchObject({ input: 50, model: "gemini-4-helium" });
+    c.close();
+  });
+
+  test("all of it is read again in time, so a change to an old row isn't missed for good", async () => {
+    const { home, env, folders, c } = filled();
+    let now = NOW;
+    const usage = () => new Usage({ env, devRoot: "/home/me/dev", dir: join(home, "usage"), now: () => now, accounts: async () => folders });
+    const u = usage();
+    const n = RECENT_ROWS * 3;
+    expect((await u.summary({ force: true })).total.output).toBe(n);
+    putCall(c, n, { id: "new", at, answer: 1 });
+    await u.summary({ force: true });
+    putCall(c, 0, { id: "r0", at, input: 1, answer: 11 });
+    expect((await u.summary({ force: true })).total.output).toBe(n + 1);
+    // Read in part only, so a bridge started now reads all of it.
+    u.flushSync();
+    expect((await usage().summary({ force: true })).total.output).toBe(n + 11);
+    now += AGY_FULL_EVERY_MS;
+    expect((await u.summary({ force: true })).total.output).toBe(n + 11);
+    c.close();
+  });
+
+  test("a cleanly closed database, with no WAL file, is read", async () => {
+    const { agy, usage, db } = setup();
+    const c = db(agy);
+    putCall(c, 0, { id: "r1", at, input: 10 });
+    c.close();
+    expect(existsSync(join(agy, "conversations", "c1.db-wal"))).toBe(false);
+    const u = usage();
+    expect((await u.summary({ force: true })).total.input).toBe(10);
+    expect((await u.summary({ force: true })).total.input).toBe(10);
+  });
+
+  test("a deleted conversation is forgotten, and what it counted stays", async () => {
+    const { home, agy, usage, db } = setup();
+    const c = db(agy);
+    putCall(c, 0, { id: "r1", at, input: 10 });
+    c.close();
+    const u = usage();
+    await u.summary({ force: true });
+    rmSync(join(agy, "conversations", "c1.db"));
+    expect((await u.summary({ force: true })).total.input).toBe(10);
+    u.flushSync();
+    const saved = JSON.parse(readFileSync(join(home, "usage", "usage.json"), "utf8"));
+    expect(saved.agy.dbs).toEqual({});
+  });
+});
+
 describe("usage per account", () => {
   test("is told for an agent used on more than one, with each one's limits, and the totals keep their meaning", async () => {
     const { home, agy, work, claudeWork, env, usage, db } = setup();
@@ -154,6 +256,38 @@ describe("usage per account", () => {
     expect(s.byAccount!.map((a) => [a.account, a.input, a.responses])).toEqual([["work", 7, 1], ["default", 5, 1]]);
     after.flushSync();
     expect((await usage().summary({ force: true })).byAccount!.map((a) => a.input)).toEqual([7, 5]);
+  });
+
+  test.each(["another account's", "the own"])("a transcript copied to an account's and %s folder is moved once at the upgrade, and stays there", async (where) => {
+    const { home, claudeWork, usage } = setup();
+    const own = where === "the own";
+    const other = own ? join(home, ".claude") : join(home, "accounts", "other", "claude");
+    const both: AccountFolders = { agy: [], claude: own ? [claudeWork] : [claudeWork, other], names: { [claudeWork]: "work", [other]: "other" } };
+    claudeFile(join(home, ".claude"), "s0.jsonl", claudeLine("own", 5));
+    claudeFile(other, "s1.jsonl", claudeLine("copied", 7));
+    claudeFile(claudeWork, "s1.jsonl", claudeLine("copied", 7));
+    // The copy read first is the one that counts it; the upgrade reads the other first.
+    const before = usage({ ...both, claude: [other, claudeWork] });
+    await before.summary({ force: true });
+    before.flushSync();
+    // As a bridge from before this saved it: no accounts anywhere.
+    const path = join(home, "usage", "usage.json");
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    const rows = [...state.rows, ...state.accountRows];
+    const merged = { ...rows[0], input: 12, output: 2, responses: 2 };
+    delete merged.account;
+    for (const f of Object.values<any>(state.files)) {
+      delete f.account;
+      delete f.last?.account;
+    }
+    delete state.accountRows;
+    writeFileSync(path, JSON.stringify({ ...state, rows: [merged] }));
+    const after = usage(both);
+    const split = async () => (await after.summary({ force: true })).byAccount!.map((a) => [a.account, a.input, a.responses]);
+    expect(await split()).toEqual([["work", 7, 1], ["default", 5, 1]]);
+    // Still streaming, in the folder that didn't get it.
+    claudeFile(other, "s1.jsonl", claudeLine("copied", 9));
+    expect(await split()).toEqual([["work", 9, 1], ["default", 5, 1]]);
   });
 
   test("agy's status line quota is kept in the state folder it ran in", async () => {

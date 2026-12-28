@@ -2,9 +2,9 @@
 // transcripts the agents already write (Claude Code's JSONL files, OpenCode's database,
 // Antigravity's conversation databases: usage-agy.ts).
 // A transcript file keeps the offset it was read to, and only the bytes after it are read
-// (an Antigravity database is read again when it changes); the counts (one row per day,
-// agent, model, worktree and account) and those places are kept in one file, so a restart
-// picks up where it left off.
+// (of a changed Antigravity database the recent rows are read, and all of it now and then);
+// the counts (one row per day, agent, model, worktree and account) and those places are kept
+// in one file, so a restart picks up where it left off.
 //
 // A count belongs to the account whose state folder it was read from (chat/accounts.ts),
 // else to the agent's own sign-in.
@@ -17,7 +17,7 @@ import type { AccountFolders } from "./chat/accounts";
 import { agyRoots } from "./chat/agy";
 import { claudeProjectsDirs } from "./chat/claude";
 import { openCodeDb } from "./chat/opencode";
-import { agyConversations, readAgyConversation } from "./usage-agy";
+import { agyConversations, readAgyConversation, type AgyCache } from "./usage-agy";
 import { priceFor, type Prices } from "./usage-prices";
 import { readAccountLimits, readAgyQuota, readLive, statusDir, type AccountLimits, type LiveStatus } from "./status";
 
@@ -25,6 +25,8 @@ import { readAccountLimits, readAgyQuota, readLive, statusDir, type AccountLimit
 export const RETENTION_DAYS = 90;
 /** The least time between two writes of the state file. */
 export const SAVE_EVERY_MS = 60_000;
+/** The longest an Antigravity conversation goes on recent rows alone before all of it is read again. */
+export const AGY_FULL_EVERY_MS = 600_000;
 /** The account name of an agent's own sign-in. */
 export const OWN_ACCOUNT = "default";
 const CHUNK = 1 << 20;
@@ -118,6 +120,8 @@ export class Usage {
   /** Antigravity: what each database looked like when last read, and every response counted. */
   private agyDbs = new Map<string, string>();
   private agyMsgs = new Map<string, Sample>();
+  /** The databases read since this bridge started; `partial` since the time all of one was last read. */
+  private agyReads = new Map<string, { cache: AgyCache; fullAt: number; partial: boolean }>();
   private loaded: Promise<void> | null = null;
   private scanning: Promise<void> | null = null;
   private lastScan = 0;
@@ -174,7 +178,8 @@ export class Usage {
       files: Object.fromEntries(this.files),
       seen: Object.fromEntries(this.seen),
       openCode: { since: this.ocSince, msgs: Object.fromEntries(this.ocMsgs) },
-      agy: { dbs: Object.fromEntries(this.agyDbs), msgs: Object.fromEntries(this.agyMsgs) },
+      // One read only in part isn't remembered as read: after a restart all of it is read.
+      agy: { dbs: Object.fromEntries([...this.agyDbs].filter(([p]) => !this.agyReads.get(p)?.partial)), msgs: Object.fromEntries(this.agyMsgs) },
     };
     return JSON.stringify(saved);
   }
@@ -238,7 +243,8 @@ export class Usage {
     if (this.tooOld(s.day)) return;
     if (state.last?.id === s.id) {
       const prev = state.last;
-      const merged = { ...s, input: Math.max(prev.input, s.input), output: Math.max(prev.output, s.output), cacheRead: Math.max(prev.cacheRead, s.cacheRead), cacheCreate: Math.max(prev.cacheCreate, s.cacheCreate) };
+      // It stays on the account it is counted on.
+      const merged = { ...s, account: prev.account, input: Math.max(prev.input, s.input), output: Math.max(prev.output, s.output), cacheRead: Math.max(prev.cacheRead, s.cacheRead), cacheCreate: Math.max(prev.cacheCreate, s.cacheCreate) };
       this.add(prev, -1);
       this.add(merged, 1);
       state.last = merged;
@@ -346,7 +352,7 @@ export class Usage {
    * counted moves from the agent's own rows to the account's. What files since deleted
    * counted stays where it is, since nothing says whose it was.
    */
-  private async reattribute(path: string, state: FileState, account: string, mtime: number, moved: Set<string>) {
+  private async reattribute(path: string, state: FileState, account: string, mtime: number, moved: Map<string, string>) {
     const found = new Map<string, Sample>();
     const read: FileState = { offset: 0 };
     const text = (await readFile(path)).subarray(0, state.offset).toString("utf8");
@@ -368,18 +374,23 @@ export class Usage {
       if (moved.has(s.id) || !this.seen.has(s.id)) continue;
       const own = this.rows.get(this.key(s));
       if (!own || own.responses <= 0) continue;
-      moved.add(s.id);
+      moved.set(s.id, account);
       const part = { ...s, input: Math.min(s.input, own.input), output: Math.min(s.output, own.output), cacheRead: Math.min(s.cacheRead, own.cacheRead), cacheCreate: Math.min(s.cacheCreate, own.cacheCreate) };
       this.add(part, -1);
       this.add({ ...part, account }, 1);
     }
-    if (state.last) state.last.account = account;
+    // A file whose last response moved says so, in this folder or another (a copied transcript);
+    // one that didn't move stays where it was.
+    for (const { last } of this.files.values()) {
+      const to = last && moved.get(last.id);
+      if (to) last!.account = to;
+    }
   }
 
   private async scanClaude(accounts: AccountFolders | undefined) {
     const own = new Set(claudeProjectsDirs(this.env));
     const names = new Map((accounts?.claude ?? []).map((dir) => [join(dir, "projects"), accounts?.names?.[dir] ?? ""]));
-    const moved = new Set<string>();
+    const moved = new Map<string, string>();
     for (const root of claudeProjectsDirs(this.env, accounts)) {
       const account = own.has(root) ? "" : ownName(names.get(root));
       for (const f of await this.claudeFiles(root)) {
@@ -402,13 +413,23 @@ export class Usage {
     const roots = new Map<string, string>();
     for (const root of agyRoots(this.env)) roots.set(root, "");
     for (const root of accounts?.agy ?? []) if (!roots.has(root)) roots.set(root, ownName(accounts?.names?.[root]));
+    const found = new Set<string>();
     for (const [root, account] of roots) {
       for (const f of await agyConversations(root)) {
-        if (this.agyDbs.get(f.path) === f.sig || this.tooOld(dayOf(f.mtime))) continue;
+        found.add(f.path);
+        const read = this.agyReads.get(f.path);
+        const due = !!read && this.now() - read.fullAt >= AGY_FULL_EVERY_MS;
+        if ((this.agyDbs.get(f.path) === f.sig && !(due && read.partial)) || this.tooOld(dayOf(f.mtime))) {
+          // Its next read is a full one anyway, so what was parsed needn't be kept.
+          if (due && !read.partial) this.agyReads.delete(f.path);
+          continue;
+        }
         // Let what else the bridge is doing run: the first read goes through every conversation.
         await new Promise((r) => setImmediate(r));
-        const conversation = readAgyConversation(f.path);
+        const conversation = readAgyConversation(f.path, due ? undefined : read?.cache);
         if (!conversation) continue;
+        const { cache, full } = conversation;
+        this.agyReads.set(f.path, { cache, fullAt: full ? this.now() : read!.fullAt, partial: !full });
         const place = placeOf(conversation.cwd, this.devRoot);
         for (const { at, ...r } of conversation.responses) {
           // A response already counted keeps its day, place and account (a copied conversation
@@ -428,6 +449,13 @@ export class Usage {
         this.agyDbs.set(f.path, f.sig);
         this.dirty = true;
       }
+    }
+    // Deleted conversations are forgotten; what they counted stays (`agyMsgs`).
+    for (const path of this.agyDbs.keys()) {
+      if (found.has(path)) continue;
+      this.agyDbs.delete(path);
+      this.agyReads.delete(path);
+      this.dirty = true;
     }
   }
 
