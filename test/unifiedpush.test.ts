@@ -74,8 +74,11 @@ async function withBridge<T>(o: { channel?: "stable" | "edge"; env?: Record<stri
   const ask = async (m: any) => {
     m.id = ++n;
     ws.send(JSON.stringify(m));
-    for (let i = 0; i < 100 && !got.some((x) => x.id === m.id); i++) await Bun.sleep(20);
-    return got.find((x) => x.id === m.id);
+    // A busy CI machine can take seconds: waited well past that, and a silence is said as one.
+    for (let i = 0; i < 500 && !got.some((x) => x.id === m.id); i++) await Bun.sleep(20);
+    const reply = got.find((x) => x.id === m.id);
+    if (!reply) throw new Error(`no reply to ${m.t} within 10 s`);
+    return reply;
   };
   try {
     return await fn(ask, dir);
@@ -154,5 +157,5 @@ describe("UnifiedPush over the bridge", () => {
       const r = await ask({ t: "notify.get", delivery: "unifiedpush", target: { endpoint: EP } });
       expect(r.subscription?.id).toBe("s1");
     });
-  });
+  }, 20_000);
 });
