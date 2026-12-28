@@ -148,9 +148,25 @@ export class Herdrs {
 
   /** A pane of the merged view, with its herdr and the id that herdr knows it by. */
   pane(key: string): { host: HerdrHost; id: string; pane: PaneView } | null {
-    const pane = this.view.panes.find((p) => p.pane_id === key);
+    const pane = this.view.panes.find((p) => p.pane_id === key) ?? this.hidden().find((p) => p.pane_id === key);
     const r = pane && this.resolve(key);
     return r ? { ...r, pane } : null;
+  }
+
+  /** The helpers' agents the view leaves out, under the same keys as its panes. */
+  private hidden(): PaneView[] {
+    return this.hosts.flatMap((h) => (!h.id ? h.state.hidden : h.state.view.connected ? h.state.hidden.map((p) => this.keyed(h, p)) : []));
+  }
+
+  private keyed(h: HerdrHost, p: PaneView): PaneView {
+    return {
+      ...p,
+      pane_id: scopedId(h.id, p.pane_id),
+      workspace_id: scopedId(h.id, p.workspace_id),
+      tab_id: scopedId(h.id, p.tab_id),
+      herdr: h.id,
+      ...(h.grove ? { grove: h.grove } : {}),
+    };
   }
 
   /** Why a grove's own herdr can't be reached right now, "" when it can or has none. */
@@ -168,14 +184,7 @@ export class Herdrs {
       // A herdr that went away takes its panes with it (the bridge's own keeps its last list, as before).
       h.id && !h.state.view.connected
         ? []
-        : h.state.view.panes.map((p) => ({
-            ...p,
-            pane_id: scopedId(h.id, p.pane_id),
-            workspace_id: scopedId(h.id, p.workspace_id),
-            tab_id: scopedId(h.id, p.tab_id),
-            herdr: h.id,
-            ...(h.grove ? { grove: h.grove } : {}),
-          })),
+        : h.state.view.panes.map((p) => this.keyed(h, p)),
     );
     panes.sort(byUrgency);
     const herdrs: HerdrStatus[] = this.hosts.map((h) => {
@@ -190,7 +199,8 @@ export class Herdrs {
 
   private publish() {
     const v = this.merge();
-    const json = JSON.stringify(v);
+    const hidden = this.hidden();
+    const json = JSON.stringify(v) + (hidden.length ? JSON.stringify(hidden) : "");
     if (json === this.lastJson) return;
     this.lastJson = json;
     this.view = v;

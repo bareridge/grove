@@ -5,6 +5,7 @@
 // at all while no phone has the Grove tab open.
 import { execFile } from "node:child_process";
 import { slimPlugins, type PluginDecl } from "./plugins";
+import { CHAT_AGENTS } from "./state";
 
 export interface GrovePr {
   number: number;
@@ -56,6 +57,36 @@ export interface GroveRow {
   pinned?: boolean;
   name?: string;
   use?: number;
+  /** The task's helpers (`grove helper`): absent for a task with none, and from an older grove. */
+  helpers?: RowHelper[];
+  helperCount?: number;
+}
+
+/** One helper of a task. It has no row or session pane of its own: it is reached from here. */
+export interface RowHelper {
+  name: string;
+  /** Its part of the work (cut at 2000 characters); "" from an older grove. */
+  task: string;
+  /** `queued`, `working`, `waiting_leader`, `waiting_user`, `done` or `stopped`, as grove says it; "" from an older grove. */
+  stage: string;
+  /** Its commits are all in the branch it was cut from. */
+  merged: boolean;
+  agent: string;
+  /** The pane to `chat` or `watch`; "" while it has none here. */
+  pane: string;
+  /** True when that pane can be shown as a chat. */
+  chat: boolean;
+}
+
+export function slimHelpers(v: unknown): RowHelper[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((h) => h && typeof h === "object" && str((h as any).name))
+    .map((h: any) => {
+      const agent = str(h.agent);
+      const pane = str(h.pane);
+      return { name: str(h.name), task: str(h.task), stage: str(h.stage), merged: h.merged === true, agent, pane, chat: !!pane && CHAT_AGENTS.has(agent.toLowerCase()) };
+    });
 }
 
 /** One agent's permission mode: grove's name (`ask`, `edits`, `auto`, `full`, or the agent's own for one grove has none for), the agent's own name, and where grove read it. */
@@ -237,6 +268,7 @@ export function slimRow(r: any): GroveRow {
   const models = Array.isArray(r.models) ? r.models : [];
   const model = str(models[0]?.model || models[0]?.name);
   const modes = slimModes(r.modes);
+  const helpers = slimHelpers(r.helpers);
   const urls = Array.isArray(r.running) ? r.running.flatMap((x: any) => (x?.urls && typeof x.urls === "object" ? Object.values(x.urls).map(str) : [])) : [];
   return {
     id: str(r.id) || `${str(r.repo)}\0${str(r.path)}`,
@@ -271,6 +303,7 @@ export function slimRow(r: any): GroveRow {
         ? { number: num(r.mine.number), reviewers: (Array.isArray(r.mine.reviewers) ? r.mine.reviewers : []).map(str).filter(Boolean), review: str(r.mine.review), waitingDays: num(r.mine.waiting_days) }
         : null,
     ...(modes.length ? { modes } : {}),
+    ...(helpers.length ? { helpers, helperCount: helpers.length } : {}),
   };
 }
 

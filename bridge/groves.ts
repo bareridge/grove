@@ -185,6 +185,12 @@ export interface GrovesOptions {
 const rowWorkspace = (spec: GroveSpec, r: GroveRow) =>
   r.workspace && spec.herdr === "wsl" ? scopedId(spec.id, r.workspace) : spec.herdr === "bridge" ? r.workspace : null;
 
+/** A row's helpers, their panes named as the bridge knows them; "" where it shows no herdr of that grove. */
+const rowHelpers = (spec: GroveSpec, r: GroveRow) =>
+  r.helpers
+    ? { helpers: r.helpers.map((h) => (spec.herdr === "bridge" || !h.pane ? h : spec.herdr === "wsl" ? { ...h, pane: scopedId(spec.id, h.pane) } : { ...h, pane: "", chat: false })) }
+    : {};
+
 /** A worktree on a grove's board, where an attachment may be saved. */
 export interface BoardWorktree {
   spec: GroveSpec;
@@ -343,6 +349,7 @@ export class Groves {
         id: `${e.spec.id}\0${r.id}`,
         grove: e.spec.id,
         workspace: rowWorkspace(e.spec, r),
+        ...rowHelpers(e.spec, r),
         ...this.rowPlugins(e, r),
       })),
     );
