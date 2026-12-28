@@ -485,8 +485,6 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     write(g, data)
     g.ok(f"Helper {rec['name']} started: {g.agent_name_of(kind)}" + (f", mode {mode}" if mode else "")
          + f", in tab {rec['folder']}. grove helper list shows it; grove helper merge {rec['name']} takes its work.")
-    if len(of_leader(data, repo, rec["leader"])) == 1:
-        print(msg(g).leader_brief(g, rec))
 
 
 def start(g, a) -> None:
@@ -531,13 +529,21 @@ def start(g, a) -> None:
         why = no_room(g, data, rec, branch, panes)
         if not why:
             launch(g, data, rec, spaces, panes)
+            brief_leader(g, data, rec)
             msg(g).ensure(g)
             return
         item = g.queue_add(a, argv=["helper", "start", name, "--leader", f"{repo}/{leader}"], helper=rec["id"])
         rec["queue"] = item["id"]
         write(g, data)
     g.ok(f"Helper {name} waits ({why}): queued as #{item['id']}. It starts by itself when there is room (grove helper list).")
+    brief_leader(g, data, rec)  # here, not at the start itself: the runner's output is a log
     g.queue_ensure_runner()
+
+
+def brief_leader(g, data: dict, rec: dict) -> None:
+    """How to lead, said to the leader with its first helper."""
+    if len(of_leader(data, rec["repo"], rec["leader"])) == 1:
+        print(msg(g).leader_brief(g, rec))
 
 
 def start_queued(g, item: dict) -> bool:

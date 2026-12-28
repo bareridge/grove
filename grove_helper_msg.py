@@ -124,10 +124,17 @@ def visible(line: str) -> str:
         if not (dim or grey):
             out.append(line[at:m.start()])
         at = m.end()
-        codes = [int(c) if c.isdigit() else 0 for c in re.split("[;:]", m.group(1))]
+        params = m.group(1).split(";")
+        codes = [int(c) if c.isdigit() else 0 for c in params]
         i = 0
         while i < len(codes):
             c = codes[i]
+            if ":" in params[i]:  # one code with its own arguments: 4:2, 38:2::r:g:b
+                sub = params[i].split(":")
+                if sub[0] == "38":
+                    grey = sub[1:] == ["5", "8"]
+                i += 1
+                continue
             if c in (38, 48, 58):  # a colour: its arguments are not attributes
                 if c == 38:
                     grey = codes[i + 1:i + 3] == [5, 8]  # agy's; a colour never ends "dim"
@@ -294,16 +301,23 @@ def work_line(g, h, rec: dict) -> str:
     return f"It has {s['ahead']} commit(s) you have not merged and {s['dirty']} uncommitted file(s)."
 
 
-def finished(g, h, data: dict, rec: dict, how: str, session: str | None = None) -> None:
+def finished(g, h, data: dict, rec: dict, session: str | None = None) -> None:
     """A helper's turn is over: report it unless the helper did so itself."""
     since = rec.pop("turn")["at"]
     if any(m["helperId"] == rec["id"] and m["to"] == "leader" and m["kind"] in ("ask", "report") and m["at"] >= since
            for m in data["messages"]):
         return
+    report_end(g, h, data, rec, "has finished its turn without reporting", session,
+               f", or grove helper tell {rec['name']} \"<more>\"")
+
+
+def report_end(g, h, data: dict, rec: dict, how: str, session: str | None, then: str = "") -> None:
     said = last_said(g, rec, session)
+    asked = "".join(f"\nIts unanswered question: {m['text']}" for m in data["messages"]
+                    if m["helperId"] == rec["id"] and open_question(m)) if not then else ""
     add(data, rec, "leader", "done",
-        f"{how} without reporting. {work_line(g, h, rec)}" + (f"\nIts last message:\n{said}" if said else "")
-        + f"\nSee its work, then grove helper merge {rec['name']}, or grove helper tell {rec['name']} \"<more>\".")
+        f"{how}. {work_line(g, h, rec)}{asked}" + (f"\nIts last message:\n{said}" if said else "")
+        + f"\nSee its work, then grove helper merge {rec['name']}{then}.")
 
 
 def watch(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
@@ -321,17 +335,27 @@ def watch(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
             continue
         if state != "unknown" and rec.pop("blocked", None):
             drop(data, rec["id"], ("permission",))
+        if state == "stopped":
+            # Its leader may be waiting for it, turn or no turn, whatever it sent before: say so, once.
+            # Not at once: an agent being switched or restored is away for a moment.
+            if not rec.get("gone") and now - rec.setdefault("away", now) >= GONE:
+                rec.pop("turn", None)
+                report_end(g, h, data, rec, "has stopped running", None)
+                rec["gone"] = True
+            continue
+        rec.pop("away", None)
+        rec.pop("gone", None)
         turn = rec.get("turn")
         if state == "working":
             rec["turn"] = {"at": turn["at"] if turn else now, "worked": True}
-        elif turn and state in ("idle", "done", "stopped"):
+        elif turn and state in ("idle", "done"):
             if not turn.get("worked") and now - turn["at"] < UNSEEN:
                 continue
             if "quiet" not in turn:
                 turn["quiet"] = now
             if now - turn["quiet"] >= SETTLE:
                 session = next((p["session"] for p in panes if p["pane_id"] == pane), None)
-                finished(g, h, data, rec, "has stopped running" if state == "stopped" else "has finished its turn", session)
+                finished(g, h, data, rec, session)
 
 
 # --- telling the user -----------------------------------------------------------
@@ -376,10 +400,11 @@ def overdue(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
             state["told"] = tell_user(g, repo, leader, f"{leader}: its agent has stopped",
                                       f"Helper(s) {', '.join(sorted(set(names)))} of {key} are waiting on it "
                                       f"(grove open {repo} {leader}).")
+    gone = {r["id"] for r in records if r.get("gone")}  # reported as stopped: nobody can answer it
     for m in data["messages"]:
         if m.get("told"):
             continue
-        if open_question(m) and minutes and now - m["at"] >= minutes * 60:
+        if open_question(m) and m["helperId"] not in gone and minutes and now - m["at"] >= minutes * 60:
             m["told"] = tell_user(g, m["repo"], m["leader"], f"{m['leader']}: a helper's question is unanswered",
                                   f"Helper {m['helper']} asked {int((now - m['at']) // 60)} min ago: {m['text']}")
         elif m["state"] == "unsure":
@@ -393,16 +418,22 @@ def waiting(g) -> bool:
     if not (g.STATE_DIR / "helpers.json").exists():
         return False
     records = g.sibling_module("grove_helpers").read(g)["helpers"]
-    ids = {r["id"] for r in records}
-    if any(r["state"] == "running" and (r.get("turn") or r.get("blocked")) for r in records):
+    # A running helper is watched until it is reported as stopped, idle or not.
+    if any(r["state"] == "running" and not r.get("gone") for r in records):
         return True
+    ids = {r["id"] for r in records if not r.get("gone")}
+    notify = None  # whether a notice could get there: without grove notify the runner does not wait to send one
     for m in read(g)["messages"]:
         if not (g.repo_root(m["repo"]) / m["leader"]).is_dir():
             continue
         if m["state"] in ("sending",) or (m["state"] == "waiting" and (m["to"] == "leader" or m["helperId"] in ids)):
             return True
-        if open_question(m) and not m.get("told") and answer_minutes(g):
-            return True
+        due = m["state"] == "unsure" or (open_question(m) and m["helperId"] in ids and answer_minutes(g))
+        if due and not m.get("told"):
+            if notify is None:
+                notify = g.notify_module().reachable()
+            if notify:
+                return True
     return False
 
 
@@ -452,7 +483,8 @@ def text_of(g, value: str | None) -> str:
 def after_send(g, h, m: dict) -> None:
     tick(g, h)
     now = next((x for x in read(g)["messages"] if x["id"] == m["id"]), m)
-    g.ok(f"Message #{m['id']} " + ("delivered." if now["state"] == "delivered" else "kept: it is typed when the receiver is idle."))
+    said = {"delivered": "delivered.", "unsure": "may or may not have been typed: grove does not type it again. Look in the receiver's tab."}
+    g.ok(f"Message #{m['id']} " + said.get(now["state"], "kept: it is typed when the receiver is idle."))
     ensure(g)
 
 
@@ -484,7 +516,12 @@ def cmd(g, h, a) -> None:
             raise g.Fail(f"Helper {rec['name']} has no open question: grove helper tell {rec['name']} \"...\" sends it something else.")
         if rec["state"] == "stopped":
             raise g.Fail(f"Helper {rec['name']} is stopped: nobody would read it.")
-        for q in asked if action == "answer" else []:
+        if rec["state"] == "running" and g.herdr_cli():
+            panes = g.herdr_state()[1]  # None, herdr not readable: the message is kept
+            if panes is not None and not any(p.get("agent") for p in h.tab_panes(g, panes, rec)):
+                raise g.Fail(f"Helper {rec['name']} has no agent running: nobody would read it. Its work is in {rec['folder']}.")
+        # A tell replies to a question the leader has been given; one still on its way stays open.
+        for q in asked if action == "answer" else [q for q in asked if q["state"] == "delivered"]:
             q["state"], q["answered"] = "answered", time.time()
         m = add(data, rec, "helper", action, text)
         write(g, data)
