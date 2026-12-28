@@ -164,13 +164,15 @@ def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tupl
         return ("stopped" if item is None else "failed" if item.get("error") else "queued"), ""
     if panes is None:
         return ("starting" if rec["state"] == "starting" else "unknown"), ""
+    retrying = rec.get("retry") and rec["state"] == "running"  # being brought back after a restart
     agents = [p for p in tab_panes(g, panes, rec) if p.get("agent")]
     if agents:
         rank = g.AGENT_RANK
         top = min(agents, key=lambda p: rank.index(p["status"]) if p["status"] in rank else len(rank))
-        return top["status"], top["pane_id"]
-    if rec.get("retry") and rec["state"] == "running":
-        return "starting", ""  # being brought back after a restart: it keeps its slot
+        # A bare pane that is still open is not the helper at rest.
+        return "starting" if retrying and top["status"] != "blocked" else top["status"], top["pane_id"]
+    if retrying:
+        return "starting", ""  # it keeps its slot
     # A start that died half way leaves "starting" behind: it stops counting after a while.
     if rec["state"] == "starting" and time.time() - rec.get("at", 0) < 600:
         return "starting", ""
@@ -501,22 +503,25 @@ def split_helpers(g, data: dict, repo: str, leader: str) -> tuple[list, list, li
     return go, stay, empty, panes
 
 
-def leader_check(g, repo: str, leader: str, force: bool) -> None:
+def leader_check(g, repo: str, leader: str, force: bool) -> list[int]:
     """grove remove of a task that has helpers: refuses, with nothing changed,
-    while one of them holds work that would be left behind (not with force)."""
+    while one of them holds work that would be left behind (not with force).
+    Returns the ids of those that may go with it."""
     with locked(g):
-        _, stay, _, _ = split_helpers(g, read(g), repo, leader)
+        go, stay, _, _ = split_helpers(g, read(g), repo, leader)
     if stay and not force:
         raise g.Fail(f"{leader} has helper(s) with work that would be left behind: "
                      + "; ".join(f"{r['name']} ({why})" for r, why in stay)
                      + ". Merge them or grove helper remove <name>, or re-run with --force (it keeps their worktrees).")
+    return [r["id"] for r in go]
 
 
-def leader_leaves(g, repo: str, leader: str) -> None:
+def leader_leaves(g, repo: str, leader: str, may_go: list[int]) -> None:
     """The leader's worktree is gone: the merged and clean helpers (and those
     never started) go with it, any other is left as it is. Only now, so that a
-    removal of the leader that is refused takes none. Never raises: the
-    leader's removal goes on."""
+    removal of the leader that is refused takes none. may_go is leader_check's:
+    closing the leader's workspace since closed the helpers' tabs, so one that
+    was working looks stopped now. Never raises: the leader's removal goes on."""
     try:
         with locked(g):
             data = read(g)
@@ -524,6 +529,8 @@ def leader_leaves(g, repo: str, leader: str) -> None:
             mine = of_leader(data, repo, leader)
             if not mine:
                 return
+            stay += [(r, "it was not merged and at rest when the removal was checked") for r in go if r["id"] not in may_go]
+            go = [r for r in go if r["id"] in may_go]
             mm = msg(g)
             msgs = mm.read(g)
             data["helpers"] = [r for r in data["helpers"] if r not in empty]

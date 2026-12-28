@@ -46,6 +46,10 @@ elif key == "api snapshot":
     answer({"snapshot": s})
 elif key == "workspace list":
     answer({"workspaces": s["workspaces"]})
+elif key == "workspace close":
+    for k in ("panes", "tabs", "workspaces"):
+        s[k] = [x for x in s[k] if x["workspace_id"] != args[2]]
+    answer({})
 elif key == "tab create":
     n = s["n"] = s.get("n", 1) + 1
     wid, tid, pid = option("--workspace"), f"w1:t{n}", f"w1:p{n}"

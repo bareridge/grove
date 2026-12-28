@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -316,6 +317,36 @@ def test_force_removes_the_leader_and_keeps_that_helper(fleet):
     publish_leader(fleet)
     r = remove_leader(fleet, "--force")
     assert not fleet.lead.exists() and one.is_dir() and one.name in branches(fleet), r.text
+
+
+def test_force_closing_the_workspace_takes_no_helper_that_was_working(fleet):
+    """Its tab closes with the leader's workspace: it looks stopped afterwards,
+    but it was working when the removal was checked."""
+    fleet.start("busy")  # working, clean, nothing of its own: it would look safe once stopped
+    worked(fleet, "done")
+    merge_by_hand(fleet, "done")
+    publish_leader(fleet)
+    fleet.sb.env.update(HERDR_ENV="1")
+    r = remove_leader(fleet, "--force", "--close-holders")
+    assert fleet.calls("workspace", "close") and not fleet.lead.exists(), r.text
+    assert fleet.tree("busy").is_dir() and fleet.tree("busy").name in branches(fleet), r.text
+    assert not fleet.tree("done").exists(), r.text
+
+
+def test_removing_from_the_leaders_own_tab_takes_its_merged_helpers_later(fleet):
+    worked(fleet)
+    merge_by_hand(fleet)
+    publish_leader(fleet)
+    state = fleet.herdr()
+    state["panes"][0]["agent_status"] = "idle"
+    fleet.save(state)
+    fleet.sb.env.update(HERDR_ENV="1", HERDR_WORKSPACE_ID="w1", GROVE_REAP_SETTLE="0")
+    r = fleet.sb.grove("remove", "demo", LEADER, cwd=fleet.lead)
+    assert "once this tab closes" in r.text, r.text
+    deadline = time.time() + 60
+    while (fleet.lead.exists() or fleet.tree("one").exists() or "helper-" in branches(fleet)) and time.time() < deadline:
+        time.sleep(0.2)
+    assert not fleet.lead.exists() and not fleet.tree("one").exists() and "helper-" not in branches(fleet)
 
 
 # --- restarts -------------------------------------------------------------------
