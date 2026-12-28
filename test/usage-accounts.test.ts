@@ -132,6 +132,18 @@ describe("reading only what is new in a conversation", () => {
     c.close();
   });
 
+  test("reads only the recent rows of both tables", () => {
+    const { c, path } = filled();
+    const { cache } = readAgyConversation(path)!;
+    // Changes no partial read should see: the first response's counts and its model's name.
+    putCall(c, 0, { id: "r0", at, input: 50, answer: 1, model: "gemini-4-helium", number: 7 });
+    const [partial, full] = [readAgyConversation(path, cache)!, readAgyConversation(path)!];
+    expect(partial.full).toBe(false);
+    expect(partial.responses[0]).toMatchObject({ input: 1, model: "gemini-4-neon" });
+    expect(full.responses[0]).toMatchObject({ input: 50, model: "gemini-4-helium" });
+    c.close();
+  });
+
   test("all of it is read again in time, so a change to an old row isn't missed for good", async () => {
     const { home, env, folders, c } = filled();
     let now = NOW;
