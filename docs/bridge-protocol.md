@@ -519,7 +519,8 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 
 A helper's `pane` is used like any other pane: `chat`, `unchat`, `watch`, `send`, `keys`, `choose` and `commands` take it, and `chat`, `prompt` and `frame` answer. The session lists it only while it waits at a prompt, so the row is the way to it. To answer a helper's prompt from its task's row: take the helper whose `stage` is `waiting_user` (name it from `name`), send `chat` for its `pane`, and answer the `prompt` with `choose`; where `chat` is `false`, `watch` the pane and answer with `keys`. The row's `needsYou` is true meanwhile. The MCP tools never type into or answer a helper.
 
-```json
+```jsonc
+// part of a GroveRow
 {"helperCount":1,"helpers":[{"name":"tests","task":"Write the tests for the parser","stage":"waiting_user","merged":false,"agent":"claude","pane":"w1:p3","chat":true}]}
 ```
 
