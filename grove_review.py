@@ -806,15 +806,14 @@ name: {AGY_AGENT}
 description: Reads files to review a pull request
 tools:
   - view_file
-  - list_dir
-  - grep_search
-  - find_by_name
 excludeDefaultComponents: true
 mainAgent: true
 ---
 You are a code reviewer who can only read files. Do what the request says and reply with what it asks for.
 """
 AGY_DENY = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
+AGY_TOKEN = "antigravity-oauth-token"
+AGY_STALE = 86400  # a work folder this old is left over, whatever its process id says now
 _AGY_FLAGS = ("--model", "--effort")  # all a person may add: nothing that widens what it may do
 # What agy would load from a workspace as its own configuration or instructions: copied under another name.
 _AGY_OWN = re.compile(r"^(?:[._]agents?|\.gemini|\.antigravity.*|agents\.md|gemini\.md|claude\.md)$", re.I)
@@ -873,6 +872,29 @@ def agy_copy(checkout: Path, dest: Path) -> list[str]:
     return out
 
 
+def agy_drop_token(root: Path) -> None:
+    """Remove the sign-in file from a work folder: the link, or the copy made where it cannot be linked."""
+    try:
+        (root / "home" / ".gemini" / "antigravity-cli" / AGY_TOKEN).unlink(missing_ok=True)
+    except OSError:
+        pass  # the sweep of a later review tries again
+
+
+def agy_sweep(work: Path, alive) -> None:
+    """Remove the agy-* folders a killed run left under `work`: those of a process that is gone, and any a day old.
+    `alive(pid)` says whether a process still runs, so another PR's review going on now is left alone."""
+    for d in work.glob("agy-*"):
+        m = re.match(r"agy-(\d+)-", d.name)
+        try:
+            old = time.time() - d.lstat().st_mtime > AGY_STALE
+        except OSError:
+            continue
+        if d.is_symlink() or not d.is_dir() or not (old or (m and not alive(int(m[1])))):
+            continue
+        agy_drop_token(d)  # first: it goes even if the rest cannot
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def agy_env(home: Path, env=None) -> dict:
     env = os.environ if env is None else env
     out = {k: v for k, v in agent_env(env).items()
@@ -887,38 +909,44 @@ def agy_review(argv: list[str], checkout: Path, brief: str, diff: str, work: Pat
     if not exe:
         return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]} is not installed (not on PATH)")
     work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="agy-", dir=work, ignore_cleanup_errors=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"agy-{os.getpid()}-", dir=work, ignore_cleanup_errors=True) as tmp:
         root = Path(os.path.realpath(tmp))
         home, copy = root / "home", root / "checkout"
         cli, agents = home / ".gemini" / "antigravity-cli", home / ".gemini" / "config" / "agents"
         for d in (cli, agents, copy):
             d.mkdir(parents=True)
         home.chmod(0o700)
-        token = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-        if token.is_file():
-            try:
-                (cli / token.name).symlink_to(token)
-            except OSError:  # Windows without the right to link
-                shutil.copyfile(token, cli / token.name)
-        files = agy_copy(checkout, copy)
-        notes = copy / "grove-review"
-        notes.mkdir(exist_ok=True)
-        (notes / "diff.patch").write_text(diff, encoding="utf-8", errors="replace")
-        (notes / "files.txt").write_text("\n".join(files) + "\n", encoding="utf-8", errors="replace")
-        subprocess.run(["git", "init", "-q", str(copy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nothing above it is its project
-        (agents / f"{AGY_AGENT}.md").write_text(AGY_AGENT_FILE, encoding="utf-8")
-        (cli / "settings.json").write_text(json.dumps({"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
-                                                       "permissions": {"allow": [], "deny": AGY_DENY + agy_fence(str(copy))}}), encoding="utf-8")
-        note = (f"Your only tool reads a file, by absolute path. You have no shell, git or search. A copy of the checkout is at {copy} "
-                f"(every relative path below is under it), its file list at {notes / 'files.txt'} and the whole diff at {notes / 'diff.patch'}. "
-                f"Files an agent would take as instructions are renamed with the prefix {_COPY_PREFIX}. Read nothing outside {copy}: "
-                "a refused read can end your run with no reply. Where the request says to run something, read the code instead and say what you could not check.\n\n")
-        env = agy_env(home)
-        message = json.dumps({"event": "user", "message": {"content": note + brief}}) + "\n"
-        r = subprocess.run([exe, *argv[1:], "--no-server", "--disable-slash-commands", "--agent", AGY_AGENT,
-                            "--input-format", "stream-json", "--output-format", "stream-json"],
-                           cwd=copy, input=message, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, encoding="utf-8", errors="replace")
+        try:
+            token = Path.home() / ".gemini" / "antigravity-cli" / AGY_TOKEN
+            if token.is_file():
+                try:
+                    (cli / token.name).symlink_to(token)
+                except OSError:  # Windows without the right to link
+                    shutil.copyfile(token, cli / token.name)
+            files = agy_copy(checkout, copy)
+            notes, n = copy / "grove-review", 1
+            while notes.exists():  # the repo tracks that name: take one it does not
+                n += 1
+                notes = copy / f"grove-review-{n}"
+            notes.mkdir()
+            (notes / "diff.patch").write_text(diff, encoding="utf-8", errors="replace")
+            (notes / "files.txt").write_text("\n".join(files) + "\n", encoding="utf-8", errors="replace")
+            subprocess.run(["git", "init", "-q", str(copy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nothing above it is its project
+            (agents / f"{AGY_AGENT}.md").write_text(AGY_AGENT_FILE, encoding="utf-8")
+            (cli / "settings.json").write_text(json.dumps({"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+                                                           "permissions": {"allow": [], "deny": AGY_DENY + agy_fence(str(copy))}}), encoding="utf-8")
+            note = (f"Your only tool reads a file, by absolute path. You have no shell, git or search. A copy of the checkout is at {copy} "
+                    f"(every relative path below is under it), its file list at {notes / 'files.txt'} and the whole diff at {notes / 'diff.patch'}. "
+                    f"Files an agent would take as instructions are renamed with the prefix {_COPY_PREFIX}. Read nothing outside {copy}: "
+                    "a refused read can end your run with no reply. Where the request says to run something, read the code instead and say what you could not check.\n\n")
+            env = agy_env(home)
+            message = json.dumps({"event": "user", "message": {"content": note + brief}}) + "\n"
+            r = subprocess.run([exe, *argv[1:], "--no-server", "--disable-slash-commands", "--agent", AGY_AGENT,
+                                "--input-format", "stream-json", "--output-format", "stream-json"],
+                               cwd=copy, input=message, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", errors="replace")
+        finally:
+            agy_drop_token(root)
     return agy_reply(r)
 
 

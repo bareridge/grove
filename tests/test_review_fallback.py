@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -74,6 +76,139 @@ def test_reply_unavailable_reads_limits_and_sign_outs():
     assert gl.reply_unavailable("You've hit your weekly limit")[:2] == ("limited", None)
     for other in ("", "Traceback: boom", "the diff says: You've hit your 5-hour limit", WARNING):
         assert gl.reply_unavailable(other) is None
+
+
+@pytest.mark.parametrize("line", [
+    "You've hit your session limit \u00b7 resets 3:45pm", "You've hit your Opus limit \u00b7 resets 3:45pm",
+    "You've hit your monthly spend limit \u00b7 raise it at https://claude.ai/settings/usage",
+    "You've hit your org's monthly spend limit \u00b7 visit https://claude.ai/admin-settings/usage to raise it",
+    "You've hit your team's shared budget \u00b7 ask your admin to raise it", "You've hit your limit", "You're out of extra usage",
+    "You're out of usage credits. Run /usage-credits to keep using it", "Credit balance is too low",
+    "Credit balance too low \u00b7 Add funds: https://platform.claude.com/settings/billing", "spend limit reached \u00b7 resets Dec 1"])
+def test_claude_s_limit_wordings(line):
+    assert gl.reply_unavailable(line)[0] == "limited"
+
+
+@pytest.mark.parametrize("line", [
+    "individual quota reached", "Model quota reached", "third-party quota reached", "Quota limit reached",
+    "5-hour usage limit reached", "5-hour third-party usage limit reached", "You have exhausted your quota on this model.",
+    "Your organization's prepaid balance is insufficient. Contact your administrator to add funds."])
+def test_agy_s_limit_wordings(line):
+    assert gl.reply_unavailable(f"agent run failed: {line}", "agy")[0] == "limited"
+
+
+@pytest.mark.parametrize("line", [
+    "Login expired \u00b7 Please run /login", "Session expired. Please run /login to sign in again.",
+    "OAuth token revoked \u00b7 Please run /login", "Please run /login \u00b7 API Error: 401 Invalid authentication credentials",
+    "Failed to authenticate: OAuth session expired and could not be refreshed", "Failed to authenticate. API Error: 401 x",
+    "Your login expired. Sign in again to continue.", "Your Claude session has expired. Sign in again to continue (claude auth login).",
+    "Invalid auth token \u00b7 Fix external auth token", "Authentication required \u00b7 Sign in again to continue",
+    "You are not logged into Antigravity.", "authentication failed or timed out"])
+def test_signed_out_wordings(line):
+    assert gl.reply_unavailable(line)[:2] == ("signed out", None)
+
+
+@pytest.mark.parametrize("line", [
+    "API Error: Server is temporarily limiting requests (not your usage limit)",
+    "API Error: Request rejected (429) \u00b7 this may be a temporary capacity issue.",
+    "API Error: Repeated 529 Overloaded errors. The API is at capacity", "API Error: 500 Internal server error.",
+    "Could not refresh your login because another Claude Code process is refreshing it",
+    "Could not update your spend limit", "Failed to authenticate through the broker: clientId is a required parameter.",
+    "fatal: Authentication failed for 'https://example.invalid/x.git/'", "error: authentication failed for the server",
+    "Disk quota exceeded", "file limit reached"])
+def test_an_ordinary_failure_is_not_a_limit_or_a_sign_out(line):
+    assert gl.reply_unavailable(line) is None and gl.reply_unavailable(line, "agy") is None
+
+
+def test_a_weekly_limit_s_day_is_its_reset():
+    now = 1798473600.0  # 2026-12-28 16:00 UTC, a Monday
+    assert gl.reply_unavailable("You've hit your weekly limit \u00b7 resets Mon 5:00pm (UTC)", now=now)[1] == now + 3600
+    assert gl.reply_unavailable("You've hit your weekly limit \u00b7 resets Mon 12:00am (UTC)", now=now)[1] == now + 6 * 86400 + 8 * 3600
+    assert gl.reply_unavailable("You've hit your weekly limit \u00b7 resets Thu 4pm (UTC)", now=now)[1] == now + 3 * 86400
+
+
+def fake_run(seen: list):
+    """subprocess.run that lets git through and, for agy, notes its folders and answers."""
+    real = subprocess.run
+
+    def run(args, **kw):
+        if "--agent" not in args:
+            return real(args, **kw)
+        copy = Path(kw["cwd"])
+        seen.append({"token": Path(kw["env"]["HOME"]) / ".gemini" / "antigravity-cli" / gr.AGY_TOKEN,
+                     "notes": sorted(p.relative_to(copy).as_posix() for p in copy.rglob("diff.patch")),
+                     "kept": {p.relative_to(copy).as_posix(): p.read_text() for p in copy.rglob("*") if p.is_file() and ".git" not in p.parts}})
+        seen[-1]["had_token"] = seen[-1]["token"].exists()
+        return subprocess.CompletedProcess(args, 1, "", "boom")
+    return run
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    home = tmp_path / "me"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli" / gr.AGY_TOKEN).write_text("sign-in", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(gr.shutil, "which", lambda name: name)
+    src = tmp_path / "src"
+    for name in ("grove-review/diff.patch", "grove-review-2"):
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text("the repo's own", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "add", "."], check=True)
+    return src
+
+
+def test_the_notes_folder_never_takes_a_name_the_repo_tracks(checkout, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(gr.subprocess, "run", fake_run(seen))
+    gr.agy_review(["agy"], checkout, "b", "the diff", tmp_path / "work")
+    assert seen[0]["notes"] == ["grove-review-3/diff.patch", "grove-review/diff.patch"]
+    assert seen[0]["kept"]["grove-review/diff.patch"] == "the repo's own" and seen[0]["kept"]["grove-review-3/diff.patch"] == "the diff"
+
+
+@pytest.mark.parametrize("can_link", [True, False])
+def test_the_sign_in_copy_goes_even_if_the_folder_stays(checkout, tmp_path, monkeypatch, can_link):
+    seen = []
+    monkeypatch.setattr(gr.subprocess, "run", fake_run(seen))
+    monkeypatch.setattr(gr.tempfile.TemporaryDirectory, "cleanup", lambda self: None)  # the folder cannot be removed
+    monkeypatch.setattr(gr.tempfile.TemporaryDirectory, "__exit__", lambda self, *a: None)
+    if not can_link:
+        monkeypatch.setattr(Path, "symlink_to", lambda *a, **k: (_ for _ in ()).throw(OSError("no right to link")))
+    gr.agy_review(["agy"], checkout, "b", "d", tmp_path / "work")
+    assert seen[0]["had_token"] and not seen[0]["token"].exists() and not seen[0]["token"].is_symlink()
+    assert (Path.home() / ".gemini" / "antigravity-cli" / gr.AGY_TOKEN).read_text(encoding="utf-8") == "sign-in"
+
+
+def test_the_sweep_removes_what_a_killed_run_left(tmp_path):
+    work = tmp_path / "work"
+    for name in ("agy-1-dead", "agy-2-live", "agy-2-live-but-old", "agy-oldstyle", "agy-newstyle", "keep"):
+        (work / name / "home" / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (work / name / "home" / ".gemini" / "antigravity-cli" / gr.AGY_TOKEN).write_text("t", encoding="utf-8")
+    then = time.time() - gr.AGY_STALE - 60
+    for name in ("agy-2-live-but-old", "agy-oldstyle"):
+        os.utime(work / name, (then, then))
+    gr.agy_sweep(work, lambda pid: pid == 2)
+    assert sorted(p.name for p in work.iterdir()) == ["agy-2-live", "agy-newstyle", "keep"]
+    gr.agy_sweep(tmp_path / "none", lambda pid: False)  # no folder yet: nothing to do
+
+
+def test_grove_review_sweeps_at_its_start(down, pr):
+    left = down.home / ".grove" / "review" / "fallback" / "agy-999999999-left"
+    left.mkdir(parents=True)
+    down.grove("review", "demo", "12")
+    assert not left.exists()
+
+
+def test_a_failed_agy_s_own_reply_is_not_read_for_a_limit(down, pr):
+    (down.bin / "agy-down.txt").write_text("the model call broke", encoding="utf-8")
+    down._stub("agy", AGY.replace('"response": "", "error"', '"response": "5-hour usage limit reached", "error"'))
+    r = down.grove("review", "demo", "12", ok=False)
+    assert "the fallback) failed" in r.err and "retry-at" not in r.err
+
+
+def test_the_agent_has_only_the_tool_that_reads():
+    assert gr.AGY_AGENT_FILE.split("tools:\n")[1].split("excludeDefaultComponents")[0] == "  - view_file\n"
 
 
 def test_only_agy_with_a_model_or_effort_is_a_fallback():
@@ -202,3 +337,26 @@ def test_both_limited_the_watcher_waits_and_tries_again_after_the_reset(down, pr
     path.write_text(json.dumps(data), encoding="utf-8")
     sb.grove("schedule", "tick")
     assert run()["status"] == "done" and "by agy (fallback)" in run()["steps"][0]["result"]
+
+
+def merged(sb, pr) -> None:
+    """The PR's head is on main already: the checkout's range is empty, though GitHub lists its files."""
+    sb.git("push", "-q", "origin", f"{pr}:refs/heads/main", cwd=sb.root / "author")
+
+
+def test_on_an_empty_range_agy_reviews_github_s_diff(down, pr):
+    merged(down, pr)
+    (down.bin / "pr-diff.txt").write_text("diff --git a/feature.py b/feature.py\n+    return 1  # from GitHub\n", encoding="utf-8")
+    r = down.grove("review", "demo", "12")
+    assert "by agy (fallback)" in r.out
+    assert "# from GitHub" in agy_seen(down)["brief"]
+
+
+@pytest.mark.parametrize("answer", ["", None])  # GitHub's diff is empty, or gh cannot give one
+def test_agy_never_approves_on_an_empty_diff(down, pr, answer):
+    merged(down, pr)
+    if answer is not None:
+        (down.bin / "pr-diff.txt").write_text(answer, encoding="utf-8")
+    r = down.grove("review", "demo", "12", ok=False)
+    assert "the diff is empty" in r.err and "approved" not in r.out and "retry-at" not in r.err
+    assert not (down.bin / "agy-seen.json").exists()
