@@ -3250,7 +3250,12 @@ def snapshot_panes(snap: dict) -> list[dict]:
     # One herdr call per pane, all at once: a dozen panes in the time of one.
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=16) as pool:
-        return list(pool.map(pane, snap.get("panes", [])))
+        panes = list(pool.map(pane, snap.get("panes", [])))
+    if agy := [p for p in panes if p["agent"] == "agy" and p["session"]]:
+        roots = agy_state_roots()
+        for p in agy:
+            p["session"] = agy_top_conversation(p["session"], roots)
+    return panes
 
 
 def panes_in(panes: list[dict], path: Path, spaces: list[dict]) -> list[dict]:
@@ -3283,6 +3288,60 @@ def agent_name(folder: str, taken: set[str]) -> str:
 AGY_HOME = Path.home() / ".gemini"  # Antigravity CLI's own folder: antigravity-cli/ (state), config/ (customizations)
 AGY_SETTINGS = AGY_HOME / "antigravity-cli" / "settings.json"
 AGY_CONFIG = AGY_HOME / "config"
+AGY_CONVERSATION = re.compile(r"[A-Za-z0-9-]{8,80}")
+AGY_MAX_DEPTH = 16  # how far up a chain of subagents is followed
+
+
+def agy_state_roots() -> list[Path]:
+    """Every state folder agy conversations may live in: the person's own, then each account's."""
+    roots = [AGY_HOME / "antigravity-cli"]
+    try:
+        for name, a in (accounts_config().get("accounts") or {}).items():
+            if (d := account_state_dir({"name": name, **a}, "agy")) and d not in roots:
+                roots.append(d)
+    except Fail:
+        pass
+    return roots
+
+
+def agy_top_conversation(conversation: str, roots: list[Path]) -> str:
+    """The top-level conversation an Antigravity one belongs to. herdr's hook runs for subagents too and reports
+    theirs as the pane's session; agy records who started whom in conversation_summaries.db. Read-only and
+    tolerant: no database, no row, a locked file or an unknown layout give the reported id back."""
+    import sqlite3
+    if not AGY_CONVERSATION.fullmatch(conversation):
+        return conversation
+    for root in roots:
+        db = root / "conversation_summaries.db"
+        if not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+            try:
+                at, seen = conversation, set()
+                while len(seen) <= AGY_MAX_DEPTH:
+                    seen.add(at)
+                    row = con.execute("SELECT parent_conversation_id FROM conversation_summaries "
+                                      "WHERE conversation_id = ?", (at,)).fetchone()
+                    if row is None:
+                        if at == conversation:
+                            break  # not this folder's: the next one may know it
+                        return at  # a parent with no row of its own is as far up as the database goes
+                    parent = row[0]
+                    if not parent:
+                        return at
+                    if not isinstance(parent, str) or not AGY_CONVERSATION.fullmatch(parent) or parent in seen:
+                        return conversation
+                    at = parent
+                else:
+                    return conversation  # deeper than agy nests
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError):
+            continue
+    return conversation
+
+
 # The agents grove can start in a herdr workspace, by herdr's agent kind (herdr
 # agent start --kind): how each takes its first message and a model, and what
 # messages say about it. pack.json's "agents" picks which of them a grove
