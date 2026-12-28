@@ -11,8 +11,9 @@ until someone asks for a helper.
 
 The commands: start, list, stop, merge (the helper's branch into the leader's),
 remove (its worktree, by hand) and limit (this task's); and ask, report, tell,
-answer and messages (grove_helper_msg). Every function takes g, the grove
-module."""
+answer and messages (grove_helper_msg). Without being asked, the queue runner
+removes a helper whose work is merged, and starts again the helpers a restart
+of herdr brought back bare. Every function takes g, the grove module."""
 from __future__ import annotations
 
 import json
@@ -34,6 +35,7 @@ LOCK_WAIT = 180.0                   # a start holds the lock while its agent com
 CAP_WAIT = 8.0                      # for the pane's shell to move into its scope
 LIVE = ("starting", "working", "blocked", "idle", "done", "unknown")  # states that hold one of the task's slots
 CAP_SHELLS = ("bash", "zsh", "fish", "sh", "dash", "ksh")
+HOLD_WAIT = 5.0                     # for a closed tab's processes to leave the worktree
 
 
 # --- the records --------------------------------------------------------------
@@ -252,6 +254,226 @@ def no_room(g, data: dict, rec: dict, branch: str, panes: list[dict]) -> str:
     return ""
 
 
+# --- cleanup --------------------------------------------------------------------
+
+def cleanup_on(g) -> bool:
+    """config.json's "helperCleanup": false turns the removal after a merge off."""
+    return g.config_data().get("helperCleanup") is not False
+
+
+def git_read(g, cwd: Path, *args: str) -> str | None:
+    """git's output, or None when it failed: never an empty answer read as "clean"."""
+    r = subprocess.run(["git", "-C", str(cwd), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       text=True, encoding="utf-8", errors="replace")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def has_work(g, rec: dict) -> bool:
+    """The helper committed something of its own: a new one, or one that only
+    followed its leader, is an ancestor of the leader's branch too."""
+    log = git_read(g, g.repo_root(rec["repo"]) / "main", "reflog", "show", "--format=%gs", f"refs/heads/{rec['folder']}")
+    return any(x.startswith(("commit", "cherry-pick", "revert")) for x in (log or "").splitlines())
+
+
+def unsaved(g, rec: dict) -> tuple[bool | None, str, str]:
+    """(all its commits are in the leader's branch, or None when unreadable;
+    why removing it would lose something, or ""; the commit checked)."""
+    base, path, lpath = g.repo_root(rec["repo"]) / "main", helper_path(g, rec), leader_path(g, rec)
+    branch = git_read(g, lpath, "symbolic-ref", "--short", "HEAD") if lpath.is_dir() else None
+    tip = git_read(g, base, "rev-parse", "--verify", "--quiet", f"refs/heads/{rec['folder']}")
+    if not branch or not tip:
+        return None, f"git could not read {'the leader' + chr(39) + 's branch' if not branch else 'its branch'}", tip or ""
+    lacking = git_read(g, base, "rev-list", "--count", f"refs/heads/{branch}..{tip}")
+    if lacking is None:
+        return None, "git could not compare its branch with the leader's", tip
+    if lacking != "0":
+        return False, f"{lacking} commit(s) of it are not in {branch}", tip
+    if not path.is_dir():
+        return True, "", tip
+    if git_read(g, path, "symbolic-ref", "HEAD") != f"refs/heads/{rec['folder']}":
+        return True, f"its worktree is not on its branch {rec['folder']}", tip
+    status = git_read(g, path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+    if status is None:
+        return True, "git could not read its worktree", tip
+    if status:
+        return True, f"it has {len(status.splitlines())} uncommitted or untracked file(s)", tip
+    try:
+        subs = g.submodule_changes(path)
+    except OSError as e:
+        subs = [str(e)]
+    if subs:
+        return True, f"it has changes in a submodule ({'; '.join(subs)})", tip
+    return True, "", tip
+
+
+def resting(g, rec: dict, msgs: dict, panes: list[dict]) -> bool:
+    """Its agent is idle or gone, and nothing is on the way to or from it."""
+    state, _ = state_of(g, rec, panes, [])
+    if state == "stopped":
+        return rec["state"] == "stopped" or bool(rec.get("gone"))
+    if state not in ("idle", "done"):
+        return False
+    mm = msg(g)
+    mine = [m for m in msgs["messages"] if m["helperId"] == rec["id"]]
+    if any(mm.open_question(m) or (m["to"] == "helper" and m["state"] in ("waiting", "sending")) for m in mine):
+        return False
+    turn = rec.get("turn")
+    if not turn or any(m["to"] == "leader" and m["kind"] == "report" and m["at"] >= turn["at"] for m in mine):
+        return True
+    # A message just typed may not show as a turn yet; one that was seen ends in watch().
+    return not turn.get("worked") and time.time() - turn["at"] >= mm.UNSEEN
+
+
+def remove_merged(g, data: dict, msgs: dict, rec: dict, panes: list[dict]) -> str:
+    """Close the helper's tab and remove its worktree and branch, checking again
+    once the tab is closed. "" when done, else why it is kept. Never forced; the
+    branch goes only if it is still at the commit checked. The caller holds the lock."""
+    base, path = g.repo_root(rec["repo"]) / "main", helper_path(g, rec)
+    merged, why, tip = unsaved(g, rec)
+    if why or not merged:
+        return why
+    tabs = tab_panes(g, panes, rec)
+    root = os.path.realpath(leader_path(g, rec))
+    if len(tabs) > 1:
+        return "its tab has other panes"
+    if any(p["pane_id"] == os.environ.get("HERDR_PANE_ID") or any(g._inside(c, root) for c in p["cwds"]) for p in tabs):
+        return f"the pane in tab {rec['folder']} is not the helper's own"
+    for p in tabs:
+        try:
+            g.herdr("pane", "close", p["pane_id"])
+        except g.HerdrError as e:
+            return f"its tab could not be closed (herdr: {e})"
+        rec["state"] = "stopped"
+        rec.pop("turn", None)
+    if path.is_dir() and g.psutil:
+        deadline = time.monotonic() + HOLD_WAIT
+        while (held := g.holders(path)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if held:
+            return f"processes still work in it ({', '.join(sorted({h['name'] for h in held}))})"
+    merged, why, now = unsaved(g, rec)
+    if why or not merged or now != tip:
+        return why or "it got a new commit while grove was removing it"
+    try:
+        if path.is_dir():
+            g.remove_worktree(base, path, False)
+        g.git("worktree", "prune", cwd=base)
+    except g.Fail as e:
+        return str(e)
+    # Only from the commit checked: one made since keeps the branch.
+    if git_read(g, base, "update-ref", "-d", f"refs/heads/{rec['folder']}", tip) is None:
+        return f"its branch {rec['folder']} changed while grove was removing it, so the branch is kept"
+    git_read(g, base, "config", "--remove-section", f"branch.{rec['folder']}")
+    data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
+    drop_from(g, msgs, rec)
+    return ""
+
+
+def tidy_one(g, data: dict, msgs: dict, rec: dict, panes: list[dict]) -> str | None:
+    """Remove one helper whose work is merged: "" when removed, why when it is
+    kept and the leader should know, None when it is not time."""
+    if rec["state"] == "queued" or not helper_path(g, rec).is_dir() or not resting(g, rec, msgs, panes) or not has_work(g, rec):
+        return None
+    merged, why, _ = unsaved(g, rec)
+    if merged:
+        rec["merged"] = True
+    elif merged is False and not rec.get("merged"):
+        return None  # nothing of it was merged yet: its reports say what it holds
+    return why or remove_merged(g, data, msgs, rec, panes)
+
+
+def tidy(g, data: dict, msgs: dict, panes: list[dict], held: set[int]) -> None:
+    """The runner's cleanup after a merge: a kept helper's reason is told to its leader once."""
+    if not cleanup_on(g):
+        return
+    for rec in list(data["helpers"]):
+        if rec["id"] in held:
+            continue
+        why = tidy_one(g, data, msgs, rec, panes)
+        if why == "":
+            g.ok(f"Helper {rec['name']} of {rec['leader']} removed: its work is merged.")
+        elif why and why != rec.get("kept"):
+            rec["kept"] = why
+            msg(g).add(msgs, rec, "leader", "done", f"is kept, not removed: {why}. Its work is in {rec['folder']}.")
+
+
+def tidy_now(g, data: dict, rec: dict) -> str | None:
+    """tidy_one for a command that holds the lock: reads and writes what it needs."""
+    if not cleanup_on(g):
+        return None
+    _, panes, _ = g.herdr_state()
+    if panes is None:
+        return None
+    mm = msg(g)
+    msgs = mm.read(g)
+    before = json.dumps(msgs)
+    why = tidy_one(g, data, msgs, rec, panes)
+    if why:
+        rec["kept"] = why
+    if json.dumps(msgs) != before:
+        mm.write(g, msgs)
+    write(g, data)
+    return why
+
+
+def leader_leaves(g, repo: str, leader: str, force: bool) -> None:
+    """grove remove of a task that has helpers: the merged and clean ones (and
+    those never started) go with it. Any other refuses the removal before
+    anything is changed; with force, those are left as they are."""
+    with locked(g):
+        data = read(g)
+        prune(g, data)
+        mine = of_leader(data, repo, leader)
+        if not mine:
+            return
+        panes = g.herdr_state()[1] if g.herdr_cli() else None
+        go, stay, empty = [], [], []
+        for rec in mine:
+            if rec["state"] == "queued":
+                continue
+            # A start that died before it made anything leaves a record alone: nothing to lose.
+            if not helper_path(g, rec).is_dir() and git_read(g, g.repo_root(repo) / "main", "branch", "--list", rec["folder"]) == "":
+                empty.append(rec)
+                continue
+            if panes is None:
+                why = "herdr cannot be read"
+            else:
+                state, _ = state_of(g, rec, panes, [])
+                why = f"its agent is {state}" if state not in ("idle", "done", "stopped") else unsaved(g, rec)[1]
+            (stay.append((rec, why)) if why else go.append(rec))
+
+        def refusal() -> str:
+            return (f"{leader} has helper(s) with work that would be left behind: "
+                    + "; ".join(f"{r['name']} ({why})" for r, why in stay)
+                    + ". Merge them or grove helper remove <name>, or re-run with --force (it keeps their worktrees).")
+
+        if stay and not force:
+            raise g.Fail(refusal())
+        mm = msg(g)
+        msgs = mm.read(g)
+        data["helpers"] = [r for r in data["helpers"] if r not in empty]
+        write(g, data)
+        for rec in [r for r in mine if r["state"] == "queued"]:
+            drop_queued(g, data, rec)
+            write(g, data)
+            drop_from(g, msgs, rec)
+            g.note(f"  Helper {rec['name']} is out of the queue: it never started.")
+        for rec in go:
+            why = remove_merged(g, data, msgs, rec, panes)
+            write(g, data)
+            if why:
+                stay.append((rec, why))
+            else:
+                g.note(f"  Helper {rec['name']} removed with it: {rec['folder']} and its branch.")
+        if msgs["messages"]:
+            mm.write(g, msgs)
+        if stay and not force:
+            raise g.Fail(refusal())
+        if stay:
+            left = ", ".join(f"{r['folder']} ({why})" for r, why in stay)
+            g.note(f"{leader}'s helper(s) stay: {left}. grove helper remove <name> --leader {repo}/{leader} removes one.")
+
+
 # --- who is asking, and what the helper may do ---------------------------------
 
 def refuse_helper(g) -> None:
@@ -438,6 +660,8 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     if mode and ceiling and g.MODES.index(mode) > g.MODES.index(ceiling):
         mode = ceiling  # the leader was turned down since it asked
     mode = helper_mode(g, mode, ceiling, kind)
+    model = rec.get("model") if rec.get("agent") in (None, kind) else None
+    model = model or (g.default_model() if kind == g.default_agent() else None)
     if not g.herdr_start_kind(kind):
         raise g.Fail(f"herdr knows no kind for {g.agent_name_of(kind)}, so grove cannot follow it as a helper.")
     entry = g.find_repo(repo) if g.accounts_config() else None
@@ -454,30 +678,10 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
         g.add_change_worktree(repo, rec["folder"], 3, branch, cut_from=branch)
         brief = g.write_grove_brief(f"{repo}-{rec['folder']}", brief_text(g, rec, branch, g.git_out("rev-parse", "--short", "HEAD", cwd=path)))
         g.trust_for_account(path, kind, g.account_for(entry) if entry else None)
-        model = rec.get("model") or (g.default_model() if kind == g.default_agent() else None)
-        args, env = g.agent_command(kind, model, g.brief_prompt(brief), mode)
-        env = [*account, *env, f"{ENV}={rec['folder']}"]
-        made = g.herdr("tab", "create", "--workspace", wid, "--cwd", str(path), "--label", rec["folder"], "--no-focus",
-                       *[x for kv in env for x in ("--env", kv)])
-        pane = made["root_pane"]["pane_id"]
-        why = cap_pane(g, pane, rec["folder"], helper_limits(g))
-        if why:
-            g.note(f"  No cap on its processes or processor share: {why}.")
-        g.record_agent(path, kind)
-        g.record_mode(path, mode)
-        spec = g.agent_specs()[kind]
-        if "custom" in spec:
-            args = [*spec["custom"]["command"][1:], *args]
-        name = g.agent_name(rec["folder"], {x.get("name") for x in g.herdr("agent", "list")["agents"]})
-        try:
-            g.herdr("agent", "start", name, "--kind", g.herdr_start_kind(kind), "--pane", pane,
-                    *(["--", *args] if args else []), timeout=60)
-        except g.HerdrError as e:
-            if e.code != "agent_not_ready" and not g.herdr_pane_runs_agent(pane):
-                raise
-            g.note(f"  herdr: {e}: look at tab {rec['folder']} if it does not get going.")
+        pane = new_tab(g, rec, wid, account, kind, model, g.brief_prompt(brief), mode)
+        start_agent(g, rec, pane, kind, mode)
     except (g.Fail, g.HerdrError, OSError) as e:
-        discard(g, rec, pane)
+        discard(g, rec, pane and pane["pane_id"])
         data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
         write(g, data)
         raise g.Fail(f"Helper {rec['name']} did not start: {e}") from None
@@ -485,6 +689,150 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     write(g, data)
     g.ok(f"Helper {rec['name']} started: {g.agent_name_of(kind)}" + (f", mode {mode}" if mode else "")
          + f", in tab {rec['folder']}. grove helper list shows it; grove helper merge {rec['name']} takes its work.")
+
+
+def new_tab(g, rec: dict, wid: str, account: list[str], kind: str, model: str | None, prompt: str | None,
+            mode: str | None, resume: list[str] | None = None) -> dict:
+    """The helper's tab in its leader's workspace, its pane marked as the
+    helper's: {"pane_id", "args": the agent's}. Its terminal's id goes in the
+    record, so that a restart of herdr shows."""
+    args, env = g.agent_command(kind, model, prompt, mode, resume)
+    env = [*account, *env, f"{ENV}={rec['folder']}"]
+    made = g.herdr("tab", "create", "--workspace", wid, "--cwd", str(helper_path(g, rec)), "--label", rec["folder"], "--no-focus",
+                   *[x for kv in env for x in ("--env", kv)])
+    rec["term"] = made["root_pane"].get("terminal_id")
+    return {"pane_id": made["root_pane"]["pane_id"], "args": args}
+
+
+def start_agent(g, rec: dict, pane: dict, kind: str, mode: str | None) -> None:
+    """Cap the pane's shell and start the helper's agent there."""
+    path, pane, args = helper_path(g, rec), pane["pane_id"], pane["args"]
+    why = cap_pane(g, pane, rec["folder"], helper_limits(g))
+    if why:
+        g.note(f"  No cap on its processes or processor share: {why}.")
+    g.record_agent(path, kind)
+    g.record_mode(path, mode)
+    spec = g.agent_specs()[kind]
+    if "custom" in spec:
+        args = [*spec["custom"]["command"][1:], *args]
+    name = g.agent_name(rec["folder"], {x.get("name") for x in g.herdr("agent", "list")["agents"]})
+    try:
+        g.herdr("agent", "start", name, "--kind", g.herdr_start_kind(kind), "--pane", pane,
+                *(["--", *args] if args else []), timeout=60)
+    except g.HerdrError as e:
+        if e.code != "agent_not_ready" and not g.herdr_pane_runs_agent(pane):
+            raise
+        g.note(f"  herdr: {e}: look at tab {rec['folder']} if it does not get going.")
+
+
+# --- after a restart of herdr or the machine ------------------------------------
+
+def started_by_grove(g, p: dict, folder: str) -> bool | None:
+    """Whether a process of the pane carries the helper's mark, which only the
+    tab grove made has: herdr brings a pane back without it. None: not readable."""
+    seen = None
+    for pid in p.get("pids") or ():
+        try:
+            if g.psutil.Process(pid).environ().get(ENV) == folder:
+                return True
+            seen = False
+        except Exception:  # noqa: BLE001 - no psutil, gone, or not ours to read
+            continue
+    return seen
+
+
+def restore(g, data: dict, msgs: dict, panes: list[dict]) -> set[int]:
+    """herdr brings a helper's tab back with a bare resume of its agent: no
+    permission mode, model, account, mark or cap. Such a helper is started again
+    in its tab with its own session and all of those; one that cannot be is
+    closed and reported to its leader. Returns the ids nothing may be typed to
+    in this look. The caller holds the lock."""
+    held = set()
+    for rec in data["helpers"]:
+        if rec["state"] != "running" or rec.get("gone"):
+            continue
+        tabs = [p for p in tab_panes(g, panes, rec) if p.get("terminal")]
+        if not tabs:
+            continue
+        mine = next((p for p in tabs if p["terminal"] == rec.get("term")), None)
+        if mine is None:
+            marks = [(p, started_by_grove(g, p, rec["folder"])) for p in tabs]
+            mine = next((p for p, m in marks if m), None)
+            if mine is None:
+                held.add(rec["id"])
+                # Unreadable: left as it is, and looked at again. Never the pane this runs in.
+                if all(m is False for _, m in marks) and not any(p["pane_id"] == os.environ.get("HERDR_PANE_ID") for p in tabs):
+                    relaunch(g, data, msgs, rec, tabs, panes)
+                continue
+            rec["term"] = mine["terminal"]
+        if mine.get("agent") and mine.get("session"):
+            rec["session"] = mine["session"]
+    return held
+
+
+def resume_args(g, rec: dict, session: str | None, kind: str, entry: dict | None) -> list[str]:
+    """The arguments that continue the helper's own session, as for any agent grove restarts."""
+    account = g.account_for(entry) if entry else None
+    if why := g.resume_unsafe(account, kind):
+        raise g.Fail(why)
+    if kind == "claude":
+        if not session and (newest := g.claude_transcript_any(helper_path(g, rec), None)):
+            session = newest.stem  # restarted before a look recorded it: only the helper works in that folder
+        if not session or not g.claude_session_there(session, account):
+            raise g.Fail("its session was not found")
+        return ["--resume", session]
+    if kind == "codex":
+        return ["resume", "--last"]  # the newest of this folder, which only the helper works in
+    if kind in ("opencode", "agy"):
+        return ["--continue"]
+    raise g.Fail(f"grove cannot resume {g.agent_name_of(kind)}")
+
+
+def relaunch(g, data: dict, msgs: dict, rec: dict, old: list[dict], panes: list[dict]) -> None:
+    def close(ids: list[str]) -> None:
+        for pane_id in ids:
+            try:
+                g.herdr("pane", "close", pane_id)
+            except g.HerdrError as e:
+                g.warn(f"herdr: {e}: close pane {pane_id} yourself.")
+
+    repo, pane, leftover = rec["repo"], None, [p["pane_id"] for p in old]
+    try:
+        if not helper_path(g, rec).is_dir():
+            raise g.Fail("its worktree is gone")
+        spaces, _, why = g.herdr_state()
+        if why:
+            raise g.Fail(why)
+        wid, _, ceiling = leader_agent(g, repo, leader_path(g, rec), spaces, panes)
+        kind, mode = rec["agent"], rec.get("mode")
+        if ceiling is None and mode:
+            mode = g.MODES[0]  # the leader's mode cannot be told (not back yet, say): the safest
+        elif mode and g.MODES.index(mode) > g.MODES.index(ceiling):
+            mode = ceiling
+        mode = helper_mode(g, mode, ceiling, kind)
+        entry = g.find_repo(repo) if g.accounts_config() else None
+        account = g.account_env(entry, kind) if entry else []
+        session = next((p["session"] for p in old if p.get("session")), rec.get("session"))
+        resume = resume_args(g, rec, session, kind, entry)
+        model = rec.get("model") or (g.default_model() if kind == g.default_agent() else None)
+        # The new tab first: closing the old one first could close the workspace.
+        pane = new_tab(g, rec, wid, account, kind, model, None, mode, resume)
+        close(leftover)
+        leftover = []
+        start_agent(g, rec, pane, kind, mode)
+    except (g.Fail, g.HerdrError, OSError) as e:
+        close(leftover + ([pane["pane_id"]] if pane else []))
+        rec["state"] = "stopped"
+        rec.pop("turn", None)
+        msg(g).add(msgs, rec, "leader", "done",
+                   f"could not be resumed after a restart ({e}). It was not started again. {msg(g).work_line(g, sys.modules[__name__], rec)}\n"
+                   f"Its work is in {rec['folder']}: grove helper merge {rec['name']}, or grove helper remove {rec['name']}.")
+        return
+    rec["mode"] = mode
+    rec.pop("blocked", None)
+    if "turn" in rec:
+        rec["turn"] = {"at": time.time()}  # its turn was cut off: reported if it does not go on
+    g.ok(f"Helper {rec['name']} of {rec['leader']} resumed after a restart.")
 
 
 def start(g, a) -> None:
@@ -651,7 +999,12 @@ def stop(g, a) -> None:
         rec.pop("blocked", None)
         write(g, data)
         drop_messages(g, rec)
-    g.ok(f"Helper {rec['name']} {'stopped' if closed else 'was not running'}. Its worktree and branch stay ({rec['folder']}).")
+        why = tidy_now(g, data, rec)
+    said = f"Helper {rec['name']} {'stopped' if closed else 'was not running'}."
+    if why == "":
+        g.ok(f"{said} Its work is merged and nothing in it is unsaved: {rec['folder']} and its branch are removed.")
+    else:
+        g.ok(f"{said} Its worktree and branch stay ({rec['folder']}{f': {why}' if why else ''}).")
 
 
 def drop_messages(g, rec: dict) -> None:
@@ -659,13 +1012,18 @@ def drop_messages(g, rec: dict) -> None:
     questions need no answer; its reports to the leader still arrive."""
     mm = msg(g)
     data = mm.read(g)
+    drop_from(g, data, rec)
+    if data["messages"]:
+        mm.write(g, data)
+
+
+def drop_from(g, data: dict, rec: dict) -> None:
+    mm = msg(g)
     mm.drop(data, rec["id"], to="helper")
     mm.drop(data, rec["id"], ("permission",))
     for m in data["messages"]:
         if m["helperId"] == rec["id"] and m["kind"] == "ask" and m["state"] in ("waiting", "delivered"):
             m["state"] = "dropped"
-    if data["messages"]:
-        mm.write(g, data)
 
 
 def require_quiet(g, rec: dict, what: str) -> None:
@@ -683,7 +1041,8 @@ def merge(g, a) -> None:
     refuse_helper(g)
     repo, leader, lpath, branch = leader_of(g, a.leader)
     with locked(g):
-        rec = find(g, read(g), repo, leader, a.name or "")
+        data = read(g)
+        rec = find(g, data, repo, leader, a.name or "")
         require_quiet(g, rec, "merge")
         path = helper_path(g, rec)
         if not path.is_dir():
@@ -701,6 +1060,7 @@ def merge(g, a) -> None:
         n = g.git_count(f"{branch}..{rec['folder']}", base)
         if not n:
             g.note(f"Helper {rec['name']} has no commits {branch} lacks: nothing to merge.")
+            after_merge(g, data, rec)
             return
         r = subprocess.run(["git", "-C", str(lpath), "merge", "--no-edit", rec["folder"]],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
@@ -712,7 +1072,24 @@ def merge(g, a) -> None:
                 raise g.Fail(f"Helper {rec['name']}'s work conflicts with {branch} in {', '.join(clashes)}. Nothing was changed: "
                              f"have it merge {branch} into its branch and resolve them, or merge {rec['folder']} by hand.")
             raise g.Fail(f"git merge {rec['folder']} failed, and nothing was changed:\n{(r.stdout or '').strip()}")
-    g.ok(f"Merged {n} commit(s) of helper {rec['name']} into {branch}. grove helper stop {rec['name']} frees its slot.")
+        g.ok(f"Merged {n} commit(s) of helper {rec['name']} into {branch}.")
+        rec["merged"] = True
+        write(g, data)
+        after_merge(g, data, rec)
+
+
+def after_merge(g, data: dict, rec: dict) -> None:
+    """Say what becomes of a helper whose work is in the leader's branch."""
+    if not cleanup_on(g):
+        g.dim(f"  grove helper stop {rec['name']} frees its slot.")
+        return
+    why = tidy_now(g, data, rec)
+    if why == "":
+        g.ok(f"Helper {rec['name']} removed: its tab, {rec['folder']} and its branch.")
+    elif why:
+        g.note(f"  Helper {rec['name']} is kept: {why}.")
+    elif has_work(g, rec):
+        g.dim(f"  grove removes it once its agent is idle and nothing is on the way to it.")
 
 
 def remove(g, a) -> None:
@@ -775,6 +1152,15 @@ def limit(g, a) -> None:
             raise g.Fail("grove helper limit [<number> | default]")
     n, where = max_helpers(g, repo, branch)
     print(f"{leader}: at most {n} helper(s) open at once ({where}).")
+
+
+def lead_note(g, repo: str, leader: str) -> str:
+    """For an agent that takes over a task with helpers: how to lead them; else ""."""
+    mine = of_leader(read(g), repo, leader)
+    if not mine:
+        return ""
+    path = g.write_grove_brief(f"{repo}-{leader}-helpers", msg(g).leader_text(mine[0]))
+    return f" This task leads helper agents ({', '.join(r['name'] for r in mine)}): read {path}."
 
 
 def cmd_helper(g, a) -> None:

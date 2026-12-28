@@ -43,11 +43,12 @@ elif key == "tab create":
     n = s["n"] = s.get("n", 1) + 1
     wid, tid, pid = option("--workspace"), f"w1:t{n}", f"w1:p{n}"
     s["tabs"].append({"tab_id": tid, "workspace_id": wid, "label": option("--label")})
+    term = f"term-{n}"
     s["panes"].append({"pane_id": pid, "tab_id": tid, "workspace_id": wid, "cwd": option("--cwd"),
-                       "agent_status": "unknown"})
-    answer({"root_pane": {"pane_id": pid}, "tab": {"tab_id": tid}})
+                       "agent_status": "unknown", "terminal_id": term})
+    answer({"root_pane": {"pane_id": pid, "terminal_id": term}, "tab": {"tab_id": tid}})
 elif key == "pane process-info":
-    answer({"process_info": {"shell_pid": 0, "foreground_processes": []}})
+    answer({"process_info": {"shell_pid": s.get("pids", {}).get(args[3], 0), "foreground_processes": []}})
 elif key == "pane close":
     s["panes"] = [p for p in s["panes"] if p["pane_id"] != args[2]]
     used = {p["tab_id"] for p in s["panes"]}
@@ -346,6 +347,7 @@ def test_systemd_runs_error_is_said_as_it_is(grove_mod, monkeypatch):
 
 
 def test_remove_keeps_unmerged_work(fleet):
+    fleet.config(helperCleanup=False)  # else the merge of a stopped helper removes it itself
     fleet.start("one")
     one = fleet.tree("one")
     fleet.sb.commit(one, {"one.txt": "1\n"})

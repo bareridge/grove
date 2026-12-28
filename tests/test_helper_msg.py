@@ -332,7 +332,7 @@ def test_the_runner_waits_to_send_a_notice_only_where_it_can(team, grove_mod, mo
     team.as_helper("one", "report", "x")
     records = team.sb.home / ".grove" / "helpers.json"
     data = json.loads(records.read_text(encoding="utf-8"))
-    data["helpers"][0]["gone"] = True
+    data["helpers"][0].update(gone=True, closed=True)  # stopped, and no tab left to watch
     records.write_text(json.dumps(data), encoding="utf-8")
     path = team.sb.home / ".grove" / "helper-messages.json"
     msgs = json.loads(path.read_text(encoding="utf-8"))
