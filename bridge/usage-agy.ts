@@ -13,6 +13,7 @@
 // The steps are read for the counts because they have the time, and also the calls
 // gen_metadata has no row for (compacting a conversation).
 import { Database } from "bun:sqlite";
+import { statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -110,24 +111,28 @@ function stepUsage(metadata: Uint8Array): Step | null {
 
 const MODEL = /^[\w.:/-]{1,100}$/;
 
+interface Gen {
+  id: string;
+  number: number;
+  name: string;
+}
+
+function genModel(data: Uint8Array): Gen | null {
+  const gen = message(protoFields(data), 1);
+  const usage = gen && message(gen, 4);
+  const name = gen ? text(gen, 19) : "";
+  if (!usage || !MODEL.test(name)) return null;
+  return { id: text(usage, 11), number: count(usage, 1), name };
+}
+
 /** The model of each response, and the name each model number stands for where the database has only one. */
-function models(db: Database) {
+function models(gens: Iterable<Gen>) {
   const byId = new Map<string, string>();
   const byNumber = new Map<number, Set<string>>();
-  try {
-    for (const row of db.query("SELECT data FROM gen_metadata").iterate() as Iterable<{ data: unknown }>) {
-      if (!(row.data instanceof Uint8Array)) continue;
-      try {
-        const gen = message(protoFields(row.data), 1);
-        const usage = gen && message(gen, 4);
-        const name = gen ? text(gen, 19) : "";
-        if (!usage || !MODEL.test(name)) continue;
-        byId.set(text(usage, 11), name);
-        const n = count(usage, 1);
-        byNumber.set(n, (byNumber.get(n) ?? new Set()).add(name));
-      } catch {}
-    }
-  } catch {}
+  for (const g of gens) {
+    byId.set(g.id, g.name);
+    byNumber.set(g.number, (byNumber.get(g.number) ?? new Set()).add(g.name));
+  }
   return (s: Step) => {
     const names = byNumber.get(s.number);
     return byId.get(s.id) ?? (names?.size === 1 ? [...names][0] : "unknown");
@@ -149,23 +154,83 @@ function workspace(db: Database): string | undefined {
   }
 }
 
-/** A conversation's model calls; null when the database couldn't be read (it is tried again). */
-export function readAgyConversation(path: string): { cwd?: string; responses: AgyResponse[] } | null {
+/**
+ * How many of the last rows are read again. A call's counts are written when it ends, on a row
+ * near the end; agy also rewrites older rows, but not their counts (seen on a live one).
+ */
+export const RECENT_ROWS = 256;
+
+/** What was read of a conversation, so that the next read only has to look at its end. */
+export interface AgyCache {
+  /** The file: another one in its place is read from the start. */
+  ino: number;
+  steps: Map<number, Step>;
+  gens: Map<number, Gen>;
+  /** The last row of each table. */
+  lastStep: number;
+  lastGen: number;
+  /** When the step row the next read starts at was made: another one there means the history was rewritten. */
+  anchor: string;
+}
+
+/** What says a step row is still the one it was: its type and when it was made. */
+function identity(db: Database, idx: number): string {
+  const row = db.query("SELECT step_type AS type, metadata FROM steps WHERE idx = ?").get(idx) as { type: number; metadata: unknown } | null;
+  if (!(row?.metadata instanceof Uint8Array)) return "";
+  try {
+    const time = bytes(protoFields(row.metadata), 1);
+    return time ? `${row.type}:${Buffer.from(time).toString("hex")}` : "";
+  } catch {
+    return "";
+  }
+}
+
+const lastRow = (db: Database, table: "steps" | "gen_metadata") => (db.query(`SELECT max(idx) AS n FROM ${table}`).get() as { n: number | null }).n ?? -1;
+
+/** `rows` with everything from `from` on replaced by what the table now holds there. */
+function reread<T>(old: Map<number, T> | undefined, db: Database, sql: string, from: number, parse: (data: Uint8Array) => T | null) {
+  const rows = old ? new Map(old) : new Map<number, T>();
+  for (const idx of rows.keys()) if (idx >= from) rows.delete(idx);
+  for (const row of db.query(sql).iterate(from) as Iterable<{ idx: number; data: unknown }>) {
+    if (!(row.data instanceof Uint8Array)) continue;
+    try {
+      const v = parse(row.data);
+      if (v) rows.set(row.idx, v);
+    } catch {}
+  }
+  return rows;
+}
+
+/**
+ * A conversation's model calls; null when the database couldn't be read (it is tried again).
+ * With the `cache` of an earlier read, only the recent rows are read, unless the history under
+ * them is no longer what it was; `full` says that every row was read.
+ */
+export function readAgyConversation(path: string, cache?: AgyCache): { cwd?: string; responses: AgyResponse[]; cache: AgyCache; full: boolean } | null {
   let db: Database | null = null;
   try {
+    const { ino } = statSync(path);
     db = new Database(path, { readonly: true });
     db.exec("PRAGMA busy_timeout = 500");
-    const steps: Step[] = [];
-    for (const row of db.query("SELECT metadata FROM steps ORDER BY idx").iterate() as Iterable<{ metadata: unknown }>) {
-      if (!(row.metadata instanceof Uint8Array)) continue;
-      try {
-        const s = stepUsage(row.metadata);
-        if (s) steps.push(s);
-      } catch {}
-    }
-    if (!steps.length) return { responses: [] };
-    const modelOf = models(db);
-    return { cwd: workspace(db), responses: steps.map(({ number, ...s }) => ({ ...s, model: modelOf({ ...s, number }) })) };
+    // One view of the database for all the reads, while agy writes to it.
+    db.exec("BEGIN");
+    const lastStep = lastRow(db, "steps");
+    const from = cache ? Math.max(0, cache.lastStep - RECENT_ROWS) : 0;
+    const known = cache && cache.ino === ino && lastStep >= cache.lastStep && cache.anchor && identity(db, from) === cache.anchor ? cache : undefined;
+    const steps = reread(known?.steps, db, "SELECT idx, metadata AS data FROM steps WHERE idx >= ? ORDER BY idx", known ? from : 0, stepUsage);
+    let gens = new Map<number, Gen>();
+    let lastGen = -1;
+    try {
+      lastGen = lastRow(db, "gen_metadata");
+      gens = reread(known?.gens, db, "SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx", known ? Math.max(0, Math.min(known.lastGen, lastGen) - RECENT_ROWS) : 0, genModel);
+    } catch {}
+    const modelOf = models(gens.values());
+    return {
+      cwd: steps.size ? workspace(db) : undefined,
+      responses: [...steps.values()].map((s) => ({ id: s.id, at: s.at, model: modelOf(s), input: s.input, output: s.output, cacheRead: s.cacheRead })),
+      cache: { ino, steps, gens, lastStep, lastGen, anchor: identity(db, Math.max(0, lastStep - RECENT_ROWS)) },
+      full: !known,
+    };
   } catch {
     return null;
   } finally {
