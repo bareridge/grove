@@ -275,7 +275,8 @@ class Here:
         spaces, panes, self.why = g.herdr_state()
         self.herdr_read = panes is not None
         self.trees = [(r, p) for r, p, _ in g.board_trees(g.board_repos(None))]
-        self.panes = {q["pane_id"]: q for q in panes or []}
+        # A helper is part of its leader's task: no pin, name or place of its own.
+        self.panes = {q["pane_id"]: q for q in panes or [] if not g.helper_pane(q)}
         self.tree_of = place(g, spaces, panes, self.trees)
         self.in_tree: dict[tuple[str, Path], list[dict]] = {}
         for pane, tree in self.tree_of.items():
@@ -304,6 +305,8 @@ def place(g, spaces: list[dict] | None, panes: list[dict] | None, trees: list[tu
              if w.get("label") == g.herdr_label(t[0], t[1].name)}
     out = {}
     for q in panes or []:
+        if getattr(g, "helper_pane", lambda _: False)(q):  # its leader's, not placed on its own
+            continue
         if tree := owner.get(q["workspace_id"]) or next((t for t in deepest if g.panes_in([q], t[1], [])), None):
             out[q["pane_id"]] = tree
     return out

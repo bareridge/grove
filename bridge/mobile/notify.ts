@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BoardUpdate } from "../grove";
 import type { Groves, GroveSpec } from "../groves";
-import type { SessionView } from "../state";
+import { HELPER_TAB, type SessionView } from "../state";
 
 // ---- notices ---------------------------------------------------------------------
 
@@ -221,7 +221,9 @@ export class ChangeDetector {
     for (const p of view.panes) {
       if (!p.agent) continue;
       next[p.pane_id] = p.status;
-      const what = prev && agentChange(prev[p.pane_id], p.status);
+      // A helper's pane is in the view only while it waits (state.ts), so it arrives already blocked.
+      const was = prev?.[p.pane_id] ?? (HELPER_TAB.test(p.tab) ? "working" : undefined);
+      const what = prev && agentChange(was, p.status);
       if (!what) continue;
       const g = groveOf(p);
       const tag = `agent:herdr:${p.pane_id}`;

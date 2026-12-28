@@ -73,6 +73,15 @@ describe("what changed: agents", () => {
     expect(whats(d.herdr(two([["w1:p1", "done"]], [["wsl/w1:p1", "idle"]]), groveOf))).toEqual(["finished:finished:Finished: ws wsl/w1:p1"]);
   });
 
+  test("a helper's pane arrives only when it waits, and that is told", () => {
+    const d = new ChangeDetector();
+    const helper = view([["w1:p1", "working"], ["w1:p2", "blocked"]]);
+    helper.panes[1].tab = "helper-PROJ-1-Task.one";
+    d.herdr(view([["w1:p1", "working"]]), () => null);
+    expect(d.herdr(helper, () => null).map((n) => [n.pane, n.what])).toEqual([["w1:p2", "waiting"]]);
+    expect(d.herdr(helper, () => null)).toEqual([]);
+  });
+
   test("herdr not reachable changes nothing, and a new pane is only remembered", () => {
     const d = new ChangeDetector();
     d.herdr(view([["w1:p1", "working"]]), () => null);

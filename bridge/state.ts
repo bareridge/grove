@@ -53,12 +53,18 @@ const chatAgent = (agent?: string) => (agent ? CHAT_AGENTS.has(agent.toLowerCase
 
 const STATUS_ORDER: Record<AgentStatus, number> = { blocked: 0, done: 1, working: 2, idle: 3, unknown: 4 };
 
+/** grove's label for a helper's tab (grove helper: helper-<leader folder>.<name>). */
+export const HELPER_TAB = /^helper-.+\.[A-Za-z0-9][A-Za-z0-9-]*$/;
+
 export function toView(snap: SessionSnapshot): SessionView {
   const ws = new Map(snap.workspaces.map((w) => [w.workspace_id, w]));
   const tabs = new Map(snap.tabs.map((t) => [t.tab_id, t]));
   const rects = new Map<string, { width: number; height: number }>();
   for (const l of snap.layouts ?? []) for (const p of l.panes) rects.set(p.pane_id, p.rect);
-  const panes: PaneView[] = snap.panes.map((p) => {
+  // A helper works for its task's agent, not for the user: no chat or notification of its own.
+  // One waiting at a prompt stays, since only the user can answer that.
+  const shown = snap.panes.filter((p) => p.agent_status === "blocked" || !HELPER_TAB.test(tabs.get(p.tab_id)?.label ?? ""));
+  const panes: PaneView[] = shown.map((p) => {
     const agent = p.display_agent || p.agent;
     const rect = rects.get(p.pane_id);
     return {

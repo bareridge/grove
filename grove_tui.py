@@ -309,7 +309,7 @@ class Board:
             if panes is None:
                 continue
             own = [w for w in spaces or [] if w.get("label") == g.herdr_label(r, p.name)]
-            agents = [q for q in g.panes_in(panes, p, own) if q.get("agent") == "claude"]
+            agents = [q for q in g.task_panes(g.panes_in(panes, p, own), p) if q.get("agent") == "claude"]
             agents.sort(key=lambda q: g.AGENT_RANK.index(q["status"]) if q["status"] in g.AGENT_RANK else len(g.AGENT_RANK))
             found = [m for q in agents if (m := self.sessions.read(q.get("session")))]
             if found:
@@ -542,6 +542,8 @@ class Board:
                 "models": self.models.get((r, p), []), "mine": self.mine_tree.get((r, branch)),
                 "running": self.running.get(checkout_key(p), []),
             })
+            if hs := g.helpers_of(r, p, self.panes):  # only for a task with helpers: any other row is as it was
+                out[-1].update(helpers=hs, helper_count=len(hs))
             out[-1]["state"] = row_state(out[-1], read, self.stale_days, now)
             if gp:  # its name, pin and use (grove pins): "", False and 0 for one nobody touched
                 inside = [q for q in self.panes or [] if placed.get(q["pane_id"]) == (r, p)]  # as grove pins places them
@@ -1156,8 +1158,10 @@ def model_cell(row: dict, default: str | None = None) -> Text:
 # --- talking to claude through herdr ------------------------------------------
 
 def herdr_snapshot_panes(g) -> list[dict]:
-    """Every pane, from one herdr call: pane_id, workspace_id, agent, agent_status, cwd."""
-    return g.herdr("api", "snapshot")["snapshot"].get("panes", [])
+    """Every pane but a helper's, from one herdr call: pane_id, workspace_id, agent, agent_status, cwd."""
+    snap = g.herdr("api", "snapshot")["snapshot"]
+    helpers = {t.get("tab_id") for t in snap.get("tabs", []) if g.helper_folder(t.get("label"))}
+    return [p for p in snap.get("panes", []) if p.get("tab_id") not in helpers]
 
 
 def agent_pane_in(g, workspace_id: str) -> dict | None:
