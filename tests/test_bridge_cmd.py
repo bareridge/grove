@@ -610,3 +610,56 @@ def test_logs_prints_the_last_20000_bytes_from_a_whole_line(tmp_path, monkeypatc
     gb.logs(None, SimpleNamespace(follow=False))
     assert capsys.readouterr().out.splitlines() == ["last line"]  # print ends a line with \r\n on Windows
 
+
+
+FAKE_PAIR = """import os, sys
+print("args:", *sys.argv[1:])
+print("cwd:", os.getcwd())
+print("port:", os.environ.get("GM_PORT"), "public:", os.environ.get("GM_PUBLIC_URL"))
+"""
+
+
+def test_pair_runs_the_pairing_script_with_the_bridges_settings(sb, old_bridge):
+    sb._stub("bun", FAKE_PAIR)
+    sb.env.pop("GM_PORT", None)
+    sb.env["GM_PUBLIC_URL"] = "https://box.example.test"
+    (sb.tool / "config.json").write_text(json.dumps({"bridge": {"port": old_bridge}}), encoding="utf-8")
+    elsewhere = sb.root / "elsewhere"
+    elsewhere.mkdir()
+    r = sb.grove("bridge", "pair", cwd=elsewhere)
+    assert "args: bridge/mobile/pair.ts --fit" in r.out
+    assert f"port: {old_bridge} public: https://box.example.test" in r.out
+    assert os.path.realpath(r.out.split("cwd: ")[1].splitlines()[0]) == os.path.realpath(sb.tool)
+
+
+def test_pair_without_a_bridge_names_the_setup_and_writes_nothing(sb, bun):
+    r = sb.grove("bridge", "pair", ok=False)
+    assert "grove bridge setup" in r.err and "Traceback" not in r.err
+    assert not (sb.tool / "config.json").exists()
+
+
+def pair_problem(monkeypatch, *, port_answers=True, is_installed=True, bun="bun", result=None) -> str:
+    monkeypatch.setattr(gb, "healthy", lambda port: {} if port_answers else None)
+    monkeypatch.setattr(gb, "installed", lambda: is_installed)
+    monkeypatch.setattr(gb, "find_bun", lambda: bun)
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **k: result)
+    with pytest.raises(gb.Problem) as e:
+        gb.pair(SimpleNamespace(config_data=lambda: {}), SimpleNamespace())
+    return str(e.value)
+
+
+def test_pair_says_what_is_wrong_and_what_to_do(monkeypatch):
+    assert "grove bridge restart" in pair_problem(monkeypatch, port_answers=False)
+    assert "https://bun.sh" in pair_problem(monkeypatch, bun=None)
+    failed = SimpleNamespace(returncode=1, stderr="12 | code\nerror: Too much text for a QR code here\n      at encodeQr\n")
+    assert pair_problem(monkeypatch, result=failed) == "Bun could not show the code: error: Too much text for a QR code here"
+
+
+def test_bun_is_found_where_its_installer_puts_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(gb.shutil, "which", lambda name: None)
+    monkeypatch.setattr(gb.Path, "home", classmethod(lambda cls: tmp_path))
+    assert gb.find_bun() is None
+    exe = tmp_path / ".bun" / "bin" / ("bun.exe" if gb.kind() == "windows" else "bun")
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    assert gb.find_bun() == str(exe)

@@ -15403,7 +15403,7 @@ def cmd_device(a) -> None:
 
 
 def cmd_bridge(a) -> None:
-    """grove bridge setup|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
+    """grove bridge setup|pair|status|logs|restart|uninstall: the bridge run from grove's own checkout, as a service (grove_bridge.py)."""
     sibling_module("grove_bridge").main(grove_module(), a)
 
 
@@ -16062,9 +16062,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--status", metavar="<cmd>", help="add: a command whose output (JSON, or key: value lines) is shown beside the device")
     sp.add_argument("--for", dest="duration", metavar="30m", help="take: how long the lease lasts (default 30m); the holder taking it again renews it")
     sp.add_argument("--no-wait", action="store_true", help="take: exit 24 at once when another agent holds it, instead of waiting")
-    sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, status, logs, restart, uninstall")
-    sp.add_argument("action", choices=["setup", "status", "logs", "restart", "uninstall", "run"],
-                    help="setup (check Bun and herdr, bun install, settings, install and start), status, logs, restart, uninstall; run is what the service runs")
+    sp = add("bridge", cmd_bridge, "run the bridge from this checkout as a service (opt-in): setup, pair, status, logs, restart, uninstall")
+    sp.add_argument("action", choices=["setup", "pair", "status", "logs", "restart", "uninstall", "run"],
+                    help="setup (check Bun and herdr, bun install, settings, install and start), pair (the QR code and address that add this computer to the phone app), status, logs, restart, uninstall; run is what the service runs")
     sp.add_argument("--allow", metavar="<logins>", help="setup: the Tailscale login(s) allowed to connect, comma-separated (config.json's bridge.allow)")
     sp.add_argument("--dry-run", action="store_true", help="setup: print the settings and the service it would install, change nothing")
     sp.add_argument("-f", "--follow", action="store_true", help="logs: keep following")

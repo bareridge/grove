@@ -60,6 +60,7 @@ You need herdr 0.7 or newer (for `terminal session observe`), [Bun](https://bun.
 
 ```sh
 grove bridge setup --allow you@example.com   # your Tailscale login; checks Bun and herdr, runs bun install, installs and starts the service
+grove bridge pair                            # the QR code and address that add this computer to the phone app
 grove bridge status                          # also: logs [-f], restart, uninstall
 tailscale serve --bg 7341
 ```
@@ -251,7 +252,7 @@ Agents and scripts tell you things themselves: `grove notify "Tests pass" "42 of
 
 The socket's lines are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#agent-messages).
 
-**Pairing a phone.** A bridge started with the Tailscale check prints a QR code of its https address in its log (`bun run pair` prints it again); the native app scans it to add the bridge.
+**Pairing a phone.** A bridge started with the Tailscale check prints a QR code of its https address in its log (`grove bridge pair`, from any folder, prints it again with the bridge's own settings; in this checkout `bun run pair` does too); the native app scans it to add the bridge.
 
 The messages are in [docs/bridge-protocol.md](../docs/bridge-protocol.md#notifications).
 
