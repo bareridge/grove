@@ -114,6 +114,11 @@ def _spec(screen: str, agent: str | None = None):
     names none; "bad" when it names one that cannot be read (an unknown zone, a date that is not one): not guessed."""
     lines = [limit_message(screen, agent)] if agent else []
     lines += [ln for ln in reversed(_lines(screen)) if AUTO_RESUME.search(ln)]
+    return _line_spec(lines)
+
+
+def _line_spec(lines):
+    """_spec's reading of these lines themselves."""
     for ln in lines:
         z = _ZONED.search(ln or "")
         if z:
@@ -186,6 +191,11 @@ def reset_time(screen: str, now: float | None = None, agent: str | None = None) 
     if spec is None:
         rel = relative_seconds(screen, agent)
         return None if rel is None else now + rel
+    return _next_reset(spec, now)
+
+
+def _next_reset(spec, now: float) -> float | None:
+    """A read spec as an epoch time: its date, else the next time its clock time comes round."""
     if spec == "bad":
         return None
     if spec[3]:
@@ -217,3 +227,36 @@ def reset_state(screen: str, now: float | None = None, agent: str | None = None)
     if elapsed <= PASSED_WITHIN:
         return "passed"
     return "unclear" if elapsed <= 12 * 3600 else "ahead"
+
+
+# --- a headless run that cannot work at all (grove review, GH-247) --------------------------
+# What a CLI in print mode answers when it is at its usage limit or signed out. Not a pane: the reply of a run that
+# failed, so these start a line of it, and the pane patterns above (which move sessions) are left as they are.
+_DOWN_MARK = r"^\W*(?:error:\s*)?"
+_DOWN_LIMIT = (r"(?:you(?:'ve| have) hit your (?:[\w-]+ )?limit|claude ai usage limit reached|usage limit reached|"
+               r"individual quota reached|you have exhausted your (?:daily )?(?:capacity|quota)|quota exceeded for|"
+               r"resource_exhausted|rate limit exceeded)")
+_DOWN_SIGNED_OUT = r"(?:not logged in\b|invalid api key\b|oauth token (?:has expired|revoked)|authentication (?:required|failed))"
+_REPLY_LIMIT = re.compile(_DOWN_MARK + _DOWN_LIMIT, re.I)
+_REPLY_SIGNED_OUT = re.compile(_DOWN_MARK + _DOWN_SIGNED_OUT + r"|·\s*please run /login", re.I)
+# agy wraps its reason in its own error text, so there the words may sit anywhere in the line.
+_AGY_LIMIT = re.compile(r"individual quota reached|resource_exhausted|you have exhausted your|quota exceeded for", re.I)
+
+
+def reply_unavailable(text: str, agent: str | None = None, now: float | None = None) -> tuple[str, float | None, str] | None:
+    """("limited" | "signed out", when the limit resets as an epoch time or None, the line that said so) when a failed
+    headless run's output says its agent cannot work; None for any other failure."""
+    now = time.time() if now is None else now
+    for ln in reversed(_lines(text or "")):
+        if _REPLY_LIMIT.search(ln) or (agent == "agy" and _AGY_LIMIT.search(ln)):
+            spec = _line_spec([ln])
+            if spec is not None:
+                reset = _next_reset(spec, now)
+            else:
+                m = _RELATIVE.search(ln)
+                h, mi, sec = (int(g or 0) for g in m.groups()) if m else (0, 0, 0)
+                reset = now + h * 3600 + mi * 60 + sec if h or mi or sec else None
+            return "limited", reset, ln.strip()
+        if _REPLY_SIGNED_OUT.search(ln):
+            return "signed out", None, ln.strip()
+    return None
