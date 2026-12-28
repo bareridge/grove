@@ -5,6 +5,9 @@
 // herdr is known by its key, "<grove>/<pane id>" (its workspace and tab ids likewise),
 // and every ask about a pane goes to the herdr its key names. The bridge's own herdr keeps
 // plain ids, so with one herdr nothing changes. herdr's ids never contain "/".
+import type { AccountFolders } from "./chat/accounts";
+import { agyRoots } from "./chat/agy";
+import { agyTopSession } from "./chat/agyparent";
 import { HerdrClient } from "./herdr";
 import { Relay, wslRelayCommand, type RelayInfo } from "./relay";
 import { byUrgency, SessionState, type HerdrStatus, type PaneView, type SessionView } from "./state";
@@ -42,6 +45,8 @@ export interface HerdrsOptions {
   relayFor?: (spec: GroveSpec) => string[];
   pollMs?: number;
   platform?: string;
+  /** The account folders of a herdr's agents (chat/accounts.ts). */
+  accounts?: (host: HerdrHost) => Promise<AccountFolders>;
 }
 
 /**
@@ -84,7 +89,17 @@ export class Herdrs {
         transcriptEnv: () => (relay.info ? { HOME: wslHome(relay.info, o.platform) } : null),
       });
     }
-    for (const h of this.hosts) h.state.onChange(() => this.publish());
+    for (const h of this.hosts) {
+      h.state.prepare = async (view) => {
+        const env = h.transcriptEnv();
+        if (!env) return;
+        for (const p of view.panes) {
+          if (p.agent_id?.toLowerCase() !== "agy" || !p.session) continue;
+          p.session = await agyTopSession(p.session, agyRoots(env), async () => (await o.accounts?.(h))?.agy ?? []);
+        }
+      };
+      h.state.onChange(() => this.publish());
+    }
   }
 
   get own() {

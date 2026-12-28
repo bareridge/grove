@@ -101,6 +101,8 @@ export class SessionState {
   private statusPaneKey = "";
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
+  /** Run over a fresh view before it is published (herdrs.ts). */
+  prepare?: (view: SessionView) => Promise<void>;
 
   constructor(
     private client: HerdrClient,
@@ -143,7 +145,11 @@ export class SessionState {
     this.refreshing = true;
     try {
       const snap = await this.client.snapshot();
-      this.publish(toView(snap));
+      const view = toView(snap);
+      try {
+        await this.prepare?.(view);
+      } catch {}
+      this.publish(view);
       this.watchStatuses();
     } catch (e: any) {
       this.publish({ connected: false, error: e?.message ?? String(e), panes: this.view.panes });

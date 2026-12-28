@@ -131,7 +131,7 @@ The session view. Sent first on every new connection, again each time herdr's se
 | `title` | `string?` | The terminal's title |
 | `cwd` | `string?` | The foreground process's folder |
 | `cols`, `rows` | `number?` | The pane's size on the desktop |
-| `session` | `{source, agent, kind: "id" \| "path", value}?` | The agent's own session (a Claude session id, an agy conversation), as herdr's integration reports it |
+| `session` | `{source, agent, kind: "id" \| "path", value}?` | The agent's own session (a Claude session id, an agy conversation), as herdr's integration reports it; an agy subagent's conversation is replaced by the top-level one that started it |
 | `chat` | `boolean?` | The bridge can show this pane as a chat (Claude Code, agy and OpenCode today) |
 | `herdr` | `string?` | The herdr it is in: `""` for the bridge's own, else the grove whose own herdr it is. Present whenever `herdrs` is |
 | `grove` | `string?` | The grove it belongs to, for its badge. A grove's own herdr's panes always have it; the bridge's own herdr's panes have it when exactly one grove uses that herdr |

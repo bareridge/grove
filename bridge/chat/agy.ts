@@ -19,9 +19,8 @@ import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { AccountFolders } from "./accounts";
+import { agyConversation, agyPathConversation, CONVERSATION_ID } from "./agyparent";
 import { clip, MAX_DETAIL, MAX_RESULT, type ChatAdapter, type ChatOp, type LocatedTranscript } from "./types";
-
-const CONVERSATION_ID = /^[A-Za-z0-9-]{8,80}$/;
 
 export function agyRoots(env: Record<string, string | undefined>) {
   const home = env.HOME || homedir();
@@ -90,8 +89,19 @@ export async function locateAgy(opts: {
   accounts?: AccountFolders;
 }): Promise<LocatedTranscript | null> {
   const home = opts.env.HOME || homedir();
-  if (opts.sessionPath) {
-    const p = opts.sessionPath.startsWith("~/") ? join(home, opts.sessionPath.slice(2)) : opts.sessionPath;
+  const roots = [...new Set([...agyRoots(opts.env), ...(opts.accounts?.agy ?? [])])];
+  const sessionPath = opts.sessionPath?.startsWith("~/") ? join(home, opts.sessionPath.slice(2)) : opts.sessionPath;
+  // herdr may have been told a subagent's conversation: show the one that started it.
+  const reported = opts.sessionId || agyPathConversation(sessionPath ?? "");
+  const conversation = reported ? agyConversation(roots, reported) : null;
+  if (conversation && conversation.top !== reported) {
+    const path = agyTranscriptPath(conversation.root, conversation.top);
+    try {
+      if ((await stat(path)).isFile()) return { path, guessed: false };
+    } catch {}
+  }
+  if (sessionPath) {
+    const p = sessionPath;
     if (isAbsolute(p) && p.endsWith(".jsonl")) {
       try {
         if ((await stat(p)).isFile()) return { path: p, guessed: false };
@@ -100,7 +110,7 @@ export async function locateAgy(opts: {
   }
   if (opts.sessionId) {
     if (!CONVERSATION_ID.test(opts.sessionId)) return null;
-    for (const root of new Set([...agyRoots(opts.env), ...(opts.accounts?.agy ?? [])])) {
+    for (const root of roots) {
       const p = agyTranscriptPath(root, opts.sessionId);
       try {
         if ((await stat(p)).isFile()) return { path: p, guessed: false };

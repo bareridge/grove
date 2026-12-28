@@ -4,6 +4,7 @@ agy is installed) grove's skills and CLAUDE.md through agy's global config."""
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from test_board import fakes, grove_mod  # noqa: F401 (fixtures)
 from test_info import with_setup_files
@@ -65,3 +66,42 @@ def test_setup_install_gives_agy_the_skills_and_claude_md(sb, repo):
 def test_no_agy_no_agy_config(grove_mod, monkeypatch):
     monkeypatch.setattr(grove_mod.shutil, "which", lambda name, *a, **k: None)
     assert not grove_mod.agy_in_use()
+
+
+def agy_summaries(folder, rows):
+    """A state folder whose conversation_summaries.db has these (conversation, parent) rows."""
+    folder.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(folder / "conversation_summaries.db")
+    con.execute("CREATE TABLE IF NOT EXISTS conversation_summaries "
+                "(conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT '')")
+    con.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", rows)
+    con.commit()
+    con.close()
+
+
+TOP, SUB, NESTED = ("top-00000000-0000", "sub-00000000-0000", "nested-000000-0000")
+
+
+def test_a_subagents_conversation_is_followed_to_the_top(grove_mod, tmp_path):
+    agy_summaries(tmp_path / "account", [(TOP, ""), (SUB, TOP), (NESTED, SUB)])
+    roots = [tmp_path / "none", tmp_path / "account"]
+    for conversation in (TOP, SUB, NESTED):
+        assert grove_mod.agy_top_conversation(conversation, roots) == TOP
+
+
+def test_an_unknown_conversation_stays_as_reported(grove_mod, tmp_path):
+    (tmp_path / "broken").mkdir()
+    (tmp_path / "broken" / "conversation_summaries.db").write_text("not a database", encoding="utf-8")
+    agy_summaries(tmp_path / "loop", [(SUB, NESTED), (NESTED, SUB)])
+    for root in ("none", "broken", "loop"):
+        assert grove_mod.agy_top_conversation(SUB, [tmp_path / root]) == SUB
+    assert grove_mod.agy_top_conversation(TOP, [tmp_path / "loop"]) == TOP
+
+
+def test_an_agy_panes_session_is_the_top_level_one(grove_mod, fakes, sb, monkeypatch):
+    agy_summaries(sb.home / "state", [(TOP, ""), (SUB, TOP)])
+    monkeypatch.setattr(grove_mod, "agy_state_roots", lambda: [sb.home / "state"])
+    session = {"kind": "id", "value": SUB}
+    snap = {"panes": [{"pane_id": "p1", "agent": "agy", "agent_session": session},
+                      {"pane_id": "p2", "agent": "claude", "agent_session": session}]}
+    assert [p["session"] for p in grove_mod.snapshot_panes(snap)] == [TOP, SUB]
