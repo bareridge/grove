@@ -9222,6 +9222,7 @@ def cmd_review(a) -> None:
         raise Fail(f"{a.repo} has no autoReview in its policy, so grove review does nothing there (grove policy {a.repo} --set autoReview=true).")
     where, _ = review_home(a.repo, ticket_base(a.repo), getattr(a, "pr_repo", None) or "")
     with review_lock(where, pr_number(a.pr)):  # a dry run refreshes the same review-PR<N> checkout a posted review reads
+        gr.agy_sweep(REVIEW_DIR / "fallback", _pid_alive)  # what a killed fallback run left, its sign-in copy with it
         return review_pr(a, gr, poster, triage_key)
 
 
@@ -9574,12 +9575,11 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         setup = worktree_setup(a.repo)
         check_copies(base, setup)
         install_dependencies(a.repo, base, path, setup, review=True)
-    if mode == "light":
-        brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text)
-    else:
-        brief = gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
-                               expected, userspace=gr.yes(tri["scores"], "userspace"), diff=diff, fork=fork,
-                               related=gr.related_repos(rules, related_base), ci_state="green" if gr.ci_all_succeeded(pr.get("statusCheckRollup")) else "")
+    def full_brief(text: str) -> str:  # the brief of the full review, on this diff
+        return gr.agent_brief(pr, gr.review_range(rng_from, head), triage_text, rules, gr.render_context(ctx), ci_text,
+                              expected, userspace=gr.yes(tri["scores"], "userspace"), diff=text, fork=fork,
+                              related=gr.related_repos(rules, related_base), ci_state="green" if gr.ci_all_succeeded(pr.get("statusCheckRollup")) else "")
+    brief = gr.light_brief(pr, gr.review_range(rng_from, head), triage_text, rules, diff, ci_text) if mode == "light" else full_brief(diff)
     # a Windows path keeps its backslashes (shlex's non-POSIX mode), and its quotes are taken off
     # A fork's PR is read by an agent that cannot run anything: GROVE_REVIEW_FORK_AGENT, else claude with only its reading tools.
     # GROVE_REVIEW_AGENT (which may run commands, as /review-pr does) is never used on a fork's code.
@@ -9613,7 +9613,8 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
                                text=True, encoding="utf-8", errors="replace")
         raw = bot_review_save_raw(where, n, head, r.stdout or "", kind)  # saved before anything else, also from a failed agent
         if r.returncode:
-            cannot = limits.reply_unavailable(f"{r.stderr or ''}\n{r.stdout or ''}", "agy" if by else None)
+            # agy's stdout is the model's reply, which may quote any of these words: only its own reason (stderr) is read
+            cannot = limits.reply_unavailable(r.stderr if by else f"{r.stderr or ''}\n{r.stdout or ''}", "agy" if by else None)
             if cannot:
                 down.append((name, *cannot))
                 raise Down()
@@ -9648,6 +9649,9 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             if spare:
                 by = "agy"
                 warn(f"{down[0][0]} is {down[0][1]} ({down[0][3][:160]}): agy takes over, read-only, with the same brief.")
+                if not diff.strip():  # a merged PR's range is empty here; agy cannot run git, so it would approve what it never saw
+                    diff = github_pr_diff(where, n)
+                    brief = full_brief(diff)
                 try:
                     parsed = review_once()
                 except Down:
@@ -9695,6 +9699,18 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
     bot_review_remember(where, n, head, parsed["blockers"])
     ok(f"Posted as a comment on PR #{n} at {head[:8]}.")
     review_labels(gr, poster, where, n, tri, rules, facts["labels"], True)
+
+
+def github_pr_diff(where: str, n: str) -> str:
+    """GitHub's own diff of PR n, for the fallback reviewer when the checkout's range is empty; Fail when GitHub gives none:
+    nothing is ever approved on an empty diff."""
+    p = subprocess.run([gh_exe() or "gh", "pr", "diff", n, "-R", where], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, encoding="utf-8", errors="replace")
+    if p.returncode or not p.stdout.strip():
+        why = (p.stderr or "").strip()[-300:] if p.returncode else "gh pr diff is empty"
+        raise Fail(f"PR #{n} is not reviewed: the diff is empty, in the checkout and on GitHub ({why}), so the fallback "
+                   "reviewer would see no change. Nothing is posted.")
+    return p.stdout
 
 
 def review_branches(repo: str, base: Path, n: str, shas: set[str], path: Path) -> list[str]:

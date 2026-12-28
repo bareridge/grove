@@ -233,14 +233,47 @@ def reset_state(screen: str, now: float | None = None, agent: str | None = None)
 # What a CLI in print mode answers when it is at its usage limit or signed out. Not a pane: the reply of a run that
 # failed, so these start a line of it, and the pane patterns above (which move sessions) are left as they are.
 _DOWN_MARK = r"^\W*(?:error:\s*)?"
-_DOWN_LIMIT = (r"(?:you(?:'ve| have) hit your (?:[\w-]+ )?limit|claude ai usage limit reached|usage limit reached|"
-               r"individual quota reached|you have exhausted your (?:daily )?(?:capacity|quota)|quota exceeded for|"
-               r"resource_exhausted|rate limit exceeded)")
-_DOWN_SIGNED_OUT = r"(?:not logged in\b|invalid api key\b|oauth token (?:has expired|revoked)|authentication (?:required|failed))"
+# The wordings are the CLIs' own: Claude Code's error reference and program, and agy's program (GH-247's follow-up).
+_DOWN_LIMIT = (
+    r"(?:you(?:'ve| have) hit your (?:[\w'’-]+ ){0,3}(?:limit|budget)\b|"   # session, weekly, Opus, monthly spend, shared budget
+    r"you(?:'re| are) out of (?:extra usage|usage credits)|credit balance (?:is )?too low|spend limit reached|"
+    r"claude ai usage limit reached|(?:5-hour )?(?:third-party )?usage limit reached|"
+    r"(?:individual |model |third-party )?quota reached|quota limit reached|your organization's prepaid balance is insufficient|"
+    r"you have exhausted your (?:daily )?(?:capacity|quota)|quota exceeded for|resource_exhausted|rate limit exceeded)")
+_DOWN_SIGNED_OUT = (
+    r"(?:not logged in\b|you are not logged into antigravity|invalid api key\b|invalid auth token ·|"
+    r"oauth token (?:has expired|(?:has been )?revoked)|(?:your )?login expired\b|your (?:claude )?session has expired|"
+    r"claude login not accepted|please run /login ·|failed to authenticate[:.]|"   # not "... through the broker", a tool's own
+    r"authentication required(?:\. run\b| · sign in)|authentication failed or timed out)")
 _REPLY_LIMIT = re.compile(_DOWN_MARK + _DOWN_LIMIT, re.I)
-_REPLY_SIGNED_OUT = re.compile(_DOWN_MARK + _DOWN_SIGNED_OUT + r"|·\s*please run /login", re.I)
+_REPLY_SIGNED_OUT = re.compile(_DOWN_MARK + _DOWN_SIGNED_OUT + r"|(?:·|session expired\.)\s*please run /login", re.I)
 # agy wraps its reason in its own error text, so there the words may sit anywhere in the line.
-_AGY_LIMIT = re.compile(r"individual quota reached|resource_exhausted|you have exhausted your|quota exceeded for", re.I)
+_AGY_LIMIT = re.compile(r"(?:individual|model|third-party) quota reached|quota limit reached|usage limit reached|resource_exhausted|"
+                        r"you have exhausted your|quota exceeded for|prepaid balance is insufficient", re.I)
+# Claude Code's weekly limit names a day: "resets Mon 12:00am".
+_WEEKDAY = re.compile(r"\bresets\s+(mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([A-Za-z0-9_+\-/]+)\))?", re.I)
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _weekday_reset(line: str, now: float) -> float | None:
+    """The next time the day and clock time the line names come round, in its zone else the machine's."""
+    m = _WEEKDAY.search(line)
+    if not m:
+        return None
+    day, hour, minute, ampm, zone = m.groups()
+    hour, minute = int(hour), int(minute or 0)
+    if not (1 <= hour <= 12 and minute <= 59):
+        return None
+    try:
+        tz = None if not zone else timezone.utc if zone.upper() in ("UTC", "GMT") else ZoneInfo(zone)
+    except Exception:  # noqa: BLE001 - as in _line_spec
+        return None
+    spec = hour % 12 + (12 if ampm.lower() == "pm" else 0), minute, tz, None
+    for ahead in range(8):
+        t = _at(now, ahead, spec)
+        if t > now and datetime.fromtimestamp(t, tz).weekday() == _DAYS.index(day.lower()):
+            return t
+    return None
 
 
 def reply_unavailable(text: str, agent: str | None = None, now: float | None = None) -> tuple[str, float | None, str] | None:
@@ -250,7 +283,10 @@ def reply_unavailable(text: str, agent: str | None = None, now: float | None = N
     for ln in reversed(_lines(text or "")):
         if _REPLY_LIMIT.search(ln) or (agent == "agy" and _AGY_LIMIT.search(ln)):
             spec = _line_spec([ln])
-            if spec is not None:
+            weekly = _weekday_reset(ln, now)
+            if weekly is not None:
+                reset = weekly
+            elif spec is not None:
                 reset = _next_reset(spec, now)
             else:
                 m = _RELATIVE.search(ln)

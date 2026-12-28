@@ -90,6 +90,9 @@ if args[0] == "api" and "/actions/jobs/" in args[1] and (here / "jobs.json").exi
 if args[:2] == ["api", "user"] and (here / "gh-user.txt").exists():
     print(json.dumps({"login": (here / "gh-user.txt").read_text(encoding="utf-8").strip()}))
     sys.exit(0)
+if args[:2] == ["pr", "diff"] and (here / "pr-diff.txt").exists():
+    print((here / "pr-diff.txt").read_text(encoding="utf-8"), end="")
+    sys.exit(0)
 if args[:2] == ["pr", "comment"] and "--body-file" in args:
     body = pathlib.Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
     if body.startswith("No review at"):
