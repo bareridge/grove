@@ -59,6 +59,17 @@ def records(fleet) -> list[dict]:
     return json.loads((fleet.sb.home / ".grove" / "helpers.json").read_text(encoding="utf-8"))["helpers"]
 
 
+def heads(fleet) -> list[str]:
+    return fleet.sb.git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=fleet.base).split()
+
+
+def wait_until(cond):
+    deadline = time.time() + 60
+    while not cond() and time.time() < deadline:
+        time.sleep(0.2)
+    assert cond()
+
+
 def assert_gone(fleet, name: str = "one"):
     assert not fleet.tree(name).exists() and fleet.tree(name).name not in branches(fleet)
     assert all(t["label"] != fleet.tree(name).name for t in fleet.herdr()["tabs"])
@@ -319,18 +330,48 @@ def test_force_removes_the_leader_and_keeps_that_helper(fleet):
     assert not fleet.lead.exists() and one.is_dir() and one.name in branches(fleet), r.text
 
 
-def test_force_closing_the_workspace_takes_no_helper_that_was_working(fleet):
+def ignored_file(fleet, name: str):
+    """A file git ignores in the helper's worktree: it goes if the worktree does."""
+    with open(fleet.base / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+        f.write("local.secret\n")
+    path = fleet.tree(name) / "local.secret"
+    path.write_text("keep me\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("where", ["from outside", "from the leader's tab"])
+def test_force_closing_the_workspace_takes_no_helper_that_was_working(fleet, where):
     """Its tab closes with the leader's workspace: it looks stopped afterwards,
     but it was working when the removal was checked."""
     fleet.start("busy")  # working, clean, nothing of its own: it would look safe once stopped
+    kept = ignored_file(fleet, "busy")
     worked(fleet, "done")
     merge_by_hand(fleet, "done")
     publish_leader(fleet)
-    fleet.sb.env.update(HERDR_ENV="1")
-    r = remove_leader(fleet, "--force", "--close-holders")
+    fleet.sb.env.update(HERDR_ENV="1", GROVE_REAP_SETTLE="0")
+    args = ("--force", "--close-holders")
+    if where == "from outside":
+        r = remove_leader(fleet, *args)
+    else:
+        state = fleet.herdr()
+        state["panes"][0]["agent_status"] = "idle"
+        fleet.save(state)
+        fleet.sb.env["HERDR_WORKSPACE_ID"] = "w1"
+        r = fleet.sb.grove("remove", "demo", LEADER, *args, cwd=fleet.lead)
+        assert "once this tab closes" in r.text, r.text
+        wait_until(lambda: not fleet.lead.exists() and LEADER not in heads(fleet))
     assert fleet.calls("workspace", "close") and not fleet.lead.exists(), r.text
-    assert fleet.tree("busy").is_dir() and fleet.tree("busy").name in branches(fleet), r.text
+    assert kept.read_text(encoding="utf-8") == "keep me\n" and fleet.tree("busy").name in heads(fleet), r.text
     assert not fleet.tree("done").exists(), r.text
+
+
+def test_a_removal_job_from_an_older_grove_keeps_every_helper(fleet, grove_mod):
+    worked(fleet)
+    merge_by_hand(fleet)
+    publish_leader(fleet)
+    grove_mod.reap({"repo": "demo", "base": str(fleet.base), "path": str(fleet.lead), "branch": LEADER, "herdr": None,
+                    "head": fleet.head(), "force": True, "again": "grove remove"})
+    assert not fleet.lead.exists() and fleet.tree("one").is_dir() and fleet.tree("one").name in heads(fleet)
 
 
 def test_removing_from_the_leaders_own_tab_takes_its_merged_helpers_later(fleet):
@@ -343,9 +384,7 @@ def test_removing_from_the_leaders_own_tab_takes_its_merged_helpers_later(fleet)
     fleet.sb.env.update(HERDR_ENV="1", HERDR_WORKSPACE_ID="w1", GROVE_REAP_SETTLE="0")
     r = fleet.sb.grove("remove", "demo", LEADER, cwd=fleet.lead)
     assert "once this tab closes" in r.text, r.text
-    deadline = time.time() + 60
-    while (fleet.lead.exists() or fleet.tree("one").exists() or "helper-" in branches(fleet)) and time.time() < deadline:
-        time.sleep(0.2)
+    wait_until(lambda: not fleet.lead.exists() and LEADER not in heads(fleet))
     assert not fleet.lead.exists() and not fleet.tree("one").exists() and "helper-" not in branches(fleet)
 
 

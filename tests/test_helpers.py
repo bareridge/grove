@@ -17,7 +17,7 @@ LABEL = f"{LEADER} (demo)"
 
 # A herdr that remembers: state.json beside it holds the snapshot, calls.log what it was asked.
 FAKE_HERDR = r'''
-import json, pathlib, sys
+import json, os, pathlib, sys, time
 here = pathlib.Path(__file__).resolve().parent
 args = sys.argv[1:]
 with open(here / "herdr-calls.log", "a", encoding="utf-8") as f:
@@ -28,8 +28,18 @@ was = json.dumps(s)
 def save():
     # Only when changed: grove asks for every pane's processes at once, and a
     # rewrite under another call's read would fail that one.
-    if json.dumps(s) != was:
-        path.write_text(json.dumps(s), encoding="utf-8")
+    if json.dumps(s) == was:
+        return
+    tmp = path.with_name(f"herdr.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    for left in range(50, -1, -1):
+        try:
+            os.replace(tmp, path)  # whole or not at all, for a call reading it now
+            return
+        except PermissionError:  # Windows, while another call has it open
+            if not left:
+                raise
+            time.sleep(0.02)
 def answer(result):
     save()
     print(json.dumps({"result": result}))
