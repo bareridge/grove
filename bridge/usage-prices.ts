@@ -1,7 +1,8 @@
 // API list prices, USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing
 // (checked 2026-12-13). A subscription isn't billed per token, so a cost here is "what
 // the same tokens would cost on the API": an estimate. Cache writes use the 5-minute
-// price (transcripts don't say which duration was used). A model with no entry is
+// price (transcripts don't say which duration was used). Gemini's are from
+// https://ai.google.dev/gemini-api/docs/pricing (checked 2026-12-27). A model with no entry is
 // counted in tokens only, and listed as unpriced. GM_USAGE_PRICES names a JSON file of
 // the same shape that adds to or replaces these.
 import { readFileSync } from "node:fs";
@@ -38,6 +39,11 @@ export const PRICES: Prices = {
   // Haiku 5.5 costs more for a prompt over 100k tokens; a per-day count can't tell, so this is the lower price.
   "claude-haiku-5-5": p(0.1, 0.5, 0.01),
   "claude-haiku-4-5": p(1, 5, 0.1),
+  "gemini-4-carbon": p(4, 20, 0.2),
+  "gemini-4-neon": p(3, 15, 0.15),
+  "gemini-4-helium": p(1.5, 7.5, 0.075),
+  "gemini-helium": p(1.5, 7.5, 0.075),
+  "gemini-4-hydrogen": p(1.5, 7.5, 0.075),
 };
 
 let extra: Prices | undefined;

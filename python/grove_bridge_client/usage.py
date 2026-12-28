@@ -35,11 +35,14 @@ def merge_usage(summaries: Iterable[Message]) -> Message:
     `machines` lists who answered; `limits` stays per machine (`{machine: limits}`) because two machines
     on one plan report the same windows, and adding them would count them twice. A summary with an
     `error` (and none of the numbers) is left out of the sums and listed under `errors`.
+    `byAccount` adds up what the machines split by account; a machine that used an agent on one account
+    only doesn't split it, so these can add up to less than that agent's row in `byAgent`.
     """
     out: Message = {"t": "usage", "machines": [], "errors": [], "limits": {}, "unpriced": []}
     groups: Dict[str, Dict[tuple, Message]] = {g: {} for g in _GROUPS}
     zero = {k: 0 for k in COUNTS}
     out["today"], out["total"] = dict(zero), dict(zero)
+    accounts: Dict[tuple, Message] = {}
     unpriced = set()
     for s in summaries:
         name = str(s.get("machine", ""))
@@ -55,6 +58,15 @@ def merge_usage(summaries: Iterable[Message]) -> Message:
         unpriced.update(s.get("unpriced", []))
         if s.get("limits"):
             out["limits"][name] = s["limits"]
+        for row in s.get("byAccount", []):
+            k = (row.get("agent", ""), row.get("account", ""))
+            into = accounts.setdefault(k, {"agent": k[0], "account": k[1], "name": row.get("name", k[1]), **zero, "today": dict(zero)})
+            _add(into, row)
+            _add(into["today"], row.get("today", {}))
+            # One account's windows are the same from every machine: the latest report of them counts.
+            limits = row.get("limits")
+            if limits and limits.get("at", 0) >= into.get("limits", {}).get("at", 0):
+                into["limits"] = limits
         for g, keys in _GROUPS.items():
             for row in s.get(g, []):
                 k = tuple(row.get(f, "") for f in keys)
@@ -67,5 +79,7 @@ def merge_usage(summaries: Iterable[Message]) -> Message:
         else:
             rows.sort(key=lambda r: -(r["input"] + r["output"] + r["cacheRead"] + r["cacheCreate"]))
         out[g] = rows[:50] if g == "byWorktree" else rows
+    if accounts:
+        out["byAccount"] = sorted(accounts.values(), key=lambda r: (r["agent"], -(r["input"] + r["output"] + r["cacheRead"] + r["cacheCreate"])))
     out["unpriced"] = sorted(unpriced)
     return out

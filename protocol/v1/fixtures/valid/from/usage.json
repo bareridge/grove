@@ -15,6 +15,17 @@
   "byModel": [{ "agent": "claude", "model": "claude-sonnet-5-5", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
   "byRepo": [{ "repo": "app", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
   "byWorktree": [{ "repo": "app", "worktree": "app/GH-12-Widget", "input": 9000, "output": 2500, "cacheRead": 640000, "cacheCreate": 30000, "responses": 80, "costUsd": 2.1 }],
+  "byAccount": [
+    {
+      "agent": "claude", "account": "default", "name": "Default", "input": 6000, "output": 1700, "cacheRead": 440000, "cacheCreate": 20000, "responses": 55, "costUsd": 1.4,
+      "today": { "input": 1200, "output": 340, "cacheRead": 98000, "cacheCreate": 4100, "responses": 12, "costUsd": 0.31 },
+      "limits": { "at": 1795990000000, "windows": [{ "id": "fiveHour", "pct": 42, "resetsAt": 1796000000 }, { "id": "sevenDay", "pct": 18 }] }
+    },
+    {
+      "agent": "claude", "account": "work", "name": "work", "input": 3000, "output": 800, "cacheRead": 200000, "cacheCreate": 10000, "responses": 25, "costUsd": 0.7,
+      "today": { "input": 0, "output": 0, "cacheRead": 0, "cacheCreate": 0, "responses": 0, "costUsd": 0 }
+    }
+  ],
   "unpriced": [],
   "limits": { "fiveHour": { "pct": 42, "resetsAt": 1796000000 }, "sevenDay": { "pct": 18 }, "at": 1795990000000 }
 }

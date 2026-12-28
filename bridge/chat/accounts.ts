@@ -11,6 +11,8 @@ export interface AccountFolders {
   agy: string[];
   /** Claude Code config folders, each in the place of ~/.claude. */
   claude: string[];
+  /** The account each of those folders belongs to, by folder. */
+  names?: Record<string, string>;
 }
 
 /** grove is asked again after this long, so an account added while the bridge runs is found. */
@@ -25,7 +27,9 @@ export function parseAccountFolders(out: string): AccountFolders {
   try {
     for (const a of JSON.parse(out).accounts) {
       const kind = a?.agent;
-      if ((kind === "agy" || kind === "claude") && typeof a.state === "string" && isAbsolute(a.state)) folders[kind as "agy" | "claude"].push(a.state);
+      if ((kind !== "agy" && kind !== "claude") || typeof a.state !== "string" || !isAbsolute(a.state)) continue;
+      folders[kind as "agy" | "claude"].push(a.state);
+      if (typeof a.name === "string" && a.name) (folders.names ??= {})[a.state] ??= a.name;
     }
   } catch {
     return noAccounts();
@@ -56,5 +60,6 @@ export async function accountFolders(groves: Groves, host: Pick<HerdrHost, "id" 
   );
   const info = host.relay?.info;
   const readable = (p: string) => (info ? wslHome({ ...info, home: p }) : p);
-  return { agy: each.flatMap((f) => f.agy).map(readable), claude: each.flatMap((f) => f.claude).map(readable) };
+  const names = Object.fromEntries(each.flatMap((f) => Object.entries(f.names ?? {})).map(([dir, name]) => [readable(dir), name]));
+  return { agy: each.flatMap((f) => f.agy).map(readable), claude: each.flatMap((f) => f.claude).map(readable), ...(Object.keys(names).length ? { names } : {}) };
 }
