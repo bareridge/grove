@@ -265,3 +265,48 @@ def test_a_linked_machines_answer_to_a_pins_ask_reaches_the_asker():
     row = grove_peers.peer_row(grove_peers.PeerLink(grove_peers.Peer(name="Lab", url="ws://127.0.0.1:1/ws")),
                                {"id": "r", "pinned": True, "name": "Mine", "use": 2.5})
     assert (row["pinned"], row["name"], row["use"]) == (True, "Mine", 2.5)
+
+
+def test_a_file_that_cannot_be_read_is_never_written_over(g, monkeypatch):
+    put(g, ["s:a"], "pin", T0)
+    kept = gp.pins_path(g).read_bytes()
+
+    def broken(path):
+        raise OSError("I/O error")
+    monkeypatch.setattr(g, "read_json", broken)
+    assert gp.load(g) == {}
+    with pytest.raises(Fail):
+        put(g, ["s:b"], "pin", T0)
+    assert gp.pins_path(g).read_bytes() == kept
+
+
+def test_an_ended_sessions_import_does_not_follow_a_reused_pane(sb, grove_mod, fakes, monkeypatch):
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    mod = grove_mod.sibling_module("grove_pins")
+    pane = mod.list_doc(grove_mod)["agents"][0]["pane"]
+    mod.import_items(grove_mod, json.dumps([{"session": "ended", "pane": pane, "pinned": True}]))
+    assert not any(a["pinned"] for a in mod.list_doc(grove_mod)["agents"])
+    assert list(mod.load(grove_mod)) == ["s:ended"]
+
+
+def test_each_pane_is_placed_in_one_worktree_its_workspaces_first(tmp_path):
+    a, b = ("demo", tree(tmp_path, "a")), ("demo", tree(tmp_path, "b"))
+    g = SimpleNamespace(herdr_label=lambda repo, folder: f"{folder} ({repo})",
+                        panes_in=lambda panes, path, spaces: [q for q in panes if str(path) in q["cwds"]])
+    panes = [{"pane_id": "p1", "workspace_id": "w1", "cwds": [str(b[1])]}]
+    assert gp.place(g, [{"workspace_id": "w1", "label": "a (demo)"}], panes, [a, b]) == {"p1": a}
+
+
+def test_after_r_a_linked_machines_rows_take_the_order_of_its_next_board():
+    state = SimpleNamespace(boards=1)
+    app = SimpleNamespace(g=SimpleNamespace(sibling_module=lambda name: gp), used={}, links={"Lab": SimpleNamespace(state=state)},
+                          retake={"Lab": (1, float("inf"))})
+
+    def order(a, b):
+        rows = [{"id": i, "peer": "Lab", "state": "active", "use": use} for i, use in (("a", a), ("b", b))]
+        return [r["id"] for r in grove_tui.GroveTui.by_use(app, rows)]
+    assert order(2, 1) == ["a", "b"]  # the redraw at r: what it had
+    state.boards = 2
+    assert order(1, 2) == ["b", "a"]  # the refreshed board
+    state.boards = 3
+    assert order(2, 1) == ["b", "a"]  # and nothing moves after it

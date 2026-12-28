@@ -101,6 +101,7 @@ OWN_MODEL = "Claude Code's own"
 MODEL_CHOICES = (("fable", "the latest Fable"), ("opus", "the latest Opus"), ("sonnet", "the latest Sonnet"), ("haiku", "the latest Haiku"))
 READY = ("idle", "done")  # an agent that can take a prompt now
 SORTS = ("repo", "attention", "folder", "used")
+RETAKE_WITHIN = 30.0  # seconds after r in which a linked machine's next board gives its rows' order
 
 
 def environment() -> str:
@@ -511,6 +512,7 @@ class Board:
         out = []
         gp = pins_module(g)
         pins = gp.load(g) if gp else {}
+        placed = gp.place(g, self.spaces, self.panes, [(r, p) for r, p, _ in self.trees]) if gp else {}
         for r, p, branch in self.trees:
             elsewhere = p.parent != g.repo_root(r)
             folder = str(p) if elsewhere else p.name
@@ -542,7 +544,7 @@ class Board:
             })
             out[-1]["state"] = row_state(out[-1], read, self.stale_days, now)
             if gp:  # its name, pin and use (grove pins): "", False and 0 for one nobody touched
-                inside = g.panes_in(self.panes, p, [w for w in self.spaces or [] if w["workspace_id"] in own]) if self.panes else []
+                inside = [q for q in self.panes or [] if placed.get(q["pane_id"]) == (r, p)]  # as grove pins places them
                 out[-1].update(gp.look(pins, gp.tree_keys(p, inside), gp.clock()))
         return out
 
@@ -3832,6 +3834,7 @@ class GroveTui(App, inherit_bindings=False):
         self.board = Board(g, only)
         self.grouped, self.only_needs, self.sort, self.filter = True, False, "repo", ""
         self.used: dict[str, float] = {}  # the used sort's order: each row's use when it was taken (by_use)
+        self.retake: dict[str, tuple[int, float]] = {}  # after r, by machine: its boards then, and until when
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
@@ -3898,6 +3901,17 @@ class GroveTui(App, inherit_bindings=False):
         gp = pins_module(self.g)
         if not gp:
             return rows
+
+        # A linked machine's answer to r comes after the first redraw: its rows' order is taken again then.
+        for name, (boards, until) in list(self.retake.items()):
+            link = self.links.get(name)
+            if not link or time.time() > until:
+                del self.retake[name]
+            elif link.state.boards > boards:
+                del self.retake[name]
+                for r in rows:
+                    if r.get("peer") == name:
+                        self.used.pop(r["id"], None)
 
         def key(r: dict) -> tuple[int, float]:
             use = self.used.setdefault(r["id"], r.get("use", 0.0))
@@ -4724,6 +4738,7 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
         self.notify("Reading everything again…", timeout=2)
         self.used.clear()  # the used sort's order is taken again
         self.load_all()
+        self.retake = {name: (link.state.boards, time.time() + RETAKE_WITHIN) for name, link in self.links.items()}
         for link in self.links.values():
             if link.state.status == "online":
                 self.run_worker(link.send({"t": "grove.refresh"}), group="peer-refresh", exit_on_error=False)

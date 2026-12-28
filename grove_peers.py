@@ -178,6 +178,7 @@ class PeerState:
     groves: list[dict] = field(default_factory=list)  # GroveInfo of the groves shown
     rows: list[dict] = field(default_factory=list)    # GroveRow of the groves shown
     board_read: bool = False      # a grove message with a board came
+    boards: int = 0               # how many came
     remote: bool = False          # the board's PRs and tickets have been read there
     notes: list[str] = field(default_factory=list)
     board_error: str = ""
@@ -294,6 +295,7 @@ class PeerLink:
             s.board_error = msg.get("error", "") or ""
             if isinstance(board, dict):
                 s.board_read = True
+                s.boards += 1
                 s.remote = bool(board.get("remote"))
                 s.notes = [n for n in board.get("notes") or [] if isinstance(n, str)]
                 s.load = board["load"] if isinstance(board.get("load"), dict) else {}

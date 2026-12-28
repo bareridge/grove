@@ -687,7 +687,7 @@ The pins and names a client kept on its own, sent once to each bridge. **What gr
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `any` | Echoed |
-| `items` | `{pane?, session?, name?, pinned?}[]` | At most 500. `session` is the pane's `session.value`, `pane` its `pane_id`: give what the client has, either or both. Only `pinned: true` is taken |
+| `items` | `{pane?, session?, name?, pinned?}[]` | At most 500. `session` is the pane's `session.value`, `pane` its `pane_id`: give what the client has, either or both. Only `pinned: true` is taken. An item whose `session` is not running now is kept under that session alone, its `pane` set aside |
 
 Answered with `pins.result` (no `agent`): `ok`, or why some grove didn't take its items, in which case send them again later.
 

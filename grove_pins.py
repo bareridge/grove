@@ -87,14 +87,25 @@ def _clean(entry) -> dict:
     return out
 
 
-def load(g) -> dict[str, dict]:
-    """The entries; {} for a missing, damaged or newer-format file."""
+def _read(g) -> dict[str, dict]:
+    """The entries; {} for a missing, damaged or newer-format file. An OSError
+    is the file being there and not readable now, which says nothing of it."""
     try:
         data = g.read_json(pins_path(g))
         if g.state_newer(pins_path(g), data):
             return {}
         return {str(k): e for k, v in data["entries"].items() if (e := _clean(v))}
-    except Exception:  # noqa: BLE001 - whatever is wrong with the file, it is an empty one
+    except FileNotFoundError:
+        return {}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def load(g) -> dict[str, dict]:
+    """_read for a reader: it never fails."""
+    try:
+        return _read(g)
+    except OSError:
         return {}
 
 
@@ -137,7 +148,10 @@ def update(g, change, now: float | None = None) -> dict[str, dict]:
         path = pins_path(g)
         if g.state_newer(path):
             raise g.Fail(f"{path} was written by a newer grove: left as it is. Update grove.")
-        entries = load(g)
+        try:
+            entries = _read(g)  # writing over a file that could not be read would lose it
+        except OSError as e:
+            raise g.Fail(f"Cannot read {path} ({e}): nothing changed. Try again.") from None
         before = json.dumps(entries, sort_keys=True)
         change(entries, now)
         prune(entries, now)
@@ -262,16 +276,10 @@ class Here:
         self.herdr_read = panes is not None
         self.trees = [(r, p) for r, p, _ in g.board_trees(g.board_repos(None))]
         self.panes = {q["pane_id"]: q for q in panes or []}
-        self.tree_of: dict[str, tuple[str, Path]] = {}
+        self.tree_of = place(g, spaces, panes, self.trees)
         self.in_tree: dict[tuple[str, Path], list[dict]] = {}
-        deepest = sorted(self.trees, key=lambda t: len(str(t[1])), reverse=True)
-        owner = {w["workspace_id"]: t for t in deepest for w in spaces or []
-                 if w.get("label") == g.herdr_label(t[0], t[1].name)}
-        for q in panes or []:
-            tree = owner.get(q["workspace_id"]) or next((t for t in deepest if g.panes_in([q], t[1], [])), None)
-            if tree:
-                self.tree_of[q["pane_id"]] = tree
-                self.in_tree.setdefault(tree, []).append(q)
+        for pane, tree in self.tree_of.items():
+            self.in_tree.setdefault(tree, []).append(self.panes[pane])
 
     def pane_keys(self, pane_id: str) -> list[str]:
         q = self.panes[pane_id]
@@ -286,6 +294,19 @@ def tree_keys(path: Path, panes: list[dict]) -> list[str]:
     """A worktree's keys: its agents' sessions, then itself."""
     sessions = [f"s:{q['session']}" for q in panes if q.get("agent") and q.get("session")]
     return [*dict.fromkeys(sessions), worktree_key(path)]
+
+
+def place(g, spaces: list[dict] | None, panes: list[dict] | None, trees: list[tuple[str, Path]]) -> dict[str, tuple[str, Path]]:
+    """{pane id: its worktree}: each pane in one at most, the one whose grove
+    workspace it is in, else the deepest it works inside."""
+    deepest = sorted(trees, key=lambda t: len(str(t[1])), reverse=True)
+    owner = {w["workspace_id"]: t for t in deepest for w in spaces or []
+             if w.get("label") == g.herdr_label(t[0], t[1].name)}
+    out = {}
+    for q in panes or []:
+        if tree := owner.get(q["workspace_id"]) or next((t for t in deepest if g.panes_in([q], t[1], [])), None):
+            out[q["pane_id"]] = tree
+    return out
 
 
 def agent_doc(here: Here, entries: dict, pane_id: str, now: float) -> dict:
@@ -367,10 +388,13 @@ def import_items(g, text: str, now: float | None = None) -> dict:
             continue
         pane, session, name = (item.get(f) if isinstance(item.get(f), str) else "" for f in ("pane", "session", "name"))
         pin = item.get("pinned") is True
-        live = by_session.get(session) or (pane if pane in here.panes else None)
-        keys = here.pane_keys(live) if live else keys_for(session, pane)
-        if session and f"s:{session}" not in keys:
-            keys = [f"s:{session}", *keys]  # the pane runs another session now
+        if session:
+            # A session that is not running is kept under itself alone: herdr may
+            # have given its old pane's id to another worktree's agent since.
+            live = by_session.get(session)
+            keys = here.pane_keys(live) if live else keys_for(session, None)
+        else:
+            keys = here.pane_keys(pane) if pane in here.panes else keys_for(None, pane)
         if keys and (pin or name.strip()):
             wanted.append((keys, pin, name))
 
