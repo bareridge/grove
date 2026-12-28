@@ -420,6 +420,10 @@ It prints the https form (`https://<machine>.<tailnet>.ts.net/share/prompt?...`,
 | `GM_SHARE_DIR` | `~/.config/grove-bridge/share` | The prompt key (`prompt.key`) and the watch links (`watch-links.json`, token hashes only) |
 | `GM_PUBLIC_URL` | the address the client came in on | The https address put in links |
 
+## Feedback from the app
+
+The app can send a report about grove or itself, with screenshots, as a public GitHub issue: the bridge relays it to [`grove feedback`](../README.md#grove-feedback), which files it with your own `gh` login (messages: [Feedback](../docs/bridge-protocol.md#feedback)). The app can only name pictures it uploaded to this bridge, and only grove's or the app's repository. On by default; `GM_FEEDBACK=off` leaves the extension out.
+
 ## The protocol
 
 [docs/bridge-protocol.md](../docs/bridge-protocol.md) is Bridge Protocol v1, the contract: every WebSocket message and HTTP endpoint, and the rules that let the bridge and its clients change independently (unknown is ignored, changes are additive, `bridge.protocol` goes up only for a break). [protocol/v1/](../protocol/v1/README.md) is the same in JSON Schema, with fixtures. A change to the bridge's messages updates both in the same PR: `test/protocol.test.ts` fails when the code and the doc disagree, and `test/schema.test.ts` when the schema, the fixtures, the doc's examples or what a live bridge sends disagree.

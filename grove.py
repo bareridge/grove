@@ -15269,6 +15269,13 @@ def send_roots() -> list[Path]:
     return [p for _, p in trees]
 
 
+def cmd_feedback(a) -> None:
+    """grove feedback: a report with pictures, filed as a GitHub issue (grove_feedback.py)."""
+    code = sibling_module("grove_feedback").main(grove_module(), a)
+    if code:
+        raise SystemExit(code)
+
+
 def cmd_send(a) -> None:
     """grove send <file> [--to <device>] [--note <text>]: a file to the user's phone with Taildrop (grove_send.py)."""
     send = sibling_module("grove_send")
@@ -15887,6 +15894,20 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="what was made as one JSON document on stdout, for a program such as the bridge")
     sp.add_argument("--model", help=model_help)
     sp.add_argument("--agent", help=agent_help)
+    sp = add("feedback", cmd_feedback, "report a problem or suggest something, with pictures, as a public GitHub issue on grove (or the phone app): shows the whole report and asks first")
+    sp.add_argument("text", nargs="*", help="what is wrong or what you would like; without it, in a terminal, grove asks")
+    sp.add_argument("--title", metavar="<text>", help="the issue's title (default: the text's first line)")
+    kind = sp.add_mutually_exclusive_group()
+    kind.add_argument("--bug", action="store_true", help="say it is a bug")
+    kind.add_argument("--idea", action="store_true", help="say it is an idea")
+    sp.add_argument("--app", action="store_true", help="file it for the phone app (bareridge/grove-mobile) instead of grove (bareridge/grove)")
+    sp.add_argument("--screenshot", action="append", metavar="<path>", help="a picture to attach (PNG, JPEG or WebP, up to 10 MB); repeatable, at most 6. Sent as a copy without its metadata")
+    sp.add_argument("--text-only", action="store_true", help="leave the pictures out")
+    sp.add_argument("--dry-run", action="store_true", help="only show the report: nothing is sent")
+    sp.add_argument("--yes", action="store_true", help="file it without asking: for a caller that already asked the user")
+    sp.add_argument("--check", action="store_true", help="only say whether a report can be sent from here (gh, its login, pictures) and where to")
+    sp.add_argument("--json", action="store_true", help="the result as one JSON document on stdout, for a program such as the bridge")
+    sp.add_argument("--request", metavar="<id>", help="an id of 8 to 64 letters, digits, _ or -: the same id sent again is not filed twice")
     sp = add("approve", cmd_approve, "ask a paired phone (or desktop passkey) for a yes before a risky step; exits 0 approved, 20 denied, 21 expired")
     sp.add_argument("what", metavar="what", help="what is to be approved, one line (the card's title)")
     sp.add_argument("--detail", metavar="<text>", help="more for the card: the board, the command, what could go wrong")
@@ -16064,6 +16085,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.fn is cmd_dev_sandbox:
             a.fn(a)  # before the pack checks below: an engine checkout with no pack above it runs this
+            return 0
+        if a.fn is cmd_feedback:
+            a.fn(a)  # a report about grove must go out even when the pack is broken
             return 0
         if a.fn is cmd_triage:
             # triage is for when grove is broken, a broken pack included: it reports

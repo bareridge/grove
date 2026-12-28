@@ -104,6 +104,11 @@ if (env.GM_REVIEW_WEBHOOK_SECRET?.trim()) {
   const r = await import("./review");
   extensions.push(r.review(r.reviewConfigFromEnv(env)));
 }
+// GM_FEEDBACK=off is the kill switch for reports from the app (grove feedback): not even loaded.
+if (!/^(off|0|false|no)$/i.test(env.GM_FEEDBACK ?? "")) {
+  const f = await import("./feedback");
+  extensions.push(f.feedback(f.feedbackConfigFromEnv(env)));
+}
 cfg.extensions = extensions;
 
 const b = startBridge(cfg);

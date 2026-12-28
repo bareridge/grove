@@ -3224,6 +3224,12 @@
           "$ref": "#/$defs/to.switch.get"
         },
         {
+          "$ref": "#/$defs/to.feedback.check"
+        },
+        {
+          "$ref": "#/$defs/to.feedback.send"
+        },
+        {
           "$ref": "#/$defs/to.pins.get"
         },
         {
@@ -3377,6 +3383,12 @@
         },
         {
           "$ref": "#/$defs/from.switch"
+        },
+        {
+          "$ref": "#/$defs/from.feedback.status"
+        },
+        {
+          "$ref": "#/$defs/from.feedback.sent"
         },
         {
           "$ref": "#/$defs/from.pins"
@@ -6057,6 +6069,200 @@
           ]
         }
       ]
+    },
+    "to.feedback.check": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "feedback.check"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id"
+      ],
+      "description": "Whether a report can be sent, and where to (feedback extension)."
+    },
+    "to.feedback.send": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "feedback.send"
+        },
+        "id": {},
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "target": {
+          "enum": [
+            "grove",
+            "app"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "kind": {
+          "enum": [
+            "bug",
+            "idea"
+          ]
+        },
+        "pictures": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6
+        },
+        "textOnly": {
+          "type": "boolean"
+        },
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "request",
+        "target",
+        "text"
+      ],
+      "description": "Files a report the user agreed to as a public GitHub issue (feedback extension)."
+    },
+    "from.feedback.status": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "feedback.status"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "attach": {
+          "type": "boolean"
+        },
+        "login": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "description": "no-gh, no-login, gh-too-old, old-grove, bad-input, bad-picture, failed, in-progress or unknown; a client treats one it doesn't know as failed."
+        },
+        "message": {
+          "type": "string"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "repo"
+            ]
+          }
+        },
+        "footer": {
+          "type": "string"
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "pictures": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pictureBytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "title": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "text": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "ready",
+        "attach"
+      ],
+      "description": "The answer to feedback.check."
+    },
+    "from.feedback.sent": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "feedback.sent"
+        },
+        "id": {},
+        "request": {},
+        "ok": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pictures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warning": {
+          "type": "string"
+        },
+        "duplicate": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "description": "no-gh, no-login, gh-too-old, old-grove, bad-input, bad-picture, failed, in-progress or unknown; a client treats one it doesn't know as failed."
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "description": "The answer to feedback.send."
     },
     "PinnedAgent": {
       "type": "object",

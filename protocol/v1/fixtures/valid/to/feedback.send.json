@@ -1,0 +1,11 @@
+{
+  "t": "feedback.send",
+  "id": "f2",
+  "request": "3b1f6f2e-8d0a-4c57-9a57-2f1d9d3c4e10",
+  "target": "app",
+  "kind": "bug",
+  "text": "The board stays empty after reconnecting.",
+  "pictures": [
+    "/home/me/.cache/grove-mobile/uploads/20261227101500-1a2b-screen.png"
+  ]
+}

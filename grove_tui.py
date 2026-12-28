@@ -1659,8 +1659,8 @@ class Confirm(ModalScreen):
 
 
 def board_help(classic: bool) -> str:
-    """BOARD_HELP; the classic board binds no S, L, T, * or N, so their lines are left out."""
-    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^([SLT]|\* / N)\s{2,}", l)) + "\n" if classic else BOARD_HELP
+    """BOARD_HELP; the classic board binds no S, L, T, F, * or N, so their lines are left out."""
+    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^([SLTF]|\* / N)\s{2,}", l)) + "\n" if classic else BOARD_HELP
 
 
 def keys_help(screen_cls) -> str:
@@ -1724,6 +1724,7 @@ M           linked machines (peers.local.json): every machine, this one, then ea
             On another machine's row: Enter shows its agent's pane here, live, to type into (or opens its workspace
             there first); o t f m c x and v (stop) do there what they do here, through that machine's grove bridge
 l           show or hide the log of what grove ran
+F           send feedback: a bug or an idea, with screenshots, filed as a public GitHub issue (you see it all first)
 q           quit
 STATE       active: an agent working or blocked, uncommitted or unpushed work, or just started
             in review: its PR is open · parked: in review, its workspace closed (c), dimmed below in review
@@ -1780,6 +1781,7 @@ class BoardScreen(Screen):
         Binding("N", "rename", "rename", show=False),
         Binding("v", "serve", "serve", show=False),
         Binding("w", "web", "web", show=False),
+        Binding("F", "feedback", "send feedback", show=False),
         Binding("p", "app.repos", "repos", show=False),
         Binding("a", "needs_you", "needs you", show=False),
         Binding("R", "reviews", "reviews", show=False),
@@ -2238,6 +2240,8 @@ class BoardScreen(Screen):
         if self.tui.links:
             items.append(("machine", "Machine (next)", "M"))
         items.append(("add_machine", "Add a machine", "A"))
+        if not self.classic:
+            items.append(("feedback", "Send feedback", "F"))
         return items
 
     @work(exclusive=True, group="menu")
@@ -2365,6 +2369,9 @@ class BoardScreen(Screen):
 
     def action_up(self) -> None:
         self.query_one(DataTable).action_cursor_up()
+
+    def action_feedback(self) -> None:
+        self.tui.send_feedback()
 
     def action_open(self) -> None:
         sel = self.tui.selected or ""
@@ -5714,6 +5721,11 @@ and say so in one line. Nothing else.""")
 
     def action_new_work(self) -> None:
         self.new_work()
+
+    @work(exclusive=True, group="action")
+    async def send_feedback(self) -> None:
+        """grove feedback's questions and its report to confirm (grove_feedback.py)."""
+        await self.g.sibling_module("grove_feedback").tui_flow(self, sys.modules[__name__])
 
     @work(exclusive=True, group="action")
     async def new_work(self) -> None:

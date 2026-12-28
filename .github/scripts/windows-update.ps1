@@ -30,15 +30,15 @@ git clone -q --bare . C:\origin.git
 git -C C:\origin.git branch -f ci-from "$From^{commit}"
 git -C C:\origin.git branch -f ci $sha
 git -C C:\origin.git tag -f v1.2.4-edge.900 $sha | Out-Null
-# a later release that changes a dependency file, and one whose install cannot work
+# a later release that changes a dependency file, and one whose install cannot work (numbers no real release takes:
+# a tag that already exists is silently the one tested)
 function New-Release($tag, $mutate) {
     $w = "C:\rel-$tag"; git clone -q C:\origin.git $w; git -C $w checkout -q $sha
     & $mutate $w
-    # -f: edge has real tags of these names by now; this moves them only in the throwaway local origin
-    git -C $w commit -qam $tag; git -C $w push -q origin "HEAD:refs/heads/ci-$tag"; git -C $w tag -f $tag | Out-Null; git -C $w push -q -f origin "refs/tags/$tag"
+    git -C $w commit -qam $tag; git -C $w push -q origin "HEAD:refs/heads/ci-$tag"; git -C $w tag $tag; git -C $w push -q origin $tag
 }
-New-Release "v1.2.5-edge.1" { param($w) Add-Content "$w\pyproject.toml" "`n# release check: a changed file makes grove update reinstall`n" }
-New-Release "v1.2.5-edge.2" { param($w) (Get-Content "$w\pyproject.toml" -Raw).Replace('dependencies = ["psutil>=6",', 'dependencies = ["grove-release-check-no-such-package>=9", "psutil>=6",') | Set-Content "$w\pyproject.toml" -NoNewline }
+New-Release "v1.2.4-edge.901" { param($w) Add-Content "$w\pyproject.toml" "`n# release check: a changed file makes grove update reinstall`n" }
+New-Release "v1.2.4-edge.902" { param($w) (Get-Content "$w\pyproject.toml" -Raw).Replace('dependencies = ["psutil>=6",', 'dependencies = ["grove-release-check-no-such-package>=9", "psutil>=6",') | Set-Content "$w\pyproject.toml" -NoNewline }
 
 New-Item -ItemType Directory -Force C:\packs, C:\dev | Out-Null
 $pack = "C:\dev\my-pack\main"
@@ -93,7 +93,7 @@ switch ($Way) {
     $out = & $ps5; "installer exit $LASTEXITCODE"; if ($LASTEXITCODE -ne 0) { $out | Select-Object -Last 20; exit 1 }
     Set-Engine '{"channel": "edge"}'
     if ($Way -ne "update-no-bridge") { Stop-All; Start-HandBridge; "bridge: $(Last (grove bridge status 2>&1))" }
-    $to = if ($Way -eq "update-rolls-back") { "v1.2.5-edge.2" } else { "v1.2.5-edge.1" }
+    $to = if ($Way -eq "update-rolls-back") { "v1.2.4-edge.902" } else { "v1.2.4-edge.901" }
     if ($Way -eq "update-blocked") { Hold-Env }
     $out = grove update --to $to 2>&1; $out | Select-Object -Last 12; "update exit $LASTEXITCODE"; $code = $LASTEXITCODE
     switch ($Way) {
@@ -118,7 +118,7 @@ switch ($Way) {
         Wait-Helper
         $works, $v = Grove-Works; Check $works "grove works after the update: $v"
         Check ((Get-Content $gitLog -Raw) -match "done: grove is updated") "the helper finished"
-        Check ((git -C grove describe --tags --exact-match) -match "edge.1") "the engine is at the new release"
+        Check ((git -C grove describe --tags --exact-match) -match "edge.901") "the engine is at the new release"
       }
     }
   }
