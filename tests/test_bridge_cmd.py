@@ -627,7 +627,7 @@ def test_pair_runs_the_pairing_script_with_the_bridges_settings(sb, old_bridge):
     elsewhere = sb.root / "elsewhere"
     elsewhere.mkdir()
     r = sb.grove("bridge", "pair", cwd=elsewhere)
-    assert "args: bridge/mobile/pair.ts --fit" in r.out
+    assert "args: bridge/mobile/pair.ts --grove" in r.out
     assert f"port: {old_bridge} public: https://box.example.test" in r.out
     assert os.path.realpath(r.out.split("cwd: ")[1].splitlines()[0]) == os.path.realpath(sb.tool)
 
@@ -639,6 +639,7 @@ def test_pair_without_a_bridge_names_the_setup_and_writes_nothing(sb, bun):
 
 
 def pair_problem(monkeypatch, *, port_answers=True, is_installed=True, bun="bun", result=None) -> str:
+    monkeypatch.setattr(gb, "START_WAIT", 0)
     monkeypatch.setattr(gb, "healthy", lambda port: {} if port_answers else None)
     monkeypatch.setattr(gb, "installed", lambda: is_installed)
     monkeypatch.setattr(gb, "find_bun", lambda: bun)
@@ -663,3 +664,29 @@ def test_bun_is_found_where_its_installer_puts_it(monkeypatch, tmp_path):
     exe.parent.mkdir(parents=True)
     exe.write_text("", encoding="utf-8")
     assert gb.find_bun() == str(exe)
+
+
+@pytest.mark.parametrize("is_installed, starts, ran", [(True, True, True), (True, False, False), (False, True, False)])
+def test_pair_waits_for_an_installed_bridge_that_is_starting(monkeypatch, is_installed, starts, ran):
+    clock, calls = [0.0], []
+    monkeypatch.setattr(gb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gb.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(gb, "healthy", lambda port: {} if starts and clock[0] >= 3 else None)
+    monkeypatch.setattr(gb, "installed", lambda: is_installed)
+    monkeypatch.setattr(gb, "find_bun", lambda: "bun")
+    monkeypatch.setattr(gb.subprocess, "run", lambda *a, **k: calls.append(a) or SimpleNamespace(returncode=0, stderr=""))
+    g, a = SimpleNamespace(config_data=lambda: {}), SimpleNamespace()
+    if ran:
+        gb.pair(g, a)
+    else:
+        with pytest.raises(gb.Problem, match="nothing answers" if not is_installed else "grove bridge restart"):
+            gb.pair(g, a)
+    assert bool(calls) == ran
+    assert clock[0] == (0 if not is_installed else 3 if starts else gb.START_WAIT)
+
+
+def test_pair_exits_non_zero_with_nothing_more_to_say_when_there_is_no_address(sb, old_bridge):
+    sb._stub("bun", f"print('Pairing: no address')\nraise SystemExit({gb.NO_ADDRESS})")
+    sb.env["GM_PORT"] = str(old_bridge)
+    r = sb.grove("bridge", "pair", ok=False)
+    assert "Pairing: no address" in r.out and "Bun could not" not in r.err and "Traceback" not in r.err

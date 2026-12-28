@@ -24,10 +24,13 @@ export function httpsAddress(host: string, port?: number | string): string {
  * be asked on); then the HTTPS name `tailscale serve` already has for this port; then the
  * machine's own tailnet name, which is where `tailscale serve --bg <port>` puts it.
  * Returns null when there is none, and `serving` says whether serve is set up for it.
+ * With `keep443` (grove bridge pair): when serve isn't set up for this port and port 443 serves
+ * something else, the address is the one on the bridge's own port, and `taken` says so.
  */
-export async function bridgeAddress(port: number, env: Record<string, string | undefined> = process.env, tailscale: RunTailscale = run): Promise<{ url: string; serving: boolean } | null> {
+export async function bridgeAddress(port: number, env: Record<string, string | undefined> = process.env, tailscale: RunTailscale = run, keep443 = false): Promise<{ url: string; serving: boolean; taken?: true } | null> {
   const given = env.GM_PUBLIC_URL?.trim();
   if (given) return { url: given.replace(/\/+$/, ""), serving: true };
+  let taken = false;
   try {
     const serve = JSON.parse(await tailscale(["serve", "status", "--json"]));
     for (const [hostport, site] of Object.entries<any>(serve?.Web ?? {})) {
@@ -37,13 +40,15 @@ export async function bridgeAddress(port: number, env: Record<string, string | u
         return { url: httpsAddress(hostport.slice(0, i), hostport.slice(i + 1)), serving: true };
       }
     }
+    // A `tailscale serve` left running in a terminal is listed under Foreground.
+    taken = keep443 && [serve, ...Object.values<any>(serve?.Foreground ?? {})].some((s) => s?.TCP?.["443"] || Object.keys(s?.Web ?? {}).some((h) => h.endsWith(":443")));
   } catch {
     // No tailscale, or serve not set up: fall through to the machine's own name.
   }
   try {
     const status = JSON.parse(await tailscale(["status", "--json"]));
     const name = status?.Self?.DNSName;
-    if (typeof name === "string" && name) return { url: httpsAddress(name), serving: false };
+    if (typeof name === "string" && name) return taken ? { url: httpsAddress(name, port), serving: false, taken: true } : { url: httpsAddress(name), serving: false };
   } catch {
     // Not on a tailnet.
   }
@@ -58,11 +63,19 @@ function qrLines(url: string, columns?: number): string {
   return renderQr(qr);
 }
 
-/** The lines to print for pairing: the code and the address, or why there is none. */
-export async function pairingText(port: number, env: Record<string, string | undefined> = process.env, tailscale?: RunTailscale, columns?: number): Promise<string> {
-  const found = await bridgeAddress(port, env, tailscale);
-  if (!found) return "Pairing: no Tailscale address found for this machine. Is Tailscale running? Then run `tailscale serve --bg " + port + "`.";
-  const lines = [`Pair a phone: in the app, tap + and Scan, or type ${found.url}`, qrLines(found.url, columns)];
-  if (!found.serving) lines.push(`That address works once you run: tailscale serve --bg ${port}`);
-  return lines.join("\n");
+/**
+ * The lines to print for pairing: the code and the address, or why there is none (`found` false).
+ * `grove` is how `grove bridge pair` asks: it never names what another service has on port 443.
+ */
+export async function pairing(port: number, env: Record<string, string | undefined> = process.env, tailscale?: RunTailscale, grove?: { columns?: number }): Promise<{ text: string; found: boolean }> {
+  const found = await bridgeAddress(port, env, tailscale, !!grove);
+  if (!found) return { text: "Pairing: no Tailscale address found for this machine. Is Tailscale running? Then run `tailscale serve --bg " + port + "`.", found: false };
+  const lines = [`Pair a phone: in the app, tap + and Scan, or type ${found.url}`, qrLines(found.url, grove?.columns)];
+  if (found.taken) lines.push(`That address works once you run: tailscale serve --bg --https=${port} ${port}   (port 443 already serves something else)`);
+  else if (!found.serving) lines.push(`That address works once you run: tailscale serve --bg ${port}`);
+  return { text: lines.join("\n"), found: true };
+}
+
+export async function pairingText(port: number, env: Record<string, string | undefined> = process.env, tailscale?: RunTailscale): Promise<string> {
+  return (await pairing(port, env, tailscale)).text;
 }

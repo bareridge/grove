@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bridgeAddress, httpsAddress, pairingText, type RunTailscale } from "../bridge/mobile/pairing";
+import { bridgeAddress, httpsAddress, pairing, pairingText, type RunTailscale } from "../bridge/mobile/pairing";
 
 const serveStatus = (web: object) => JSON.stringify({ TCP: { "443": { HTTPS: true } }, Web: web });
 const tailscale = (answers: Record<string, string>): RunTailscale => async (args) => {
@@ -52,10 +52,43 @@ describe("the address a phone pairs with", () => {
 
   test("a window too narrow for the code gets the address and a word why", async () => {
     const env = { GM_PUBLIC_URL: "https://box.tail1234.ts.net" };
-    const narrow = await pairingText(7341, env, undefined, 20);
+    const narrow = await (await pairing(7341, env, undefined, { columns: 20 })).text;
     expect(narrow).toContain("https://box.tail1234.ts.net");
     expect(narrow).toContain("too narrow");
     expect(narrow).not.toContain("█");
-    expect(await pairingText(7341, env, undefined, 80)).toContain("█");
+    expect((await pairing(7341, env, undefined, { columns: 80 })).text).toContain("█");
+  });
+
+  test("with 443 serving something else, grove gives the bridge its own port and never the other's address", async () => {
+    const status = JSON.stringify({ Self: { DNSName: "box.tail1234.ts.net." } });
+    const other = { "box.tail1234.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:9000" } } } };
+    for (const serve of [serveStatus(other), JSON.stringify({ TCP: { "443": { TCPForward: "127.0.0.1:9000" } } }), JSON.stringify({ Foreground: { s1: { Web: other } } })]) {
+      const t = tailscale({ "serve status --json": serve, "status --json": status });
+      const { text } = await pairing(7341, {}, t, {});
+      expect(text).toContain("type https://box.tail1234.ts.net:7341\n");
+      expect(text).toContain("tailscale serve --bg --https=7341 7341 ");
+      expect(text).not.toContain("tailscale serve --bg 7341");
+      // bun run pair and the bridge's start-up output are as they were
+      expect(await pairingText(7341, {}, t)).toContain("tailscale serve --bg 7341");
+    }
+  });
+
+  test("with 443 free, grove's advice is the plain one", async () => {
+    const t = tailscale({ "serve status --json": "{}", "status --json": JSON.stringify({ Self: { DNSName: "box.tail1234.ts.net." } }) });
+    expect((await pairing(7341, {}, t, {})).text).toContain("tailscale serve --bg 7341");
+  });
+
+  test("it says whether there was an address to show", async () => {
+    expect((await pairing(7341, {}, tailscale({}), {})).found).toBe(false);
+    expect((await pairing(7341, { GM_PUBLIC_URL: "https://box.tail1234.ts.net" })).found).toBe(true);
+  });
+
+  test("pair.ts exits non-zero without an address for grove only", () => {
+    const script = `${import.meta.dir}/../bridge/mobile/pair.ts`;
+    // A PATH with nothing on it: there is no tailscale to ask.
+    const exit = (...args: string[]) => Bun.spawnSync([process.execPath, script, ...args], { env: { PATH: "/nonexistent" } }).exitCode;
+    expect(exit("--grove")).toBe(3);
+    expect(exit()).toBe(0);
   });
 });
+
