@@ -10,8 +10,9 @@ grove.py). The link to the leader is the folder's name and a record in
 until someone asks for a helper.
 
 The commands: start, list, stop, merge (the helper's branch into the leader's),
-remove (its worktree, by hand) and limit (this task's). Every function takes g,
-the grove module."""
+remove (its worktree, by hand) and limit (this task's); and ask, report, tell,
+answer and messages (grove_helper_msg). Every function takes g, the grove
+module."""
 from __future__ import annotations
 
 import json
@@ -124,8 +125,10 @@ def find(g, data: dict, repo: str, leader: str, name: str) -> dict:
 
 
 def prune(g, data: dict) -> None:
-    """Drop the records of helpers whose worktree is gone (removed by hand)."""
-    data["helpers"] = [r for r in data["helpers"] if r["state"] in ("queued", "starting") or helper_path(g, r).is_dir()]
+    """Drop the records of helpers whose worktree and branch are gone (removed by
+    hand): while the branch is there, it may hold work nobody merged."""
+    data["helpers"] = [r for r in data["helpers"] if r["state"] in ("queued", "starting") or helper_path(g, r).is_dir()
+                       or g.git_out("branch", "--list", r["folder"], cwd=g.repo_root(r["repo"]) / "main")]
 
 
 # --- what a helper is doing ----------------------------------------------------
@@ -140,10 +143,12 @@ def herdr_now(g) -> tuple[list[dict], list[dict]]:
 
 
 def tab_panes(g, panes: list[dict], rec: dict) -> list[dict]:
-    """The helper's panes: its tab in its own leader's workspace. The tab label
-    names no repo, and two repos may each have a leader and a helper so named."""
-    space = g.herdr_label(rec["repo"], rec["leader"])
-    return [p for p in panes if p.get("tab") == rec["folder"] and p.get("workspace") == space]
+    """The helper's panes: its tab, in its own leader's workspace or working in
+    its own worktree (the workspace may be renamed). The tab label names no repo,
+    and two repos may each have a leader and a helper so named."""
+    space, root = g.herdr_label(rec["repo"], rec["leader"]), os.path.realpath(helper_path(g, rec))
+    return [p for p in panes if p.get("tab") == rec["folder"]
+            and (p.get("workspace") == space or any(g._inside(c, root) for c in p.get("cwds") or []))]
 
 
 def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tuple[str, str]:
@@ -378,6 +383,10 @@ def cap_pane(g, pane: str, folder: str, limits: dict) -> str:
     return "the pane's shell did not move into the scope"
 
 
+def msg(g):
+    return g.sibling_module("grove_helper_msg")
+
+
 # --- start --------------------------------------------------------------------
 
 def brief_text(g, rec: dict, branch: str, sha: str) -> str:
@@ -394,8 +403,9 @@ You are a helper. Your leader is the agent working on {rec['leader']} (branch {b
 - Work only in this worktree. Its branch, {rec['folder']}, was cut from the leader's at {sha}.
 - Commit your work here as you go; your leader merges this branch into its own. Do not push it, open a pull request, or merge it anywhere.
 - Do not start helpers or other agents.
-- Do not notify or message the user. If you cannot go on, or need a decision, say so plainly in your last message and stop: your leader reads it.
-- When you are done, leave nothing uncommitted and end with a short report: what you changed, what you tested, what is left.
+- Do not notify or message the user. If you cannot go on, or need a decision, ask your leader: grove helper ask "<question>", then end your turn. The answer arrives as your next message, starting with "[grove]".
+- When you are done, leave nothing uncommitted and send a short report: grove helper report "<what you changed, what you tested, what is left>". For a long text use - and pipe it in.
+- If those commands are refused, say the same in your last message and stop: your leader gets it.
 """
 
 
@@ -434,6 +444,8 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     account = g.account_env(entry, kind) if entry else []  # refuses an account that is not signed in
     if g.git_out("status", "--porcelain", cwd=lpath):
         g.note(f"  {leader} has uncommitted changes: the helper starts from its last commit, without them.")
+    if any(p["pane_id"] == os.environ.get("HERDR_PANE_ID") and not g.helper_pane(p) for p in panes):
+        rec["leaderPane"] = os.environ["HERDR_PANE_ID"]
     rec.update(state="starting", at=int(time.time()), agent=kind, mode=mode)
     rec.pop("queue", None)
     write(g, data)
@@ -469,10 +481,12 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
         data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
         write(g, data)
         raise g.Fail(f"Helper {rec['name']} did not start: {e}") from None
-    rec["state"] = "running"
+    rec.update(state="running", turn={"at": time.time()})
     write(g, data)
     g.ok(f"Helper {rec['name']} started: {g.agent_name_of(kind)}" + (f", mode {mode}" if mode else "")
          + f", in tab {rec['folder']}. grove helper list shows it; grove helper merge {rec['name']} takes its work.")
+    if len(of_leader(data, repo, rec["leader"])) == 1:
+        print(msg(g).leader_brief(g, rec))
 
 
 def start(g, a) -> None:
@@ -517,6 +531,7 @@ def start(g, a) -> None:
         why = no_room(g, data, rec, branch, panes)
         if not why:
             launch(g, data, rec, spaces, panes)
+            msg(g).ensure(g)
             return
         item = g.queue_add(a, argv=["helper", "start", name, "--leader", f"{repo}/{leader}"], helper=rec["id"])
         rec["queue"] = item["id"]
@@ -626,8 +641,25 @@ def stop(g, a) -> None:
             except g.HerdrError as e:
                 raise g.Fail(f"herdr: {e}: pane {p['pane_id']} is still open.") from None
         rec["state"] = "stopped"
+        rec.pop("turn", None)
+        rec.pop("blocked", None)
         write(g, data)
+        drop_messages(g, rec)
     g.ok(f"Helper {rec['name']} {'stopped' if closed else 'was not running'}. Its worktree and branch stay ({rec['folder']}).")
+
+
+def drop_messages(g, rec: dict) -> None:
+    """Nothing more is typed to a helper that is stopped or removed, and its open
+    questions need no answer; its reports to the leader still arrive."""
+    mm = msg(g)
+    data = mm.read(g)
+    mm.drop(data, rec["id"], to="helper")
+    mm.drop(data, rec["id"], ("permission",))
+    for m in data["messages"]:
+        if m["helperId"] == rec["id"] and m["kind"] == "ask" and m["state"] in ("waiting", "delivered"):
+            m["state"] = "dropped"
+    if data["messages"]:
+        mm.write(g, data)
 
 
 def require_quiet(g, rec: dict, what: str) -> None:
@@ -710,6 +742,7 @@ def remove(g, a) -> None:
             g.git("branch", "-D", rec["folder"], cwd=base, quiet=True)
         data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
         write(g, data)
+        drop_messages(g, rec)
     g.ok(f"Helper {rec['name']} removed: {rec['folder']} and its branch.")
 
 
@@ -740,6 +773,11 @@ def limit(g, a) -> None:
 
 def cmd_helper(g, a) -> None:
     action = a.action or "list"
+    if action in ("ask", "report", "tell", "answer", "messages"):
+        msg(g).cmd(g, sys.modules[__name__], a)
+        return
+    if a.text is not None:
+        raise g.Fail(f"grove helper {action} takes no second argument: {a.text}")
     if action in ("stop", "merge", "remove") and not a.name:
         raise g.Fail(f"grove helper {action} <name> (grove helper list names them).")
     {"start": start, "list": show, "stop": stop, "merge": merge, "remove": remove, "limit": limit}[action](g, a)

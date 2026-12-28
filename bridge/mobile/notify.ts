@@ -227,6 +227,8 @@ export class ChangeDetector {
       if (!what) continue;
       const g = groveOf(p);
       const tag = `agent:herdr:${p.pane_id}`;
+      // A helper's prompt is its task's: the notice names the helper.
+      const helper = HELPER_TAB.test(p.tab) ? `helper ${p.tab.slice(p.tab.lastIndexOf(".") + 1)}` : "";
       out.push({
         id: `${tag}:${what}:${now}`,
         kind: what,
@@ -235,7 +237,7 @@ export class ChangeDetector {
         groveName: g?.name ?? "",
         tag,
         title: `${what === "waiting" ? "Waiting on you" : "Finished"}: ${p.workspace}`,
-        body: [p.name, p.title].filter(Boolean).join(" · "),
+        body: [helper, p.name, p.title].filter(Boolean).join(" · "),
         pane: p.pane_id,
         at: now,
       });
