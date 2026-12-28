@@ -17,6 +17,12 @@ from test_helpers import LABEL, LEADER, Fleet
 HELPER = f"helper-{LEADER}"
 
 
+def seen(text: str) -> str:
+    """What the fake herdr records of a typed message. On Windows it is a .bat,
+    and cmd.exe cuts an argument at its first newline; herdr.exe does not."""
+    return text.split("\n")[0] if os.name == "nt" else text
+
+
 class Msgs(Fleet):
     def __init__(self, sb):
         super().__init__(sb)
@@ -111,7 +117,8 @@ def test_a_question_and_its_answer_wait_for_idle_and_are_typed_once(team):
     team.run()
     team.run()
     [got] = team.typed("w1:p1")
-    assert got.startswith("[grove] Helper one asks:\nWhich port?") and "grove helper answer one" in got
+    assert got.startswith(seen("[grove] Helper one asks:\nWhich port?")) and seen(mm.typed(team.messages()[0])) == got
+    assert "grove helper answer one" in mm.typed(team.messages()[0])
     assert team.calls("pane", "send-keys")[-1][2:] == ["w1:p1", "Enter"]
 
     team.helper("answer", "one", "Port 80.")  # the helper is working: kept
@@ -119,7 +126,7 @@ def test_a_question_and_its_answer_wait_for_idle_and_are_typed_once(team):
     team.set_status("one", "idle")
     team.run()
     team.run()
-    assert team.typed(one) == ["[grove] Your leader answers:\nPort 80."]
+    assert team.typed(one) == [seen("[grove] Your leader answers:\nPort 80.")]
     states = {m["kind"]: m["state"] for m in team.messages()}
     assert states["ask"] == "answered" and states["answer"] == "delivered"
 
@@ -129,7 +136,7 @@ def test_an_idle_receiver_gets_it_at_once(team):
     team.status("w1:p1", "idle")
     team.sb.env["HERDR_PANE_ID"] = "w1:p1"
     team.as_helper("one", "report", "Done: added the route.")
-    assert team.typed("w1:p1") == ["[grove] Helper one reports:\nDone: added the route."]
+    assert team.typed("w1:p1") == [seen("[grove] Helper one reports:\nDone: added the route.")]
 
 
 def test_never_into_a_prompt_or_a_draft(team):
@@ -166,7 +173,7 @@ def test_messages_survive_a_herdr_restart_and_a_renamed_workspace(team):
     team.helper("tell", "one", "carry on")
     team.set_status("one", "idle")
     team.run()
-    assert team.typed(team.pane_of("one")) == ["[grove] Your leader says:\ncarry on"]
+    assert team.typed(team.pane_of("one")) == [seen("[grove] Your leader says:\ncarry on")]
 
 
 def test_one_receiver_that_cannot_take_its_message_holds_up_no_other(team):
