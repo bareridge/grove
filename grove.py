@@ -3264,6 +3264,7 @@ def snapshot_panes(snap: dict) -> list[dict]:
         out = {"pane_id": p["pane_id"], "workspace_id": p.get("workspace_id"), "tab_id": p.get("tab_id"),
                "workspace": spaces.get(p.get("workspace_id"), ""), "tab": tabs.get(p.get("tab_id"), ""),
                "agent": p.get("agent"), "name": names.get(p["pane_id"]), "status": p.get("agent_status") or "unknown",
+               "terminal": p.get("terminal_id"),
                "session": session.get("value") if (session := p.get("agent_session") or {}).get("kind") == "id" else None,
                "pids": set(), "cwds": [p["cwd"]] if p.get("cwd") else []}
         try:
@@ -6434,6 +6435,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         # The original conversation, with its own context; the one-line prompt points it at what happened meanwhile.
         prompt = (f"You are back after a usage limit: another agent carried on meanwhile. Read {handoff_path} for what it did, "
                   "and check git before you go on." + state_prompt())
+    if kind == "worktree" and (STATE_DIR / "helpers.json").exists():
+        prompt += sibling_module("grove_helpers").lead_note(grove_module(), repo, path.name)
     agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode, ["--resume", resume_session] if resumed else None)
     full_env = [*acct_env, *agent_env]
 
@@ -6449,12 +6452,16 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
         else:
             anchor = old or next((p for p in panes if p["workspace_id"] in own_ws), None)
-            if anchor is None:
-                raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}.")
             wid = spaces[0]["workspace_id"]
-            made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(where), "--no-focus",
-                         *[x for kv in full_env for x in ("--env", kv)])
-            new_pane = (made.get("pane") or made)["pane_id"]
+            env_args = [x for kv in full_env for x in ("--env", kv)]
+            if anchor:
+                made = herdr("pane", "split", anchor["pane_id"], "--direction", "right", "--cwd", str(where), "--no-focus", *env_args)
+                new_pane = (made.get("pane") or made)["pane_id"]
+            elif kind == "worktree" and helpers_of(repo, path, None):
+                # Only helpers' tabs are left: never split one of theirs.
+                new_pane = herdr("tab", "create", "--workspace", wid, "--cwd", str(where), "--no-focus", *env_args)["root_pane"]["pane_id"]
+            else:
+                raise Fail(f"herdr shows no pane in {path}'s workspace {spaces[0]['workspace_id']}.")
             if old and not mine:
                 try:
                     herdr("pane", "close", old["pane_id"])
@@ -6527,7 +6534,7 @@ def switch_candidates(from_kind: str, all_spaces: list[dict], all_panes: list[di
             if not ws_ids:
                 continue
             rec = recorded_agent(wt_path)
-            matching = [p for p in all_panes if p["workspace_id"] in ws_ids and switch_from_matches(p, from_kind, rec)]
+            matching = [p for p in task_panes(all_panes, wt_path) if p["workspace_id"] in ws_ids and switch_from_matches(p, from_kind, rec)]
             if not matching:
                 continue
             if limited and not any(pane_is_limited(_safe_herdr_screen(p["pane_id"], lines=80), p["status"], p["agent"], now) for p in matching):
@@ -6765,13 +6772,15 @@ def _failover_panes(item: dict) -> list[dict]:
     scan = desk_herdr_scan() if item["kind"] == "desk" else herdr_scan(item["repo"], path)
     if scan is None:
         raise HerdrError("unreadable", "herdr could not say what runs there")  # "don't know", never "no panes"
-    return [p for p in scan[1] if p.get("agent")]
+    panes = scan[1] if item["kind"] == "desk" else task_panes(scan[1], path)
+    return [p for p in panes if p.get("agent")]
 
 
 def failover_out_panes(spaces: list[dict], panes: list[dict], repo: str | None, path: Path, agent: str) -> list[str]:
     """The ids of the panes running agent in a worktree's (or the Desk's) workspace: the ones a move closes."""
     label = herdr_label(repo, path.name) if repo else "desk"
     ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    panes = task_panes(panes, path)
     return [p["pane_id"] for p in panes if p["workspace_id"] in ws and switch_from_matches(p, agent, None)]
 
 
@@ -6785,6 +6794,7 @@ def failover_screen(spaces: list[dict], panes: list[dict], repo: str | None, pat
     """The tail of the panes running agent in a worktree's (or the Desk's) workspace."""
     label = herdr_label(repo, path.name) if repo else "desk"
     ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    panes = task_panes(panes, path)
     return "\n".join(_safe_herdr_screen(p["pane_id"], lines=80) for p in panes
                      if p["workspace_id"] in ws and switch_from_matches(p, agent, None))
 
@@ -6795,6 +6805,7 @@ def failover_session(spaces: list[dict], panes: list[dict], repo: str | None, pa
         return None
     label = herdr_label(repo, path.name) if repo else "desk"
     ws = {w["workspace_id"] for w in spaces if (w.get("label") or "").strip().lower() == label.lower()}
+    panes = task_panes(panes, path)
     return next((p["session"] for p in panes if p["workspace_id"] in ws and p.get("session") and switch_from_matches(p, agent, None)), None)
 
 
@@ -8155,9 +8166,8 @@ def cmd_remove_ticket(a) -> None:
         raise Fail(f"{path} has uncommitted changes. Commit or stash them, or re-run with --force.")
 
     steps = 4 if not quick else 3
-    if left := helpers_of(repo, path, None):
-        note(f"{path.name} has {len(left)} helper(s) whose worktrees stay: {', '.join(h['folder'] for h in left)}. "
-             f"grove helper remove <name> --leader {repo}/{path.name} removes one.")
+    if (STATE_DIR / "helpers.json").exists():  # merged and clean helpers go with it; any other refuses
+        sibling_module("grove_helpers").leader_leaves(grove_module(), repo, path.name, a.force)
     # The command that finishes a removal its reaper did not (said in the log and grove tickets).
     again = f"grove remove {repo} {path.name}" + (" --force" if a.force else "")
     plan = clear_holders(repo, path, a.close_holders, steps)
@@ -11368,7 +11378,11 @@ def cmd_queue(a) -> None:
             queued = any(not i.get("error") for i in queue_read()["items"])
             if not queued and not messages:
                 return
-            time.sleep(min(QUEUE_POLL, sibling_module("grove_helper_msg").POLL) if messages else QUEUE_POLL)
+            pause = QUEUE_POLL
+            if messages:
+                pause = sibling_module("grove_helper_msg").pause(grove_module())
+                pause = min(QUEUE_POLL, pause) if queued else pause
+            time.sleep(pause)
     elif action == "remove":
         if not a.id:
             raise Fail("grove queue remove <id>: the # grove queue lists.")

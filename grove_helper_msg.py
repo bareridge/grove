@@ -27,6 +27,8 @@ COOLDOWN = 2 * SETTLE       # between two messages to one agent: herdr may not y
 UNSEEN = 12 * SETTLE        # a turn never seen working counts as over after this
 GONE = 12 * SETTLE          # a leader without an agent this long has stopped (switching agents takes a moment)
 POLL = 2 * SETTLE           # the runner's look while something waits
+SLOW = 6 * POLL             # while herdr is away, or only stopped helpers are watched
+AWAY = False                # the last look could not read herdr
 MAX_TEXT = 8000
 KEPT = 200                  # finished messages kept for grove helper messages
 ANSWER_MINUTES = 30         # config.json's "helperAnswerMinutes"; 0: never tell the user
@@ -326,6 +328,8 @@ def watch(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
         if rec["state"] != "running":
             continue
         state, pane = h.state_of(g, rec, panes, [])
+        if state != "stopped":
+            rec.pop("closed", None)
         if state == "blocked":
             if not rec.get("blocked"):
                 rec["blocked"] = True
@@ -342,6 +346,9 @@ def watch(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
                 rec.pop("turn", None)
                 report_end(g, h, data, rec, "has stopped running", None)
                 rec["gone"] = True
+            # Its tab may get an agent again by hand: watched while there is one.
+            if rec.get("gone") and not h.tab_panes(g, panes, rec):
+                rec["closed"] = True
             continue
         rec.pop("away", None)
         rec.pop("gone", None)
@@ -418,8 +425,8 @@ def waiting(g) -> bool:
     if not (g.STATE_DIR / "helpers.json").exists():
         return False
     records = g.sibling_module("grove_helpers").read(g)["helpers"]
-    # A running helper is watched until it is reported as stopped, idle or not.
-    if any(r["state"] == "running" and not r.get("gone") for r in records):
+    # A running helper is watched while it has a tab, idle or not.
+    if any(r["state"] == "running" and not r.get("closed") for r in records):
         return True
     ids = {r["id"] for r in records if not r.get("gone")}
     notify = None  # whether a notice could get there: without grove notify the runner does not wait to send one
@@ -439,23 +446,39 @@ def waiting(g) -> bool:
 
 def tick(g, h) -> None:
     """Watch the helpers, deliver what can be delivered and tell the user what waits too long."""
+    global AWAY
     with h.locked(g, or_not=True) as held:
         if not held or not g.herdr_cli():
             return
         _, panes, _ = g.herdr_state()
-        if panes is None:  # herdr away: everything waits
+        AWAY = panes is None
+        if AWAY:  # everything waits
             return
         records, data = h.read(g), read(g)
         before = json.dumps(records), json.dumps(data)
         # A task whose worktree was removed has nobody to write to.
         data["messages"] = trimmed([m for m in data["messages"] if (g.repo_root(m["repo"]) / m["leader"]).is_dir()])
-        watch(g, h, records["helpers"], data, panes)
-        deliver(g, h, records["helpers"], data, panes)
+        # A restarted helper is put right first: this look's panes no longer say what it is.
+        restored = h.restore(g, records, data, panes)
+        watch(g, h, [r for r in records["helpers"] if r["id"] not in restored], data, panes)
+        h.tidy(g, records, data, panes, restored)
+        deliver(g, h, [r for r in records["helpers"] if r["id"] not in restored], data, panes)
         overdue(g, h, records["helpers"], data, panes)
         if json.dumps(data) != before[1]:
             write(g, data)
         if json.dumps(records) != before[0]:
             h.write(g, records)
+
+
+def pause(g) -> float:
+    """How long the runner may wait before its next look."""
+    if AWAY:
+        return SLOW
+    records = g.sibling_module("grove_helpers").read(g)["helpers"]
+    if any(r["state"] == "running" and not r.get("gone") for r in records) or any(
+            m["state"] in ("waiting", "sending") for m in read(g)["messages"]):
+        return POLL
+    return SLOW
 
 
 # --- the commands ---------------------------------------------------------------
@@ -557,14 +580,19 @@ def ensure(g, asked: bool = True) -> None:
         g.queue_ensure_runner(quiet=True)
 
 
-def leader_brief(g, rec: dict) -> str:
-    text = f"""# Leading helpers ({rec['leader']})
+def leader_text(rec: dict) -> str:
+    return f"""# Leading helpers ({rec['leader']})
 
 - Your helpers' questions and reports arrive here as messages starting with "[grove]", when you are idle. So end your turn rather than waiting or polling.
 - Answer a question: grove helper answer <name> "<answer>". Correct one or give it more: grove helper tell <name> "<text>". For a long text use - and pipe it in.
 - A question that is the user's to decide, ask the user yourself, in this session, as your own question; then answer the helper.
 - A helper waiting at a permission prompt is the user's to answer. You cannot approve it and must not try.
 - grove helper list, messages, merge <name>, stop <name>: see and take their work.
+- A helper whose work you merged, with nothing left unsaved, is removed by grove once it is idle.
 """
+
+
+def leader_brief(g, rec: dict) -> str:
+    text = leader_text(rec)
     path = g.write_grove_brief(f"{rec['repo']}-{rec['leader']}-helpers", text)
     return f"{text}\n(Also in {path}.)"
