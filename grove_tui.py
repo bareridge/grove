@@ -100,7 +100,8 @@ NEEDS_YOU = ("blocked", "done")
 OWN_MODEL = "Claude Code's own"
 MODEL_CHOICES = (("fable", "the latest Fable"), ("opus", "the latest Opus"), ("sonnet", "the latest Sonnet"), ("haiku", "the latest Haiku"))
 READY = ("idle", "done")  # an agent that can take a prompt now
-SORTS = ("repo", "attention", "folder")
+SORTS = ("repo", "attention", "folder", "used")
+RETAKE_WITHIN = 30.0  # seconds after r in which a linked machine's next board gives its rows' order
 
 
 def environment() -> str:
@@ -509,6 +510,9 @@ class Board:
     def rows(self) -> list[dict]:
         g, now, read = self.g, time.time(), "remote" in self.when
         out = []
+        gp = pins_module(g)
+        pins = gp.load(g) if gp else {}
+        placed = gp.place(g, self.spaces, self.panes, [(r, p) for r, p, _ in self.trees]) if gp else {}
         for r, p, branch in self.trees:
             elsewhere = p.parent != g.repo_root(r)
             folder = str(p) if elsewhere else p.name
@@ -539,10 +543,21 @@ class Board:
                 "running": self.running.get(checkout_key(p), []),
             })
             out[-1]["state"] = row_state(out[-1], read, self.stale_days, now)
+            if gp:  # its name, pin and use (grove pins): "", False and 0 for one nobody touched
+                inside = [q for q in self.panes or [] if placed.get(q["pane_id"]) == (r, p)]  # as grove pins places them
+                out[-1].update(gp.look(pins, gp.tree_keys(p, inside), gp.clock()))
         return out
 
 
 BOARD_JSON_VERSION = 1
+
+
+def pins_module(g):
+    """grove_pins, or None when it cannot be loaded: a board without pins is still a board."""
+    try:
+        return g.sibling_module("grove_pins")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def board_doc(g, only: str | None, local: bool = False, keep: dict | None = None) -> dict:
@@ -736,12 +751,17 @@ def folder_cell(row: dict, grouped: bool, nested: bool = False) -> Text:
     temp folder, say) by the end of its path, marked: the detail pane has all of it.
     nested: under its integration branch's row, indented."""
     text = Text(("    " if nested else "  ") if grouped else "")
+    if row.get("pinned"):
+        text.append("★ ", style=f"bold {YELLOW}")
     if not grouped:
         text.append(row["repo"] + "/", style=GRAY)
     name = "…" + os.sep + os.sep.join(row["path"].parts[-2:]) if row["elsewhere"] else row["folder"]
+    if given := row.get("name"):  # the name it was given first, then its folder
+        text.append(given if len(given) <= FOLDER_WIDTH else given[:FOLDER_WIDTH - 1] + "…", style="bold")
+        text.append("  ")
     if len(name) > FOLDER_WIDTH:
         name = name[:FOLDER_WIDTH - 1] + "…"
-    text.append(name, style=GRAY + " strike" if row["pending"] else (GRAY if row["elsewhere"] else ""))
+    text.append(name, style=GRAY + " strike" if row["pending"] else (GRAY if row["elsewhere"] or row.get("name") else ""))
     if row["elsewhere"]:
         text.append(" (elsewhere)", style=GRAY)
     if row["pending"]:
@@ -1641,13 +1661,13 @@ class Confirm(ModalScreen):
 
 
 def board_help(classic: bool) -> str:
-    """BOARD_HELP; the classic board binds no S, L, T or F, so their lines are left out."""
-    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^[SLTF]\s{2,}", l)) + "\n" if classic else BOARD_HELP
+    """BOARD_HELP; the classic board binds no S, L, T, F, * or N, so their lines are left out."""
+    return "\n".join(l for l in BOARD_HELP.splitlines() if not re.match(r"^([SLTF]|\* / N)\s{2,}", l)) + "\n" if classic else BOARD_HELP
 
 
 def keys_help(screen_cls) -> str:
     """The KEYS block of ?: every binding of the screen as it is bound, so help cannot drift from the keys."""
-    names = {"slash": "/", "question_mark": "?", "full_stop": ".", "escape": "Esc", "enter": "Enter", "space": "space", "tab": "Tab"}
+    names = {"asterisk": "*", "slash": "/", "question_mark": "?", "full_stop": ".", "escape": "Esc", "enter": "Enter", "space": "space", "tab": "Tab"}
     seen, lines = set(), []
     for b in screen_cls.BINDINGS:
         if b.description and (b.key, b.description) not in seen:
@@ -1673,6 +1693,7 @@ m           model: switch its claude's model (/model, typed into it once idle), 
 S           switch: carry its session to another agent or account (grove switch; inside herdr)
 L           switch every limited session (agent out of usage) to another agent (grove switch --limited)
 T           timeline: its moves between agents and accounts, in the log
+* / N       pin it (★), or unpin it; give its agent a name (empty takes it away): shared with the phone app
 c           park it: close its herdr workspace while its PR waits on review (in review, its claude idle); Enter reopens it
 u           nudge: a reminder for its PR's reviewers, drafted as a PR comment for you to edit and post (or not)
 x           remove it: merged and clean only (a review: any time); on a removal pending, close what holds it
@@ -1697,7 +1718,9 @@ e           its epic, live: on an integration branch or a step cut from one (gro
 BASE        ↳ the branch a change was cut from, where its PR goes; `epic PROJ-10138` on an epic's integration branch,
             the rows cut from it (its steps, follow-ups) nested under it
 E           pick one of the epics recorded in the repos here
-g · s · r   group by repo · sort (repo, attention, folder) · read everything now
+g · s · r   group by repo · sort (repo, attention, folder, used) · read everything now
+            (used: pinned, what needs you, the rest by how much you open it, then parked, stale, done, reviewed,
+            removing; taken when you choose it or press r, so rows do not move under you)
 M           linked machines (peers.local.json): every machine, this one, then each other one; their rows have a MACHINE.
             With none linked, M asks for a tailnet address and links it (as `grove machine add`); A does so any time
             On another machine's row: Enter shows its agent's pane here, live, to type into (or opens its workspace
@@ -1756,6 +1779,8 @@ class BoardScreen(Screen):
         Binding("X", "wrap_up", "wrap up", show=False),
         Binding("c", "park", "park", show=False),
         Binding("u", "nudge", "nudge", show=False),
+        Binding("asterisk", "pin", "pin", show=False),
+        Binding("N", "rename", "rename", show=False),
         Binding("v", "serve", "serve", show=False),
         Binding("w", "web", "web", show=False),
         Binding("F", "feedback", "send feedback", show=False),
@@ -1818,16 +1843,20 @@ class BoardScreen(Screen):
         if t.filter:
             f = t.filter.lower()
             rows = [r for r in rows if any(f in str(v).lower() for v in (
-                r["repo"], r["folder"], r["ticket"], r["status"], r["summary"], r["agent"], r["base"], r.get("peer", ""),
+                r["repo"], r["folder"], r.get("name", ""), r["ticket"], r["status"], r["summary"], r["agent"], r["base"], r.get("peer", ""),
                 (r["pr"] or {}).get("number", ""), (r["pr"] or {}).get("title", "")))]
         rank = t.g.AGENT_RANK
         order = {
             "repo": lambda r: (r["repo"], r["folder"]),
             "attention": lambda r: (rank.index(r["agent_top"]) if r["agent_top"] in rank else len(rank), r["repo"], r["folder"]),
             "folder": lambda r: (r["folder"].lower(), r["repo"]),
+            "used": lambda r: (r["repo"], r["folder"]),
         }[t.sort]
         rows = sorted(rows, key=order)
-        rows = sorted(rows, key=lambda r: STATE_ORDER.get(r["state"], 0))  # stable: done last, each state in the sort's order
+        if t.sort == "used":
+            rows = t.by_use(rows)
+        else:
+            rows = sorted(rows, key=lambda r: STATE_ORDER.get(r["state"], 0))  # stable: done last, each state in the sort's order
         if t.grouped:
             rows = sorted(rows, key=lambda r: (t.machine_rank(r), r["repo"]))  # stable: keeps the order within each repo
         elif t.links:
@@ -1846,7 +1875,7 @@ class BoardScreen(Screen):
             where = f"{req['worktree']} · {req['agent']}" if req.get("worktree") and req.get("agent") else (req.get("worktree") or req.get("agent") or "")
             lines.append((f"secret\0{req['id']}", (head, Text("secret requested — Enter to type it" + (f" ({where})" if where else ""), style=YELLOW)) + ("",) * max(0, len(columns) - 2)))
         last_group = None
-        for row, nested in (nest_steps(rows) if t.grouped else [(r, False) for r in rows]):
+        for row, nested in (nest_steps(rows) if t.grouped or t.sort == "used" else [(r, False) for r in rows]):
             group = (row.get("peer", ""), row["repo"])
             if t.grouped and group != last_group:
                 last_group = group
@@ -2196,6 +2225,9 @@ class BoardScreen(Screen):
             if row["kind"] != "review" and row["branch"] != "(detached)":
                 items.append(("epic", "Epic", "e"))
             items.append(("remove", "Remove", "x"))
+            if local or row.get("peer"):
+                items.append(("pin", "Unpin" if row.get("pinned") else "Pin", "*"))
+                items.append(("rename", "Rename", "N"))
         items += [("switch_limited", "Switch every limited session to another agent", "L"),
                   ("wrap_up", "Wrap up everything finished", "X"),
                   ("reviews", "PRs asking for my review", "R"),
@@ -2316,7 +2348,16 @@ class BoardScreen(Screen):
     def action_sort(self) -> None:
         t = self.tui
         t.sort = SORTS[(SORTS.index(t.sort) + 1) % len(SORTS)]
+        t.used.clear()  # the order by use is taken as the sort is chosen
         self.show()
+
+    def action_pin(self) -> None:
+        if row := self.current():
+            self.tui.pin_row(row)
+
+    def action_rename(self) -> None:
+        if row := self.current():
+            self.tui.rename_row(row)
 
     def action_help(self) -> None:
         nudge = self.tui.g.nudge_days()
@@ -3792,6 +3833,8 @@ class GroveTui(App, inherit_bindings=False):
         self.logo = load_logo(g)
         self.board = Board(g, only)
         self.grouped, self.only_needs, self.sort, self.filter = True, False, "repo", ""
+        self.used: dict[str, float] = {}  # the used sort's order: each row's use when it was taken (by_use)
+        self.retake: dict[str, tuple[int, float]] = {}  # after r, by machine: its boards then, and until when
         self.shown: list = []
         self.row_by_key: dict[str, dict] = {}
         self.selected: str | None = None
@@ -3849,6 +3892,108 @@ class GroveTui(App, inherit_bindings=False):
         """This machine first, then the peers in peers.local.json's order."""
         names = list(self.links)
         return 0 if not row.get("peer") else 1 + (names.index(row["peer"]) if row["peer"] in names else len(names))
+
+    # --- pins, names and use (grove pins) -------------------------------------------
+
+    def by_use(self, rows: list[dict]) -> list[dict]:
+        """The used sort. A row's use is taken once, when it first shows, so opening one
+        here or on the phone moves nothing until the sort is chosen again or r."""
+        gp = pins_module(self.g)
+        if not gp:
+            return rows
+
+        # A linked machine's answer to r comes after the first redraw: its rows' order is taken again then.
+        for name, (boards, until) in list(self.retake.items()):
+            link = self.links.get(name)
+            if not link or time.time() > until:
+                del self.retake[name]
+            elif link.state.boards > boards:
+                del self.retake[name]
+                for r in rows:
+                    if r.get("peer") == name:
+                        self.used.pop(r["id"], None)
+
+        def key(r: dict) -> tuple[int, float]:
+            use = self.used.setdefault(r["id"], r.get("use", 0.0))
+            return gp.order_key(bool(r.get("pinned")), r.get("needs", False) if r.get("peer") else needs_you(r), r["state"], use)
+        return sorted(rows, key=key)
+
+    def pins_change(self, row: dict, action: str, name: str | None = None) -> bool:
+        """grove pins pin / unpin / name / open on a row of this machine; True when done."""
+        gp = pins_module(self.g)
+        if not gp:
+            self.notify("Pins are not available in this grove install: reinstall it.", severity="error")
+            return False
+        try:
+            gp.change(self.g, action, repo=row["repo"], folder=row["path"].name, name=name)
+        except (self.g.Fail, OSError) as e:
+            if action != "open":  # a count is never worth a message
+                self.notify(str(e), severity="error", timeout=10)
+            return False
+        return True
+
+    def grove_row(self, row: dict) -> bool:
+        """It is a worktree grove lists, which a pin or a name can be kept for."""
+        if not row.get("peer") and (row["elsewhere"] or row["kind"] == "other"):
+            self.notify("grove did not make this worktree, so it keeps no pin or name for it.", severity="warning")
+            return False
+        return True
+
+    def pin_row(self, row: dict) -> None:
+        if self.grove_row(row):
+            self.pin_flow(row)
+
+    @work(exclusive=True, group="action")
+    async def pin_flow(self, row: dict) -> None:
+        on = not row.get("pinned")
+        if row.get("peer"):
+            self.peer_pins(row, {"t": "pins.pin", "pinned": on})
+        elif await asyncio.to_thread(self.pins_change, row, "pin" if on else "unpin"):
+            self.show()
+
+    def rename_row(self, row: dict) -> None:
+        if self.grove_row(row):
+            self.rename_flow(row)
+
+    @work(exclusive=True, group="action")
+    async def rename_flow(self, row: dict) -> None:
+        name = await self.ask(Ask(f"Name {row['folder']}", "Shown here and on the phone. Empty takes the name away.",
+                                  default=row.get("name", "")))
+        if name is None:
+            return
+        if row.get("peer"):
+            self.peer_pins(row, {"t": "pins.name", "name": name.strip()})
+        elif await asyncio.to_thread(self.pins_change, row, "name", name):
+            self.show()
+
+    def peer_pins(self, row: dict, msg: dict, quiet: bool = False) -> None:
+        """A pins message about another machine's row, to its bridge: it keeps that machine's."""
+        link = self.links.get(row["peer"])
+        if not link:
+            return
+        if "pins" not in (link.state.bridge.get("extensions") or []):
+            if not quiet:
+                self.notify(f"{link.peer.name}'s bridge keeps no pins or names: update grove there.", severity="warning")
+            return
+        self.run_worker(self.send_pins(link, {**msg, "grove": row["grove"], "repo": row["repo"], "folder": row["folder"]},
+                                       quiet), group="pins", exit_on_error=False)
+
+    async def send_pins(self, link, msg: dict, quiet: bool) -> None:
+        gp = peers_module()
+        try:
+            answer = await link.request(msg, 30.0)
+            why = "" if answer.get("ok") else str(answer.get("error") or answer.get("message") or "refused")
+        except gp.Refused as e:
+            why = str(e)
+        if why and not quiet:
+            self.notify(f"{link.peer.name}: {why}", severity="error", timeout=10)
+
+    def count_open(self, row: dict) -> None:
+        """Enter on a row is one use of its agent."""
+        if row.get("peer"):
+            self.peer_pins(row, {"t": "pins.open"}, quiet=True)
+        elif not row["elsewhere"] and row["kind"] != "other":
+            self.run_worker(lambda: self.pins_change(row, "open"), thread=True, group="pins", exit_on_error=False)
 
     def get_default_screen(self) -> Screen:
         return self.board_screen
@@ -4385,6 +4530,7 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
         if not self.peer_ok(link, row):
             return
         if row["workspace"] and (label := await asyncio.to_thread(self.herdr_machine_focus, link, row)):
+            self.count_open(row)
             self.notify(f"{row['folder']} is open on {label}: select {label} in herdr's sidebar.", timeout=8)
             return
         pane = link.agent_pane(row["workspace"]) or next(iter(link.panes_of(row["workspace"])), None)
@@ -4406,6 +4552,7 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
                 self.notify(f"{row['folder']} is open on {link.peer.name}; its agent is not in the session yet: Enter again in a moment.",
                             timeout=10)
                 return
+        self.count_open(row)
         await self.push_screen(PaneScreen(link, row, pane))
 
     @work(exclusive=True, group="action")
@@ -4589,7 +4736,9 @@ Move each to {g.STATUS['done']} through {g.jira_mcp()}, if it is not there alrea
 
     def action_refresh(self) -> None:
         self.notify("Reading everything again…", timeout=2)
+        self.used.clear()  # the used sort's order is taken again
         self.load_all()
+        self.retake = {name: (link.state.boards, time.time() + RETAKE_WITHIN) for name, link in self.links.items()}
         for link in self.links.values():
             if link.state.status == "online":
                 self.run_worker(link.send({"t": "grove.refresh"}), group="peer-refresh", exit_on_error=False)
@@ -5124,6 +5273,8 @@ Why, What, Done when ending “Merged into {branch}.”). Flesh it out with me:
                 self.g.herdr("workspace", "focus", row["workspace"])
             except self.g.HerdrError as e:
                 self.notify(f"herdr would not switch: {e}", severity="error")
+                return
+            self.count_open(row)
             return
         self.open_workspace(row)
 
@@ -5135,6 +5286,8 @@ Why, What, Done when ending “Merged into {branch}.”). Flesh it out with me:
                 yes="Open it")):
             return
         code, out = await self.grove(["open", row["repo"], row["path"].name], f"grove open {row['repo']} {row['path'].name}")
+        if not code:
+            self.count_open(row)
         self.after(code, out, f"Opened {label}.", "grove open failed")
 
     def finish(self, row: dict) -> None:

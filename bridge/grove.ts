@@ -52,6 +52,10 @@ export interface GroveRow {
   nudge: { number: number; reviewers: string[]; review: string; waitingDays: number } | null;
   /** Each agent in the worktree with its permission mode (`grove mode`), as grove says it; absent when grove sends none. */
   modes?: RowMode[];
+  /** `grove pins`: whether it is pinned, the name it was given ("" for none) and its order by use. Absent from an older grove. */
+  pinned?: boolean;
+  name?: string;
+  use?: number;
 }
 
 /** One agent's permission mode: grove's name (`ask`, `edits`, `auto`, `full`, or the agent's own for one grove has none for), the agent's own name, and where grove read it. */
@@ -259,6 +263,7 @@ export function slimRow(r: any): GroveRow {
     removing: !!r.pending,
     model,
     urls: urls.filter(Boolean),
+    ...(typeof r.pinned === "boolean" ? { pinned: r.pinned, name: str(r.name), use: num(r.use) } : {}),
     ticketUrl: str(r.tracker) === "github" && str(r.tracker_repo) && /^GH-(\d+)$/.test(str(r.ticket)) ? `https://github.com/${str(r.tracker_repo)}/issues/${str(r.ticket).slice(3)}` : "",
     running: Array.isArray(r.running) && r.running.length > 0,
     nudge:

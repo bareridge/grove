@@ -178,6 +178,7 @@ class PeerState:
     groves: list[dict] = field(default_factory=list)  # GroveInfo of the groves shown
     rows: list[dict] = field(default_factory=list)    # GroveRow of the groves shown
     board_read: bool = False      # a grove message with a board came
+    boards: int = 0               # how many came
     remote: bool = False          # the board's PRs and tickets have been read there
     notes: list[str] = field(default_factory=list)
     board_error: str = ""
@@ -294,6 +295,7 @@ class PeerLink:
             s.board_error = msg.get("error", "") or ""
             if isinstance(board, dict):
                 s.board_read = True
+                s.boards += 1
                 s.remote = bool(board.get("remote"))
                 s.notes = [n for n in board.get("notes") or [] if isinstance(n, str)]
                 s.load = board["load"] if isinstance(board.get("load"), dict) else {}
@@ -312,7 +314,7 @@ class PeerLink:
             if t == "error":  # a bridge without tasks says "unknown message task.run"
                 msg = {"t": "task.end", "id": msg.get("id"), "ok": False, "message": str(msg.get("message", "refused"))}
             self.tasks[str(msg.get("id"))].put_nowait(msg)
-        elif t in ("grove.result", "ok", "error"):
+        elif t in ("grove.result", "pins.result", "ok", "error"):
             fut = self.waiting.pop(str(msg.get("id")), None) if msg.get("id") is not None else None
             if fut and not fut.done():
                 fut.set_result(msg)
@@ -543,6 +545,8 @@ def peer_row(link: PeerLink, r: dict) -> dict:
         "pending": bool(r.get("removing")), "pending_why": "", "herdr_read": True, "models": [], "model": str(r.get("model", "")),
         "mine": None, "running": [], "urls": [u for u in r.get("urls") or [] if isinstance(u, str)],
         "is_running": bool(r.get("running")), "needs": bool(r.get("needsYou")), "state": str(r.get("state", "")),
+        "name": str(r.get("name") or ""), "pinned": bool(r.get("pinned")),
+        "use": r["use"] if isinstance(r.get("use"), (int, float)) else 0.0,
     }
 
 

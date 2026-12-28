@@ -37,6 +37,7 @@ It used to live in grove-mobile's `bridge/` and then in a repository of its own,
 | `bridge/extension.ts` | What an extension is: messages and HTTP routes it handles, start / stop / close hooks |
 | `bridge/secrets/` | The secrets extension: `broker.ts` (requests, signed approvals, grants, audit), `input.ts` (typed input's seal and fingerprint), `keys.ts`, `op.ts`, `socket.ts`, `passkey.ts` and `web.ts` with `page/` (typing a value at a desktop, approved with a passkey); `vault/` is the sealed vault for remembered secrets, loaded only with `GM_VAULT=on` |
 | `bridge/schedules/` | The schedules extension: `index.ts` (the clock that ticks grove's schedules, and the list / runs / approve messages) |
+| `bridge/pins/` | The pins extension: shared pins, names and use (`grove pins`); `GM_PINS=off` leaves it out |
 | `bridge/preview/` | The preview extension: `index.ts` (the messages), `ports.ts` (a worktree's listening ports, from `/proc`), `proxy.ts` (the preview listener) |
 | `bridge/mcp/` | The MCP extension: `index.ts` (Streamable HTTP at `/mcp`), `rpc.ts` (JSON-RPC), `tools.ts`, `events.ts`, `runtime.ts`, `stdio.ts` |
 | `bridge/share/` | The share extension: `prompt.ts` (signed prompt links), `links.ts` (watch links and their waiting messages), `page.ts` (the pages it serves), `cli.ts` (`bun run share:prompt`) |

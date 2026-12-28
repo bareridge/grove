@@ -1,0 +1,25 @@
+{
+  "t": "pins",
+  "id": "p1",
+  "agents": [
+    {
+      "grove": "local",
+      "pane": "w1:p1",
+      "repo": "app",
+      "folder": "quick-Example",
+      "name": "Login page",
+      "pinned": true,
+      "use": 6912.585
+    },
+    {
+      "grove": "local",
+      "pane": "w2:p1",
+      "repo": "",
+      "folder": "",
+      "name": "",
+      "pinned": false,
+      "use": 0
+    }
+  ],
+  "errors": []
+}

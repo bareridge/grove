@@ -1,0 +1,15 @@
+{
+  "t": "pins.import",
+  "id": "p5",
+  "items": [
+    {
+      "session": "0f3c2a10-0000-4000-8000-000000000001",
+      "name": "Login page",
+      "pinned": true
+    },
+    {
+      "pane": "w1:p1",
+      "pinned": true
+    }
+  ]
+}

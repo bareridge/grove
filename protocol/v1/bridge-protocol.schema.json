@@ -577,6 +577,15 @@
     "GroveRow": {
       "type": "object",
       "properties": {
+        "pinned": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "use": {
+          "type": "number"
+        },
         "id": {
           "type": "string"
         },
@@ -3219,6 +3228,21 @@
         },
         {
           "$ref": "#/$defs/to.feedback.send"
+        },
+        {
+          "$ref": "#/$defs/to.pins.get"
+        },
+        {
+          "$ref": "#/$defs/to.pins.pin"
+        },
+        {
+          "$ref": "#/$defs/to.pins.name"
+        },
+        {
+          "$ref": "#/$defs/to.pins.open"
+        },
+        {
+          "$ref": "#/$defs/to.pins.import"
         }
       ]
     },
@@ -3365,6 +3389,12 @@
         },
         {
           "$ref": "#/$defs/from.feedback.sent"
+        },
+        {
+          "$ref": "#/$defs/from.pins"
+        },
+        {
+          "$ref": "#/$defs/from.pins.result"
         }
       ]
     },
@@ -6310,6 +6340,264 @@
         "ok"
       ],
       "description": "The answer to feedback.send."
+    },
+    "PinnedAgent": {
+      "type": "object",
+      "properties": {
+        "grove": {
+          "type": "string"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "use": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "grove",
+        "repo",
+        "folder",
+        "name",
+        "pinned",
+        "use"
+      ],
+      "description": "What grove keeps of one agent."
+    },
+    "to.pins.get": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.get"
+        },
+        "id": {},
+        "grove": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Asks for every agent pane's name, pin and use."
+    },
+    "to.pins.pin": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.pin"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "t",
+        "pinned"
+      ],
+      "description": "Pins or unpins an agent.",
+      "anyOf": [
+        {
+          "required": [
+            "pane"
+          ]
+        },
+        {
+          "required": [
+            "repo",
+            "folder"
+          ]
+        }
+      ]
+    },
+    "to.pins.name": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.name"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "name"
+      ],
+      "description": "Gives an agent a name; empty takes it away.",
+      "anyOf": [
+        {
+          "required": [
+            "pane"
+          ]
+        },
+        {
+          "required": [
+            "repo",
+            "folder"
+          ]
+        }
+      ]
+    },
+    "to.pins.open": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.open"
+        },
+        "id": {},
+        "pane": {
+          "type": "string"
+        },
+        "grove": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t"
+      ],
+      "description": "Records that a person opened an agent.",
+      "anyOf": [
+        {
+          "required": [
+            "pane"
+          ]
+        },
+        {
+          "required": [
+            "repo",
+            "folder"
+          ]
+        }
+      ]
+    },
+    "to.pins.import": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.import"
+        },
+        "id": {},
+        "items": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "type": "object",
+            "properties": {
+              "pane": {
+                "type": "string"
+              },
+              "session": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "t",
+        "items"
+      ],
+      "description": "A phone's own pins and names, once; grove's win."
+    },
+    "from.pins": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins"
+        },
+        "id": {},
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinnedAgent"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "t",
+        "agents",
+        "errors"
+      ],
+      "description": "Every agent pane's name, pin and use."
+    },
+    "from.pins.result": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "pins.result"
+        },
+        "id": {},
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "agent": {
+          "$ref": "#/$defs/PinnedAgent"
+        }
+      },
+      "required": [
+        "t",
+        "ok"
+      ],
+      "description": "The answer to a pins change."
     }
   }
 }

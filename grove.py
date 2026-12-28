@@ -11094,6 +11094,11 @@ def machine_args(sp) -> None:
     sp.add_argument("--now", action="store_true", help="start it here whatever the load: maxAgents and minFreeMemory are not asked")
 
 
+def cmd_pins(a) -> None:
+    """Pins, given names and use of the agents here (grove_pins)."""
+    sibling_module("grove_pins").cmd_pins(grove_module(), a)
+
+
 def cmd_load(a) -> None:
     """grove load [--json]: this machine's load and whether it has room."""
     doc = machine_load()
@@ -15620,6 +15625,15 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--from-branch", action="store_true", help=from_branch_help)
     sp.add_argument("--note", metavar="<text>", help="with --from-branch: the hand-over note (what is left), in its claude's brief")
     machine_args(sp)
+    sp = add("pins", cmd_pins, "pins and names of the agents here, shared by grove tui and the phone app, and the order by use")
+    sp.add_argument("action", nargs="?", default="list", choices=("list", "pin", "unpin", "name", "open", "import"),
+                    help="default: list")
+    sp.add_argument("repo", nargs="?", help="with pin, unpin, name, open: the worktree's repo (or use --pane)")
+    sp.add_argument("folder", nargs="?", help="with a repo: the worktree's folder")
+    sp.add_argument("--pane", metavar="<pane>", help="the agent in this herdr pane, instead of <repo> <folder>")
+    sp.add_argument("--name", metavar="<text>", help="with name: the name to give; an empty one takes it away")
+    sp.add_argument("--items", metavar="<json>", help="with import: a phone's pins and names, a JSON list of {pane, session, name, pinned}; grove's own win")
+    sp.add_argument("--json", action="store_true", help="as one JSON document on stdout")
     sp = add("load", cmd_load, "this machine's load (memory available, agents running, CPU) and whether it has room for one more")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout, as board --json's \"load\"")
     sp = add("queue", cmd_queue, "the starts waiting for a machine with room: list, run [--watch], remove <id>, clear")

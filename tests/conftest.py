@@ -153,6 +153,7 @@ class Sandbox:
         shutil.copy2(CHECKOUT / "grove_update.py", self.tool / "grove_update.py")
         shutil.copy2(CHECKOUT / "grove_winswap.py", self.tool / "grove_winswap.py")
         shutil.copy2(CHECKOUT / "grove_limits.py", self.tool / "grove_limits.py")
+        shutil.copy2(CHECKOUT / "grove_pins.py", self.tool / "grove_pins.py")
         shutil.copy2(CHECKOUT / "grove_feedback.py", self.tool / "grove_feedback.py")
         # The fixture pack's pack.json (tests/pack: a made-up team's), beside
         # grove.py as a checkout had it before the engine split from its first
