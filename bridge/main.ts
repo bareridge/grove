@@ -88,6 +88,11 @@ if (!/^(off|0|false|no)$/i.test(env.GM_DIFF ?? "")) {
   const d = await import("./diff");
   extensions.push(d.diff(d.diffConfigFromEnv(env)));
 }
+// GM_PINS=off is the kill switch for shared pins, names and use (grove pins): not even loaded.
+if (!/^(off|0|false|no)$/i.test(env.GM_PINS ?? "")) {
+  const p = await import("./pins");
+  extensions.push(p.pins());
+}
 // GM_SHARE=off is the kill switch for prompt and watch links: not even loaded. Watch links are
 // off within it unless GM_SHARE_WATCH=on. A viewer's message to approve is told to phones like a secret request.
 if (!/^(off|0|false|no)$/i.test(env.GM_SHARE ?? "")) {

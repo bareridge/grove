@@ -490,6 +490,9 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 | `epic` | `string` | The epic it belongs to, or `""` |
 | `epicBranch` | `boolean` | It is the epic's integration branch |
 | `needsYou` | `boolean` | grove says it waits on you |
+| `pinned` | `boolean?` | It is pinned ([Pins, names and the order by use](#pins-names-and-the-order-by-use)). `pinned`, `name` and `use` come together; absent from a grove older than `grove pins` |
+| `name` | `string?` | The name it was given, or `""` |
+| `use` | `number?` | Its order by use: higher is more used, `0` is never |
 | `removing` | `boolean` | A removal is pending |
 | `model` | `string` | Its agent's model |
 | `urls` | `string[]` | Addresses of what grove started in it (`grove serve`) |
@@ -586,6 +589,128 @@ The first machine's worktree is left as it is. Leave it idle; once the work goes
  "handoff":{"repo":"app","folder":"GH-12-Widget","branch":"GH-12-Widget","base":"main","head":"0123456789abcdef0123456789abcdef01234567","subject":"Draw the widget's first frame","behind":0,"note":"Tests for the empty state are left.",
   "command":["grove","new-ticket","app","GH-12","Widget","--from-branch","--note","Tests for the empty state are left."]}}
 {"t":"grove.do","id":"8","action":"continue","grove":"home","command":["grove","new-ticket","app","GH-12","Widget","--from-branch","--note","Tests for the empty state are left."]}
+```
+
+## Pins, names and the order by use
+
+A bridge that lists `pins` in `bridge.extensions` keeps, with grove (`grove pins`), the pins and given names of the agents on its machine, and how much each is used, so every phone and `grove tui` show the same. Without the extension a client keeps its own, as before. `GM_PINS=off` leaves it out. Only counts and times are kept, on that machine; nothing is sent anywhere else.
+
+An agent is named either by its **pane** (`pane`, a `pane_id` of `session`) or by its **worktree** (`grove`, `repo`, `folder`, as `grove.do` names a board row; `grove` may be left out when the bridge serves one). What is said of it is kept with its conversation and its worktree (for a pane in no worktree, with the pane), so it survives a new session there and a herdr restart. The agents of one worktree share its pin and name.
+
+`PinnedAgent`: `grove: string`, `pane: string?` (when it was named or listed by pane), `repo: string` and `folder: string` (`""` for a pane in no worktree), `name: string` (`""` for none: the client names it as it does on its own), `pinned: boolean`, `use: number`.
+
+**`use`** is for ordering only: higher is more used, `0` is never (or long ago). It already allows for age (a count of opens halves every 3 days; opens within 10 minutes count as one), so compare it, never decay it. It changes only when the agent is opened, and can be compared across groves and machines.
+
+**The order** a page draws, ties kept in the order it has today:
+
+1. Pinned.
+2. Needs you (a pane `blocked` or `done`; a board row's `needsYou`).
+3. Everything else by `use`, highest first. `active` and `in review` are one list.
+4. `parked`, then `stale`, `done`, `reviewed`, `removing`, each by `use`.
+
+Within the first two, by `use` too. An epic's steps stay under their integration branch.
+
+**Rows never move by themselves.** Take the order when the page is opened or refreshed, and keep it until the next: a `use`, `pinned` or `state` that changes in between redraws the row where it is. A new agent, or one that starts to need you, is still shown at once, and the person's own pin moves the row.
+
+### `pins.get` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed |
+| `grove` | `string?` | Only this grove's; else every grove's |
+
+Answered with `pins`. Nothing is pushed when another client changes something: ask when the page is opened or refreshed. Board rows carry the same fields and arrive as `grove` does.
+
+```json
+{"t":"pins.get","id":"p1"}
+```
+
+### `pins` (from the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | From `pins.get` |
+| `agents` | `PinnedAgent[]` | One per agent pane, each with its `pane` |
+| `errors` | `string[]` | Why a grove's couldn't be read, to show as is |
+
+```json
+{"t":"pins","id":"p1","agents":[
+  {"grove":"local","pane":"w1:p1","repo":"app","folder":"quick-Example","name":"Login page","pinned":true,"use":6912.585},
+  {"grove":"local","pane":"w2:p1","repo":"","folder":"","name":"","pinned":false,"use":0}],"errors":[]}
+```
+
+### `pins.pin` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed |
+| `pane` | `string?` | The agent's pane, or else `repo` and `folder` |
+| `grove`, `repo`, `folder` | `string?` | The agent's worktree |
+| `pinned` | `boolean` | `true` to pin, `false` to unpin |
+
+```json
+{"t":"pins.pin","id":"p2","pane":"w1:p1","pinned":true}
+{"t":"pins.pin","id":"p3","grove":"local","repo":"app","folder":"quick-Example","pinned":false}
+```
+
+### `pins.name` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed |
+| `pane` | `string?` | The agent's pane, or else `repo` and `folder` |
+| `grove`, `repo`, `folder` | `string?` | The agent's worktree |
+| `name` | `string` | The name, at most 60 characters; `""` takes it away |
+
+```json
+{"t":"pins.name","id":"p4","pane":"w1:p1","name":"Login page"}
+```
+
+### `pins.open` (to the bridge)
+
+The person opened the agent (its chat or its terminal): one use. Send it once per opening, not on reconnects or refreshes.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed |
+| `pane` | `string?` | The agent's pane, or else `repo` and `folder` |
+| `grove`, `repo`, `folder` | `string?` | The agent's worktree |
+
+```json
+{"t":"pins.open","id":"p5","pane":"w1:p1"}
+```
+
+### `pins.import` (to the bridge)
+
+The pins and names a client kept on its own, sent once to each bridge. **What grove already has wins**: an item fills in only what was never said of that agent, so an unpin or a cleared name is not undone, and sending it again changes nothing.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed |
+| `items` | `{pane?, session?, name?, pinned?}[]` | At most 500. `session` is the pane's `session.value`, `pane` its `pane_id`: give what the client has, either or both. Only `pinned: true` is taken |
+
+Answered with `pins.result` (no `agent`): `ok`, or why some grove didn't take its items, in which case send them again later.
+
+```json
+{"t":"pins.import","id":"p6","items":[
+  {"session":"0f3c2a10-0000-4000-8000-000000000001","name":"Login page","pinned":true},
+  {"pane":"w1:p1","pinned":true}]}
+```
+
+### `pins.result` (from the bridge)
+
+The answer to `pins.pin`, `pins.name`, `pins.open` and `pins.import`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | From the message |
+| `ok` | `boolean` | It was kept |
+| `error` | `string?` | Why not, to show as is (`no such pane`, `This grove is older than grove pins: update grove.`) |
+| `agent` | `PinnedAgent?` | The agent as it is now (with `pane` when named by pane); not for an import |
+
+```json
+{"t":"pins.result","id":"p2","ok":true,"agent":{"grove":"local","pane":"w1:p1","repo":"app","folder":"quick-Example","name":"Login page","pinned":true,"use":6912.585}}
+{"t":"pins.result","id":"p5","ok":false,"error":"no such pane"}
 ```
 
 ## Tasks for a linked machine
