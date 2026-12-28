@@ -24,8 +24,12 @@ with open(here / "herdr-calls.log", "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\n")
 path = here / "herdr.json"
 s = json.loads(path.read_text(encoding="utf-8"))
+was = json.dumps(s)
 def save():
-    path.write_text(json.dumps(s), encoding="utf-8")
+    # Only when changed: grove asks for every pane's processes at once, and a
+    # rewrite under another call's read would fail that one.
+    if json.dumps(s) != was:
+        path.write_text(json.dumps(s), encoding="utf-8")
 def answer(result):
     save()
     print(json.dumps({"result": result}))
