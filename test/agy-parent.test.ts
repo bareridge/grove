@@ -20,7 +20,9 @@ function summaries(folder: string, rows: [string, string][]) {
   mkdirSync(folder, { recursive: true });
   const db = new Database(join(folder, "conversation_summaries.db"));
   db.exec("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT '')");
-  for (const r of rows) db.query("INSERT INTO conversation_summaries VALUES (?, ?)").run(...r);
+  const add = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?)");
+  for (const r of rows) add.run(...r);
+  add.finalize();
   db.close();
 }
 
@@ -50,7 +52,9 @@ test("no database, a broken one, another layout, no row and a loop change nothin
   expect(agyConversation([broken], SUB)).toBeNull();
   const other = join(home, "other");
   mkdirSync(other);
-  new Database(join(other, "conversation_summaries.db")).run("CREATE TABLE conversation_summaries (conversation_id text)");
+  const db = new Database(join(other, "conversation_summaries.db"));
+  db.exec("CREATE TABLE conversation_summaries (conversation_id text)");
+  db.close();
   expect(agyConversation([other], SUB)).toBeNull();
   summaries(root, [[SUB, NESTED], [NESTED, SUB]]);
   expect(agyConversation([root], SUB)).toBeNull();

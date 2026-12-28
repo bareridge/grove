@@ -210,7 +210,7 @@ export function startBridge(cfg: BridgeConfig) {
   let version = cfg.version ?? "dev";
   const specs = cfg.groves?.length ? cfg.groves : grovesFromEnv(cfg.env ?? {}).specs;
   // The bridge's own herdr, and the own herdr of each grove that has one (WSL's).
-  const herdrs = new Herdrs({ socketPath: cfg.socketPath, specs, env: cfg.env ?? process.env, relayFor: cfg.relayFor, accounts: (h) => accountFolders(groves, h) });
+  const herdrs: Herdrs = new Herdrs({ socketPath: cfg.socketPath, specs, env: cfg.env ?? process.env, relayFor: cfg.relayFor, accounts: (h) => accountFolders(groves, h) });
   const groves = new Groves(specs, {
     herdrError: (id) => herdrs.errorOf(id),
     run: cfg.runGroveFor ?? (cfg.runGrove ? () => cfg.runGrove! : undefined),

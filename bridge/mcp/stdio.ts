@@ -15,7 +15,7 @@ import { makeTools } from "./tools";
 
 export async function runStdio(input: NodeJS.ReadableStream, output: { write(s: string): unknown }, access: Access, env: Record<string, string | undefined> = process.env) {
   const specs = grovesFromEnv(env).specs;
-  const herdrs = new Herdrs({ socketPath: resolveSocketPath(env), specs, env, accounts: (h) => accountFolders(groves, h) });
+  const herdrs: Herdrs = new Herdrs({ socketPath: resolveSocketPath(env), specs, env, accounts: (h) => accountFolders(groves, h) });
   const groves = new Groves(specs, { herdrError: (id) => herdrs.errorOf(id), jira: jiraFromEnv(env) });
   const rt = makeRuntime(groves, herdrs, env);
   const server = new McpServer(makeTools(rt), { name: "grove-bridge", version: "1" });

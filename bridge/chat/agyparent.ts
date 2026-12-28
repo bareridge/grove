@@ -3,7 +3,7 @@
 // who started whom in <root>/conversation_summaries.db (conversation_summaries.
 // parent_conversation_id, empty for a top-level one; subagents may nest). Read-only, and
 // Google doesn't document it: anything unexpected means the reported id, unchanged.
-import { Database } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentSessionInfo } from "../herdr";
@@ -28,11 +28,12 @@ const cache = new Map<string, { until: number; found: AgyConversation | null }>(
 function lookUp(root: string, id: string): { found: AgyConversation; final: boolean } | null {
   const path = join(root, "conversation_summaries.db");
   let db: Database | null = null;
+  let q: Statement | null = null;
   try {
     if (!statSync(path).isFile()) return null;
     db = new Database(path, { readonly: true });
     db.exec("PRAGMA busy_timeout = 100");
-    const q = db.query("SELECT parent_conversation_id AS parent FROM conversation_summaries WHERE conversation_id = ?");
+    q = db.prepare("SELECT parent_conversation_id AS parent FROM conversation_summaries WHERE conversation_id = ?");
     const seen = new Set<string>();
     let at = id;
     while (seen.size <= AGY_MAX_DEPTH) {
@@ -49,6 +50,7 @@ function lookUp(root: string, id: string): { found: AgyConversation; final: bool
   } catch {
     return null;
   } finally {
+    q?.finalize(); // or Windows keeps the file open
     db?.close();
   }
 }
