@@ -276,6 +276,64 @@ def test_stop_never_closes_the_leaders_pane(fleet):
     assert fleet.tree("one").is_dir()
 
 
+def test_same_named_helpers_in_two_repos_stay_apart(fleet):
+    sb = fleet.sb
+    other = sb.add_repo("other")
+    lead = sb.dev / "other" / LEADER
+    sb.git("worktree", "add", "-q", str(lead), "-b", LEADER, cwd=other)
+    s = fleet.herdr()
+    s["workspaces"].append({"workspace_id": "w2", "label": f"{LEADER} (other)"})
+    s["panes"].append({"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2", "cwd": str(lead),
+                       "agent": "claude", "agent_status": "idle"})
+    fleet.save(s)
+    fleet.start("one")
+    fleet.helper("start", "one", "--task", "t", cwd=lead)
+    theirs = next(p["pane_id"] for p in fleet.herdr()["panes"] if p["workspace_id"] == "w2" and p["pane_id"] != "w2:p1")
+
+    fleet.helper("stop", "one")
+    assert theirs in {p["pane_id"] for p in fleet.herdr()["panes"]}
+    assert fleet.listed()["one"]["state"] == "stopped"  # not the other repo's "working"
+    fleet.helper("remove", "one")  # nor its open tab
+    assert (sb.dev / "other" / f"helper-{LEADER}.one").is_dir()
+
+
+def test_remove_checks_the_branch_when_the_worktree_is_already_gone(fleet):
+    fleet.start("one")
+    one = fleet.tree("one")
+    fleet.sb.commit(one, {"one.txt": "1\n"})
+    fleet.helper("stop", "one")
+    fleet.sb.git("worktree", "remove", str(one), cwd=fleet.base)
+    assert "not in" in fleet.helper("remove", "one", ok=False).text
+    assert one.name in fleet.sb.git("branch", "--list", cwd=fleet.base)
+    fleet.helper("remove", "one", "--force")
+    assert one.name not in fleet.sb.git("branch", "--list", cwd=fleet.base)
+
+
+def test_remove_needs_herdr_or_force(fleet):
+    fleet.start("one")
+    fleet.helper("stop", "one")
+    fleet.sb._stub("herdr", "import sys\nsys.exit(1)\n")
+    assert "cannot be read" in fleet.helper("remove", "one", ok=False).text and fleet.tree("one").is_dir()
+    fleet.helper("remove", "one", "--force")
+    assert not fleet.tree("one").exists()
+
+
+def test_a_busy_lock_leaves_a_helper_waiting(grove_mod, monkeypatch):
+    monkeypatch.setattr(gh, "LOCK_WAIT", 0.2)
+    with gh.locked(grove_mod):
+        assert gh.start_queued(grove_mod, {"id": 1, "helper": 1}) is False
+        with pytest.raises(grove_mod.Fail):
+            with gh.locked(grove_mod):
+                pass
+
+
+def test_systemd_runs_error_is_said_as_it_is(grove_mod, monkeypatch):
+    monkeypatch.setattr(gh.sys, "platform", "linux")
+    monkeypatch.setattr(gh.shutil, "which", lambda name: name)
+    monkeypatch.setattr(gh.subprocess, "run", lambda *a, **k: gh.subprocess.CompletedProcess(a, 1, "", "first\nFailed to connect to bus\n"))
+    assert gh.cap_pane(grove_mod, "p", "f", {"tasksMax": 10, "cpuPercent": 50}) == "systemd-run failed: Failed to connect to bus"
+
+
 def test_remove_keeps_unmerged_work(fleet):
     fleet.start("one")
     one = fleet.tree("one")

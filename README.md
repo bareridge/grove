@@ -524,7 +524,7 @@ A helper is a worktree `helper-<leader folder>.<name>`, on a branch of that name
 - `list` (the default): each helper's state, its commits not yet in the leader's branch and its uncommitted files; `--json` for programs.
 - `merge <name>`: merge its branch into the leader's. Refused, with nothing changed, while it works or waits at a prompt, with uncommitted files in it or uncommitted changes in the leader's worktree, or on a conflict.
 - `stop <name>`: close its tab (a waiting one leaves the queue). Its worktree and branch stay.
-- `remove <name>`: remove a stopped helper's worktree and branch. Refused while it holds anything unmerged or uncommitted, unless `--force` discards it. `grove remove` of a leader leaves its helpers' worktrees: remove them with this and `--leader`.
+- `remove <name>`: remove a stopped helper's worktree and branch. Refused while it holds anything unmerged or uncommitted, or while herdr cannot be read, unless `--force`. `grove remove` of a leader leaves its helpers' worktrees: remove them with this and `--leader`.
 - `limit [<number>|default]`: how many of this task's helpers may be open at once.
 
 **Limits.** A task may have 3 helpers open at once, unless set otherwise: `grove helper limit` for one task, `"maxHelpers"` in the repo's policy (`grove policy <repo> --set maxHelpers=5`), or `"maxHelpers"` in `config.json` for the machine, in that order; there is no ceiling, and `0` allows none. A stopped helper frees its slot; an idle one holds it. Before each start grove also looks at the whole machine: `maxAgents` and `minFreeMemory` as for any start, and for helpers alone `config.json`'s `"helperLimits"`, whose defaults follow the machine's size:

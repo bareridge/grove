@@ -64,8 +64,9 @@ def write(g, data: dict) -> None:
 
 
 @contextmanager
-def locked(g):
-    """One grove at a time changes the helpers: two starts never count the same free slot."""
+def locked(g, or_not: bool = False):
+    """One grove at a time changes the helpers: two starts never count the same
+    free slot. Yields True; after LOCK_WAIT a Fail, or with or_not, False."""
     path = g.STATE_DIR / "locks" / "helpers.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -82,15 +83,18 @@ def locked(g):
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         deadline = time.monotonic() + LOCK_WAIT
-        while True:
+        held = False
+        while not held:
             try:
                 take()
-                break
+                held = True
             except OSError:
                 if time.monotonic() >= deadline:
+                    if or_not:
+                        break
                     raise g.Fail(f"Another grove is busy with the helpers ({path}): try again.") from None
                 time.sleep(0.1)
-        yield  # closing fd drops the lock
+        yield held  # closing fd drops the lock
     finally:
         os.close(fd)
 
@@ -135,8 +139,11 @@ def herdr_now(g) -> tuple[list[dict], list[dict]]:
     return spaces, panes
 
 
-def tab_panes(panes: list[dict], rec: dict) -> list[dict]:
-    return [p for p in panes if p.get("tab") == rec["folder"]]
+def tab_panes(g, panes: list[dict], rec: dict) -> list[dict]:
+    """The helper's panes: its tab in its own leader's workspace. The tab label
+    names no repo, and two repos may each have a leader and a helper so named."""
+    space = g.herdr_label(rec["repo"], rec["leader"])
+    return [p for p in panes if p.get("tab") == rec["folder"] and p.get("workspace") == space]
 
 
 def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tuple[str, str]:
@@ -148,7 +155,7 @@ def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tupl
         return ("stopped" if item is None else "failed" if item.get("error") else "queued"), ""
     if panes is None:
         return ("starting" if rec["state"] == "starting" else "unknown"), ""
-    agents = [p for p in tab_panes(panes, rec) if p.get("agent")]
+    agents = [p for p in tab_panes(g, panes, rec) if p.get("agent")]
     if agents:
         rank = g.AGENT_RANK
         top = min(agents, key=lambda p: rank.index(p["status"]) if p["status"] in rank else len(rank))
@@ -345,7 +352,8 @@ def cap_pane(g, pane: str, folder: str, limits: dict) -> str:
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"systemd-run failed: {e}"
     if r.returncode:
-        return f"systemd-run failed: {(r.stderr or '').strip().splitlines()[-1:] or r.returncode}"
+        lines = (r.stderr or "").strip().splitlines()
+        return f"systemd-run failed: {lines[-1] if lines else f'exit {r.returncode}'}"
     try:
         pid = g.herdr("pane", "process-info", "--pane", pane)["process_info"]["shell_pid"]
         shell = os.readlink(f"/proc/{pid}/exe")
@@ -519,9 +527,12 @@ def start(g, a) -> None:
 
 def start_queued(g, item: dict) -> bool:
     """The queue runner's turn for a waiting helper: False while there is no
-    room for it, True once it started or nothing is left to start. A start that
-    fails raises, and the queue keeps the item with its error."""
-    with locked(g):
+    room for it (or another grove holds the helpers: the next look tries again),
+    True once it started or nothing is left to start. A start that fails raises,
+    and the queue keeps the item with its error."""
+    with locked(g, or_not=True) as held:
+        if not held:
+            return False
         data = read(g)
         rec = next((r for r in data["helpers"] if r["id"] == item["helper"]), None)
         if rec is None or rec["state"] != "queued":
@@ -604,7 +615,7 @@ def stop(g, a) -> None:
         _, panes = herdr_now(g)
         root = os.path.realpath(lpath)
         closed = 0
-        for p in tab_panes(panes, rec):
+        for p in tab_panes(g, panes, rec):
             # Never the pane this runs in, nor one working in the leader's worktree, whatever tab it was moved to.
             if p["pane_id"] == os.environ.get("HERDR_PANE_ID") or any(g._inside(c, root) for c in p["cwds"]):
                 g.warn(f"pane {p['pane_id']} in tab {rec['folder']} is not the helper's own: left open.")
@@ -677,18 +688,25 @@ def remove(g, a) -> None:
             write(g, data)
             g.ok(f"Helper {rec['name']} is out of the queue: it never started.")
             return
-        if g.herdr_cli() and (panes := g.herdr_state()[1]) is not None and tab_panes(panes, rec):
+        panes = g.herdr_state()[1] if g.herdr_cli() else None
+        if panes is None and not a.force:
+            raise g.Fail(f"herdr cannot be read, so whether helper {rec['name']}'s tab is open is not known: "
+                         "try again, or --force to remove it anyway.")
+        if panes and tab_panes(g, panes, rec):
             raise g.Fail(f"Helper {rec['name']}'s tab is open: grove helper stop {rec['name']} first.")
         path, base = helper_path(g, rec), g.repo_root(repo) / "main"
+        # The branch outlives a worktree removed by hand: its commits are checked with or without one.
+        has_branch = bool(g.git_out("branch", "--list", rec["folder"], cwd=base))
+        if not a.force:
+            if has_branch and not any(b and g.git_ok("merge-base", "--is-ancestor", rec["folder"], b, cwd=base)
+                                      for b in (branch, "main", "origin/main")):
+                raise g.Fail(f"Helper {rec['name']}'s commits are not in {branch or 'main'}: merge them, or --force to discard them.")
+            if path.is_dir() and g.git_out("status", "--porcelain", cwd=path):
+                raise g.Fail(f"{path} has uncommitted changes: commit and merge them, or --force to discard them.")
         if path.is_dir():
-            if not a.force:
-                if not any(b and g.git_ok("merge-base", "--is-ancestor", rec["folder"], b, cwd=base) for b in (branch, "main", "origin/main")):
-                    raise g.Fail(f"Helper {rec['name']}'s commits are not in {branch or 'main'}: merge them, or --force to discard them.")
-                if g.git_out("status", "--porcelain", cwd=path):
-                    raise g.Fail(f"{path} has uncommitted changes: commit and merge them, or --force to discard them.")
             g.remove_worktree(base, path, a.force)
-            g.git("worktree", "prune", cwd=base)
-        if g.git_out("branch", "--list", rec["folder"], cwd=base):
+        g.git("worktree", "prune", cwd=base)  # also forgets one deleted by hand, which would keep the branch
+        if has_branch:
             g.git("branch", "-D", rec["folder"], cwd=base, quiet=True)
         data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
         write(g, data)
