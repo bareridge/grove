@@ -260,6 +260,7 @@ def test_an_interrupt_once_gh_has_started_keeps_the_request(fb, monkeypatch, whe
     g = module(fb, monkeypatch)
     monkeypatch.setattr(gf, "gh_run", gh_run)
     if where == "cleanup":
+        monkeypatch.setattr(gf.tempfile, "tempdir", str(fb.sb.root))  # the folder left behind goes with the sandbox
         monkeypatch.setattr(gf.shutil, "rmtree", rmtree)
     report = gf.build(g, "x", "", "", "grove", [])
     with pytest.raises(gf.Problem if where == "gh" else KeyboardInterrupt) as e:
