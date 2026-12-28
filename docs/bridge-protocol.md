@@ -794,7 +794,7 @@ Every repo grove knows, with its policy, from `grove policy`. `force?: boolean` 
 
 ### `usage.summary` (to the bridge)
 
-This machine's usage: the tokens its agents used, how much of their input came from the prompt cache, and what the same tokens would cost at the API's list prices. `id?: string` (echoed back), `days?: number` (1 to 90, default 7: today and the days before it), `force?: boolean` (read the transcripts now; otherwise a read from the last 5 s may answer). The bridge reads the transcripts the agents already write (Claude Code's JSONL files, OpenCode's database) incrementally, from where it last stopped, so the first answer after a long time costs one pass over what was added and the rest almost nothing. agy records no token counts, so it has no rows.
+This machine's usage: the tokens its agents used, how much of their input came from the prompt cache, and what the same tokens would cost at the API's list prices. `id?: string` (echoed back), `days?: number` (1 to 90, default 7: today and the days before it), `force?: boolean` (read the transcripts now; otherwise a read from the last 5 s may answer). The bridge reads the transcripts the agents already write (Claude Code's JSONL files, OpenCode's database, Antigravity's conversation databases) incrementally, so the first answer after a long time costs one pass over what was added and the rest almost nothing. Antigravity's databases are not documented by Google: a record that doesn't look as expected is left out, so a changed format shows fewer numbers, not wrong ones.
 
 One bridge answers for its own machine only. A client with several bridges sends this to each and merges the answers: every count and `costUsd` is additive, so sum them, key rows by their name (`day`, `agent`, `model`, `repo`, `worktree`) and work a rate out from the sums (the Python client's `merge_usage` does).
 
@@ -808,15 +808,82 @@ One bridge answers for its own machine only. A client with several bridges sends
 | `days`, `since` | `number`, `string` | The window: `days` days, from the UTC day `since` (`YYYY-MM-DD`) through today. Days are UTC days on every machine, so machines merge |
 | `today`, `total` | `UsageBucket` | The UTC day today, and the whole window |
 | `byDay` | `({day} & UsageBucket)[]` | Oldest first |
-| `byAgent` | `({agent} & UsageBucket)[]` | `claude`, `opencode`; biggest first |
+| `byAgent` | `({agent} & UsageBucket)[]` | `claude`, `opencode`, `agy`; biggest first |
 | `byModel` | `({agent, model} & UsageBucket)[]` | The model id as the agent recorded it |
 | `byRepo` | `({repo} & UsageBucket)[]` | A worktree under the bridge's dev folder (`GROVE_DEV_ROOT`, default `~/dev`) belongs to its repo; anything else is `other` |
 | `byWorktree` | `({worktree, repo} & UsageBucket)[]` | `<repo>/<folder>`; the 50 biggest |
 | `unpriced` | `string[]` | Models with no known price: their tokens are counted, their cost is left out of `costUsd` |
 | `limits` | `object?` | Claude Code's plan limit windows as its status line last reported them: `fiveHour`, `sevenDay` and `spend`, each `{pct, resetsAt?}` (`resetsAt` in Unix seconds), and `at` (ms) when that was. Absent until the [status line](../README.md#plan-limits-in-the-chat-view) is installed and has run |
+| `byAccount` | `AccountUsage[]?` | [Usage per account](#usage-per-account), only for agents used on more than one account in the window; absent when there are none |
 | `error` | `string?` | Set instead of the numbers when the read failed |
 
 `UsageBucket`: `input`, `output`, `cacheRead`, `cacheCreate` (tokens), `responses` (model responses, each counted once however many transcript lines it took), `costUsd` (an estimate, never a bill: list prices, cache writes at the 5-minute price, a subscription isn't billed per token). The cache hit rate is `cacheRead / (input + cacheRead + cacheCreate)`; a client works it out from the counts.
+
+#### Usage per account
+
+An agent's sign-in can be the person's own or one of grove's `config.json` [`accounts`](../README.md#ai-subscription-accounts) with a state folder of its own. A count belongs to the account whose folder it was read from; an account that shares the person's own folder (a command account with no `state`) can't be told apart and counts as the own one. An account removed from the configuration, or whose folder is gone, keeps its counts.
+
+`byAccount` is sent **only for an agent used on more than one account in the window**. With one plan per agent the message is as it would be without this field. `byAccount` then holds one `AccountUsage` for **every** account of each such agent that was used in the window, so that agent's entries add up to its row in `byAgent`. An agent that isn't listed was used on one account, which the message doesn't name. `total`, `byAgent` and every other field count all accounts together, as before.
+
+`AccountUsage` is a `UsageBucket` for the whole window (its six fields, beside the ones below), plus:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `agent` | `string` | `claude`, `agy`, `opencode` |
+| `account` | `string` | The key, with `agent`: the account's name in `config.json`, or `default` for the agent's own sign-in |
+| `name` | `string` | What to show: `Default` for the own sign-in, else the account's name |
+| `today` | `UsageBucket` | The UTC day today on this account (all zeros when unused today) |
+| `limits` | `object?` | That account's plan limit windows, where known: `at` (ms, when they were reported; they are as old as that) and `windows`, a list of `{id: string, pct: number (0 to 100, used), resetsAt?: number (Unix seconds), usedUsd?, limitUsd?, period?}`. For `claude` the ids are `fiveHour`, `sevenDay` and `spend` (the last three fields are `spend`'s); for `agy` they are agy's quota bucket ids, such as `gemini-weekly`, shown as they are |
+
+The entries are ordered by `agent`, then by tokens, biggest first. Limits are only there when the account's agent runs grove's status line: Claude Code's `scripts/statusline.ts`, agy's `scripts/agy-statusline.ts` ([bridge README](../bridge/README.md#plan-limits-per-account)). The top-level `limits` keeps its meaning (the last Claude Code status line, whichever account that was).
+
+```json
+{
+  "t": "usage",
+  "id": "u2",
+  "machine": "workshop",
+  "at": "2026-12-13T12:00:00.000Z",
+  "days": 7,
+  "since": "2026-12-07",
+  "today": { "input": 1500, "output": 400, "cacheRead": 90000, "cacheCreate": 0, "responses": 9, "costUsd": 0.024 },
+  "total": { "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 },
+  "byDay": [{ "day": "2026-12-13", "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 }],
+  "byAgent": [{ "agent": "agy", "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 }],
+  "byModel": [{ "agent": "agy", "model": "gemini-4-neon", "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 }],
+  "byRepo": [{ "repo": "app", "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 }],
+  "byWorktree": [{ "repo": "app", "worktree": "app/GH-12-Widget", "input": 8000, "output": 2000, "cacheRead": 500000, "cacheCreate": 0, "responses": 50, "costUsd": 0.129 }],
+  "unpriced": [],
+  "byAccount": [
+    {
+      "agent": "agy",
+      "account": "work",
+      "name": "work",
+      "input": 5000,
+      "output": 1500,
+      "cacheRead": 300000,
+      "cacheCreate": 0,
+      "responses": 30,
+      "costUsd": 0.0825,
+      "today": { "input": 0, "output": 0, "cacheRead": 0, "cacheCreate": 0, "responses": 0, "costUsd": 0 },
+      "limits": { "at": 1795990000000, "windows": [{ "id": "gemini-weekly", "pct": 6.2, "resetsAt": 1796400000 }] }
+    },
+    {
+      "agent": "agy",
+      "account": "default",
+      "name": "Default",
+      "input": 3000,
+      "output": 500,
+      "cacheRead": 200000,
+      "cacheCreate": 0,
+      "responses": 20,
+      "costUsd": 0.0465,
+      "today": { "input": 1500, "output": 400, "cacheRead": 90000, "cacheCreate": 0, "responses": 9, "costUsd": 0.024 }
+    }
+  ]
+}
+```
+
+**Several bridges.** Add `byAccount` entries with the same `agent` and `account` (and their `today`), and keep the `limits` with the latest `at`: it is one account. A machine that used an agent on one account only doesn't split it, so across machines an agent's entries can add up to less than its `byAgent` row; show the rest as not split, not as `default`. The Python client's `merge_usage` does this.
 
 ## Extensions
 

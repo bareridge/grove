@@ -3649,6 +3649,77 @@
       ],
       "description": "Additive counts: a client merges machines by summing each field."
     },
+    "AccountUsage": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/UsageBucket"
+        }
+      ],
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "today": {
+          "$ref": "#/$defs/UsageBucket"
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "at": {
+              "type": "number"
+            },
+            "windows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "pct": {
+                    "type": "number"
+                  },
+                  "resetsAt": {
+                    "type": "number"
+                  },
+                  "usedUsd": {
+                    "type": "number"
+                  },
+                  "limitUsd": {
+                    "type": "number"
+                  },
+                  "period": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "pct"
+                ]
+              }
+            }
+          },
+          "required": [
+            "at",
+            "windows"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "account",
+        "name",
+        "today"
+      ],
+      "description": "One agent's usage on one account, and that account's plan limits where known."
+    },
     "to.usage.summary": {
       "type": "object",
       "properties": {
@@ -3953,6 +4024,12 @@
         "limits": {
           "type": "object",
           "description": "Claude Code's plan limit windows, as its status line last reported them (fiveHour, sevenDay, spend: {pct, resetsAt?}), and when (`at`, ms)."
+        },
+        "byAccount": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AccountUsage"
+          }
         },
         "error": {
           "type": "string"

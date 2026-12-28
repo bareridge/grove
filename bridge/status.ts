@@ -1,9 +1,10 @@
 // What Claude Code's status line reports (plan limits, cost, context window).
 // Claude Code only hands this to a statusLine command, so scripts/statusline.ts
 // saves it here and the bridge reads it back for the phone.
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export interface Limit {
   /** 0 to 100. */
@@ -59,10 +60,57 @@ async function writeAtomic(path: string, data: unknown) {
   await rename(tmp, path);
 }
 
-export async function saveStatus(dir: string, sessionId: string | undefined, status: LiveStatus) {
+/** One account's plan limit windows, the same shape for every agent. */
+export interface AccountLimits {
+  /** When the status line reported them (ms). */
+  at: number;
+  windows: { id: string; pct: number; resetsAt?: number; usedUsd?: number; limitUsd?: number; period?: string }[];
+}
+
+const limitsFile = (dir: string, configDir: string) => join(dir, `limits-${createHash("sha256").update(resolve(configDir)).digest("hex").slice(0, 16)}.json`);
+/** Where agy's status line saves its quota: in the state folder, which is the account's own. */
+export const AGY_QUOTA_FILE = "grove-quota.json";
+
+const windows = (list: any): AccountLimits["windows"] =>
+  Array.isArray(list) ? list.filter((w) => typeof w?.id === "string" && num(w.pct) !== undefined) : [];
+
+async function readLimits(path: string): Promise<AccountLimits | undefined> {
+  const j = await readJson(path);
+  const list = windows(j?.windows);
+  return list.length ? { at: num(j.at) ?? 0, windows: list } : undefined;
+}
+
+/** The limits of the Claude Code whose config folder this is. */
+export const readAccountLimits = (dir: string, configDir: string) => readLimits(limitsFile(dir, configDir));
+/** The limits of the agy whose state folder this is. */
+export const readAgyQuota = (root: string) => readLimits(join(root, AGY_QUOTA_FILE));
+
+/** agy's status line `quota`: a bucket id to {remaining_fraction, reset_time, disabled?}. */
+export function agyQuota(input: any, now = Date.now()): AccountLimits {
+  const buckets = input?.quota && typeof input.quota === "object" ? Object.entries<any>(input.quota) : [];
+  return {
+    at: now,
+    windows: buckets.flatMap(([id, b]) => {
+      const left = num(b?.remaining_fraction);
+      if (left === undefined || b.disabled) return [];
+      const reset = typeof b.reset_time === "string" ? Date.parse(b.reset_time) : NaN;
+      const pct = Math.round((1 - Math.max(0, Math.min(1, left))) * 1000) / 10;
+      return [{ id: id.slice(0, 80), pct, ...(Number.isFinite(reset) ? { resetsAt: Math.floor(reset / 1000) } : {}) }];
+    }),
+  };
+}
+
+export const saveAgyQuota = (root: string, limits: AccountLimits) => writeAtomic(join(root, AGY_QUOTA_FILE), limits);
+
+export async function saveStatus(dir: string, sessionId: string | undefined, status: LiveStatus, configDir = process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude")) {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   // Plan limits belong to the account, so keep the latest where any chat can use them.
-  if (status.limits.fiveHour || status.limits.sevenDay || status.limits.spend) await writeAtomic(join(dir, "account.json"), status.limits);
+  if (status.limits.fiveHour || status.limits.sevenDay || status.limits.spend) {
+    await writeAtomic(join(dir, "account.json"), status.limits);
+    // And per config folder, so that the usage of several accounts shows each one's own.
+    const list = Object.entries(status.limits).flatMap(([id, l]) => (l ? [{ id, ...l }] : []));
+    await writeAtomic(limitsFile(dir, configDir), { at: status.at, windows: list } satisfies AccountLimits);
+  }
   if (sessionId && SESSION.test(sessionId)) await writeAtomic(join(dir, `${sessionId}.json`), status);
 }
 

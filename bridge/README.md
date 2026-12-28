@@ -164,13 +164,21 @@ The first `terminal.frame` line's `width` and `height` should match. To see how 
 
 Claude Code only hands its plan limits, cost and context to a status line command. `bun scripts/install-statusline.ts` points Claude Code's `statusLine` at `scripts/statusline.ts` (keeping a backup, and chaining any status line you had; `--remove` puts it back), which saves what it is given for the bridge to send as `status` in a Claude chat.
 
+### Plan limits per account
+
+With [several accounts](#accounts-with-their-own-folder), `usage.summary` shows each one's limits where its status line saved them. Claude Code's is the script above (the accounts share your `settings.json`, so one install covers them). agy reports its plan quota only to a [custom status line](https://antigravity.google/docs/cli/statusline): point `statusLine` at `scripts/agy-statusline.ts` in the `settings.json` of each state folder (`~/.gemini/antigravity-cli`, and each account's own), as below. It keeps the quota in `grove-quota.json` in that folder and nothing else of what agy tells it. `stack_with_default` keeps agy's own status line; to keep a custom one of yours instead, pass it as `--chain <base64 of the command>`.
+
+```json
+"statusLine": { "type": "command", "command": "bun /path/to/grove/scripts/agy-statusline.ts", "stack_with_default": true }
+```
+
 ## Accounts with their own folder
 
-An account in grove's `config.json` can keep its agent's state in a folder of its own ([AI subscription accounts](../README.md#ai-subscription-accounts)), where the bridge would not otherwise look. It asks `grove account --json` for those folders, at most every 30 seconds, and searches them for chat transcripts (chat, watch links, the MCP tools) and, for Claude Code, usage. A WSL grove's accounts apply to its own herdr's panes. With no accounts, a grove too old to answer, or a config grove can't read, the bridge looks only where it always did.
+An account in grove's `config.json` can keep its agent's state in a folder of its own ([AI subscription accounts](../README.md#ai-subscription-accounts)), where the bridge would not otherwise look. It asks `grove account --json` for those folders, at most every 30 seconds, and searches them for chat transcripts (chat, watch links, the MCP tools) and usage (Claude Code's and agy's). A WSL grove's accounts apply to its own herdr's panes. With no accounts, a grove too old to answer, or a config grove can't read, the bridge looks only where it always did.
 
 ## Usage
 
-`usage.summary` answers with what this machine's agents used: tokens (input, output, cache read, cache write), the cache hit rate, an API-equivalent cost, and Claude Code's plan limit windows, for today and the last 7 days (up to 90), by day, agent, model, repo and worktree. It reads the transcripts the agents already write (Claude Code's JSONL files, OpenCode's database), and only what was added since the last read: each file keeps its offset in `GM_USAGE_DIR/usage.json`, so there are no rescans and a restart loses nothing. agy records no token counts, so it has no rows.
+`usage.summary` answers with what this machine's agents used: tokens (input, output, cache read, cache write), the cache hit rate, an API-equivalent cost, and plan limit windows, for today and the last 7 days (up to 90), by day, agent, model, repo and worktree, and by account for an agent used on more than one. It reads the transcripts the agents already write (Claude Code's JSONL files, OpenCode's database, agy's conversation databases, read-only), and only what changed since the last read: each JSONL file keeps its offset in `GM_USAGE_DIR/usage.json` (an agy database is read again when it changes), so a restart loses nothing.
 
 One bridge answers for its own machine; a client with several bridges adds them up (the Python client's `merge_usage` does). The cost is an estimate at the API's list prices (`bridge/usage-prices.ts`), not a bill: a subscription isn't billed per token. A model with no price is counted in tokens and listed under `unpriced`.
 

@@ -1,25 +1,32 @@
 // Usage across agents: tokens, cache hits and an API-equivalent cost, read from the
-// transcripts the agents already write (Claude Code's JSONL files, OpenCode's database).
-// Nothing is rescanned: each file keeps the offset it was read to, and only the bytes
-// after it are read; the counts (one row per day, agent, model and worktree) and those
-// offsets are kept in one small file, so a restart picks up where it left off.
+// transcripts the agents already write (Claude Code's JSONL files, OpenCode's database,
+// Antigravity's conversation databases: usage-agy.ts).
+// A transcript file keeps the offset it was read to, and only the bytes after it are read
+// (an Antigravity database is read again when it changes); the counts (one row per day,
+// agent, model, worktree and account) and those places are kept in one file, so a restart
+// picks up where it left off.
 //
-// agy writes no token counts anywhere, so it has no rows here.
+// A count belongs to the account whose state folder it was read from (chat/accounts.ts),
+// else to the agent's own sign-in.
 import { Database } from "bun:sqlite";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AccountFolders } from "./chat/accounts";
+import { agyRoots } from "./chat/agy";
 import { claudeProjectsDirs } from "./chat/claude";
 import { openCodeDb } from "./chat/opencode";
+import { agyConversations, readAgyConversation } from "./usage-agy";
 import { priceFor, type Prices } from "./usage-prices";
-import { readLive, statusDir, type LiveStatus } from "./status";
+import { readAccountLimits, readAgyQuota, readLive, statusDir, type AccountLimits, type LiveStatus } from "./status";
 
 /** How many days of counts are kept, and the most a summary can ask for. */
 export const RETENTION_DAYS = 90;
 /** The least time between two writes of the state file. */
 export const SAVE_EVERY_MS = 60_000;
+/** The account name of an agent's own sign-in. */
+export const OWN_ACCOUNT = "default";
 const CHUNK = 1 << 20;
 const DAY_MS = 86_400_000;
 
@@ -45,13 +52,17 @@ export interface Sample {
   output: number;
   cacheRead: number;
   cacheCreate: number;
+  /** A configured account's name; left out for the agent's own sign-in. */
+  account?: string;
 }
 
-type Row = Counts & { day: string; agent: string; model: string; repo: string; worktree: string };
+type Row = Counts & { day: string; agent: string; model: string; repo: string; worktree: string; account?: string };
 
 interface FileState {
   offset: number;
   cwd?: string;
+  /** Whose folder the file is in ("" the agent's own); absent in a state saved before accounts were told apart. */
+  account?: string;
   /** The last response counted from this file: its lines repeat while it streams, so a repeat replaces it. */
   last?: Sample;
 }
@@ -59,9 +70,12 @@ interface FileState {
 interface Saved {
   v: 1;
   rows: Row[];
+  /** The rows of configured accounts, apart so that a bridge from before them can't mix them into `rows`. */
+  accountRows?: Row[];
   files: Record<string, FileState>;
   seen: Record<string, string>;
   openCode?: { since: number; msgs: Record<string, Sample> };
+  agy?: { dbs: Record<string, string>; msgs: Record<string, Sample> };
 }
 
 const zero = (): Counts => ({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0, responses: 0 });
@@ -101,6 +115,9 @@ export class Usage {
   private seen = new Map<string, string>();
   private ocSince = 0;
   private ocMsgs = new Map<string, Sample>();
+  /** Antigravity: what each database looked like when last read, and every response counted. */
+  private agyDbs = new Map<string, string>();
+  private agyMsgs = new Map<string, Sample>();
   private loaded: Promise<void> | null = null;
   private scanning: Promise<void> | null = null;
   private lastScan = 0;
@@ -131,11 +148,13 @@ export class Usage {
       try {
         const s: Saved = JSON.parse(await readFile(this.statePath, "utf8"));
         if (s?.v !== 1) return;
-        for (const r of s.rows) this.rows.set(this.key(r), r);
+        for (const r of [...s.rows, ...(s.accountRows ?? [])]) this.rows.set(this.key(r), r);
         for (const [p, f] of Object.entries(s.files)) this.files.set(p, f);
         for (const [id, day] of Object.entries(s.seen)) this.seen.set(id, day);
         this.ocSince = s.openCode?.since ?? 0;
         for (const [id, m] of Object.entries(s.openCode?.msgs ?? {})) this.ocMsgs.set(id, m);
+        for (const [p, sig] of Object.entries(s.agy?.dbs ?? {})) this.agyDbs.set(p, sig);
+        for (const [id, m] of Object.entries(s.agy?.msgs ?? {})) this.agyMsgs.set(id, m);
       } catch {}
     })());
   }
@@ -146,12 +165,16 @@ export class Usage {
     for (const [k, r] of this.rows) if (r.day < cutoff) this.rows.delete(k);
     for (const [id, d] of this.seen) if (d < cutoff) this.seen.delete(id);
     for (const [id, m] of this.ocMsgs) if (m.day < cutoff) this.ocMsgs.delete(id);
+    for (const [id, m] of this.agyMsgs) if (m.day < cutoff) this.agyMsgs.delete(id);
+    const rows = [...this.rows.values()];
     const saved: Saved = {
       v: 1,
-      rows: [...this.rows.values()],
+      rows: rows.filter((r) => !r.account),
+      accountRows: rows.filter((r) => r.account),
       files: Object.fromEntries(this.files),
       seen: Object.fromEntries(this.seen),
       openCode: { since: this.ocSince, msgs: Object.fromEntries(this.ocMsgs) },
+      agy: { dbs: Object.fromEntries(this.agyDbs), msgs: Object.fromEntries(this.agyMsgs) },
     };
     return JSON.stringify(saved);
   }
@@ -191,17 +214,18 @@ export class Usage {
     } catch {}
   }
 
-  private key = (r: { day: string; agent: string; model: string; worktree: string }) => `${r.day}|${r.agent}|${r.model}|${r.worktree}`;
+  private key = (r: { day: string; agent: string; model: string; worktree: string; account?: string }) => `${r.day}|${r.agent}|${r.model}|${r.worktree}|${r.account ?? ""}`;
 
   private add(s: Sample, sign: 1 | -1) {
     const k = this.key(s);
-    const row = this.rows.get(k) ?? { day: s.day, agent: s.agent, model: s.model, repo: s.repo, worktree: s.worktree, ...zero() };
+    const row = this.rows.get(k) ?? { day: s.day, agent: s.agent, model: s.model, repo: s.repo, worktree: s.worktree, ...(s.account ? { account: s.account } : {}), ...zero() };
     row.input += sign * s.input;
     row.output += sign * s.output;
     row.cacheRead += sign * s.cacheRead;
     row.cacheCreate += sign * s.cacheCreate;
     row.responses += sign;
-    this.rows.set(k, row);
+    if (row.responses || row.input || row.output || row.cacheRead || row.cacheCreate) this.rows.set(k, row);
+    else this.rows.delete(k);
     this.dirty = true;
   }
 
@@ -249,13 +273,13 @@ export class Usage {
     };
   }
 
-  private async readFile(path: string, mtime: number) {
+  private async readFile(path: string, mtime: number, account: string) {
     let state = this.files.get(path);
     const size = (await stat(path)).size;
     if (!state) {
       // A file untouched for longer than the window has nothing to count.
       if (this.tooOld(dayOf(mtime))) return;
-      state = { offset: 0 };
+      state = { offset: 0, account };
       this.files.set(path, state);
     } else if (size < state.offset) {
       state.offset = 0; // rewritten: read it again; what was counted is in `seen`
@@ -288,7 +312,7 @@ export class Usage {
             continue;
           }
           const s = this.claudeSample(line, state, mtime);
-          if (s) this.countFromFile(state, s);
+          if (s) this.countFromFile(state, state.account ? { ...s, account: state.account } : s);
         }
       }
     } finally {
@@ -317,15 +341,92 @@ export class Usage {
     return out;
   }
 
-  private async scanClaude() {
-    for (const root of claudeProjectsDirs(this.env, await this.accounts?.())) {
+  /**
+   * A file in an account's folder that was read before accounts were told apart: what it
+   * counted moves from the agent's own rows to the account's. What files since deleted
+   * counted stays where it is, since nothing says whose it was.
+   */
+  private async reattribute(path: string, state: FileState, account: string, mtime: number, moved: Set<string>) {
+    const found = new Map<string, Sample>();
+    const read: FileState = { offset: 0 };
+    const text = (await readFile(path)).subarray(0, state.offset).toString("utf8");
+    for (const l of text.split("\n")) {
+      if (!l.includes('"usage"') && !l.includes('"cwd"')) continue;
+      let line: any;
+      try {
+        line = JSON.parse(l);
+      } catch {
+        continue;
+      }
+      const s = this.claudeSample(line, read, mtime);
+      if (!s) continue;
+      const prev = found.get(s.id);
+      if (!prev) found.set(s.id, s);
+      else for (const k of ["input", "output", "cacheRead", "cacheCreate"] as const) prev[k] = Math.max(prev[k], s[k]);
+    }
+    for (const s of found.values()) {
+      if (moved.has(s.id) || !this.seen.has(s.id)) continue;
+      const own = this.rows.get(this.key(s));
+      if (!own || own.responses <= 0) continue;
+      moved.add(s.id);
+      const part = { ...s, input: Math.min(s.input, own.input), output: Math.min(s.output, own.output), cacheRead: Math.min(s.cacheRead, own.cacheRead), cacheCreate: Math.min(s.cacheCreate, own.cacheCreate) };
+      this.add(part, -1);
+      this.add({ ...part, account }, 1);
+    }
+    if (state.last) state.last.account = account;
+  }
+
+  private async scanClaude(accounts: AccountFolders | undefined) {
+    const own = new Set(claudeProjectsDirs(this.env));
+    const names = new Map((accounts?.claude ?? []).map((dir) => [join(dir, "projects"), accounts?.names?.[dir] ?? ""]));
+    const moved = new Set<string>();
+    for (const root of claudeProjectsDirs(this.env, accounts)) {
+      const account = own.has(root) ? "" : ownName(names.get(root));
       for (const f of await this.claudeFiles(root)) {
         const known = this.files.get(f.path);
-        // Unchanged since it was last read: nothing to open.
-        if (known && f.mtime < this.lastScan - 2000 && known.offset > 0) continue;
         try {
-          await this.readFile(f.path, f.mtime);
+          if (known && known.account === undefined) {
+            if (account && known.offset > 0) await this.reattribute(f.path, known, account, f.mtime, moved);
+            known.account = account;
+            this.dirty = true;
+          }
+          // Unchanged since it was last read: nothing to open.
+          if (known && f.mtime < this.lastScan - 2000 && known.offset > 0) continue;
+          await this.readFile(f.path, f.mtime, account);
         } catch {}
+      }
+    }
+  }
+
+  private async scanAgy(accounts: AccountFolders | undefined) {
+    const roots = new Map<string, string>();
+    for (const root of agyRoots(this.env)) roots.set(root, "");
+    for (const root of accounts?.agy ?? []) if (!roots.has(root)) roots.set(root, ownName(accounts?.names?.[root]));
+    for (const [root, account] of roots) {
+      for (const f of await agyConversations(root)) {
+        if (this.agyDbs.get(f.path) === f.sig || this.tooOld(dayOf(f.mtime))) continue;
+        // Let what else the bridge is doing run: the first read goes through every conversation.
+        await new Promise((r) => setImmediate(r));
+        const conversation = readAgyConversation(f.path);
+        if (!conversation) continue;
+        const place = placeOf(conversation.cwd, this.devRoot);
+        for (const { at, ...r } of conversation.responses) {
+          // A response already counted keeps its day, place and account (a copied conversation
+          // is not counted again); a rewritten record replaces its numbers.
+          const prev = this.agyMsgs.get(r.id);
+          const s: Sample = prev
+            ? { ...prev, model: r.model, input: r.input, output: r.output, cacheRead: r.cacheRead }
+            : { ...r, day: dayOf(at), agent: "agy", ...place, cacheCreate: 0, ...(account ? { account } : {}) };
+          if (this.tooOld(s.day)) continue;
+          if (prev) {
+            if (prev.model === s.model && prev.input === s.input && prev.output === s.output && prev.cacheRead === s.cacheRead) continue;
+            this.add(prev, -1);
+          }
+          this.add(s, 1);
+          this.agyMsgs.set(s.id, s);
+        }
+        this.agyDbs.set(f.path, f.sig);
+        this.dirty = true;
       }
     }
   }
@@ -384,8 +485,10 @@ export class Usage {
     if (!force && this.now() - this.lastScan < 5000) return;
     const startedAt = this.now();
     this.scanning = (async () => {
-      await this.scanClaude();
+      const accounts = await this.accounts?.();
+      await this.scanClaude(accounts);
       this.scanOpenCode();
+      await this.scanAgy(accounts);
       this.lastScan = startedAt;
       await this.save();
     })().finally(() => (this.scanning = null));
@@ -432,6 +535,7 @@ export class Usage {
     const byDay = group((r) => r.day, "day").sort((a, b) => a.day.localeCompare(b.day));
     const status = await readLive(statusDir(this.env), undefined).catch(() => null);
     const total = bucket(inWindow);
+    const byAccount = await this.byAccount(inWindow, today, bucket);
     return {
       machine: opts.machine,
       at: new Date(now).toISOString(),
@@ -446,14 +550,58 @@ export class Usage {
       byWorktree: group((r) => r.worktree, "worktree", (r) => ({ repo: r.repo })).slice(0, 50),
       unpriced: [...unpriced].sort(),
       limits: limitsOf(status),
+      ...(byAccount.length ? { byAccount } : {}),
     };
   }
+
+  /** Per agent and account, for the agents used on more than one account in the window. */
+  private async byAccount(rows: Row[], today: string, bucket: (rows: Row[]) => Bucket): Promise<AccountUsage[]> {
+    const agents = new Map<string, Map<string, Row[]>>();
+    for (const r of rows) {
+      const accounts = agents.get(r.agent) ?? new Map<string, Row[]>();
+      const account = r.account ?? OWN_ACCOUNT;
+      accounts.set(account, [...(accounts.get(account) ?? []), r]);
+      agents.set(r.agent, accounts);
+    }
+    const split = [...agents].filter(([, accounts]) => accounts.size > 1);
+    if (!split.length) return [];
+    const folders = await this.accounts?.();
+    const out: AccountUsage[] = [];
+    for (const [agent, accounts] of split) {
+      for (const [account, mine] of accounts) {
+        const limits = await this.accountLimits(agent, account, folders);
+        out.push({ agent, account, name: account === OWN_ACCOUNT ? "Default" : account, ...bucket(mine), today: bucket(mine.filter((r) => r.day === today)), ...(limits ? { limits } : {}) });
+      }
+    }
+    const tokens = (b: Counts) => b.input + b.output + b.cacheRead + b.cacheCreate;
+    return out.sort((a, b) => a.agent.localeCompare(b.agent) || tokens(b) - tokens(a));
+  }
+
+  /** An account's plan limits, as far as its agent's status line has saved them. */
+  private async accountLimits(agent: string, account: string, folders: AccountFolders | undefined): Promise<AccountLimits | undefined> {
+    if (agent !== "claude" && agent !== "agy") return undefined;
+    const home = this.env.HOME || homedir();
+    const dirs =
+      account === OWN_ACCOUNT
+        ? agent === "agy" ? agyRoots(this.env) : [this.env.CLAUDE_CONFIG_DIR || join(home, ".claude")]
+        : (folders?.[agent] ?? []).filter((d) => folders?.names?.[d] === account);
+    for (const dir of dirs) {
+      const limits = agent === "agy" ? await readAgyQuota(dir) : await readAccountLimits(statusDir(this.env), dir);
+      if (limits) return limits;
+    }
+    return undefined;
+  }
 }
+
+/** A configured account's name, "" for one that stands for the agent's own sign-in. */
+const ownName = (name: string | undefined) => (!name || name === OWN_ACCOUNT ? "" : name);
 
 export interface Bucket extends Counts {
   /** What the same tokens would cost at the API's list prices: an estimate, not a bill. */
   costUsd: number;
 }
+
+export type AccountUsage = { agent: string; account: string; name: string; today: Bucket; limits?: AccountLimits } & Bucket;
 
 export interface UsageSummary {
   machine?: string;
@@ -471,6 +619,8 @@ export interface UsageSummary {
   unpriced: string[];
   /** Claude Code's plan limit windows, as its status line last reported them. */
   limits?: LiveStatus["limits"] & { at?: number };
+  /** Only for agents used on more than one account in the window. */
+  byAccount?: AccountUsage[];
 }
 
 function limitsOf(status: LiveStatus | null): UsageSummary["limits"] {

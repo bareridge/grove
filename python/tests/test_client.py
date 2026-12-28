@@ -180,6 +180,12 @@ def test_usage_summary_and_merging_machines():
     assert merged["limits"] == {"Lab": {"fiveHour": {"pct": 40}}} and merged["unpriced"] == ["x-model"]
     assert merged["errors"] == [{"machine": "Down", "error": "nope"}]
     assert cache_hit_rate(merged["total"]) == 0.9 and cache_hit_rate({}) is None
+    assert "byAccount" not in merged
+    row = {"agent": "claude", "account": "work", "name": "work", **a["total"], "today": a["today"]}
+    old, new = ({"at": n, "windows": [{"id": "fiveHour", "pct": n}]} for n in (1, 2))
+    split = merge_usage([{**a, "byAccount": [{**row, "limits": new}]}, {**other, "byAccount": [{**row, "limits": old}]}])
+    [work] = split["byAccount"]
+    assert work["input"] == 2 * a["total"]["input"] and work["today"]["input"] == 2 * a["today"]["input"] and work["limits"] == new
 
 
 def test_upload_file():
