@@ -42,8 +42,12 @@ def messages(fleet) -> list[dict]:
     return json.loads((fleet.sb.home / ".grove" / "helper-messages.json").read_text(encoding="utf-8"))["messages"]
 
 
+def messages_or_none(fleet) -> list[dict]:
+    return messages(fleet) if (fleet.sb.home / ".grove" / "helper-messages.json").exists() else []
+
+
 def kept_notes(fleet) -> list[str]:
-    return [m["text"] for m in messages(fleet) if m["text"].startswith("is kept")]
+    return [m["text"] for m in messages_or_none(fleet) if m["text"].startswith("is kept")]
 
 
 def branches(fleet) -> str:
@@ -221,6 +225,36 @@ def test_a_commit_made_after_the_check_is_never_lost(fleet, grove_mod, monkeypat
     assert "late.txt" in fleet.sb.git("ls-tree", "--name-only", one.name, cwd=fleet.base)
 
 
+def scratch_merge(fleet):
+    fleet.sb.git("checkout", "-q", "-b", "scratch", cwd=fleet.lead)
+    merge_by_hand(fleet)
+
+
+@pytest.mark.parametrize("how", ["by hand", "grove helper merge"])
+def test_a_trial_merge_on_a_scratch_branch_removes_nothing(fleet, how):
+    one = worked(fleet)
+    if how == "by hand":
+        scratch_merge(fleet)
+        tick(fleet)
+    else:
+        fleet.sb.git("checkout", "-q", "-b", "scratch", cwd=fleet.lead)
+        assert "kept: its work is not in" in fleet.helper("merge", "one").text
+    assert one.is_dir() and one.name in branches(fleet)
+    fleet.sb.git("checkout", "-q", LEADER, cwd=fleet.lead)
+    fleet.sb.git("branch", "-q", "-D", "scratch", cwd=fleet.lead)
+    tick(fleet)
+    assert one.is_dir() and not kept_notes(fleet)
+    fleet.helper("stop", "one")
+    assert "not in" in fleet.helper("remove", "one", ok=False).text
+
+
+def test_nothing_merged_means_no_kept_message(fleet):
+    one = worked(fleet)
+    fleet.sb.git("checkout", "-q", "--detach", cwd=fleet.lead)
+    tick(fleet)
+    assert one.is_dir() and not kept_notes(fleet)
+
+
 # --- removing the leader --------------------------------------------------------
 
 def publish_leader(fleet):
@@ -264,6 +298,17 @@ def test_removing_a_leader_refuses_over_a_helpers_work(fleet, spoil):
         fleet.set_status("one", "working")
     r = remove_leader(fleet, ok=False)
     assert "one (" in r.text and fleet.lead.is_dir() and one.is_dir() and fleet.tree("done").is_dir(), r.text
+
+
+def test_a_refused_removal_of_the_leader_takes_no_helper(fleet, procs):
+    worked(fleet)
+    merge_by_hand(fleet)
+    publish_leader(fleet)
+    held = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=fleet.lead)
+    procs.append(held)
+    r = remove_leader(fleet, ok=False)
+    assert "Close those tabs" in r.text, r.text
+    assert fleet.lead.is_dir() and fleet.tree("one").is_dir() and fleet.tree("one").name in branches(fleet)
 
 
 def test_force_removes_the_leader_and_keeps_that_helper(fleet):
@@ -370,6 +415,76 @@ def test_one_that_cannot_be_resumed_is_reported_not_started(fleet, procs):
     assert not fleet.calls("agent", "start") and fleet.calls("pane", "close")
     assert fleet.listed()["one"]["state"] == "stopped"
     assert any("could not be resumed" in m["text"] for m in messages(fleet))
+
+
+def broken(fleet, *keys: str):
+    fleet.save({**fleet.herdr(), "fail": list(keys)})
+
+
+def assert_resumed(fleet):
+    assert fleet.listed()["one"]["state"] == "working" and "retry" not in records(fleet)[0]
+    start = fleet.calls("agent", "start")[-1]
+    assert start[start.index("--resume") + 1] == SESSION and "--permission-mode" in start
+
+
+@pytest.mark.parametrize("fails", ["tab create", "agent start"])
+def test_a_passing_herdr_error_while_resuming_is_tried_again(fleet, procs, fails):
+    leader_mode(fleet, "auto")
+    fleet.start("one")
+    transcript(fleet)
+    restart(fleet, procs)
+    broken(fleet, fails)
+    tick(fleet)
+    assert records(fleet)[0]["state"] == "running"
+    assert not any("could not be resumed" in m["text"] for m in messages_or_none(fleet))
+    broken(fleet)
+    tick(fleet)
+    assert_resumed(fleet)
+
+
+def test_a_renamed_leader_workspace_does_not_end_a_helper(fleet, procs):
+    leader_mode(fleet, "auto")
+    fleet.start("one")
+    transcript(fleet)
+    restart(fleet, procs)
+    state = fleet.herdr()
+    state["workspaces"][0]["label"] = "my own name"
+    fleet.save(state)
+    tick(fleet)
+    assert_resumed(fleet)
+
+
+def test_a_pane_that_will_not_close_gets_no_second_agent(fleet, procs):
+    leader_mode(fleet, "auto")
+    fleet.start("one")
+    transcript(fleet)
+    restart(fleet, procs)
+    broken(fleet, "pane close")
+    tick(fleet)
+    assert not fleet.calls("agent", "start") and records(fleet)[0]["state"] == "running"
+    broken(fleet)
+    tick(fleet)
+    assert len(fleet.calls("agent", "start")) == 1
+    assert_resumed(fleet)
+
+
+def test_a_resume_is_given_up_in_the_end_but_never_leaves_a_bare_pane(fleet, procs):
+    fleet.start("one")
+    transcript(fleet)
+    restart(fleet, procs)
+    broken(fleet, "tab create", "pane close")
+    tick(fleet)
+    path = fleet.sb.home / ".grove" / "helpers.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["helpers"][0]["retry"]["since"] = 0
+    path.write_text(json.dumps(data), encoding="utf-8")
+    tick(fleet)
+    assert records(fleet)[0]["state"] == "running"  # its bare pane is still open
+    assert any("could not be closed" in m["text"] for m in messages(fleet))
+    broken(fleet, "tab create")
+    tick(fleet)
+    assert records(fleet)[0]["state"] == "stopped" and len(fleet.herdr()["panes"]) == 1
+    assert any("It was not started again" in m["text"] for m in messages(fleet))
 
 
 # --- a leader switched to another agent -----------------------------------------

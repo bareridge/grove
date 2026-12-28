@@ -539,7 +539,7 @@ def cmd(g, h, a) -> None:
             raise g.Fail(f"Helper {rec['name']} has no open question: grove helper tell {rec['name']} \"...\" sends it something else.")
         if rec["state"] == "stopped":
             raise g.Fail(f"Helper {rec['name']} is stopped: nobody would read it.")
-        if rec["state"] == "running" and g.herdr_cli():
+        if rec["state"] == "running" and not rec.get("retry") and g.herdr_cli():
             panes = g.herdr_state()[1]  # None, herdr not readable: the message is kept
             if panes is not None and not any(p.get("agent") for p in h.tab_panes(g, panes, rec)):
                 raise g.Fail(f"Helper {rec['name']} has no agent running: nobody would read it. Its work is in {rec['folder']}.")

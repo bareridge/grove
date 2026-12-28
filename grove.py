@@ -8122,6 +8122,12 @@ def cmd_remove(a) -> None:
         raise Fail(f"'{t}' is not a folder grove makes: PROJ-XXXX[-ShortName], GH-12[-ShortName], quick-<ShortName> or review-PR<N>.")
 
 
+def helpers_leave(repo: str, folder: str) -> None:
+    """The helpers of a task whose worktree was just removed (grove_helpers)."""
+    if (STATE_DIR / "helpers.json").exists():
+        sibling_module("grove_helpers").leader_leaves(grove_module(), repo, folder)
+
+
 def cmd_remove_ticket(a) -> None:
     repo, ticket = a.repo, a.ticket
     tracker = entry_tracker(find_repo(repo))
@@ -8166,8 +8172,8 @@ def cmd_remove_ticket(a) -> None:
         raise Fail(f"{path} has uncommitted changes. Commit or stash them, or re-run with --force.")
 
     steps = 4 if not quick else 3
-    if (STATE_DIR / "helpers.json").exists():  # merged and clean helpers go with it; any other refuses
-        sibling_module("grove_helpers").leader_leaves(grove_module(), repo, path.name, a.force)
+    if (STATE_DIR / "helpers.json").exists():  # a helper with work left refuses, before anything changes
+        sibling_module("grove_helpers").leader_check(grove_module(), repo, path.name, a.force)
     # The command that finishes a removal its reaper did not (said in the log and grove tickets).
     again = f"grove remove {repo} {path.name}" + (" --force" if a.force else "")
     plan = clear_holders(repo, path, a.close_holders, steps)
@@ -8186,6 +8192,7 @@ def cmd_remove_ticket(a) -> None:
     step(f"1/{steps} git worktree remove {path}")
     remove_worktree(base, path, a.force)
     git("worktree", "prune", cwd=base)
+    helpers_leave(repo, path.name)
 
     step(f"2/{steps} delete local branch {branch}")
     git("branch", "-D", branch, cwd=base)
@@ -8614,6 +8621,8 @@ def reap(job: dict) -> None:
             last = None
             time.sleep(REAP_POLL)
     git("worktree", "prune", cwd=base)
+    if not job.get("pr"):
+        helpers_leave(repo, path.name)  # before the branch they were cut from goes
     if job.get("branch"):
         git("branch", "-D", job["branch"], cwd=base)
     if job.get("pr"):
