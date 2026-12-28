@@ -351,7 +351,7 @@ def test_a_restart_brings_helpers_back_in_their_tabs(fleet, procs):
         fleet.set_status(name, "idle")
     tick(fleet)
     tick(fleet)
-    sent = [c for c in fleet.calls("pane", "send-text") if "after the restart" in c[-1]]
+    sent = [c for c in fleet.calls("pane", "send-text") if "Your leader says" in c[-1]]  # the Windows fake records a first line only
     assert len(sent) == 1 and len(fleet.calls("agent", "start")) == 2
 
 
@@ -449,7 +449,7 @@ def test_a_resumed_helper_gets_the_safest_mode_while_the_leaders_is_unknown(flee
     fleet.save(state)
     tick(fleet)
     start = fleet.calls("agent", "start")[0]
-    assert start[start.index("--permission-mode") + 1] == "manual"  # Claude Code's name for ask
+    assert start[start.index("--permission-mode") + 1] in ("default", "manual")  # Claude Code's names for ask, by its version
 
 
 def test_a_half_made_record_does_not_block_removing_the_leader(fleet):
