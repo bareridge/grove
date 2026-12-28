@@ -93,7 +93,10 @@ describe("reading only what is new in a conversation", () => {
   const filled = () => {
     const x = setup();
     const c = x.db(x.agy);
-    for (let i = 0; i < RECENT_ROWS * 3; i++) putCall(c, i, { id: `r${i}`, at, input: 1, answer: 1 });
+    // In one transaction: a commit for each row takes seconds on Windows.
+    c.transaction(() => {
+      for (let i = 0; i < RECENT_ROWS * 3; i++) putCall(c, i, { id: `r${i}`, at, input: 1, answer: 1 });
+    })();
     return { ...x, c, path: join(x.agy, "conversations", "c1.db") };
   };
 
@@ -122,7 +125,9 @@ describe("reading only what is new in a conversation", () => {
     c.query("DELETE FROM gen_metadata WHERE idx > ?").run(n - 10);
     expect(check(true)).toHaveLength(n - 9);
     // Taken back a long way and grown past where it was, between two reads.
-    for (let i = 100; i < n + 5; i++) putCall(c, i, { id: `again${i}`, at: "2026-12-13T10:00:00Z", input: 3 });
+    c.transaction(() => {
+      for (let i = 100; i < n + 5; i++) putCall(c, i, { id: `again${i}`, at: "2026-12-13T10:00:00Z", input: 3 });
+    })();
     expect(check(true)).toHaveLength(n + 5);
     c.close();
   });
