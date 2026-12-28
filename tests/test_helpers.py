@@ -294,6 +294,9 @@ def test_a_start_that_fails_leaves_nothing(fleet):
     r = fleet.start("one", ok=False)
     assert "did not start" in r.text and not fleet.tree("one").exists()
     assert fleet.listed() == {} and len(fleet.herdr()["panes"]) == 1
+    assert "helper-" not in fleet.sb.git("branch", "--list", cwd=fleet.base)
+    fleet.sb._stub("herdr", FAKE_HERDR)
+    fleet.start("one")  # the same name again
 
 
 def test_the_board_counts_them_on_the_leader(fleet):

@@ -399,12 +399,15 @@ def discard(g, rec: dict, pane: str | None) -> None:
         except g.HerdrError as e:
             g.warn(f"herdr: {e}: close pane {pane} yourself.")
     path, base = helper_path(g, rec), g.repo_root(rec["repo"]) / "main"
-    if path.is_dir() and not g.git_out("status", "--porcelain", cwd=path):
-        try:
-            g.remove_worktree(base, path, False)
-            g.git("branch", "-d", rec["folder"], cwd=base, quiet=True)
-        except g.Fail as e:
-            g.warn(str(e))
+    if not path.is_dir() or g.git_out("status", "--porcelain", cwd=path):
+        return
+    if g.git_count(f"{g.base_branch(base, rec['folder'])}..{rec['folder']}", base):
+        return  # an agent that did start committed something: kept
+    try:
+        g.remove_worktree(base, path, False)
+        g.git("branch", "-D", rec["folder"], cwd=base, quiet=True)  # nothing of its own on it
+    except g.Fail as e:
+        g.warn(str(e))
 
 
 def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> None:
