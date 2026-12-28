@@ -820,7 +820,7 @@ One bridge answers for its own machine only. A client with several bridges sends
 
 ## Extensions
 
-A bridge's core is everything above and below this section but [Notifications](#notifications), [Secrets](#secrets), [Schedules](#schedules), [Previews](#previews), [MCP](#mcp), [Turn diffs](#turn-diffs) and [Share links](#share-links): the Grove host API any client uses. Optional parts plug in as **extensions** (`bridge/extension.ts`); each one adds messages, and the bridge lists the ones it runs in `bridge.extensions`. A bridge without an extension answers its messages with `error` `unknown message <t>`, as for any type it doesn't know. An extension can't change a core message.
+A bridge's core is everything above and below this section but [Notifications](#notifications), [Secrets](#secrets), [Schedules](#schedules), [Previews](#previews), [MCP](#mcp), [Turn diffs](#turn-diffs), [Share links](#share-links) and [Feedback](#feedback): the Grove host API any client uses. Optional parts plug in as **extensions** (`bridge/extension.ts`); each one adds messages, and the bridge lists the ones it runs in `bridge.extensions`. A bridge without an extension answers its messages with `error` `unknown message <t>`, as for any type it doesn't know. An extension can't change a core message.
 
 | Extension | Messages | On |
 | --- | --- | --- |
@@ -832,6 +832,7 @@ A bridge's core is everything above and below this section but [Notifications](#
 | `diff` | [Turn diffs](#turn-diffs): `diff.get`, and `diff` back | unless the bridge runs with `GM_DIFF=off` |
 | `review` | [The review webhook](#post-reviewwebhook): no WebSocket messages; the HTTP endpoint `/review/webhook` | only when the bridge runs with `GM_REVIEW_WEBHOOK_SECRET` set |
 | `share` | [Share links](#share-links): `share.*`, and `share.prompt`, `share.draft`, `share.link`, `share.links` back; the pages `/share/prompt` and `/share/watch` | unless the bridge runs with `GM_SHARE=off`; watch links only with `GM_SHARE_WATCH=on` |
+| `feedback` | [Feedback](#feedback): `feedback.*`, and `feedback.status`, `feedback.sent` back | unless the bridge runs with `GM_FEEDBACK=off` |
 
 ## Notifications
 
@@ -1524,6 +1525,93 @@ The bridge notes a tree of the worktree (a throwaway git index: the repo's own i
 ```
 
 `error`: `no such pane`, `That pane isn't in a worktree.`, `Not a git worktree.`, `No base branch to compare with.`, `Could not read the worktree.`, `Could not read the changes.`
+
+## Feedback
+
+*Part of the `feedback` extension: send these only when `bridge.extensions` lists `"feedback"`.* A report about grove or about the phone app, with screenshots, filed as a GitHub issue with the `gh` login of the person whose machine the bridge runs on. The repository is one of two the grove knows: `target` `"grove"` (`bareridge/grove`) or `"app"` (`bareridge/grove-mobile`). A client never names a repository. **Both are public.**
+
+A client:
+
+1. Sends `feedback.check` when the report screen opens. `ready: false` shows `message`; `attach: false` means only text can be sent.
+2. Uploads each picture with [`POST /upload`](#post-upload) to the same bridge, and keeps the `path` it answers. PNG, JPEG or WebP, at most `limits.pictures` of them, each at most `limits.pictureBytes`.
+3. **Shows the whole report and gets a yes**: the repository, that it is public, the title, the text, the `footer` the grove appends, and each picture, saying anything private in them must already be covered. The bridge files what it is sent without asking again.
+4. Sends `feedback.send` with a `request` id of its own, made once per report. After a dropped connection or no answer, send the same message with the same `request` again: it is filed once.
+
+The grove does the rest (`grove feedback`): it masks what looks like a secret in the title and text, appends the footer (grove's version and channel and the system; no machine, repo, branch, folder or account name), sends each picture as a copy without its metadata (location, camera, comments, appended data) under a neutral name, and runs `gh issue create`.
+
+### `feedback.check` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed in the answer |
+| `grove` | `string?` | Which grove files it; unset, one on the bridge's own machine, else the first |
+
+```json
+{"t":"feedback.check","id":"f1"}
+```
+
+### `feedback.status` (from the bridge)
+
+The answer to `feedback.check`. Nothing is created or uploaded by asking.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | The request's |
+| `grove` | `string?` | The grove asked |
+| `ready` | `boolean` | A report can be sent |
+| `attach` | `boolean` | Pictures can be sent with it (`gh` has `issue create --attach`) |
+| `login` | `string?` | The GitHub account it would be filed as, when `ready` |
+| `reason` | `string?` | Why not (or why no pictures): `no-gh`, `no-login`, `gh-too-old`, `old-grove` (the grove has no `feedback` command), `bad-input`, `failed`, `unknown` |
+| `message` | `string?` | The same as a line to show |
+| `repos` | `{target, repo}[]?` | The two targets and their repositories |
+| `footer` | `string?` | What the grove appends to the text, after a `---` line (plus `- Kind: bug` or `- Kind: idea` when `kind` is sent) |
+| `limits` | `object?` | `pictures` (count), `pictureBytes`, `title`, `text` (characters) |
+
+`repos`, `footer` and `limits` come from grove: they are missing when it couldn't be asked (`old-grove`, `failed`, `unknown`, `bad-input`).
+
+```json
+{"t":"feedback.status","id":"f1","grove":"local","ready":true,"attach":true,"login":"octo-dev","repos":[{"target":"grove","repo":"bareridge/grove"},{"target":"app","repo":"bareridge/grove-mobile"}],"footer":"Sent with `grove feedback`.\n- grove: 1.2.5-edge.7 (edge)\n- System: Linux, kernel 6.12.0, x86_64","limits":{"pictures":6,"pictureBytes":10485760,"title":200,"text":16000}}
+{"t":"feedback.status","id":"f1","grove":"local","ready":false,"attach":false,"reason":"no-login","message":"gh can't reach your GitHub account: log in with `gh auth login`."}
+```
+
+### `feedback.send` (to the bridge)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `any` | Echoed in the answer |
+| `request` | `string` | The report's own id, 8 to 64 letters, digits, `_` or `-` (a UUID does). The same id again is not filed twice |
+| `target` | `"grove" \| "app"` | About grove, or the phone app |
+| `text` | `string` | What is wrong or wanted, at most 16,000 characters |
+| `title` | `string?` | At most 200 characters; unset, the text's first line |
+| `kind` | `"bug" \| "idea"?` | |
+| `pictures` | `string[]?` | The `path`s [`POST /upload`](#post-upload) answered on this bridge, at most 6. Any other path is refused |
+| `textOnly` | `boolean?` | Leave `pictures` out (after `gh-too-old`) |
+| `grove` | `string?` | As in `feedback.check` |
+
+```json
+{"t":"feedback.send","id":"f2","request":"3b1f6f2e-8d0a-4c57-9a57-2f1d9d3c4e10","target":"app","kind":"bug","title":"The board stays empty","text":"After reconnecting, the board stays empty until I restart the app.","pictures":["/home/me/.cache/grove-mobile/uploads/20261227101500-1a2b-screen.png"]}
+```
+
+### `feedback.sent` (from the bridge)
+
+The answer to `feedback.send`. It can take minutes: pictures are uploaded. Keep the report until it says `ok`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id`, `request` | `any`, `any` | The request's |
+| `ok` | `boolean` | The issue exists |
+| `url` | `string?` | The issue, when `ok` |
+| `target`, `repo` | `string?` | Where it was filed |
+| `pictures` | `number?` | How many pictures were given to it |
+| `warning` | `string?` | Filed, but not every picture was uploaded: show it with the URL |
+| `duplicate` | `boolean?` | This `request` had been filed already: `url` is that issue |
+| `reason` | `string?` | When not `ok`: `bad-input`, `bad-picture`, `no-gh`, `no-login`, `gh-too-old`, `old-grove`, `failed` (nothing was filed: it can be sent again, with the same `request`), `in-progress` (ask again in a moment), `unknown` (it **may** have been filed: tell the user to look in the repository's issues; only a new `request` sends it again) |
+| `message` | `string?` | The same as a line to show |
+
+```json
+{"t":"feedback.sent","id":"f2","request":"3b1f6f2e-8d0a-4c57-9a57-2f1d9d3c4e10","ok":true,"target":"app","repo":"bareridge/grove-mobile","url":"https://github.com/bareridge/grove-mobile/issues/1","pictures":1}
+{"t":"feedback.sent","id":"f2","request":"3b1f6f2e-8d0a-4c57-9a57-2f1d9d3c4e10","ok":false,"reason":"gh-too-old","message":"This gh is too old to send pictures (no `gh issue create --attach`): update GitHub CLI, or send only the text (--text-only)."}
+```
 
 ## Updates
 

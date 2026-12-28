@@ -1,0 +1,25 @@
+{
+  "t": "feedback.status",
+  "id": "f1",
+  "grove": "local",
+  "ready": true,
+  "attach": true,
+  "login": "octo-dev",
+  "repos": [
+    {
+      "target": "grove",
+      "repo": "bareridge/grove"
+    },
+    {
+      "target": "app",
+      "repo": "bareridge/grove-mobile"
+    }
+  ],
+  "footer": "Sent with `grove feedback`.",
+  "limits": {
+    "pictures": 6,
+    "pictureBytes": 10485760,
+    "title": 200,
+    "text": 16000
+  }
+}
