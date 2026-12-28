@@ -2,6 +2,7 @@
 
     grove bridge setup --allow you@example.com   check Bun and herdr, bun install, write the settings, install and start the service
     grove bridge status | logs [-f] | restart | uninstall
+    grove bridge pair                            the QR code and address that add this computer to the phone app
 
 The settings are a "bridge" section of config.json (allow, name, port, previews, inbox,
 vault, channel, groves); a GM_* variable in the environment wins over it. The service runs
@@ -399,6 +400,39 @@ def setup(g, a) -> None:
     service("install")
     print(f"The bridge runs as the {NAME} service from {HERE}. Check it with: grove bridge status")
     print(serve_hint(port))
+    print("Then pair the phone app: grove bridge pair")
+
+
+def find_bun() -> str | None:
+    """Bun on PATH, else where its installer puts it (a shell that has not read the profile misses that)."""
+    home = Path.home() / ".bun" / "bin" / ("bun.exe" if kind() == "windows" else "bun")
+    return shutil.which("bun") or (str(home) if home.is_file() else None)
+
+
+def pair(g, a) -> None:
+    """What `bun run pair` prints, from any folder, with the settings `grove bridge run` gives the bridge."""
+    section = g.config_data().get("bridge")
+    env = bridge_env({} if section is None else section, os.environ)
+    port = port_of(section or {}, os.environ)
+    if healthy(port) is None:
+        if installed():
+            raise Problem(f"The bridge is not answering on port {port}: grove bridge restart (grove bridge logs says why it stopped).")
+        wsl = "\n  If it runs on Windows, run this there." if os.environ.get("WSL_DISTRO_NAME") else ""
+        raise Problem(f"The bridge is not set up or not running here (nothing answers on port {port}): "
+                      f"grove bridge setup --allow <tailscale login>{wsl}")
+    bun = find_bun()
+    if not bun:
+        raise Problem("Bun is not installed or not on PATH (https://bun.sh); the QR code is made with it.")
+    sys.stdout.flush()
+    try:  # stdout is left to Bun, which knows the terminal's width and draws on Windows consoles
+        r = subprocess.run([bun, "bridge/mobile/pair.ts", "--fit"], cwd=HERE, env=env, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Problem(f"Bun could not show the code: {e}")
+    if r.returncode:
+        said = [line.strip() for line in r.stderr.splitlines() if line.strip()]
+        why = next((line for line in said if line.startswith("error:")), said[-1] if said else f"exit {r.returncode}")
+        raise Problem(f"Bun could not show the code: {why}")
 
 
 def status(g, a) -> None:
@@ -463,7 +497,7 @@ def run_bridge(g, a) -> None:
 
 def main(g, a) -> None:
     try:
-        {"setup": setup, "status": status, "logs": logs, "run": run_bridge,
+        {"setup": setup, "pair": pair, "status": status, "logs": logs, "run": run_bridge,
          "restart": lambda g, a: service("restart"), "uninstall": lambda g, a: service("remove")}[a.action](g, a)
     except Problem as e:
         raise g.Fail(str(e))

@@ -49,4 +49,13 @@ describe("the address a phone pairs with", () => {
     expect(text).toContain("https://box.tail1234.ts.net");
     expect(text).toContain("█");
   });
+
+  test("a window too narrow for the code gets the address and a word why", async () => {
+    const env = { GM_PUBLIC_URL: "https://box.tail1234.ts.net" };
+    const narrow = await pairingText(7341, env, undefined, 20);
+    expect(narrow).toContain("https://box.tail1234.ts.net");
+    expect(narrow).toContain("too narrow");
+    expect(narrow).not.toContain("█");
+    expect(await pairingText(7341, env, undefined, 80)).toContain("█");
+  });
 });

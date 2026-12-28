@@ -1,5 +1,5 @@
 // Pairing a phone: the bridge shows its own https address as a QR code, in its start-up output
-// and with `bun run pair`. The code holds only the address `tailscale serve` gives the machine,
+// and with `grove bridge pair` or `bun run pair`. The code holds only the address `tailscale serve` gives the machine,
 // never a secret: who gets in is Tailscale's business (docs/bridge-protocol.md, Connecting).
 
 import { execFile } from "node:child_process";
@@ -50,11 +50,19 @@ export async function bridgeAddress(port: number, env: Record<string, string | u
   return null;
 }
 
+/** The code, or, in a terminal too narrow for it (wrapped, no camera reads it), a line that says so. */
+function qrLines(url: string, columns?: number): string {
+  const qr = encodeQr(url);
+  const width = qr.size + 4; // renderQr's quiet zone, two modules on each side
+  if (columns && columns < width) return `This window is too narrow for the QR code (${columns} columns, it needs ${width}): widen it and run this again, or type the address.`;
+  return renderQr(qr);
+}
+
 /** The lines to print for pairing: the code and the address, or why there is none. */
-export async function pairingText(port: number, env: Record<string, string | undefined> = process.env, tailscale?: RunTailscale): Promise<string> {
+export async function pairingText(port: number, env: Record<string, string | undefined> = process.env, tailscale?: RunTailscale, columns?: number): Promise<string> {
   const found = await bridgeAddress(port, env, tailscale);
   if (!found) return "Pairing: no Tailscale address found for this machine. Is Tailscale running? Then run `tailscale serve --bg " + port + "`.";
-  const lines = [`Pair a phone: in the app, tap + and Scan, or type ${found.url}`, renderQr(encodeQr(found.url))];
+  const lines = [`Pair a phone: in the app, tap + and Scan, or type ${found.url}`, qrLines(found.url, columns)];
   if (!found.serving) lines.push(`That address works once you run: tailscale serve --bg ${port}`);
   return lines.join("\n");
 }
