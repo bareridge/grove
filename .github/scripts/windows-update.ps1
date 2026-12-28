@@ -34,7 +34,8 @@ git -C C:\origin.git tag -f v1.2.4-edge.900 $sha | Out-Null
 function New-Release($tag, $mutate) {
     $w = "C:\rel-$tag"; git clone -q C:\origin.git $w; git -C $w checkout -q $sha
     & $mutate $w
-    git -C $w commit -qam $tag; git -C $w push -q origin "HEAD:refs/heads/ci-$tag"; git -C $w tag $tag; git -C $w push -q origin $tag
+    # -f: edge has real tags of these names by now; this moves them only in the throwaway local origin
+    git -C $w commit -qam $tag; git -C $w push -q origin "HEAD:refs/heads/ci-$tag"; git -C $w tag -f $tag | Out-Null; git -C $w push -q -f origin "refs/tags/$tag"
 }
 New-Release "v1.2.5-edge.1" { param($w) Add-Content "$w\pyproject.toml" "`n# release check: a changed file makes grove update reinstall`n" }
 New-Release "v1.2.5-edge.2" { param($w) (Get-Content "$w\pyproject.toml" -Raw).Replace('dependencies = ["psutil>=6",', 'dependencies = ["grove-release-check-no-such-package>=9", "psutil>=6",') | Set-Content "$w\pyproject.toml" -NoNewline }
