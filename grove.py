@@ -10990,8 +10990,11 @@ def cmd_board(a) -> None:
         key = keys.get((r, p))
         status, summary = status_of.get(key, ("?", "")) if key else ("-", "")
         label = tree_label(r, p, branch) + (" (removal pending)" if pending_job(r, p) else "")
-        if n := len(helpers_of(r, p, panes)):
+        if helpers := helpers_of(r, p, panes):
+            n = len(helpers)
             label += f"  +{n} helper{'s' if n > 1 else ''}"
+            if asking := [h["name"] for h in helpers if h["state"] == "blocked"]:
+                label += f" ({', '.join(asking)} waiting at a prompt)"
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
     head = ["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"]
@@ -11204,14 +11207,21 @@ def queue_runner_alive() -> bool:
         return False
     try:
         pid = int(QUEUE_PID.read_text(encoding="utf-8").strip())
-        return psutil.pid_exists(pid) and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        if not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return False
     except (OSError, ValueError, psutil.Error):
         return False
+    try:
+        return "queue" in psutil.Process(pid).cmdline()  # after a reboot the pid may be another program's
+    except psutil.Error:
+        return True
 
 
-def queue_ensure_runner() -> None:
+def queue_ensure_runner(quiet: bool = False) -> None:
     """Start `grove queue run --watch` in the background unless one runs: it
-    starts the queue as room frees up, and ends when the queue is empty."""
+    starts the queue as room frees up and delivers helpers' messages
+    (grove_helper_msg), and ends when neither has anything left. quiet: say
+    nothing, and it holds no worktree as its working folder."""
     if os.environ.get("GROVE_QUEUE_NO_RUNNER") or queue_runner_alive():
         return
     log = STATE_DIR / "logs" / "queue.log"
@@ -11219,13 +11229,34 @@ def queue_ensure_runner() -> None:
     rotate_log(log)
     args = [sys.executable, os.path.abspath(__file__), "queue", "run", "--watch"]
     with open_log_append(log) as out:
-        kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)
+        # Not the pane or the helper it was started from: it acts for everyone.
+        env = {k: v for k, v in os.environ.items() if k not in ("GROVE_HELPER", "HERDR_PANE_ID")}
+        kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True, env=env)
+        if quiet and not queue_read()["items"]:  # a queued command may name files from where it was asked
+            kw["cwd"] = str(STATE_DIR)
         try:
             p = subprocess.Popen(args, creationflags=DETACH | BREAKAWAY, **kw)
         except OSError:
             p = subprocess.Popen(args, creationflags=DETACH, **kw)
     QUEUE_PID.write_text(str(p.pid), encoding="utf-8")
-    dim(f"  queue runner pid {p.pid}, log {log}")
+    if not quiet:
+        dim(f"  queue runner pid {p.pid}, log {log}")
+
+
+def helper_messages_tick() -> bool:
+    """One look at the helpers' messages; True while some wait. Nothing is read
+    for a grove that never started a helper, and no surprise here stops the queue."""
+    if not (STATE_DIR / "helpers.json").exists():
+        return False
+    try:
+        mm = sibling_module("grove_helper_msg")
+        if not mm.waiting(grove_module()):
+            return False
+        mm.tick(grove_module(), sibling_module("grove_helpers"))
+        return mm.waiting(grove_module())
+    except Exception as e:  # noqa: BLE001
+        warn(f"helper messages: {e}")
+        return True
 
 
 def queue_describe(item: dict) -> str:
@@ -11327,15 +11358,17 @@ def cmd_queue(a) -> None:
             line = queue_start_next()
             if line:
                 ok(line)
+            messages = helper_messages_tick()
             if not a.watch:
                 if line is None and any(not i.get("error") for i in queue_read()["items"]):
                     note(f"No room here: {machine_load()['why'] or 'the task of each waiting helper is at its limit'}.")
                 if line is None or not queue_read()["items"]:
                     return
                 continue
-            if not any(not i.get("error") for i in queue_read()["items"]):
+            queued = any(not i.get("error") for i in queue_read()["items"])
+            if not queued and not messages:
                 return
-            time.sleep(QUEUE_POLL)
+            time.sleep(min(QUEUE_POLL, sibling_module("grove_helper_msg").POLL) if messages else QUEUE_POLL)
     elif action == "remove":
         if not a.id:
             raise Fail("grove queue remove <id>: the # grove queue lists.")
@@ -15832,14 +15865,17 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--items", metavar="<json>", help="with import: a phone's pins and names, a JSON list of {pane, session, name, pinned}; grove's own win")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout")
     sp = add("helper", cmd_helper, "helpers of the task you are on: agents doing part of its work, merged into its branch")
-    sp.add_argument("action", nargs="?", choices=("start", "list", "stop", "merge", "remove", "limit"), help="default: list")
-    sp.add_argument("name", nargs="?", help="the helper's name (start, stop, merge, remove); with limit: a number, or default")
+    sp.add_argument("action", nargs="?", choices=("start", "list", "stop", "merge", "remove", "limit",
+                                                  "ask", "report", "tell", "answer", "messages"), help="default: list")
+    sp.add_argument("name", nargs="?", help="the helper's name (start, stop, merge, remove, tell, answer); with limit: a number, "
+                                            "or default; with ask, report: the message (- for stdin)")
+    sp.add_argument("text", nargs="?", help="with tell, answer: the message (- for stdin)")
     sp.add_argument("--task", metavar="<text>", help="with start: its part of the work")
     sp.add_argument("--task-file", metavar="<file>", help="with start: --task from a file (- for stdin)")
     sp.add_argument("--model", metavar="<model>", help="with start: " + model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help="with start: a permission mode no higher than the leader's; default: the leader's")
     sp.add_argument("--leader", metavar="<repo>/<folder>", help="the task whose helpers; default: the worktree this runs in")
-    sp.add_argument("--json", action="store_true", help="with list: as one JSON document")
+    sp.add_argument("--json", action="store_true", help="with list, messages: as one JSON document")
     sp.add_argument("--force", action="store_true", help="with remove: remove it even with unmerged commits or uncommitted changes, discarding them")
     sp = add("load", cmd_load, "this machine's load (memory available, agents running, CPU) and whether it has room for one more")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout, as board --json's \"load\"")
@@ -16314,6 +16350,12 @@ def main(argv: list[str] | None = None) -> int:
             if _pack_found:
                 raise Fail(f"The pack above grove.py, {PACK_DIR}, has a {PACK_JSON} but no repos.json: is it a pack?")
             raise Fail(NO_PACK)
+        if a.fn is not cmd_queue and (STATE_DIR / "helpers.json").exists():
+            # A helper's message that still waits after a restart: its runner again.
+            try:
+                sibling_module("grove_helper_msg").ensure(grove_module(), asked=False)
+            except Exception:  # noqa: BLE001 - never stops the command asked for
+                pass
         a.fn(a)
     except Fail as e:
         print(_c("31", str(e)), file=sys.stderr)

@@ -13,7 +13,7 @@ import { agyAdapter } from "../chat/agy";
 import { claudeAdapter } from "../chat/claude";
 import { openCodeAdapter } from "../chat/opencode";
 import type { GroveRow } from "../grove";
-import type { PaneView } from "../state";
+import { HELPER_TAB, type PaneView } from "../state";
 import { readLive, statusDir } from "../status";
 import { paneOf, type Runtime } from "./runtime";
 import { Refusal, type Tool, type ToolOut } from "./rpc";
@@ -84,6 +84,12 @@ const summary = (rt: Runtime, r: Row) => {
 function needPane(rt: Runtime, row: Row): PaneView {
   const pane = paneOf(rt, row);
   if (!pane) throw new Refusal(`${row.repo}/${row.folder} has no agent running that this bridge can see. Open it first (grove open) in its own tab.`);
+  return pane;
+}
+
+/** A helper's pane (shown while it waits) is never an agent's to type into or answer: only the user's. */
+function notAHelpers(pane: PaneView): PaneView {
+  if (HELPER_TAB.test(pane.tab)) throw new Refusal(`A helper (tab ${pane.tab}) waits at a prompt there. Only the user can answer it.`);
   return pane;
 }
 
@@ -304,7 +310,7 @@ export function makeTools(rt: Runtime): Tool[] {
         const text = need(a, "text", MAX_PROMPT).trim();
         if (!text) throw new Refusal("text is needed.");
         const r = await rowOf(rt, a);
-        const pane = needPane(rt, r);
+        const pane = notAHelpers(needPane(rt, r));
         if (pane.status === "blocked") throw new Refusal("That agent is waiting on a question. Read it with grove_worktree and answer with grove_answer.");
         const f = hostOf(rt, pane);
         await f.host.client.sendText(f.id, text);
@@ -319,7 +325,7 @@ export function makeTools(rt: Runtime): Tool[] {
       inputSchema: schema({ ...where, index: { type: "integer", description: "The option's index, from 0." }, label: S("The option's label, as grove_worktree showed it.") }, ["repo", "folder", "index"]),
       async run(a) {
         const r = await rowOf(rt, a);
-        const pane = needPane(rt, r);
+        const pane = notAHelpers(needPane(rt, r));
         const f = hostOf(rt, pane);
         const index = int(a, "index", -1, -1, 99);
         // The screen is read again, so the keys match where the cursor is now.
@@ -339,7 +345,7 @@ export function makeTools(rt: Runtime): Tool[] {
       async run(a) {
         const r = await rowOf(rt, a);
         if (r.kind === "main" || r.kind === "review") throw new Refusal(`${r.folder} is a ${r.kind} checkout: there is nothing to finish.`);
-        const pane = needPane(rt, r);
+        const pane = notAHelpers(needPane(rt, r));
         if (pane.status === "blocked" || pane.status === "working") throw new Refusal(`That agent is ${pane.status === "blocked" ? "waiting on a question" : "still working"}: finish it when it is idle or done.`);
         const f = hostOf(rt, pane);
         await f.host.client.sendText(f.id, "/finish-ticket");

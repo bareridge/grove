@@ -80,6 +80,9 @@ describe("what changed: agents", () => {
     d.herdr(view([["w1:p1", "working"]]), () => null);
     expect(d.herdr(helper, () => null).map((n) => [n.pane, n.what])).toEqual([["w1:p2", "waiting"]]);
     expect(d.herdr(helper, () => null)).toEqual([]);
+    const again = new ChangeDetector();
+    again.herdr(view([["w1:p1", "working"]]), () => null);
+    expect(again.herdr(helper, () => null)[0].body).toStartWith("helper one · ");
   });
 
   test("herdr not reachable changes nothing, and a new pane is only remembered", () => {

@@ -32,7 +32,10 @@ def answer(result):
 def option(name):
     return args[args.index(name) + 1] if name in args else None
 key = " ".join(args[:2])
-if key == "api snapshot":
+if key == "api snapshot" and s.get("down"):
+    print(json.dumps({"error": {"code": "server_not_running", "message": "down"}}), file=sys.stderr)
+    sys.exit(1)
+elif key == "api snapshot":
     answer({"snapshot": s})
 elif key == "workspace list":
     answer({"workspaces": s["workspaces"]})
@@ -57,6 +60,14 @@ elif key == "agent start":
         if p["pane_id"] == option("--pane"):
             p["agent"], p["agent_status"] = option("--kind"), "working"
     answer({})
+elif key == "pane read":
+    sys.stdout.reconfigure(encoding="utf-8")
+    print(s.get("screens", {}).get(args[2], "\u276f\u00a0\x1b[2mTry something\x1b[0m"))
+elif key == "pane send-keys" and s.get("lost_enter"):
+    print("broken", file=sys.stderr)
+    sys.exit(1)
+elif key in ("pane send-text", "pane send-keys"):
+    save()
 elif key == "pane run":
     save()
 else:
