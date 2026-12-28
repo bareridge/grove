@@ -673,11 +673,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers")
 BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release")
+OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1428,6 +1428,8 @@ def policy(entry: dict) -> dict:
         "preFinish": entry["preFinish"].strip() if isinstance(entry.get("preFinish"), str) and entry["preFinish"].strip() else None,
         # grove release's section (grove_release.py): None until set; the defaults are detected when it runs.
         "release": entry["release"] if isinstance(entry.get("release"), dict) and entry["release"] else None,
+        # The most helpers one of its tasks may have open (grove helper); None: config.json's, else 3.
+        "maxHelpers": entry["maxHelpers"] if isinstance(entry.get("maxHelpers"), int) and not isinstance(entry.get("maxHelpers"), bool) and entry["maxHelpers"] >= 0 else None,
     }
 
 
@@ -2317,7 +2319,7 @@ def build_venv(base: Path, path: Path, frozen: bool = False, mode: str = "auto")
 
 
 def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | None = None, epic: str = "",
-                        from_branch: bool = False) -> Path:
+                        from_branch: bool = False, cut_from: str = "") -> Path:
     """The steps new-ticket and new-quick share: pull the base clone, add the
     worktree and branch from main, or from --base's branch (or the integration
     branch of the epic it is a step of: epic names it), or attach an existing
@@ -2325,9 +2327,12 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
     from_branch (--from-branch): the branch is not cut but continued, from
     origin/<branch> as another machine pushed it, tracking it; --base is then
     only recorded. Refused when origin has no such branch, or when a local
-    branch of that name has commits origin's lacks."""
+    branch of that name has commits origin's lacks.
+    cut_from (grove helper): cut from that local branch as it is, with nothing
+    pulled or fetched, and record base_name."""
     base = ticket_base(repo)
-    assert_base_on_clean_main(base)
+    if not cut_from:
+        assert_base_on_clean_main(base)
     if branch.lower() == "main":
         raise Fail(f"'{branch}' is reserved.")
     path = repo_root(repo) / branch
@@ -2336,14 +2341,15 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
     setup = worktree_setup(repo)
     check_copies(base, setup)
 
-    step(f"1/{steps} git pull  ({base})")
-    git("pull", "--ff-only", cwd=base, check=True)
+    if not cut_from:
+        step(f"1/{steps} git pull  ({base})")
+        git("pull", "--ff-only", cwd=base, check=True)
     if base_name == "main":
         base_name = None
-    remote = pr_home(repo)[1] if base_name else "origin"
+    remote = pr_home(repo)[1] if base_name and not cut_from else "origin"
     if remote != "origin":
         git("fetch", "-q", remote, cwd=base, quiet=True)  # a fork's branches, as the pull fetched origin's
-    start = resolve_base(base, base_name, branch, remote) if base_name else "main"
+    start = cut_from or (resolve_base(base, base_name, branch, remote) if base_name else "main")
     tag = f"   (base {base_name}{f', from epic {epic}' if epic else ''})" if base_name else ""
     if from_branch:
         continue_remote_branch(base, path, branch, steps, tag)
@@ -3175,6 +3181,26 @@ def herdr(*args: str, timeout: float = 15) -> dict:
 def herdr_label(repo: str, folder: str) -> str:
     # The key first: the sidebar cuts long labels at the end.
     return f"{folder} ({repo})"
+
+
+# A helper (grove helper, grove_helpers.py) is a worktree helper-<leader folder>.<name>
+# whose agent runs in a tab of the leader's workspace, labelled like the folder.
+HELPER_RE = re.compile(r"^helper-(.+)\.[A-Za-z0-9][A-Za-z0-9-]*$")
+
+
+def helper_folder(name: str) -> bool:
+    return bool(HELPER_RE.match(name or ""))
+
+
+def helper_pane(p: dict) -> bool:
+    """The pane is in a helper's tab."""
+    return helper_folder(p.get("tab") or "")
+
+
+def task_panes(panes: list[dict], path: Path) -> list[dict]:
+    """The panes without other worktrees' helpers: what "the agent of this
+    worktree" is picked from. A helper's own worktree keeps its own."""
+    return [p for p in panes if not helper_pane(p) or p.get("tab") == path.name]
 
 
 def herdr_workspaces(label: str) -> list[dict]:
@@ -5403,7 +5429,7 @@ def handoff_conversation(path: Path, kind: str | None, budget: int) -> str:
         try:
             spaces = herdr_workspaces(herdr_label(path.parent.name, path.name))
             own = {w["workspace_id"] for w in spaces}
-            pane = next((p for p in herdr_panes() if p.get("agent") and p["workspace_id"] in own), None)
+            pane = next((p for p in task_panes(herdr_panes(), path) if p.get("agent") and p["workspace_id"] in own), None)
         except HerdrError:
             pane = None
     kind = (pane or {}).get("agent") or kind
@@ -5737,6 +5763,7 @@ def cmd_switch_agent(a) -> None:
         raise Fail("grove switch-agent stops and starts agents through herdr: run it in a herdr pane "
                    "(or --note-only, to write the switch note and start the new agent yourself).")
     spaces, panes = (herdr_scan(repo, path) or ([], [])) if in_herdr else ([], [])
+    panes = task_panes(panes, path)
     own_ws = {w["workspace_id"] for w in spaces}
     agents = [p for p in panes if p.get("agent") and p["workspace_id"] in own_ws]
     old = None
@@ -5924,7 +5951,7 @@ def desk_herdr_scan() -> tuple[list[dict], list[dict]] | None:
 def switch_from_matches(pane: dict, from_kind: str, recorded: str | None) -> bool:
     """True if pane is running from_kind (matching either pane['agent'] or herdrStartKind)."""
     agent = pane.get("agent")
-    if not agent:
+    if not agent or helper_pane(pane):
         return False
     if agent == from_kind:
         return True
@@ -6323,6 +6350,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
         spaces, panes = scan
         label = herdr_label(repo, path.name)
 
+    if kind != "desk":
+        panes = task_panes(panes, path)
     own_ws = {w["workspace_id"] for w in spaces}
     agents = [p for p in panes if p.get("agent") and p["workspace_id"] in own_ws]
     old = None
@@ -7291,6 +7320,8 @@ def cmd_open(a) -> None:
                    f"(grove open {a.repo} {a.target}, run on that machine), then try again.")
     repo, target = worktree_args(a.repo, a.target, "open")
     path = find_worktree(repo, target)
+    if (m := HELPER_RE.match(path.name)) and (path.parent / m.group(1)).is_dir():
+        raise Fail(f"{path.name} is a helper of {m.group(1)}: it runs in a tab of that workspace (grove helper list).")
     prompt = open_prompt(a)
     if prompt and open_prompt_to_running(repo, path, prompt, max(0, getattr(a, "wait", 0) or 0), focus=not getattr(a, "no_focus", False)):
         return
@@ -7327,7 +7358,7 @@ def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, fo
         return False
     own = {w["workspace_id"] for w in spaces}  # its workspace's agents only, not another's that works in its folder
     kinds = {k for k in (herdr_start_kind(k) for k in agent_specs()) if k}
-    agents = [p for p in panes if p["workspace_id"] in own and p.get("agent") in kinds]
+    agents = [p for p in task_panes(panes, path) if p["workspace_id"] in own and p.get("agent") in kinds]
     if not agents:
         raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
                    f"then grove open {repo} {path.name} --prompt ... starts one with it.")
@@ -8124,6 +8155,9 @@ def cmd_remove_ticket(a) -> None:
         raise Fail(f"{path} has uncommitted changes. Commit or stash them, or re-run with --force.")
 
     steps = 4 if not quick else 3
+    if left := helpers_of(repo, path, None):
+        note(f"{path.name} has {len(left)} helper(s) whose worktrees stay: {', '.join(h['folder'] for h in left)}. "
+             f"grove helper remove <name> --leader {repo}/{path.name} removes one.")
     # The command that finishes a removal its reaper did not (said in the log and grove tickets).
     again = f"grove remove {repo} {path.name}" + (" --force" if a.force else "")
     plan = clear_holders(repo, path, a.close_holders, steps)
@@ -10144,7 +10178,9 @@ def board_trees(repos: list[str]) -> list[tuple[str, Path, str]]:
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as pool:
         lists = list(pool.map(open_worktrees, repos))
-    return [(r, p, b) for r, trees in zip(repos, lists) for p, b in trees]
+    # A helper is its leader's: no row of its own while the leader's worktree is there.
+    return [(r, p, b) for r, trees in zip(repos, lists) for p, b in trees
+            if not ((m := HELPER_RE.match(p.name)) and (repo_root(r) / m.group(1)).is_dir())]
 
 
 def herdr_state() -> tuple[list[dict] | None, list[dict] | None, str]:
@@ -10166,7 +10202,9 @@ def tree_herdr(repo: str, path: Path, spaces: list[dict] | None, panes: list[dic
     if panes is None:
         return "-", "-"
     own = [w for w in spaces if w.get("label") == herdr_label(repo, path.name)]
-    ps = panes_in(panes, path, own)
+    # A helper's state is its leader's only while it waits at a prompt: the user has to see that.
+    ps = [q for q in panes_in(panes, path, own)
+          if not helper_pane(q) or q.get("tab") == path.name or q.get("status") == "blocked"]
     own_ids = {w["workspace_id"] for w in own}
     places = [w["workspace_id"] for w in own] + sorted({f"{q['workspace']}/{q['tab']}" for q in ps if q["workspace_id"] not in own_ids})
     return ", ".join(places) or "-", agent_state(ps)
@@ -10178,7 +10216,7 @@ def tree_agents(repo: str, path: Path, spaces: list[dict] | None, panes: list[di
     if panes is None:
         return []
     own = [w for w in spaces or [] if w.get("label") == herdr_label(repo, path.name)]
-    ps = sorted((q for q in panes_in(panes, path, own) if q["agent"]),
+    ps = sorted((q for q in task_panes(panes_in(panes, path, own), path) if q["agent"]),
                 key=lambda q: AGENT_RANK.index(q["status"]) if q["status"] in AGENT_RANK else len(AGENT_RANK))
     return list(dict.fromkeys(q["agent"] for q in ps))
 
@@ -10952,6 +10990,8 @@ def cmd_board(a) -> None:
         key = keys.get((r, p))
         status, summary = status_of.get(key, ("?", "")) if key else ("-", "")
         label = tree_label(r, p, branch) + (" (removal pending)" if pending_job(r, p) else "")
+        if n := len(helpers_of(r, p, panes)):
+            label += f"  +{n} helper{'s' if n > 1 else ''}"
         rows.append([r, label, where, state, status,
                      summary if len(summary) <= 50 else summary[:47] + "..."])
     head = ["REPO", "WORKTREE", "HERDR", "AGENT", "TICKET / PR", "SUMMARY"]
@@ -10966,6 +11006,17 @@ def cmd_board(a) -> None:
         dim(f"No workspace or agent state ({no_herdr}).")
     if not hdr and any(k[0] == "jira" for k in keys.values()):
         dim(f"Jira status needs JIRA_EMAIL and JIRA_API_TOKEN: {JIRA_HINT}")
+
+
+def helpers_of(repo: str, path: Path, panes: list[dict] | None) -> list[dict]:
+    """The task's helpers (grove_helpers.board_list); none, and nothing read,
+    for a grove that never started one."""
+    if not (STATE_DIR / "helpers.json").exists():
+        return []
+    try:
+        return sibling_module("grove_helpers").board_list(grove_module(), repo, path.name, panes)
+    except Exception:  # noqa: BLE001 - a surprise in an optional part never stops the board
+        return []
 
 
 def device_rows(with_status: bool = True) -> list[dict]:
@@ -11137,11 +11188,11 @@ def queue_argv(a) -> list[str]:
 RAW_ARGV: list[str] = []  # the command line main() was given, for queue_argv
 
 
-def queue_add(a) -> dict:
+def queue_add(a, argv: list[str] | None = None, **more) -> dict:
     if state_newer(QUEUE_FILE):
         raise Fail(f"{QUEUE_FILE} was written by a newer grove: nothing was queued, and the file is left as it is.")
     q = queue_read()
-    item = {"id": q["next"], "argv": queue_argv(a), "at": int(time.time()), "machine": machine_name()}
+    item = {"id": q["next"], "argv": argv or queue_argv(a), "at": int(time.time()), "machine": machine_name(), **more}
     q["next"] += 1
     q["items"].append(item)
     queue_write(q)
@@ -11187,19 +11238,28 @@ def queue_start_next() -> str | None:
     waits, or no room). A start that fails stays listed with its error, and
     is not tried again until removed."""
     q = queue_read()
-    item = next((i for i in q["items"] if not i.get("error")), None)
-    if item is None:
+    # A waiting helper has a gate of its own (its task's limit), so one that
+    # cannot start yet does not hold up what was queued after it.
+    for item in [i for i in q["items"] if not i.get("error")]:
+        try:
+            if "helper" in item:
+                if not sibling_module("grove_helpers").start_queued(grove_module(), item):
+                    continue
+            else:
+                if not machine_load()["room"]:
+                    return None
+                a = parser().parse_args([*item["argv"], "--now"])
+                a.fn(a)
+            break
+        except Fail as e:
+            q = queue_read()
+            for i in q["items"]:
+                if i["id"] == item["id"]:
+                    i["error"] = str(e)
+            queue_write(q)
+            return f"#{item['id']} could not start: {e}"
+    else:
         return None
-    load = machine_load()
-    if not load["room"]:
-        return None
-    a = parser().parse_args([*item["argv"], "--now"])
-    try:
-        a.fn(a)
-    except Fail as e:
-        item["error"] = str(e)
-        queue_write(q)
-        return f"#{item['id']} could not start: {e}"
     q = queue_read()  # what the start itself changed
     q["items"] = [i for i in q["items"] if i["id"] != item["id"]]
     queue_write(q)
@@ -11216,6 +11276,11 @@ def machine_args(sp) -> None:
 def cmd_pins(a) -> None:
     """Pins, given names and use of the agents here (grove_pins)."""
     sibling_module("grove_pins").cmd_pins(grove_module(), a)
+
+
+def cmd_helper(a) -> None:
+    """grove helper: a task's agent starts, lists, stops and merges helpers (grove_helpers)."""
+    sibling_module("grove_helpers").cmd_helper(grove_module(), a)
 
 
 def cmd_load(a) -> None:
@@ -11264,7 +11329,7 @@ def cmd_queue(a) -> None:
                 ok(line)
             if not a.watch:
                 if line is None and any(not i.get("error") for i in queue_read()["items"]):
-                    note(f"No room here: {machine_load()['why'] or 'nothing to start'}.")
+                    note(f"No room here: {machine_load()['why'] or 'the task of each waiting helper is at its limit'}.")
                 if line is None or not queue_read()["items"]:
                     return
                 continue
@@ -13385,7 +13450,7 @@ def cmd_model(a) -> None:
     if scan is None:
         raise Fail(f"herdr could not say what runs in {path}.")
     spaces, panes = scan
-    claudes = [p for p in panes if p.get("agent") in AGENTS]
+    claudes = [p for p in task_panes(panes, path) if p.get("agent") in AGENTS]
     if not claudes:
         if spaces:
             raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
@@ -13436,7 +13501,7 @@ def tree_modes(repo: str, path: Path, spaces: list[dict] | None, panes: list[dic
     if panes is None:
         return []
     own = [w for w in spaces or [] if w.get("label") == herdr_label(repo, path.name)]
-    ps = sorted((q for q in panes_in(panes, path, own) if q["agent"]),
+    ps = sorted((q for q in task_panes(panes_in(panes, path, own), path) if q["agent"]),
                 key=lambda q: AGENT_RANK.index(q["status"]) if q["status"] in AGENT_RANK else len(AGENT_RANK))
     return [{"agent": q["agent"], "pane": q["pane_id"], **pane_mode(path, q, sessions)} for q in ps]
 
@@ -13466,7 +13531,7 @@ def cmd_mode(a) -> None:
     if scan is None:
         raise Fail(f"herdr could not say what runs in {path}.")
     spaces, panes = scan
-    agents = [p for p in panes if p.get("agent") in AGENTS]
+    agents = [p for p in task_panes(panes, path) if p.get("agent") in AGENTS]
     if not agents:
         if spaces:
             raise Fail(f"No agent in {path}'s herdr workspace {spaces[0]['workspace_id']}: close it (grove close {repo} {path.name}), "
@@ -13542,7 +13607,7 @@ def show_models() -> None:
     rows = []
     for r, p, _ in trees:
         own = [w for w in spaces or [] if w.get("label") == herdr_label(r, p.name)]
-        for q in panes_in(panes, p, own):
+        for q in task_panes(panes_in(panes, p, own), p):
             if q.get("agent") not in AGENTS:
                 continue
             found = sessions.read(q.get("session")) if q["agent"] == "claude" else None
@@ -13604,6 +13669,13 @@ def policy_fields(sets: list[str]) -> dict:
             if not v.strip().isdigit() or int(v) < 1:
                 raise Fail(f"--set {s}: autoReviewLightLines is a whole number of lines, 1 or more.")
             out[k] = int(v)
+        elif k == "maxHelpers":
+            if v.strip().lower() in ("", "none", "null"):
+                out[k] = None
+            elif v.strip().isdigit():
+                out[k] = int(v)
+            else:
+                raise Fail(f"--set {s}: maxHelpers is a whole number of helpers, 0 or more, or none.")
         elif k == "preFinish":
             out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
         elif k == "release":
@@ -13768,17 +13840,19 @@ def cmd_policy(a) -> None:
     rows = [policy(r) for r in repos]
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
     pres = any(p["preFinish"] for p in rows)
+    helps = any(p["maxHelpers"] is not None for p in rows)
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
     posts = any(p["autoReviewPost"] for p in rows)  # likewise
     tiers = any(p["autoReviewTiers"] for p in rows)  # likewise
     head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), *(["TIERS"] if tiers else []), "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else [])]
+            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else []), *(["MAXHELPERS"] if helps else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
              str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []),
              *([f"{str(p['autoReviewTiers']).lower()}/{p['autoReviewLightLines']}"] if tiers else []), p["ticketsFolder"] or "-",
-             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else [])] for p in rows]
+             *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else []),
+             *(["-" if p["maxHelpers"] is None else str(p["maxHelpers"])] if helps else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
@@ -15380,6 +15454,10 @@ def send_roots() -> list[Path]:
             ws = next((x.get("workspace_id") for x in snap.get("panes", []) if x.get("pane_id") == os.environ["HERDR_PANE_ID"]), None)
             label = next((w.get("label") for w in snap.get("workspaces", []) if w.get("workspace_id") == ws), None)
             mine = [p for r, p in trees if herdr_label(r, p.name) == label]
+            tab = next((x.get("tab_id") for x in snap.get("panes", []) if x.get("pane_id") == os.environ["HERDR_PANE_ID"]), None)
+            name = next((t.get("label") for t in snap.get("tabs", []) if tab and t.get("tab_id") == tab), "")
+            if mine and helper_folder(name):  # a helper's pane: its own worktree, never its leader's
+                mine = [p for p in [mine[0].parent / name] if p.is_dir()]
             if mine:
                 return mine
         except (HerdrError, KeyError, TypeError, ValueError):
@@ -15753,6 +15831,16 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", metavar="<text>", help="with name: the name to give; an empty one takes it away")
     sp.add_argument("--items", metavar="<json>", help="with import: a phone's pins and names, a JSON list of {pane, session, name, pinned}; grove's own win")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout")
+    sp = add("helper", cmd_helper, "helpers of the task you are on: agents doing part of its work, merged into its branch")
+    sp.add_argument("action", nargs="?", choices=("start", "list", "stop", "merge", "remove", "limit"), help="default: list")
+    sp.add_argument("name", nargs="?", help="the helper's name (start, stop, merge, remove); with limit: a number, or default")
+    sp.add_argument("--task", metavar="<text>", help="with start: its part of the work")
+    sp.add_argument("--task-file", metavar="<file>", help="with start: --task from a file (- for stdin)")
+    sp.add_argument("--model", metavar="<model>", help="with start: " + model_help)
+    sp.add_argument("--mode", metavar="<mode>", choices=MODES, help="with start: a permission mode no higher than the leader's; default: the leader's")
+    sp.add_argument("--leader", metavar="<repo>/<folder>", help="the task whose helpers; default: the worktree this runs in")
+    sp.add_argument("--json", action="store_true", help="with list: as one JSON document")
+    sp.add_argument("--force", action="store_true", help="with remove: remove it even with unmerged commits or uncommitted changes, discarding them")
     sp = add("load", cmd_load, "this machine's load (memory available, agents running, CPU) and whether it has room for one more")
     sp.add_argument("--json", action="store_true", help="as one JSON document on stdout, as board --json's \"load\"")
     sp = add("queue", cmd_queue, "the starts waiting for a machine with room: list, run [--watch], remove <id>, clear")
