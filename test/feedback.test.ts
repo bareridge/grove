@@ -1,11 +1,13 @@
 // The feedback extension: what a client may name, how grove is asked, and one request filed once.
 // grove is a stand-in here (tests/test_feedback.py covers `grove feedback` itself); nothing reaches GitHub.
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { feedback, feedbackConfigFromEnv, uploaded } from "../bridge/feedback";
+import { feedback, feedbackConfigFromEnv, intoWsl, uploaded } from "../bridge/feedback";
 import { startBridge } from "../bridge/server";
 import { startFakeHerdr, type FakeHerdr } from "./fake-herdr";
 import { GROVE_DOC } from "./grove-fixture";
@@ -99,6 +101,16 @@ describe("feedback", () => {
     expect(await ask(report(4))).toEqual({ t: "feedback.sent", id: 4, request: "request-4", ...refusal });
   });
 
+  test("a slow check says nothing was sent; a slow send may have filed it, whatever its text says", async () => {
+    answer = async () => {
+      throw Object.assign(new Error("Command failed: grove feedback -- unrecognized arguments"), { killed: true, signal: "SIGTERM" });
+    };
+    const check = await ask({ t: "feedback.check", id: 20 });
+    expect(check).toMatchObject({ ready: false, reason: "failed" });
+    expect(check.message).toContain("Nothing was sent");
+    expect(await ask(report(21, { text: "unrecognized arguments" }))).toMatchObject({ ok: false, reason: "unknown" });
+  });
+
   test("the same request while it runs files once", async () => {
     let done!: (s: string) => void;
     answer = () => new Promise((r) => (done = r));
@@ -126,6 +138,41 @@ describe("feedback", () => {
       const link = join(uploads, "link.png");
       symlinkSync(outside, link);
       expect(await uploaded(uploads, link)).toBeNull();
+    }
+  });
+});
+
+/** wsl.exe stood in for: what it was run with, what it was fed, and how it ends. */
+function fakeWsl(code: number, out: string) {
+  const runs: { args: string[]; fed: Buffer[] }[] = [];
+  const run = ((_cmd: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+    const fed: Buffer[] = [];
+    child.stdin.on("data", (d) => fed.push(d));
+    child.stdin.on("end", () => {
+      child.stdout.end(out);
+      child.stdout.on("end", () => child.emit("close", code));
+    });
+    runs.push({ args, fed });
+    return child;
+  }) as any;
+  return { runs, run };
+}
+
+describe("feedback: a picture into WSL", () => {
+  test("the bytes are piped into a folder of their own, which remove() deletes", async () => {
+    const { runs, run } = fakeWsl(0, "/tmp/tmp.abc/picture\n");
+    const copy = await intoWsl("Ubuntu", new TextEncoder().encode("png bytes"), run);
+    expect(copy.path).toBe("/tmp/tmp.abc/picture");
+    expect(runs[0]!.args.slice(0, 5)).toEqual(["-d", "Ubuntu", "-e", "sh", "-c"]);
+    expect(String(Buffer.concat(runs[0]!.fed))).toBe("png bytes");
+    copy.remove();
+    expect(runs[1]!.args.slice(-2)).toEqual(["sh", "/tmp/tmp.abc"]);
+  });
+
+  test("a copy that fails is an error", async () => {
+    for (const [code, out] of [[1, "/tmp/tmp.abc/picture"], [0, ""]] as const) {
+      await expect(intoWsl("", new Uint8Array(1), fakeWsl(code, out).run)).rejects.toThrow("WSL");
     }
   });
 });

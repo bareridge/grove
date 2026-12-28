@@ -7,6 +7,7 @@ from fake_board import fake_board_world
 from test_board import fakes, grove_mod  # noqa: F401 (fixtures)
 from test_tui_actions import drive, pick, write
 
+import grove_feedback as gf
 import grove_tui
 
 TOO_OLD = "This gh is too old to send pictures"
@@ -53,6 +54,33 @@ def test_a_yes_files_it(sb, grove_mod, fakes, monkeypatch):  # noqa: F811
     ran = drive(grove_mod, [steps("", "y")])
     assert ran.argv == [["feedback", "--bug", "--app", "--dry-run", "--", "--it broke"],
                         ["feedback", "--bug", "--app", "--yes", "--", "--it broke"]]
+
+
+def said(sb, grove_mod, fakes, monkeypatch, code, out):
+    """What the TUI says when the filing (not the dry run) ends with code and out."""
+    fake_board_world(sb, grove_mod, fakes, monkeypatch)
+    notes = []
+
+    async def go(app, pilot):
+        run, notify = app.run_blocking, app.notify
+        app.run_blocking = lambda argv, title: (code, out) if "--yes" in argv else run(argv, title)
+        app.notify = lambda message, **kw: (notes.append((message, kw.get("severity"))), notify(message, **kw))
+        await steps("", "y")(app, pilot)
+        await until(pilot, lambda: notes, "the notice")
+
+    drive(grove_mod, [go])
+    return notes[-1]
+
+
+def test_a_partial_upload_is_said_in_the_notice(sb, grove_mod, fakes, monkeypatch):  # noqa: F811
+    url = "Filed: https://github.com/bareridge/grove/issues/7"
+    message, severity = said(sb, grove_mod, fakes, monkeypatch, 0, f"{gf.PARTIAL} [x] failed\n{url}\n")
+    assert message.startswith(gf.PARTIAL) and message.endswith(url) and severity == "warning"
+
+
+def test_an_unknown_outcome_is_not_called_not_sent(sb, grove_mod, fakes, monkeypatch):  # noqa: F811
+    message, _ = said(sb, grove_mod, fakes, monkeypatch, 1, f"gh did not answer in time. {gf.MAYBE}\n")
+    assert message.startswith("Maybe sent: ")
 
 
 def test_the_classic_board_is_as_it_was():

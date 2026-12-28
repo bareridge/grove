@@ -40,8 +40,8 @@ if args[:2] == ["issue", "create"]:
     (out / "args.json").write_text(json.dumps(args), encoding="utf-8")
     repo = args[args.index("-R") + 1].replace("github.com/", "")
     if how.get("create") == "fail":
-        print("HTTP 502: something broke", file=sys.stderr)
-        sys.exit(1)
+        print(how.get("says", "HTTP 422: Validation Failed"), file=sys.stderr)
+        sys.exit(how.get("code", 1))
     print(f"https://github.com/{repo}/issues/{n + 7}")
     if how.get("create") == "partial":
         print("failed to upload screenshot-2.png", file=sys.stderr)
@@ -204,13 +204,71 @@ def test_the_same_request_is_filed_once(fb):
 def test_a_failed_try_can_be_sent_again_and_a_cut_short_one_cannot(fb):
     fb.how(create="fail")
     doc = fb.json("--yes", "--request", "req-0000-0002", "x", ok=False)
-    assert doc["reason"] == "failed" and "502" in doc["message"]
+    assert doc["reason"] == "failed" and "422" in doc["message"]
     fb.how()
     assert fb.json("--yes", "--request", "req-0000-0002", "x")["ok"]
     record = fb.sb.home / ".grove" / "feedback" / "req-0000-0003.json"
     record.write_text(json.dumps({"at": 0}), encoding="utf-8")
     assert fb.json("--yes", "--request", "req-0000-0003", "x", ok=False)["reason"] == "unknown"
     assert len(fb.sent()) == 2
+
+
+@pytest.mark.parametrize("says", [
+    "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+    'Post "https://api.github.com/graphql": read: connection reset by peer',
+    "error connecting to api.github.com",
+    "HTTP 408: Request Timeout",
+    "GraphQL: Something went wrong while executing your query.",
+    "unexpected EOF",
+    "",
+], ids=["502", "reset", "offline", "408", "graphql-broke", "eof", "silent"])
+def test_a_failure_that_may_have_filed_it_is_never_sent_twice(fb, says):
+    fb.how(create="fail", says=says)
+    doc = fb.json("--yes", "--request", "req-0000-0004", "x", ok=False)
+    assert doc["reason"] == "unknown" and gf.MAYBE in doc["message"]
+    fb.how()
+    assert fb.json("--yes", "--request", "req-0000-0004", "x", ok=False)["reason"] == "unknown"
+    assert len(fb.sent()) == 1
+
+
+@pytest.mark.parametrize("says,code", [
+    ("HTTP 403: API rate limit exceeded", 1),
+    ("GraphQL: was submitted too quickly (createIssue)", 1),
+    ("the 'bareridge/grove' repository has disabled issues", 1),
+    ("To get started, please run: gh auth login", 4),
+], ids=["403", "graphql", "disabled", "auth"])
+def test_a_refusal_can_be_sent_again(fb, says, code):
+    fb.how(create="fail", says=says, code=code)
+    assert fb.json("--yes", "--request", "req-0000-0005", "x", ok=False)["reason"] == "failed"
+    fb.how()
+    assert fb.json("--yes", "--request", "req-0000-0005", "x")["ok"]
+
+
+@pytest.mark.parametrize("where", ["gh", "cleanup"])
+def test_an_interrupt_once_gh_has_started_keeps_the_request(fb, monkeypatch, where):
+    real = gf.gh_run
+
+    def gh_run(g, args, **kw):
+        if args[:2] == ["issue", "create"] and "--help" not in args:
+            if where == "gh":
+                raise KeyboardInterrupt
+        return real(g, args, **kw)
+
+    def rmtree(*a, **kw):
+        raise KeyboardInterrupt
+
+    g = module(fb, monkeypatch)
+    monkeypatch.setattr(gf, "gh_run", gh_run)
+    if where == "cleanup":
+        monkeypatch.setattr(gf.shutil, "rmtree", rmtree)
+    report = gf.build(g, "x", "", "", "grove", [])
+    with pytest.raises(gf.Problem if where == "gh" else KeyboardInterrupt) as e:
+        gf.send(g, report, "req-0000-0006")
+    if where == "gh":
+        assert e.value.reason == "unknown"
+    with pytest.raises(gf.Problem) as again:
+        gf.claim(g, "req-0000-0006")
+    assert again.value.reason == "unknown"
 
 
 def test_some_pictures_failing_is_said_with_the_url(fb):
@@ -242,9 +300,8 @@ def test_check_says_whether_and_where(fb):
 
 # --- at a terminal ----------------------------------------------------------------
 
-def at_terminal(fb, monkeypatch, answers, **flags):
-    """main() with a person answering, in process, grove's module being the sandbox's."""
-    import argparse
+def module(fb, monkeypatch):
+    """grove's module, the sandbox's, loaded in this process with the sandbox's environment."""
     import importlib.util
     for k, v in fb.sb.env.items():
         monkeypatch.setenv(k, v)
@@ -252,6 +309,13 @@ def at_terminal(fb, monkeypatch, answers, **flags):
     g = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, g)
     spec.loader.exec_module(g)
+    return g
+
+
+def at_terminal(fb, monkeypatch, answers, **flags):
+    """main() with a person answering, in process."""
+    import argparse
+    g = module(fb, monkeypatch)
     a = argparse.Namespace(text=[], title=None, bug=False, idea=False, app=False, screenshot=None, text_only=False,
                            dry_run=False, yes=False, check=False, json=False, request=None)
     vars(a).update(flags)

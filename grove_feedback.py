@@ -14,7 +14,8 @@ camera, comments and anything appended are left behind) under a neutral name; th
 original is only read. It is filed with the person's own `gh`.
 
 With --request <id> the same report sent twice is filed once: grove records the id
-before it calls gh, under ~/.grove/feedback/.
+before it calls gh, under ~/.grove/feedback/. Once `gh issue create` has started, only
+GitHub refusing it counts as "nothing was filed"; anything else is "unknown".
 """
 from __future__ import annotations
 
@@ -43,6 +44,12 @@ BUSY_SECONDS = GH_TIMEOUT + 60
 KEEP_REQUESTS = 30 * 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 TOO_OLD = "This gh is too old to send pictures (no `gh issue create --attach`): update GitHub CLI, or send only the text (--text-only)."
+PARTIAL = "The issue was made, but not every picture was uploaded: check it and add the missing ones there."
+MAYBE = "The issue may or may not have been made. Look in the repository's issues before sending it again."
+# How `gh issue create` says GitHub made nothing. A dropped connection, a 5xx or anything
+# not known to be a refusal may have come after the issue was made.
+REFUSED = re.compile(r"\bHTTP (?!408|499)4\d\d\b|\bGraphQL: (?!Something went wrong|.*(?:timeout|timed out))"
+                     r"|\bhas disabled issues\b|^unknown (?:shorthand )?flag|\bgh auth login\b", re.I | re.M)
 NO_GH = "GitHub CLI (gh) isn't installed or isn't on PATH: install it from https://cli.github.com, then `gh auth login`."
 
 
@@ -364,8 +371,8 @@ def keep(g, request: str, doc: dict | None) -> None:
         pass
 
 
-def file_issue(g, report: dict) -> tuple[dict | None, bool, str]:
-    """(result, may_exist, why). The copies live in a folder of their own, so gh
+def file_issue(g, report: dict, started: list) -> tuple[dict | None, bool, str]:
+    """(result, may_exist, why); started gets an entry once `gh issue create` runs. The copies live in a folder of their own, so gh
     is given neutral names and nothing else is in reach of a reference."""
     title = report["title"]
     gh = g.gh_exe() or ""
@@ -379,20 +386,29 @@ def file_issue(g, report: dict) -> tuple[dict | None, bool, str]:
             Path(folder, p["name"]).write_bytes(p["data"])
             args += ["--attach", f"./{p['name']}#{p['alt']}"]
         try:
+            started.append(True)
             r = gh_run(g, args, timeout=GH_TIMEOUT, cwd=folder)
         except subprocess.TimeoutExpired:
-            return None, True, "gh did not answer in time: the issue may or may not have been made. Look before sending it again."
-        except OSError as e:
+            return None, True, f"gh did not answer in time. {MAYBE}"
+        except KeyboardInterrupt:
+            return None, True, f"Interrupted while gh was filing it. {MAYBE}"
+        except (OSError, Problem) as e:  # gh never started
+            started.clear()
+            if isinstance(e, Problem):
+                raise
             return None, False, f"gh could not be run ({e.strerror or e})."
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     urls = re.findall(rf"https://github\.com/{re.escape(report['repo'])}/issues/\d+", r.stdout or "")
     if not urls:
-        return None, False, last_line(g, r.stderr) or f"gh exit {r.returncode}"
+        why = last_line(g, r.stderr) or f"gh exit {r.returncode}"
+        # 4: gh's own "log in first"; below 0: killed by a signal, whatever it had said.
+        if r.returncode == 4 or (r.returncode > 0 and REFUSED.search(r.stderr or "")):
+            return None, False, why
+        return None, True, f"gh did not say what became of it ({why}). {MAYBE}"
     result = {"target": report["target"], "repo": report["repo"], "url": urls[-1], "pictures": len(report["pictures"])}
     if r.returncode:
-        result["warning"] = ("The issue was made, but not every picture was uploaded: check it and add the missing ones there. "
-                             + last_line(g, r.stderr)).strip()
+        result["warning"] = f"{PARTIAL} {last_line(g, r.stderr)}".strip()
     return result, False, ""
 
 
@@ -402,14 +418,15 @@ def send(g, report: dict, request: str = "") -> dict:
         done = claim(g, request)
         if done:
             return done
+    started: list = []
     try:
         state = gh_ready(g)
         if report["pictures"] and not state["attach"]:
             raise Problem("gh-too-old", TOO_OLD)
-        result, may_exist, why = file_issue(g, report)
+        result, may_exist, why = file_issue(g, report, started)
     except BaseException:
         if request:
-            keep(g, request, None)
+            keep(g, request, {} if started else None)
         raise
     if request:
         keep(g, request, result if result else {} if may_exist else None)
@@ -601,5 +618,11 @@ async def tui_flow(app, tui) -> None:
     code, out = await run(["--yes"], "grove feedback")
     if code and pictures and TOO_OLD in out and await app.ask(tui.Confirm("Send only the text?", [TOO_OLD], yes="Send the text")):
         code, out = await run(["--yes", "--text-only"], "grove feedback --text-only")
-    app.notify(tui.last_line(out) if code == 0 else f"Not sent: {tui.last_line(out)}",
-                  severity="information" if code == 0 else "error", timeout=20)
+    plain = out.replace("[", "(")  # gh's words are not the notice's markup
+    if code:
+        said = f"{'Maybe sent' if MAYBE in out else 'Not sent'}: {tui.last_line(plain)}"
+        app.notify(said, severity="error", timeout=20)
+    elif PARTIAL in out:  # the warning, then the URL
+        app.notify(plain[plain.index(PARTIAL):].strip(), severity="warning", timeout=60)
+    else:
+        app.notify(tui.last_line(plain), timeout=20)

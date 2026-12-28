@@ -16,6 +16,10 @@ const MAX_TEXT = 16_000;
 const REQUEST = /^[A-Za-z0-9_-]{8,64}$/;
 /** gh uploading pictures on a slow line: longer than grove's own wait for gh (180 s). */
 const SEND_MS = 5 * 60_000;
+/** `--check` runs gh twice, 30 s each at most: longer than the bridge's usual wait for grove. */
+const CHECK_MS = 90_000;
+const CHECK_LATE = { reason: "failed", message: "grove did not answer in time. Nothing was sent: try again." };
+const SEND_LATE = { reason: "unknown", message: "grove did not answer in time: the report may or may not have been filed. Look before sending it again." };
 const OLD_GROVE = "This grove has no feedback command yet: update grove.";
 
 export interface FeedbackConfig {
@@ -92,17 +96,18 @@ export function feedback(cfg: FeedbackConfig = {}) {
       return all.find((e) => e.spec.wsl === null) ?? all[0];
     };
 
-    const run = async (entry: (typeof host.groves.entries)[number], args: string[], timeoutMs?: number): Promise<Ran> => {
+    const run = async (entry: (typeof host.groves.entries)[number], args: string[], timeoutMs: number, late: typeof SEND_LATE): Promise<Ran> => {
       try {
-        const out = await entry.run(args, timeoutMs ? { timeoutMs } : undefined);
+        const out = await entry.run(args, { timeoutMs });
         const doc = readDoc(out);
         return doc ? { doc } : { doc: null, reason: "failed", message: "grove feedback didn't answer JSON." };
       } catch (e: any) {
         const doc = readDoc(e?.stdout);
         if (doc) return { doc };
+        // Before anything reads the error: its message quotes the command, the user's text with it.
+        if (e?.killed || e?.signal) return { doc: null, ...late };
         const why = String(e?.stderr || e?.message || e);
         if (/invalid choice|unrecognized arguments/i.test(why)) return { doc: null, reason: "old-grove", message: OLD_GROVE };
-        if (e?.killed) return { doc: null, reason: "unknown", message: "grove did not answer in time: the report may or may not have been filed. Look before sending it again." };
         const line = why.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.trim()).filter((l) => l && !/^Command failed:/.test(l)).pop();
         return { doc: null, reason: "failed", message: (line || "grove failed").slice(0, 300) };
       }
@@ -112,7 +117,7 @@ export function feedback(cfg: FeedbackConfig = {}) {
       const entry = entryFor(m.grove);
       const answer = (body: Record<string, unknown>) => conn.send({ t: "feedback.status", id: m.id, ...body });
       if (!entry) return answer({ ready: false, attach: false, reason: "bad-input", message: "That grove isn't one this bridge serves." });
-      const r = await run(entry, ["feedback", "--check", "--json"]);
+      const r = await run(entry, ["feedback", "--check", "--json"], CHECK_MS, CHECK_LATE);
       if (!r.doc) return answer({ grove: entry.spec.id, ready: false, attach: false, reason: r.reason, message: r.message });
       const { version: _v, ok: _ok, ...doc } = r.doc;
       answer({ grove: entry.spec.id, ...doc });
@@ -156,7 +161,7 @@ export function feedback(cfg: FeedbackConfig = {}) {
             built.args.push(`--screenshot=${copy.path}`);
           }
         }
-        const r = await run(entry, [...built.args, "--", m.text], SEND_MS);
+        const r = await run(entry, [...built.args, "--", m.text], SEND_MS, SEND_LATE);
         if (!r.doc) return failed(r.reason!, r.message!);
         const { version: _v, ...doc } = r.doc;
         if (doc.ok) host.log(`feedback: ${user}: ${doc.duplicate ? "already filed" : "filed"} ${doc.url}`);

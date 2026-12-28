@@ -1634,6 +1634,8 @@ The answer to `feedback.check`. Nothing is created or uploaded by asking.
 | `footer` | `string?` | What the grove appends to the text, after a `---` line (plus `- Kind: bug` or `- Kind: idea` when `kind` is sent) |
 | `limits` | `object?` | `pictures` (count), `pictureBytes`, `title`, `text` (characters) |
 
+The bridge gives grove 90 s to answer; after that it is `failed` (nothing is sent by asking).
+
 `repos`, `footer` and `limits` come from grove: they are missing when it couldn't be asked (`old-grove`, `failed`, `unknown`, `bad-input`).
 
 ```json
@@ -1674,6 +1676,8 @@ The answer to `feedback.send`. It can take minutes: pictures are uploaded. Keep 
 | `duplicate` | `boolean?` | This `request` had been filed already: `url` is that issue |
 | `reason` | `string?` | When not `ok`: `bad-input`, `bad-picture`, `no-gh`, `no-login`, `gh-too-old`, `old-grove`, `failed` (nothing was filed: it can be sent again, with the same `request`), `in-progress` (ask again in a moment), `unknown` (it **may** have been filed: tell the user to look in the repository's issues; only a new `request` sends it again) |
 | `message` | `string?` | The same as a line to show |
+
+Once `gh issue create` has started, a failure is `failed` only when GitHub refused the report (a 4xx, not logged in). A connection error, a 5xx, a timeout, an interrupt or an error grove doesn't know is `unknown`, and the same `request` keeps answering `unknown`.
 
 ```json
 {"t":"feedback.sent","id":"f2","request":"3b1f6f2e-8d0a-4c57-9a57-2f1d9d3c4e10","ok":true,"target":"app","repo":"bareridge/grove-mobile","url":"https://github.com/bareridge/grove-mobile/issues/1","pictures":1}
