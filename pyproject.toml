@@ -40,3 +40,7 @@ testpaths = ["tests"]
 # launches are the cost": past that, more workers are slower). -n 0 runs them
 # in turn; --lf reruns the last failures; one file or -k <name> for an area.
 addopts = "-n auto"
+# Each test builds repos under tmp_path, gigabytes for a full run, and /tmp is
+# often in memory: keep only failed tests' folders, from one run.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = "1"
