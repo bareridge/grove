@@ -52,7 +52,7 @@ describe("the address a phone pairs with", () => {
 
   test("a window too narrow for the code gets the address and a word why", async () => {
     const env = { GM_PUBLIC_URL: "https://box.tail1234.ts.net" };
-    const narrow = await (await pairing(7341, env, undefined, { columns: 20 })).text;
+    const narrow = (await pairing(7341, env, undefined, { columns: 20 })).text;
     expect(narrow).toContain("https://box.tail1234.ts.net");
     expect(narrow).toContain("too narrow");
     expect(narrow).not.toContain("█");
@@ -90,5 +90,12 @@ describe("the address a phone pairs with", () => {
     expect(exit("--grove")).toBe(3);
     expect(exit()).toBe(0);
   });
-});
 
+  test("a bridge served by a foreground tailscale serve keeps its 443 address", async () => {
+    const web = { "box.tail1234.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:7341" } } } };
+    const t = tailscale({ "serve status --json": JSON.stringify({ Foreground: { s1: { TCP: { "443": { HTTPS: true } }, Web: web } } }), "status --json": JSON.stringify({ Self: { DNSName: "box.tail1234.ts.net." } }) });
+    const { text } = await pairing(7341, {}, t, {});
+    expect(text).toContain("type https://box.tail1234.ts.net\n");
+    expect(text).not.toContain("tailscale serve");
+  });
+});

@@ -33,15 +33,16 @@ export async function bridgeAddress(port: number, env: Record<string, string | u
   let taken = false;
   try {
     const serve = JSON.parse(await tailscale(["serve", "status", "--json"]));
-    for (const [hostport, site] of Object.entries<any>(serve?.Web ?? {})) {
+    // A `tailscale serve` left running in a terminal is listed under Foreground; only grove bridge pair looks there.
+    const serves: any[] = keep443 ? [serve, ...Object.values<any>(serve?.Foreground ?? {})] : [serve];
+    for (const [hostport, site] of serves.flatMap((s) => Object.entries<any>(s?.Web ?? {}))) {
       const handlers = Object.values<any>(site?.Handlers ?? {});
       if (handlers.some((h) => typeof h?.Proxy === "string" && new RegExp(`:${port}(/|$)`).test(h.Proxy))) {
         const i = hostport.lastIndexOf(":");
         return { url: httpsAddress(hostport.slice(0, i), hostport.slice(i + 1)), serving: true };
       }
     }
-    // A `tailscale serve` left running in a terminal is listed under Foreground.
-    taken = keep443 && [serve, ...Object.values<any>(serve?.Foreground ?? {})].some((s) => s?.TCP?.["443"] || Object.keys(s?.Web ?? {}).some((h) => h.endsWith(":443")));
+    taken = keep443 && serves.some((s) => s?.TCP?.["443"] || Object.keys(s?.Web ?? {}).some((h) => h.endsWith(":443")));
   } catch {
     // No tailscale, or serve not set up: fall through to the machine's own name.
   }
