@@ -149,6 +149,8 @@ The session view. Sent first on every new connection, again each time herdr's se
 
 Reads every herdr now. Answered with `session` (with `version`). No fields.
 
+A grove [helper](../README.md#grove-helper)'s pane (in a tab labelled `helper-<leader>.<name>`) is left out of `panes` while it works or is idle: it reports to its task's agent, not to the user. One waiting at a prompt (`blocked`) is listed, since only the user can answer it.
+
 ## The live pane view
 
 A pane's screen, streamed from `herdr terminal session observe`. Observing is read-only: it never resizes the desktop's pane or types into it.

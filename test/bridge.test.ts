@@ -60,6 +60,21 @@ describe("session view", () => {
   });
 });
 
+describe("helper panes", () => {
+  test("are left out while they work, and listed while they wait at a prompt", () => {
+    const snap = snapshotFor([
+      { pane_id: "w1:p1", terminal_id: "t1", workspace_id: "w1", tab_id: "w1:t1", focused: true, agent: "claude", agent_status: "working" },
+      { pane_id: "w1:p2", terminal_id: "t2", workspace_id: "w1", tab_id: "w1:t2", focused: false, agent: "claude", agent_status: "idle" },
+      { pane_id: "w1:p3", terminal_id: "t3", workspace_id: "w1", tab_id: "w1:t3", focused: false, agent: "claude", agent_status: "blocked" },
+    ]) as any;
+    snap.tabs.push(
+      { tab_id: "w1:t2", workspace_id: "w1", number: 2, label: "helper-PROJ-1-Task.one", agent_status: "idle" },
+      { tab_id: "w1:t3", workspace_id: "w1", number: 3, label: "helper-PROJ-1-Task.two", agent_status: "blocked" },
+    );
+    expect(toView(snap).panes.map((p) => p.pane_id).sort()).toEqual(["w1:p1", "w1:p3"]);
+  });
+});
+
 describe("keys and auth", () => {
   test("key allowlist", () => {
     for (const k of ["enter", "esc", "shift+tab", "ctrl+c", "up", "y", "1", "f5"]) expect(validKey(k)).toBe(true);
