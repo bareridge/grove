@@ -9591,14 +9591,37 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
         step("outside fork: a read-only review (nothing of the PR is installed, built or run here)")
     verdict = None
 
+    spare = None  # takes over at a usage limit or a sign-out (GH-247): never on a fork or a light review, which it cannot be held to
+    if not fork and mode == "full":
+        spare, why_not = gr.fallback_command(os.environ.get(gr.FALLBACK_ENV) or str((config_data() or {}).get(gr.FALLBACK_KEY) or ""),
+                                             posix=os.name != "nt")
+        if why_not:
+            warn(why_not)
+    limits = sibling_module("grove_limits")
+    down = []  # (agent, why, reset, its line) of each that cannot work now
+    by = ""
+
+    class Down(Exception):
+        pass
+
     def ask(prompt: str, kind: str):
-        r = subprocess.run(agent, cwd=path, input=prompt, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, encoding="utf-8", errors="replace")
+        name = "agy" if by else Path(agent[0]).stem
+        if by:
+            r = gr.agy_review(spare, path, prompt, diff, REVIEW_DIR / "fallback")
+        else:
+            r = subprocess.run(agent, cwd=path, input=prompt, env=gr.agent_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", errors="replace")
         raw = bot_review_save_raw(where, n, head, r.stdout or "", kind)  # saved before anything else, also from a failed agent
         if r.returncode:
-            raise Fail(f"The review agent failed (exit {r.returncode}): {(r.stderr or '').strip()[-300:]} Its output is saved in {raw}.")
+            cannot = limits.reply_unavailable(f"{r.stderr or ''}\n{r.stdout or ''}", "agy" if by else None)
+            if cannot:
+                down.append((name, *cannot))
+                raise Down()
+            raise Fail(f"The review agent{' (agy, the fallback)' if by else ''} failed (exit {r.returncode}): "
+                       f"{gr.failure_reason(r.stdout, r.stderr)} Its output is saved in {raw}.")
         return r.stdout, raw
-    try:
+
+    def review_once():
         reply, raw = ask(brief, "reply")
         try:
             parsed = gr.parse_review(reply, head, expected, unknown_earlier)
@@ -9616,10 +9639,31 @@ def review_pr(a, gr, poster, triage_key: str = "") -> None:
             except ValueError as e2:
                 print(reply2 or reply)
                 raise Fail(f"The agent's reply is still not a review ({e2}); nothing is posted. What came back is printed above and saved in {raw} and {raw2}.")
+        return parsed
+
+    try:
+        try:
+            parsed = review_once()
+        except Down:
+            if spare:
+                by = "agy"
+                warn(f"{down[0][0]} is {down[0][1]} ({down[0][3][:160]}): agy takes over, read-only, with the same brief.")
+                try:
+                    parsed = review_once()
+                except Down:
+                    parsed = None
+            else:
+                parsed = None
+            if parsed is None:
+                resets = [r for _, _, r, _ in down if r]
+                when = f"after {time.strftime('%Y-%m-%d %H:%M', time.localtime(min(resets)))}" if resets else "later"
+                said = "; ".join(f"{who} is {why}: {line[:120]}" for who, why, _, line in down)
+                # the schedule reads the mark at the end of this line and runs the review again then
+                raise Fail(f"PR #{n} is not reviewed, try again {when}. {said} [retry-at:{int(min(resets)) if resets else 'later'}]")
         verdict = parsed["verdict"]
     finally:
         gr.shadow_record(REVIEW_DIR / "shadow.jsonl", a.repo, int(n), head, decision, verdict, tri["scores"], mode=mode)  # one row per review
-    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", mode=mode, fixed=parsed.get("earlier"))
+    body = gr.format_review(parsed, head, triage_text if tri["ok"] else "", mode=mode, fixed=parsed.get("earlier"), by=by)
     print(body)
     if not a.post:
         dim("  dry run: nothing was posted (--post posts it as a review comment).")

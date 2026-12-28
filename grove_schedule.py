@@ -69,6 +69,8 @@ START_STEPS = ("quick", "ticket", "review", "nudge", "review-bot")
 STEP_KINDS = (*START_STEPS, "wait-pr", "ask")
 ON_KINDS = ("review-requested", "issue-labeled", "pr-checks-failed", "pr-head", "console")
 SEEN_KEEP = 500                                                    # heads the pr-head watcher remembers, at most
+REVIEW_RETRY_LATER = 3600                                          # a review no agent could do, when none names a reset time
+RETRY_AT = re.compile(r"\[retry-at:(\d{1,12}|later)\]$")           # the mark grove review ends such a failure with
 REVIEW_WAIT_LIMIT = 86400                                          # a review-bot step that cannot see its PR that long fails
 REVIEW_BASES = ("main", "edge")                                    # the branches whose PRs the review bot watches
 FINAL = ("done", "failed", "declined")
@@ -427,6 +429,14 @@ def advance(g, run: dict, now: float) -> bool:
                     if run.get("note") != f"waiting for room: {why}":
                         run["note"], changed = f"waiting for room: {why}", True
                     return changed
+            if do == "review-bot" and st.get("after"):  # waiting out a usage limit
+                if now < st["after"]:
+                    return changed
+                if newer_review(g, run):
+                    st.update(status="skipped", result="a later run reviews this head")
+                    run.pop("note", None)
+                    changed = True
+                    continue
             if do == "review-bot" and run["ctx"].get("sha"):
                 verdict, why = bot_head(g, run["ctx"])
                 if verdict == "stale":  # pushed since: that head fires its own run once its CI is done
@@ -458,6 +468,13 @@ def advance(g, run: dict, now: float) -> bool:
             st.update(status="done" if code == 0 else "failed",
                       result=("queued: " if queued else "") + (seen + "; " if seen else "") + last_line(out)[:300])
             run.pop("note", None)
+            mark = RETRY_AT.search(last_line(out)) if do == "review-bot" and code else None
+            if mark and not st.get("after"):  # once per head; a newer head is its own run, and this one is then stale
+                after = now + REVIEW_RETRY_LATER if mark[1] == "later" else max(int(mark[1]), now) + 60
+                st.pop("at", None)
+                st.update(status="waiting", after=int(after))
+                run["note"] = f"waiting: no review agent can work, tried again {time.strftime('%Y-%m-%d %H:%M', time.localtime(after))}"
+                return True
             if code:
                 run.update(status="failed", result=f"{do}: {st['result']}")
                 return True
@@ -489,6 +506,14 @@ def advance(g, run: dict, now: float) -> bool:
         run.pop("note", None)
         return True
     return changed
+
+
+def newer_review(g, run: dict) -> bool:
+    """A later run of the review bot for the same PR head (the full-review label, checks passing): it does the review."""
+    key = [run["ctx"].get(k) for k in ("repo", "number", "sha")]
+    return any(r["id"] > run["id"] and [r.get("ctx", {}).get(k) for k in ("repo", "number", "sha")] == key
+               and any(x["do"] == "review-bot" for x in r.get("steps", [])) and r.get("status") != "failed"
+               for r in runs_read(g)["runs"])
 
 
 def persist(g, run: dict) -> None:
