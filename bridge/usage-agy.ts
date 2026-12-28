@@ -221,8 +221,9 @@ export function readAgyConversation(path: string, cache?: AgyCache): { cwd?: str
     let gens = new Map<number, Gen>();
     let lastGen = -1;
     try {
-      lastGen = lastRow(db, "gen_metadata");
+      const last = lastRow(db, "gen_metadata");
       gens = reread(known?.gens, db, "SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx", known ? Math.max(0, Math.min(known.lastGen, lastGen) - RECENT_ROWS) : 0, genModel);
+      lastGen = last; // only once they were read: else the next read starts at the beginning
     } catch {}
     const modelOf = models(gens.values());
     return {

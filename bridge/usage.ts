@@ -379,9 +379,12 @@ export class Usage {
       this.add(part, -1);
       this.add({ ...part, account }, 1);
     }
-    // The last response may be on another account (a copied transcript), or still the agent's own.
-    const now = state.last && moved.get(state.last.id);
-    if (now) state.last!.account = now;
+    // A file whose last response moved says so, in this folder or another (a copied transcript);
+    // one that didn't move stays where it was.
+    for (const { last } of this.files.values()) {
+      const to = last && moved.get(last.id);
+      if (to) last!.account = to;
+    }
   }
 
   private async scanClaude(accounts: AccountFolders | undefined) {
@@ -416,7 +419,11 @@ export class Usage {
         found.add(f.path);
         const read = this.agyReads.get(f.path);
         const due = !!read && this.now() - read.fullAt >= AGY_FULL_EVERY_MS;
-        if ((this.agyDbs.get(f.path) === f.sig && !(due && read.partial)) || this.tooOld(dayOf(f.mtime))) continue;
+        if ((this.agyDbs.get(f.path) === f.sig && !(due && read.partial)) || this.tooOld(dayOf(f.mtime))) {
+          // Its next read is a full one anyway, so what was parsed needn't be kept.
+          if (due && !read.partial) this.agyReads.delete(f.path);
+          continue;
+        }
         // Let what else the bridge is doing run: the first read goes through every conversation.
         await new Promise((r) => setImmediate(r));
         const conversation = readAgyConversation(f.path, due ? undefined : read?.cache);

@@ -246,10 +246,11 @@ describe("usage per account", () => {
     expect((await usage().summary({ force: true })).byAccount!.map((a) => a.input)).toEqual([7, 5]);
   });
 
-  test("a transcript copied to two accounts is moved once at the upgrade, and stays there", async () => {
+  test.each(["another account's", "the own"])("a transcript copied to an account's and %s folder is moved once at the upgrade, and stays there", async (where) => {
     const { home, claudeWork, usage } = setup();
-    const other = join(home, "accounts", "other", "claude");
-    const both: AccountFolders = { agy: [], claude: [claudeWork, other], names: { [claudeWork]: "work", [other]: "other" } };
+    const own = where === "the own";
+    const other = own ? join(home, ".claude") : join(home, "accounts", "other", "claude");
+    const both: AccountFolders = { agy: [], claude: own ? [claudeWork] : [claudeWork, other], names: { [claudeWork]: "work", [other]: "other" } };
     claudeFile(join(home, ".claude"), "s0.jsonl", claudeLine("own", 5));
     claudeFile(other, "s1.jsonl", claudeLine("copied", 7));
     claudeFile(claudeWork, "s1.jsonl", claudeLine("copied", 7));
