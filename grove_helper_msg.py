@@ -36,6 +36,9 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # an escape sequence in 
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 ESCAPE = re.compile(r"\x1b(?:\[[0-9;?:]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
 RULE = re.compile(r"^\s*[─━╭╰]{3}")
+# agy's dialogs (permission, question, folder trust) end in a row of key hints; its footer mid-turn starts "esc to cancel".
+AGY_DIALOG = re.compile(r"^\s*↑/↓ Navigate\b.*(?:tab Amend|esc Skip|enter Confirm)")
+AGY_WORKING = re.compile(r"^\s*(?:─{3,}\s*)?esc to cancel\b")
 PROMPTS = {"claude": "❯", "agy": ">", "codex": "›"}  # what starts each agent's input box
 
 
@@ -192,6 +195,25 @@ def box_empty(agent: str, screen: str) -> bool:
     return True
 
 
+def agy_shows(screen: str) -> str:
+    """What the bottom of an Antigravity screen says: "blocked" at a dialog,
+    "working" in a turn, "" otherwise. herdr looks only at the last two lines,
+    so a status line under agy's footer (grove's own is one) hides both from
+    it, and the pane reads as idle."""
+    last = [t for t in (ESCAPE.sub("", x) for x in screen.split("\n")) if t.strip()][-6:]
+    if any(AGY_DIALOG.match(t) for t in last):
+        return "blocked"
+    return "working" if any(AGY_WORKING.match(t) for t in last) else ""
+
+
+def looked(g, p: dict) -> dict:
+    """The pane with the status its screen shows, where herdr's reading of it cannot be relied on."""
+    if p.get("agent") != "agy" or p["status"] in ("working", "blocked"):
+        return p
+    shows = agy_shows(screen_of(g, p["pane_id"]))
+    return {**p, "status": shows} if shows else p
+
+
 def screen_of(g, pane: str) -> str:
     try:
         r = subprocess.run([g.herdr_cli() or "herdr", "pane", "read", pane, "--source", "visible", "--format", "ansi"],
@@ -252,7 +274,7 @@ def deliver(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
         p = receiver(g, h, records, panes, m)
         if not p or p["pane_id"] in busy or p["pane_id"] == os.environ.get("HERDR_PANE_ID"):
             continue  # the pane this runs in is in the middle of its turn, whatever herdr says
-        if p["status"] not in ("idle", "done") or not box_empty(p["agent"], screen_of(g, p["pane_id"])):
+        if looked(g, p)["status"] not in ("idle", "done") or not box_empty(p["agent"], screen_of(g, p["pane_id"])):
             continue
         m["state"], m["pane"] = "sending", p["pane_id"]
         write(g, data)
@@ -268,12 +290,37 @@ def deliver(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
 
 # --- watching the helpers -------------------------------------------------------
 
+READ_SAID = ("claude", "agy")  # the agents whose last message grove can read
+
+
+def claude_said(row: dict) -> str:
+    if row.get("type") != "assistant" or row.get("isSidechain"):
+        return ""
+    return "\n".join(c["text"] for c in row["message"]["content"] if c.get("type") == "text")
+
+
+def agy_said(row: dict) -> str:
+    if row.get("source") != "MODEL" or row.get("type") != "PLANNER_RESPONSE":
+        return ""
+    return row.get("content") or ""
+
+
+def agy_transcript(g, session: str | None):
+    """The transcript of an Antigravity conversation, in the user's own state folder or an account's."""
+    if not session or not g.AGY_CONVERSATION.fullmatch(session):
+        return None
+    found = (root / "brain" / session / ".system_generated" / "logs" / "transcript.jsonl" for root in g.agy_state_roots())
+    return next((f for f in found if f.is_file()), None)
+
+
 def last_said(g, rec: dict, session: str | None) -> str:
-    """A Claude Code helper's last words, from its transcript; "" for another agent."""
-    if rec.get("agent") != "claude":
+    """A helper's last words, from its transcript; "" for an agent grove cannot read (READ_SAID)."""
+    agent = rec.get("agent")
+    if agent not in READ_SAID:
         return ""
     try:
-        path = g.claude_transcript_any(g.repo_root(rec["repo"]) / rec["folder"], session)
+        path = (g.claude_transcript_any(g.repo_root(rec["repo"]) / rec["folder"], session) if agent == "claude"
+                else agy_transcript(g, session or rec.get("session")))
         if not path:
             return ""
         with open(path, "rb") as f:
@@ -281,10 +328,7 @@ def last_said(g, rec: dict, session: str | None) -> str:
             lines = f.read().decode("utf-8", "replace").splitlines()
         for line in reversed(lines):
             try:
-                row = json.loads(line)
-                if row.get("type") != "assistant" or row.get("isSidechain"):
-                    continue
-                said = "\n".join(c["text"] for c in row["message"]["content"] if c.get("type") == "text").strip()
+                said = (claude_said if agent == "claude" else agy_said)(json.loads(line)).strip()
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
             if said:
@@ -331,6 +375,7 @@ def watch(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
         if state != "stopped":
             rec.pop("closed", None)
         if state == "blocked":
+            rec.get("turn", {}).pop("quiet", None)
             if not rec.get("blocked"):
                 rec["blocked"] = True
                 add(data, rec, "leader", "permission",
@@ -581,6 +626,8 @@ def ensure(g, asked: bool = True) -> None:
 
 
 def leader_text(rec: dict) -> str:
+    agy = ("- Antigravity's sandbox cannot run grove, nor git commit (in a worktree, no git at all): those ask the user to "
+           "approve running outside it.\n") if rec.get("agent") == "agy" else ""
     return f"""# Leading helpers ({rec['leader']})
 
 - Your helpers' questions and reports arrive here as messages starting with "[grove]", when you are idle. So end your turn rather than waiting or polling.
@@ -589,7 +636,7 @@ def leader_text(rec: dict) -> str:
 - A helper waiting at a permission prompt is the user's to answer. You cannot approve it and must not try.
 - grove helper list, messages, merge <name>, stop <name>: see and take their work.
 - A helper whose work you merged, with nothing left unsaved, is removed by grove once it is idle.
-"""
+{agy}"""
 
 
 def leader_brief(g, rec: dict) -> str:
