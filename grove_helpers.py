@@ -165,7 +165,7 @@ def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tupl
     if panes is None:
         return ("starting" if rec["state"] == "starting" else "unknown"), ""
     retrying = rec.get("retry") and rec["state"] == "running"  # being brought back after a restart
-    agents = [p for p in tab_panes(g, panes, rec) if p.get("agent")]
+    agents = [msg(g).looked(g, p) for p in tab_panes(g, panes, rec) if p.get("agent")]
     if agents:
         rank = g.AGENT_RANK
         top = min(agents, key=lambda p: rank.index(p["status"]) if p["status"] in rank else len(rank))
@@ -643,6 +643,18 @@ def helper_mode(g, asked: str | None, ceiling: str | None, kind: str) -> str | N
 
 # --- the process and processor cap ---------------------------------------------
 
+def shell_of(pid: int) -> str:
+    """The program a pane's shell runs. From inside a user namespace (an account
+    wrapper around the leader) a process outside it shows no exe link: its name
+    and command line are still readable."""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except PermissionError:
+        name = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+        first = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode("utf-8", "replace")
+        return first if os.path.isabs(first) and os.path.basename(first) == name else name
+
+
 def cap_pane(g, pane: str, folder: str, limits: dict) -> str:
     """Move the pane's shell into a systemd user scope of its own with the cap,
     so the agent started there and everything it starts are inside it. "" when
@@ -669,7 +681,7 @@ def cap_pane(g, pane: str, folder: str, limits: dict) -> str:
         return f"systemd-run failed: {lines[-1] if lines else f'exit {r.returncode}'}"
     try:
         pid = g.herdr("pane", "process-info", "--pane", pane)["process_info"]["shell_pid"]
-        shell = os.readlink(f"/proc/{pid}/exe")
+        shell = shell_of(pid)
     except (g.HerdrError, KeyError, OSError) as e:
         return f"the pane's shell could not be read ({e})"
     if Path(shell).name not in CAP_SHELLS:
@@ -698,6 +710,21 @@ def msg(g):
 # --- start --------------------------------------------------------------------
 
 def brief_text(g, rec: dict, branch: str, sha: str) -> str:
+    kind = rec.get("agent")
+    ask = 'ask your leader: grove helper ask "<question>", then end your turn'
+    report = ('send a short report: grove helper report "<what you changed, what you tested, what is left>". '
+              "For a long text use - and pipe it in.")
+    refused = "If those commands are refused, say the same in your last message and stop: "
+    if kind == "agy":
+        ask = "end your turn with the question as your last message"
+        report = "end your turn with a short report as your last message: what you changed, what you tested, what is left."
+        refused = ("grove passes your last message to your leader. Antigravity's sandbox cannot run git or grove in this "
+                   "worktree. For git, ask to run outside the sandbox: the user approves it. Do without grove helper ask and "
+                   "report, which would ask the same.")
+    elif kind in msg(g).READ_SAID:
+        refused += "your leader gets it."
+    else:
+        refused += "your leader is told that you finished, and looks in your tab."
     return f"""# Helper {rec['name']} of {rec['leader']} ({rec['repo']})
 
 You are a helper. Your leader is the agent working on {rec['leader']} (branch {branch}); you do one part of its work and report to it, not to the user.
@@ -711,9 +738,9 @@ You are a helper. Your leader is the agent working on {rec['leader']} (branch {b
 - Work only in this worktree. Its branch, {rec['folder']}, was cut from the leader's at {sha}.
 - Commit your work here as you go; your leader merges this branch into its own. Do not push it, open a pull request, or merge it anywhere.
 - Do not start helpers or other agents.
-- Do not notify or message the user. If you cannot go on, or need a decision, ask your leader: grove helper ask "<question>", then end your turn. The answer arrives as your next message, starting with "[grove]".
-- When you are done, leave nothing uncommitted and send a short report: grove helper report "<what you changed, what you tested, what is left>". For a long text use - and pipe it in.
-- If those commands are refused, say the same in your last message and stop: your leader gets it.
+- Do not notify or message the user. If you cannot go on, or need a decision, {ask}. The answer arrives as your next message, starting with "[grove]".
+- When you are done, leave nothing uncommitted and {report}
+- {refused}
 """
 
 
