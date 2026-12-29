@@ -149,7 +149,7 @@ The session view. Sent first on every new connection, again each time herdr's se
 
 Reads every herdr now. Answered with `session` (with `version`). No fields.
 
-A grove [helper](../README.md#grove-helper)'s pane (in a tab labelled `helper-<leader>.<name>`) is left out of `panes` while it works or is idle: it reports to its task's agent, not to the user. One waiting at a prompt (`blocked`) is listed, since only the user can answer it.
+A grove [helper](../README.md#grove-helper)'s pane (in a tab labelled `helper-<leader>.<name>`) is left out of `panes` while it works or is idle: it reports to its task's agent, not to the user. One waiting at a prompt (`blocked`) is listed, since only the user can answer it. A left-out helper's pane can still be opened by the key its task's board row gives (`helpers[].pane`).
 
 ## The live pane view
 
@@ -500,8 +500,29 @@ Key a row's features by its `grove`, and draw a feature only where its grove has
 | `urls` | `string[]` | Addresses of what grove started in it (`grove serve`) |
 | `running` | `boolean` | Something grove started runs in it |
 | `nudge` | `{number, reviewers: string[], review, waitingDays} \| null` | My open PR on it, for a reviewer nudge |
+| `helpers` | `RowHelper[]?` | The task's [helpers](../README.md#grove-helper), which have no row of their own. Absent for a task with none, and from an older grove |
+| `helperCount` | `number?` | How many there are; comes with `helpers` |
 | `modes` | `{agent, mode, native, from}[]?` | Each agent running in it with its permission mode, as grove says it (`grove board --json`'s `modes`): `agent` its kind, `mode` grove's name (`ask`, `edits`, `auto`, `full`, or the agent's own name for one grove has none for, such as `plan`; shown as it comes), `native` the agent's own name for it, `from` where grove read it (`grove`, `transcript`, or `""`). Absent when its grove sends none (an older grove, or no agent running): treat it as unknown |
 | `plugins` | `RowPlugin[]?` | What its grove's plugins say of it: `{id, name, badges: {text, tone}[], links: {label, url}[]}` per plugin that says something ([Plugins](#plugins)). Absent when none does |
+
+`RowHelper`, one helper of the row's task:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | `string` | Its name in its task |
+| `task` | `string` | Its part of the work, cut at 2000 characters; `""` from an older grove |
+| `stage` | `string` | `queued` (waits for room), `working`, `waiting_leader` (it asked its leader and rests), `waiting_user` (at a prompt only the user can answer), `done` or `stopped`; `""` from an older grove. Show an unknown one as it is |
+| `merged` | `boolean` | It committed work, and all of it is in the branch it was cut from |
+| `agent` | `string` | Its agent's kind |
+| `pane` | `string` | Its pane's key, `""` while it has none or its grove's `herdr` is `false` |
+| `chat` | `boolean` | `pane` can be shown as a chat |
+
+A helper's `pane` is used like any other pane: `chat`, `unchat`, `watch`, `send`, `keys`, `choose` and `commands` take it, and `chat`, `prompt` and `frame` answer. The session lists it only while it waits at a prompt, so the row is the way to it. To answer a helper's prompt from its task's row: take the helper whose `stage` is `waiting_user` (name it from `name`), send `chat` for its `pane`, and answer the `prompt` with `choose`; where `chat` is `false`, `watch` the pane and answer with `keys`. The row's `needsYou` is true meanwhile. The MCP tools never type into or answer a helper.
+
+```jsonc
+// part of a GroveRow
+{"helperCount":1,"helpers":[{"name":"tests","task":"Write the tests for the parser","stage":"waiting_user","merged":false,"agent":"claude","pane":"w1:p3","chat":true}]}
+```
 
 ## Grove actions
 

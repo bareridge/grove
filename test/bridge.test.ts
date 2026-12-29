@@ -73,6 +73,35 @@ describe("helper panes", () => {
     );
     expect(toView(snap).panes.map((p) => p.pane_id).sort()).toEqual(["w1:p1", "w1:p3"]);
   });
+
+  test("a left-out one is still opened by its pane, without appearing in the session", async () => {
+    const pane = (n: number, status: string) => ({ pane_id: `w1:p${n}`, terminal_id: `t${n}`, workspace_id: "w1", tab_id: `w1:t${n}`, focused: false, agent: "claude", agent_status: status, cwd: "/nowhere" });
+    const fake = await startFakeHerdr({ panes: [pane(1, "working"), pane(2, "working")] });
+    const original = HerdrClient.prototype.snapshot;
+    HerdrClient.prototype.snapshot = async function (this: HerdrClient) {
+      const s = await original.call(this);
+      return { ...s, tabs: [...s.tabs, { ...s.tabs[0], tab_id: "w1:t2", label: "helper-PROJ-1-Task.one" }] };
+    };
+    const bridge = startBridge({ host: "127.0.0.1", port: 0, socketPath: fake.socketPath, herdrBin: fake.herdrBin, allowUsers: [], allowLocal: true, runGrove: async () => JSON.stringify(GROVE_DOC) });
+    try {
+      await bridge.ready;
+      expect(bridge.herdrs.view.panes.map((p) => p.pane_id)).toEqual(["w1:p1"]);
+      expect(bridge.herdrs.pane("w1:p2")?.pane).toMatchObject({ tab: "helper-PROJ-1-Task.one", chat: true });
+      const ws = new WebSocket(`ws://127.0.0.1:${bridge.server.port}/ws`);
+      const msgs: any[] = [];
+      ws.onmessage = (e) => msgs.push(JSON.parse(String(e.data)));
+      await new Promise((r) => (ws.onopen = r));
+      ws.send(JSON.stringify({ t: "keys", id: 1, pane: "w1:p2", keys: ["enter"] }));
+      for (let i = 0; i < 100 && !msgs.some((m) => m.id === 1); i++) await Bun.sleep(20);
+      expect(msgs.find((m) => m.id === 1)).toMatchObject({ t: "ok" });
+      expect(msgs.find((m) => m.t === "session").view.panes.map((p: any) => p.pane_id)).toEqual(["w1:p1"]);
+      ws.close();
+    } finally {
+      HerdrClient.prototype.snapshot = original;
+      bridge.stop();
+      await fake.close();
+    }
+  });
 });
 
 describe("keys and auth", () => {

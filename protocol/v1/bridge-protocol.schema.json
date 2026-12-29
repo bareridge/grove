@@ -577,6 +577,47 @@
     "GroveRow": {
       "type": "object",
       "properties": {
+        "helperCount": {
+          "type": "number"
+        },
+        "helpers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              },
+              "merged": {
+                "type": "boolean"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "pane": {
+                "type": "string"
+              },
+              "chat": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "task",
+              "stage",
+              "merged",
+              "agent",
+              "pane",
+              "chat"
+            ]
+          }
+        },
         "pinned": {
           "type": "boolean"
         },

@@ -290,14 +290,18 @@ export function startBridge(cfg: BridgeConfig) {
   const connOf = (ws: ServerWebSocket<WsData>): Conn =>
     (ws.data.conn ??= { user: ws.data.user, origin: ws.data.origin, send: (msg) => send(ws, msg), data: (ws.data.ext ??= {}) });
 
+  let lastSession = "";
   herdrs.onChange((view) => {
     groves.republish(); // a grove's own herdr came or went: its herdrError changed
     const msg = JSON.stringify({ t: "session", view });
+    // Only a helper's pane, which the view leaves out, may have changed: its open chats still follow.
+    const same = msg === lastSession;
+    lastSession = msg;
     for (const ws of sockets) {
-      ws.send(msg);
+      if (!same) ws.send(msg);
       const c = ws.data.chat;
       if (!c) continue;
-      const p = view.panes.find((x) => x.pane_id === c.pane);
+      const p = herdrs.pane(c.pane)?.pane;
       if (!p) {
         closeChat(ws);
         send(ws, { t: "chat.unavailable", pane: c.pane, reason: "The pane closed." });

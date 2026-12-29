@@ -17,28 +17,49 @@ LABEL = f"{LEADER} (demo)"
 
 # A herdr that remembers: state.json beside it holds the snapshot, calls.log what it was asked.
 FAKE_HERDR = r'''
-import json, pathlib, sys
+import json, os, pathlib, sys, time
 here = pathlib.Path(__file__).resolve().parent
 args = sys.argv[1:]
 with open(here / "herdr-calls.log", "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\n")
 path = here / "herdr.json"
 s = json.loads(path.read_text(encoding="utf-8"))
+was = json.dumps(s)
 def save():
-    path.write_text(json.dumps(s), encoding="utf-8")
+    # Only when changed: grove asks for every pane's processes at once, and a
+    # rewrite under another call's read would fail that one.
+    if json.dumps(s) == was:
+        return
+    tmp = path.with_name(f"herdr.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    for left in range(50, -1, -1):
+        try:
+            os.replace(tmp, path)  # whole or not at all, for a call reading it now
+            return
+        except PermissionError:  # Windows, while another call has it open
+            if not left:
+                raise
+            time.sleep(0.02)
 def answer(result):
     save()
     print(json.dumps({"result": result}))
 def option(name):
     return args[args.index(name) + 1] if name in args else None
 key = " ".join(args[:2])
-if key == "api snapshot" and s.get("down"):
+if key in s.get("fail", []):
+    print(json.dumps({"error": {"code": "broken", "message": key}}), file=sys.stderr)
+    sys.exit(1)
+elif key == "api snapshot" and s.get("down"):
     print(json.dumps({"error": {"code": "server_not_running", "message": "down"}}), file=sys.stderr)
     sys.exit(1)
 elif key == "api snapshot":
     answer({"snapshot": s})
 elif key == "workspace list":
     answer({"workspaces": s["workspaces"]})
+elif key == "workspace close":
+    for k in ("panes", "tabs", "workspaces"):
+        s[k] = [x for x in s[k] if x["workspace_id"] != args[2]]
+    answer({})
 elif key == "tab create":
     n = s["n"] = s.get("n", 1) + 1
     wid, tid, pid = option("--workspace"), f"w1:t{n}", f"w1:p{n}"
@@ -384,6 +405,38 @@ def test_the_board_counts_them_on_the_leader(fleet):
     fleet.set_status("two", "blocked")  # a helper at a prompt needs the user, through the task
     assert json.loads(sb.grove("board", "--json", "--local").out)["rows"][0]["agent_top"] == "blocked"
     assert "+2 helpers" in sb.grove("board").text
+
+
+def test_the_leaders_row_says_each_helpers_part_stage_and_merge(fleet):
+    sb = fleet.sb
+    sb.env["GROVE_HELPER_SETTLE"] = "0"
+
+    def helpers() -> dict:
+        rows = json.loads(sb.grove("board", "--json", "--local").out)["rows"]
+        return {h["name"]: h for h in rows[0]["helpers"]}
+
+    fleet.helper("limit", "1")
+    fleet.start("one")
+    fleet.start("two")
+    one = helpers()["one"]
+    assert one["task"] == "do the one part\nand say so" and one["stage"] == "working" and one["merged"] is False
+    assert helpers()["two"]["stage"] == "queued" and helpers()["two"]["merged"] is False
+    fleet.set_status("one", "blocked")
+    assert helpers()["one"]["stage"] == "waiting_user"
+    fleet.set_status("one", "working")
+    fleet.helper("ask", "which way?", cwd=fleet.tree("one"))
+    fleet.set_status("one", "idle")
+    assert helpers()["one"]["stage"] == "waiting_leader"
+    fleet.helper("answer", "one", "left")
+    fleet.set_status("one", "idle")
+    sb.commit(fleet.tree("one"), {"one.txt": "1\n"})
+    assert helpers()["one"]["merged"] is False
+    sb.git("merge", "-q", "--no-edit", fleet.tree("one").name, cwd=fleet.lead)
+    assert helpers()["one"]["merged"] is True
+    fleet.helper("stop", "two")
+    fleet.config(helperCleanup=False)
+    fleet.helper("stop", "one")
+    assert helpers()["one"]["stage"] == "stopped"
 
 
 def test_a_prompt_for_the_leader_never_goes_to_a_helper(grove_mod):

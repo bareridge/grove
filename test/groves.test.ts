@@ -79,6 +79,15 @@ describe("two groves behind one bridge", () => {
     expect(last.board!.reviews.map((r) => [r.grove, r.number])).toEqual([["b", 3]]);
   });
 
+  test("a helper's pane is named as its grove's panes are", async () => {
+    const helpers = [{ name: "one", agent: "claude", pane: "w1:p3" }];
+    const doc = { ...GROVE_DOC, rows: [{ ...GROVE_DOC.rows[0], helpers }] };
+    const groves = new Groves(SPECS, { run: () => async () => JSON.stringify(doc), gh: async () => "[]", localMs: 10000, fullMs: 10000 });
+    const { last, stop } = await watch(groves);
+    stop();
+    expect(last.board!.rows.map((r) => r.helpers![0].pane)).toEqual(["w1:p3", "b/w1:p3"]);
+  });
+
   test("the same row id in both groves stays two rows", async () => {
     const run = (spec: GroveSpec): RunGrove => async () => JSON.stringify({ ...GROVE_DOC, grove: { name: spec.id.toUpperCase() } });
     const groves = new Groves(SPECS, { run, localMs: 10000, fullMs: 10000 });

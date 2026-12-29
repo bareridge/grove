@@ -50,6 +50,18 @@
     "herdr": true,
     "rows": [
       {
+        "helperCount": 1,
+        "helpers": [
+          {
+            "name": "tests",
+            "task": "Write the tests for the parser",
+            "stage": "working",
+            "merged": false,
+            "agent": "claude",
+            "pane": "w1:p3",
+            "chat": true
+          }
+        ],
         "id": "local\u0000app/quick-Example",
         "grove": "local",
         "repo": "app",

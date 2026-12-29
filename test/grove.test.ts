@@ -175,3 +175,16 @@ describe("the machine's load", () => {
     expect(overlay(local, full).load).toEqual(LOAD);
   });
 });
+
+describe("a task's helpers", () => {
+  test("come with its row, and a task with none looks as before", () => {
+    expect(slimRow({ repo: "demo", path: "/p" })).not.toHaveProperty("helpers");
+    expect(slimRow({ repo: "demo", path: "/p", helpers: [] })).not.toHaveProperty("helperCount");
+    const row = slimRow({ repo: "demo", path: "/p", helpers: [{ name: "one", task: "do it", stage: "waiting_user", merged: false, agent: "claude", pane: "w1:p3", folder: "x" }, { name: "two", state: "queued", agent: "codex", pane: "" }] });
+    expect(row.helperCount).toBe(2);
+    expect(row.helpers).toEqual([
+      { name: "one", task: "do it", stage: "waiting_user", merged: false, agent: "claude", pane: "w1:p3", chat: true },
+      { name: "two", task: "", stage: "", merged: false, agent: "codex", pane: "", chat: false },
+    ]);
+  });
+});

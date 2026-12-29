@@ -57,14 +57,22 @@ const STATUS_ORDER: Record<AgentStatus, number> = { blocked: 0, done: 1, working
 export const HELPER_TAB = /^helper-.+\.[A-Za-z0-9][A-Za-z0-9-]*$/;
 
 export function toView(snap: SessionSnapshot): SessionView {
+  return splitView(snap).view;
+}
+
+/**
+ * The view phones are sent, and apart from it the agents of the helpers left out of it: a
+ * client reaches one by the pane its task's row names (`chat`, `watch`), never from the session.
+ */
+export function splitView(snap: SessionSnapshot): { view: SessionView; hidden: PaneView[] } {
   const ws = new Map(snap.workspaces.map((w) => [w.workspace_id, w]));
   const tabs = new Map(snap.tabs.map((t) => [t.tab_id, t]));
   const rects = new Map<string, { width: number; height: number }>();
   for (const l of snap.layouts ?? []) for (const p of l.panes) rects.set(p.pane_id, p.rect);
   // A helper works for its task's agent, not for the user: no chat or notification of its own.
   // One waiting at a prompt stays, since only the user can answer that.
-  const shown = snap.panes.filter((p) => p.agent_status === "blocked" || !HELPER_TAB.test(tabs.get(p.tab_id)?.label ?? ""));
-  const panes: PaneView[] = shown.map((p) => {
+  const listed = (p: SessionSnapshot["panes"][number]) => p.agent_status === "blocked" || !HELPER_TAB.test(tabs.get(p.tab_id)?.label ?? "");
+  const paneView = (p: SessionSnapshot["panes"][number]): PaneView => {
     const agent = p.display_agent || p.agent;
     const rect = rects.get(p.pane_id);
     return {
@@ -84,9 +92,11 @@ export function toView(snap: SessionSnapshot): SessionView {
       agent_id: p.agent,
       chat: chatAgent(p.agent),
     };
-  });
+  };
+  const panes = snap.panes.filter(listed).map(paneView);
   panes.sort(byUrgency);
-  return { connected: true, version: snap.version, panes };
+  const hidden = snap.panes.filter((p) => p.agent && !listed(p)).map(paneView);
+  return { view: { connected: true, version: snap.version, panes }, hidden };
 }
 
 /** Agents first, the most urgent first, then by workspace. */
@@ -98,6 +108,9 @@ export const byUrgency = (a: PaneView, b: PaneView) =>
 
 export class SessionState {
   view: SessionView = { connected: false, panes: [] };
+  /** The helpers' agents the view leaves out (splitView). */
+  hidden: PaneView[] = [];
+  private hiddenJson = "[]";
   private listeners = new Set<(v: SessionView) => void>();
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshing = false;
@@ -151,11 +164,11 @@ export class SessionState {
     this.refreshing = true;
     try {
       const snap = await this.client.snapshot();
-      const view = toView(snap);
+      const { view, hidden } = splitView(snap);
       try {
-        await this.prepare?.(view);
+        await this.prepare?.(hidden.length ? { ...view, panes: [...view.panes, ...hidden] } : view);
       } catch {}
-      this.publish(view);
+      this.publish(view, hidden);
       this.watchStatuses();
     } catch (e: any) {
       this.publish({ connected: false, error: e?.message ?? String(e), panes: this.view.panes });
@@ -168,9 +181,12 @@ export class SessionState {
     }
   }
 
-  private publish(v: SessionView) {
-    const changed = JSON.stringify(v) !== JSON.stringify(this.view);
+  private publish(v: SessionView, hidden = this.hidden) {
+    const json = JSON.stringify(hidden);
+    const changed = JSON.stringify(v) !== JSON.stringify(this.view) || json !== this.hiddenJson;
     this.view = v;
+    this.hidden = hidden;
+    this.hiddenJson = json;
     if (changed) for (const fn of this.listeners) fn(v);
   }
 
@@ -188,7 +204,7 @@ export class SessionState {
 
   /** agent_status_changed needs a pane id, so resubscribe when the pane set changes. */
   private watchStatuses() {
-    const ids = this.view.panes.map((p) => p.pane_id).sort();
+    const ids = [...this.view.panes, ...this.hidden].map((p) => p.pane_id).sort();
     const key = ids.join(",");
     if (key === this.statusPaneKey || this.stopped) return;
     this.statusPaneKey = key;
