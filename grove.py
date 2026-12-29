@@ -229,6 +229,7 @@ import argparse
 import base64
 import datetime as _dt
 import difflib
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -3250,7 +3251,16 @@ def herdr_panes() -> list[dict]:
     agent_session, for claude its session's id; None without one), its tab and
     workspace labels, and the pids and working directories of its shell and
     foreground processes: snapshot_panes of a snapshot read now."""
-    return snapshot_panes(herdr("api", "snapshot")["snapshot"])
+    return snapshot_panes(herdr_snapshot())
+
+
+def herdr_snapshot() -> dict:
+    """herdr api snapshot, an Antigravity pane's status as its screen shows it
+    where herdr misses it (a status line under agy's footer does that)."""
+    snap = herdr("api", "snapshot")["snapshot"]
+    if any(p.get("agent") == "agy" for p in snap.get("panes", [])):
+        sibling_module("grove_helper_msg").corrected(grove_module(), snap)
+    return snap
 
 
 def snapshot_panes(snap: dict) -> list[dict]:
@@ -4842,10 +4852,13 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             # herdr starts its kind's own program: the command's arguments go after it.
             agent_args = [*command[1:], *agent_args]
         launched = True
+        since = time.time()
         try:
             herdr("agent", "start", name, "--kind", herdr_start_kind(agent_kind), "--pane", pane,
                   *(["--", *agent_args] if agent_args else []), timeout=60)
             print(f"  {agent_kind} started there (agent {name}" + (f", on {model}" if model else "") + ")")
+            if herdr_start_kind(agent_kind) == "agy":
+                agy_begin(pane, agent_args, since)
         except HerdrError as e:
             if e.code == "agent_not_ready":
                 # In a folder it has not seen, the agent may wait at an interactive prompt.
@@ -4874,6 +4887,64 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                 brief.unlink(missing_ok=True)
             warn(f"herdr: {e}" + (". The prompt was not sent." if prompt else ""))
         return False
+
+
+AGY_BEGIN_WAIT = 15.0  # after herdr has started it: one that runs its prompt shows it within a few seconds
+
+
+def agy_prompt_seen(prompt: str, since: float) -> bool:
+    """Whether a conversation written since then holds the prompt."""
+    for root in agy_state_roots():
+        for f in root.glob("brain/*/.system_generated/logs/transcript.jsonl"):
+            try:
+                if f.stat().st_mtime < since - 2:
+                    continue
+                with open(f, encoding="utf-8", errors="replace") as rows:
+                    for line in rows:
+                        row = json.loads(line)
+                        if row.get("type") == "USER_INPUT" and prompt.strip() in str(row.get("content")):
+                            return True
+            except (OSError, ValueError, AttributeError):
+                continue
+    return False
+
+
+def agy_begin(pane: str, args: list[str], since: float) -> None:
+    """Antigravity sometimes drops the prompt it was started with (-i): it starts
+    two conversations at once and sends the message to neither. Wait for a sign
+    that it has one (herdr's session, or a conversation holding the prompt); with
+    none, type the prompt, once, into its empty box. Never into a dialog, a turn
+    or text someone typed, and nothing when herdr cannot say."""
+    if "-i" not in args[:-1]:
+        return
+    prompt = args[args.index("-i") + 1]
+    mm = sibling_module("grove_helper_msg")
+    wait = float(os.environ.get("GROVE_AGY_BEGIN_WAIT") or AGY_BEGIN_WAIT)
+    deadline = time.monotonic() + wait
+    try:
+        while True:
+            p = next((x for x in herdr_snapshot().get("panes", []) if x.get("pane_id") == pane), None)
+            if p is None or p.get("agent_session") or p.get("agent_status") == "blocked" or agy_prompt_seen(prompt, since):
+                return  # it has begun, or waits for the user, or is gone
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        if p.get("agent") != "agy" or p.get("agent_status") not in ("idle", "done") \
+                or not mm.box_empty("agy", mm.screen_of(grove_module(), pane)):
+            note(f"  Antigravity may not have begun: look at pane {pane}. Its prompt: {prompt}")
+            return
+        text = prompt
+        if "\n" in text:  # typed, a newline could send half of it
+            path = STATE_DIR / "briefs" / f"begin-{hashlib.sha256(prompt.encode()).hexdigest()[:12]}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_private(path, prompt + "\n")
+            text = f"Read your prompt at {path} and follow it."
+        if mm.send(grove_module(), pane, text) == "delivered":
+            note("  Antigravity had not taken its prompt: typed it once.")
+        else:
+            warn(f"Antigravity had not taken its prompt, and typing it may have failed: look at pane {pane}. It is: {prompt}")
+    except HerdrError as e:
+        warn(f"herdr: {e}: whether Antigravity took its prompt is unknown (pane {pane}): {prompt}")
 
 
 def herdr_discard(wid: str, brief: Path | None, why: str) -> None:
@@ -5825,9 +5896,12 @@ def cmd_switch_agent(a) -> None:
         taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
         name = agent_name(path.name, taken)
         record_agent(path, to_kind)
+        since = time.time()
         try:
             herdr("agent", "start", name, "--kind", to_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
             print(f"  {to_kind} started in pane {pane} (agent {name}" + (f", on {model}" if model else "") + ")")
+            if to_kind == "agy":
+                agy_begin(pane, agent_args, since)
         except HerdrError as e:
             if e.code != "agent_not_ready":
                 raise
@@ -6258,10 +6332,13 @@ def _start_switched_agent(pane_id: str, name: str, to_kind: str, agent_args: lis
             print(f"  {to_kind} started in pane {pane_id} ({' '.join(command)})")
             return
         agent_args = [*command[1:], *agent_args]
+    since = time.time()
     try:
         herdr("agent", "start", name, "--kind", herdr_start_kind(to_kind), "--pane", pane_id,
               *(["--", *agent_args] if agent_args else []), timeout=60)
         print(f"  {to_kind} started in pane {pane_id} (agent {name}" + (f", on {model}" if model else "") + ")")
+        if herdr_start_kind(to_kind) == "agy":
+            agy_begin(pane_id, agent_args, since)
     except HerdrError as e:
         if e.code != "agent_not_ready":
             raise
@@ -8699,7 +8776,7 @@ def reap_herdr(job: dict, deadline: float) -> None:
     while time.time() < deadline:
         time.sleep(REAP_POLL)
         try:
-            snap = herdr("api", "snapshot")["snapshot"]
+            snap = herdr_snapshot()
             errors = 0
         except HerdrError as e:
             errors += 1
@@ -10210,7 +10287,7 @@ def herdr_state() -> tuple[list[dict] | None, list[dict] | None, str]:
     if not herdr_cli():
         return None, None, "herdr not found"
     try:
-        snap = herdr("api", "snapshot")["snapshot"]  # one call: its workspaces are what workspace list answers
+        snap = herdr_snapshot()  # one call: its workspaces are what workspace list answers
         return snap.get("workspaces", []), snapshot_panes(snap), ""
     except HerdrError as e:
         return None, None, "no herdr server running" if e.code == "server_not_running" else f"herdr: {e}"

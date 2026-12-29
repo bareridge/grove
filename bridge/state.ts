@@ -2,6 +2,7 @@
 // re-snapshot whenever an event says something changed (and on a slow poll,
 // as a backstop for missed events).
 import { HerdrClient, LIFECYCLE_EVENTS, subscribe, type AgentSessionInfo, type AgentStatus, type SessionSnapshot } from "./herdr";
+import { correctAgyStatus } from "./chat/agyscreen";
 
 export interface PaneView {
   pane_id: string;
@@ -164,6 +165,7 @@ export class SessionState {
     this.refreshing = true;
     try {
       const snap = await this.client.snapshot();
+      await correctAgyStatus(snap.panes, (id) => this.client.readPane(id));
       const { view, hidden } = splitView(snap);
       try {
         await this.prepare?.(hidden.length ? { ...view, panes: [...view.panes, ...hidden] } : view);

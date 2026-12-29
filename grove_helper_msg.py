@@ -37,7 +37,8 @@ SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 ESCAPE = re.compile(r"\x1b(?:\[[0-9;?:]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
 RULE = re.compile(r"^\s*[─━╭╰]{3}")
 # agy's dialogs (permission, question, folder trust) end in a row of key hints; its footer mid-turn starts "esc to cancel".
-AGY_DIALOG = re.compile(r"^\s*↑/↓ Navigate\b.*(?:tab Amend|esc Skip|enter Confirm)")
+# "enter Select" with "tab Complete" is the slash menu, which opens as you type.
+AGY_DIALOG = re.compile(r"^\s*↑/↓ Navigate\b.*(?:tab Amend|esc Skip|enter Confirm|enter Select\b(?!.*tab Complete))")
 AGY_WORKING = re.compile(r"^\s*(?:─{3,}\s*)?esc to cancel\b")
 PROMPTS = {"claude": "❯", "agy": ">", "codex": "›"}  # what starts each agent's input box
 
@@ -206,12 +207,12 @@ def agy_shows(screen: str) -> str:
     return "working" if any(AGY_WORKING.match(t) for t in last) else ""
 
 
-def looked(g, p: dict) -> dict:
-    """The pane with the status its screen shows, where herdr's reading of it cannot be relied on."""
-    if p.get("agent") != "agy" or p["status"] in ("working", "blocked"):
-        return p
-    shows = agy_shows(screen_of(g, p["pane_id"]))
-    return {**p, "status": shows} if shows else p
+def corrected(g, snap: dict) -> None:
+    """A snapshot's Antigravity panes get the status their screens show, where herdr reads them as at rest."""
+    for p in snap.get("panes", []):
+        if p.get("agent") == "agy" and p.get("agent_status") not in ("working", "blocked"):
+            if shows := agy_shows(screen_of(g, p["pane_id"])):
+                p["agent_status"] = shows
 
 
 def screen_of(g, pane: str) -> str:
@@ -274,7 +275,7 @@ def deliver(g, h, records: list[dict], data: dict, panes: list[dict]) -> None:
         p = receiver(g, h, records, panes, m)
         if not p or p["pane_id"] in busy or p["pane_id"] == os.environ.get("HERDR_PANE_ID"):
             continue  # the pane this runs in is in the middle of its turn, whatever herdr says
-        if looked(g, p)["status"] not in ("idle", "done") or not box_empty(p["agent"], screen_of(g, p["pane_id"])):
+        if p["status"] not in ("idle", "done") or not box_empty(p["agent"], screen_of(g, p["pane_id"])):
             continue
         m["state"], m["pane"] = "sending", p["pane_id"]
         write(g, data)
@@ -338,6 +339,14 @@ def last_said(g, rec: dict, session: str | None) -> str:
     return ""
 
 
+def asks(said: str) -> bool:
+    """Whether a last message is a question for the leader: it starts "QUESTION:", as an
+    agy helper's brief asks, or its last line ends with a question mark."""
+    lines = [x.strip(" \t*_#>`") for x in said.split("\n")]
+    lines = [x for x in lines if x]
+    return bool(lines) and (lines[0].upper().startswith("QUESTION:") or lines[-1].endswith("?"))
+
+
 def work_line(g, h, rec: dict) -> str:
     try:
         branch = g.git_out("branch", "--show-current", cwd=h.leader_path(g, rec))
@@ -353,8 +362,29 @@ def finished(g, h, data: dict, rec: dict, session: str | None = None) -> None:
     if any(m["helperId"] == rec["id"] and m["to"] == "leader" and m["kind"] in ("ask", "report") and m["at"] >= since
            for m in data["messages"]):
         return
-    report_end(g, h, data, rec, "has finished its turn without reporting", session,
-               f", or grove helper tell {rec['name']} \"<more>\"")
+    agy = rec.get("agent") == "agy"
+    # agy has no other way to ask (its sandbox cannot run grove): its question stays open until answered,
+    # which keeps the helper from being removed and reminds the user.
+    if agy and asks(said := last_said(g, rec, session)):
+        add(data, rec, "leader", "ask", f"{said}\n\n{work_line(g, h, rec)}".strip())
+        return
+    # Its brief tells an agy helper to report this way.
+    reply = f", or grove helper answer {rec['name']} \"<answer>\" if it asks you something" if agy else ""
+    report_end(g, h, data, rec, "has finished its turn" if agy else "has finished its turn without reporting", session,
+               f"{reply}, or grove helper tell {rec['name']} \"<more>\"")
+    data["messages"][-1]["turnEnd"] = True
+
+
+def ended_unanswered(data: dict, rec: dict) -> bool:
+    """An agy helper asks by ending its turn, which grove cannot always tell from a
+    report: its end-of-turn notice, given to the leader with nothing sent to the
+    helper since, may be answered."""
+    if rec.get("agent") != "agy" or rec["state"] != "running" or rec.get("retry"):
+        return False
+    mine = [m for m in data["messages"] if m["helperId"] == rec["id"]]
+    last = next((m for m in reversed(mine) if m["to"] == "leader"), None)
+    return bool(last and last.get("turnEnd") and last["state"] == "delivered") and not any(
+        m["to"] == "helper" and (m["id"] > last["id"] or m["state"] in ("waiting", "sending")) for m in mine)
 
 
 def report_end(g, h, data: dict, rec: dict, how: str, session: str | None, then: str = "") -> None:
@@ -580,7 +610,11 @@ def cmd(g, h, a) -> None:
         rec = h.find(g, records, repo, leader, a.name)
         data = read(g)
         asked = [m for m in data["messages"] if m["helperId"] == rec["id"] and open_question(m)]
-        if action == "answer" and not asked:
+        ended = action == "answer" and not asked and ended_unanswered(data, rec)
+        if ended:  # only with its agent seen running
+            panes = g.herdr_state()[1] if g.herdr_cli() else None
+            ended = any(p.get("agent") for p in h.tab_panes(g, panes or [], rec))
+        if action == "answer" and not asked and not ended:
             raise g.Fail(f"Helper {rec['name']} has no open question: grove helper tell {rec['name']} \"...\" sends it something else.")
         if rec["state"] == "stopped":
             raise g.Fail(f"Helper {rec['name']} is stopped: nobody would read it.")
@@ -627,7 +661,9 @@ def ensure(g, asked: bool = True) -> None:
 
 def leader_text(rec: dict) -> str:
     agy = ("- Antigravity's sandbox cannot run grove, nor git commit (in a worktree, no git at all): those ask the user to "
-           "approve running outside it.\n") if rec.get("agent") == "agy" else ""
+           "approve running outside it.\n"
+           "- A helper ends its turn to report or to ask. If its last message asks you something, grove helper answer <name> \"<answer>\" "
+           "(before you merge its work: grove keeps a helper only while it can tell that it asked).\n") if rec.get("agent") == "agy" else ""
     return f"""# Leading helpers ({rec['leader']})
 
 - Your helpers' questions and reports arrive here as messages starting with "[grove]", when you are idle. So end your turn rather than waiting or polling.

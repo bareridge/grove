@@ -1159,7 +1159,7 @@ def model_cell(row: dict, default: str | None = None) -> Text:
 
 def herdr_snapshot_panes(g) -> list[dict]:
     """Every pane but a helper's, from one herdr call: pane_id, workspace_id, agent, agent_status, cwd."""
-    snap = g.herdr("api", "snapshot")["snapshot"]
+    snap = g.herdr_snapshot()
     helpers = {t.get("tab_id") for t in snap.get("tabs", []) if g.helper_folder(t.get("label"))}
     return [p for p in snap.get("panes", []) if p.get("tab_id") not in helpers]
 
