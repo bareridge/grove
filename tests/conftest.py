@@ -187,6 +187,8 @@ class Sandbox:
             "GROVE_REAP_POLL": "0.2", "GROVE_REAP_SETTLE": "1",
             # Never this machine's own Jira token from the Windows user environment.
             "GROVE_USER_ENV": "0",
+            # An agy that shows no sign of its prompt is typed it at once, not after 15 s.
+            "GROVE_AGY_BEGIN_WAIT": "0",
         })
         if not WINDOWS:
             # The bridge's sockets default to $XDG_RUNTIME_DIR/grove-bridge/: this machine's own would reach

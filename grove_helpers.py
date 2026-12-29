@@ -165,7 +165,7 @@ def state_of(g, rec: dict, panes: list[dict] | None, queued: list[dict]) -> tupl
     if panes is None:
         return ("starting" if rec["state"] == "starting" else "unknown"), ""
     retrying = rec.get("retry") and rec["state"] == "running"  # being brought back after a restart
-    agents = [msg(g).looked(g, p) for p in tab_panes(g, panes, rec) if p.get("agent")]
+    agents = [p for p in tab_panes(g, panes, rec) if p.get("agent")]
     if agents:
         rank = g.AGENT_RANK
         top = min(agents, key=lambda p: rank.index(p["status"]) if p["status"] in rank else len(rank))
@@ -376,6 +376,9 @@ def resting(g, rec: dict, msgs: dict, panes: list[dict]) -> bool:
     turn = rec.get("turn")
     if not turn or any(m["to"] == "leader" and m["kind"] == "report" and m["at"] >= turn["at"] for m in mine):
         return True
+    # An agy helper's turn may have ended in a question: watch() reads it first.
+    if rec.get("agent") == "agy":
+        return False
     # A message just typed may not show as a turn yet; one that was seen ends in watch().
     return not turn.get("worked") and time.time() - turn["at"] >= mm.UNSEEN
 
@@ -716,7 +719,7 @@ def brief_text(g, rec: dict, branch: str, sha: str) -> str:
               "For a long text use - and pipe it in.")
     refused = "If those commands are refused, say the same in your last message and stop: "
     if kind == "agy":
-        ask = "end your turn with the question as your last message"
+        ask = 'end your turn with a last message whose first line is "QUESTION: <your question>"'
         report = "end your turn with a short report as your last message: what you changed, what you tested, what is left."
         refused = ("grove passes your last message to your leader. Antigravity's sandbox cannot run git or grove in this "
                    "worktree. For git, ask to run outside the sandbox: the user approves it. Do without grove helper ask and "
@@ -829,9 +832,12 @@ def start_agent(g, rec: dict, pane: dict, kind: str, mode: str | None) -> None:
     if "custom" in spec:
         args = [*spec["custom"]["command"][1:], *args]
     name = g.agent_name(rec["folder"], {x.get("name") for x in g.herdr("agent", "list")["agents"]})
+    since = time.time()
     try:
         g.herdr("agent", "start", name, "--kind", g.herdr_start_kind(kind), "--pane", pane,
                 *(["--", *args] if args else []), timeout=60)
+        if g.herdr_start_kind(kind) == "agy":
+            g.agy_begin(pane, args, since)
     except g.HerdrError as e:
         if e.code != "agent_not_ready" and not g.herdr_pane_runs_agent(pane):
             raise
