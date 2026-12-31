@@ -15803,7 +15803,8 @@ def notify_hint() -> str:
 
 NOTIFY_HINT = ("To reach the user's phone (a long task finished, you need their input, a result): "
                "`grove notify \"<title>\" \"<body>\"`; it never blocks you.")
-APPROVE_HINT = ("Before a risky or outward step that needs the user (a sudo, an install, a large download), ask with "
+APPROVE_HINT = ("Before a risky or outward step that needs the user (such as a sudo or a large download; "
+                "the user's and the repo's own rules say what else does, or doesn't), ask with "
                "`grove approve \"<what>\" --detail \"<the command, source, size>\" && <step>`; "
                "it waits for Approve on the phone and exits non-zero on deny or timeout.")
 
