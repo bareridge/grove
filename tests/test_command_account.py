@@ -740,7 +740,8 @@ def test_a_restart_in_a_pane_that_would_run_the_plain_agent_starts_nothing(sb, g
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Antigravity's isolation (bwrap) is Linux only")
 def test_a_restart_in_a_restored_pane_puts_an_isolated_accounts_script_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
-    """herdr brings a pane back without the workspace's environment: no command, but a start script all the same."""
+    """herdr brings a pane back without the workspace's environment: no command, but the record says whose it was.
+    Only PATH is typed: mise may be at work in that shell."""
     fake_agy(sb)
     fake_program(sb, "bwrap", "true\n")
     configure(sb, accounts={"client": {"agent": "agy"}, "default": {}}, accountFor={"repos": {"demo": "client"}})
@@ -749,10 +750,11 @@ def test_a_restart_in_a_restored_pane_puts_an_isolated_accounts_script_back(sb, 
     monkeypatch.setattr(grove_mod, "account_signed_in", lambda acct: (True, ""))
     monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
     monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+    grove_mod.record_account(worktree_env, "agy", "client")
     grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
     typed = [c[4] for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")]
     assert any(t.startswith(f"export PATH={signed / 'bin'}:") for t in typed), typed
-    assert "export __MISE_ORIG_PATH=''" in typed and starts(fakes)
+    assert not [t for t in typed if "__MISE" in t or "DIRENV" in t] and starts(fakes)
 
 
 def test_a_fish_alias_that_only_adds_options_is_told_from_a_function(grove_mod):
@@ -771,3 +773,92 @@ def test_a_helper_whose_pane_would_run_the_plain_agent_is_not_started(grove_mod,
     monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: pytest.fail("no agent may be started"))
     with pytest.raises(grove_mod.Fail, match="refused w1:p2 agy PATH=/x"):
         helpers.start_agent(grove_mod, {"folder": "f"}, {"pane_id": "w1:p2", "args": [], "account": ["PATH=/x"]}, "agy", None)
+
+
+# --- a restart is on the account the agent was started on, never a guess ------------------------
+
+def env_repo(sb, grove_mod, monkeypatch) -> None:
+    """demo on an account whose start script asks for its variables (env isolation): no command, no sign-in."""
+    configure(sb, accounts={"client": {"agent": "claude", "env": {"API_KEY": {"secret": "op://v/i/f"}}}, "default": {}},
+              accountFor={"repos": {"demo": "client"}})
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "idle\n")
+    monkeypatch.setattr(grove_mod, "SWITCH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
+    monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+
+
+def claude_pane(fakes, path) -> dict:
+    fakes.workspaces = [{"workspace_id": "w1", "label": "PROJ-5-Thing (demo)"}]
+    fakes.panes = [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle",
+                    "cwd": str(path)}]
+    return {"agent": "claude", "pane_id": "w1:p1", "workspace": "w", "session": None}
+
+
+def typed_text(fakes) -> list[str]:
+    return [c[4] for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")]
+
+
+def test_after_a_switch_to_default_a_restart_stays_on_default(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    env_repo(sb, grove_mod, monkeypatch)
+    claude_pane(fakes, worktree_env)
+    grove_mod.switch_one("worktree", "demo", worktree_env, "claude", asked_account="default", yes=True)
+    assert grove_mod.recorded_account(worktree_env, "claude") == "default"
+    pane = fakes.panes[-1]
+    grove_mod.restart_agent(worktree_env, {"agent": "claude", "pane_id": pane["pane_id"], "workspace": "w", "session": None}, "ask")
+    assert not [t for t in typed_text(fakes) if t.startswith("export PATH=")], typed_text(fakes)
+
+
+def test_a_restart_with_no_record_and_no_start_script_refuses_before_quitting(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    env_repo(sb, grove_mod, monkeypatch)
+    pane = claude_pane(fakes, worktree_env)
+    with pytest.raises(grove_mod.Fail, match="no record of the account.*grove open demo PROJ-5-Thing --mode ask.*Nothing was changed"):
+        grove_mod.restart_agent(worktree_env, pane, "ask")
+    grove_mod.record_account(worktree_env, "agy", "client")   # a record of another kind's agent is not this one's
+    with pytest.raises(grove_mod.Fail, match="no record of the account"):
+        grove_mod.restart_agent(worktree_env, pane, "ask")
+    assert not typed_text(fakes) and not starts(fakes)
+
+
+def test_a_pane_that_shows_its_start_script_needs_no_record_and_a_different_record_refuses(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    env_repo(sb, grove_mod, monkeypatch)
+    pane = claude_pane(fakes, worktree_env)
+    held = grove_mod.env_shim(grove_mod.account_for(grove_mod.find_repo("demo")), "claude")
+    monkeypatch.setattr(grove_mod, "pane_env", lambda pid, var: f"{held}{os.pathsep}/usr/bin")
+    grove_mod.record_account(worktree_env, "claude", "default")
+    with pytest.raises(grove_mod.Fail, match="recorded account default.*account client's start script.*Nothing was changed"):
+        grove_mod.restart_agent(worktree_env, pane, "ask")
+    grove_mod.record_account(worktree_env, "claude", None)
+    grove_mod.restart_agent(worktree_env, pane, "ask")
+    assert any(t.startswith(f"export PATH={held}{os.pathsep}") for t in typed_text(fakes))
+    assert grove_mod.recorded_account(worktree_env, "claude") == "client"
+
+
+def test_open_records_the_account_and_without_accounts_nothing_is_recorded(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    path = sb.dev / "demo" / "quick-Plain"
+    assert grove_mod.recorded_account(path, "agy") == "client"
+    cfg = sb.tool / "config.json"
+    cfg.write_text(json.dumps({k: v for k, v in json.loads(cfg.read_text(encoding="utf-8")).items() if k not in ("accounts", "accountFor")}),
+                   encoding="utf-8")
+    fakes.workspaces.clear()
+    assert grove_mod.herdr_open("demo", path, "1/1")
+    assert not grove_mod.account_record(path).exists()
+
+
+def test_a_missing_start_script_refuses(sb, grove_mod, fakes):
+    why = grove_mod.pane_refusal("w1:p1", [f"PATH={sb.root / 'gone'}"], "agy")
+    assert why and "has no start script for agy" in why and not fakes.calls
+
+
+def test_a_helper_whose_pane_is_slow_is_tried_again_later(grove_mod, sb, monkeypatch):
+    helpers = grove_mod.sibling_module("grove_helpers")
+    monkeypatch.setattr(helpers, "cap_pane", lambda *a: "")
+    monkeypatch.setattr(helpers, "helper_limits", lambda g: {})
+    monkeypatch.setattr(helpers, "helper_path", lambda g, rec: sb.root)
+    monkeypatch.setattr(grove_mod, "pane_refusal", lambda pane, env, kind: grove_mod.PaneSlow("slow"))
+    with pytest.raises(helpers.Later, match="slow"):
+        helpers.start_agent(grove_mod, {"folder": "f"}, {"pane_id": "w1:p2", "args": [], "account": []}, "agy", None)

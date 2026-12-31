@@ -4438,6 +4438,10 @@ def fish_adds_options(text: str, kind: str) -> bool:
             and bool(re.fullmatch(rf"(command )?{re.escape(kind)}( -[^\s;&|<>()$`]+)* \$argv;?", body[1])))
 
 
+class PaneSlow(str):
+    """Why a pane was not asked in time: it may pass."""
+
+
 def pane_shim_check(pane_id: str, bindir: Path, kind: str) -> str | None:
     """shim_wins, asked in the pane itself, after its startup files and prompt hooks and before anything is
     started there: None when kind typed in it runs the start script in bindir, else why not. The answer
@@ -4464,11 +4468,11 @@ def pane_shim_check(pane_id: str, bindir: Path, kind: str) -> str | None:
             if f"{tag}-3" in out:
                 break
             if time.monotonic() >= deadline:
-                return (f"the pane's shell ({shell}) did not say which {kind} it would run within {SHIM_CHECK_TIMEOUT} "
-                        "seconds (its startup files are slow, wait for input, or started something else)")
+                return PaneSlow(f"the pane's shell ({shell}) did not say which {kind} it would run within {SHIM_CHECK_TIMEOUT} "
+                                "seconds (its startup files are slow, wait for input, or started something else)")
             time.sleep(0.1)
     except HerdrError as e:
-        return f"the pane's shell could not be asked which {kind} it would run (herdr: {e})"
+        return PaneSlow(f"the pane's shell could not be asked which {kind} it would run (herdr: {e})")
     finally:
         ask.unlink(missing_ok=True)
         answer.unlink(missing_ok=True)
@@ -4490,13 +4494,19 @@ def pane_shim_check(pane_id: str, bindir: Path, kind: str) -> str | None:
 
 def pane_refusal(pane_id: str, env: list[str], kind: str) -> str | None:
     """Why no agent of kind (herdr's kind, the program typed) may start in the pane, for an account
-    environment env: None when env has no start script, or the pane's shell would run it."""
+    environment env: None when env has no start script, or the pane's shell would run it. A PaneSlow
+    when the pane did not answer."""
     bindir = script_dir(env)
-    if not bindir or not (bindir / kind).exists():
+    if not bindir:
         return None
-    if why := pane_shim_check(pane_id, bindir, kind):
-        return f"{why}. No agent was started (it would have run without the account), and none uses another account."
-    return None
+    if not (bindir / kind).is_file():
+        why = f"the account has no start script for {kind} ({bindir / kind} is missing)"
+    else:
+        why = pane_shim_check(pane_id, bindir, kind)
+    if not why:
+        return None
+    text = f"{why}. No agent was started (it would have run without the account), and none uses another account."
+    return PaneSlow(text) if isinstance(why, PaneSlow) else text
 
 
 def account_env(entry: dict, kind: str) -> list[str]:
@@ -4672,22 +4682,27 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     kind, pid = pane["agent"], pane["pane_id"]
     if ON_WINDOWS:
         raise restart_refused(kind, pane.get("workspace") or pid, path.parent.name, path.name, mode)
-    if why := resume_unsafe(account_for_path(path), kind):
-        raise Fail(f"The {kind} in {pane.get('workspace') or pid} was not restarted ({why}): nothing was changed. Set {mode} in the session itself.")
+    own = account_for_path(path)   # None without "accounts": the pane is left as it is
+    where = pane.get("workspace") or pid
+    try:
+        acct, held = restart_account(path, pane, mode, own) if own else (None, None)
+    except Fail as e:
+        raise Fail(f"The {kind} in {where} was not restarted: {e} Nothing was changed.") from None
+    if why := resume_unsafe(acct, kind):
+        raise Fail(f"The {kind} in {where} was not restarted ({why}): nothing was changed. Set {mode} in the session itself.")
     # The pane may have opened before the account had a start script, or been restored by herdr without the
-    # workspace's environment: the script's folder goes first on its PATH again. A pane switched to another
-    # account keeps that one's. A missing command, or a shell that would run the plain agent, refuses now,
-    # before the agent quits.
+    # workspace's environment: the account's goes on it again. A missing command, or an account that is not
+    # signed in, refuses now, before the agent quits; so does a shell that would run the plain agent, for a command.
     account: list[str] = []
-    acct = account_for_path(path)
-    held = Path((pane_env(pid, "PATH") or "").split(os.pathsep)[0])
-    if held in account_bin_dirs() and not (acct and acct.get("command")):
-        account = script_env(held)
-    elif acct and (acct.get("command") or account_isolation(acct) in ("env", "agy-state") and not isolation_refusal(acct, kind)):
-        try:
+    try:
+        if held:
+            account = script_env(held)
+        elif acct and acct.get("command"):
             account = account_env(find_repo(path.parent.name), kind)
-        except Fail as e:
-            raise Fail(f"The {kind} in {pane.get('workspace') or pid} was not restarted: {e} Nothing was changed.") from None
+        elif acct:
+            account = account_env_for_account(acct, kind, f"{path.parent.name} restarting on account {acct['name']}")
+    except Fail as e:
+        raise Fail(f"The {kind} in {where} was not restarted: {e} Nothing was changed.") from None
     model, resume = None, ["--continue"]
     if kind == "claude":
         # A claude that has sent nothing has no transcript, so no session to continue: it starts afresh.
@@ -4716,7 +4731,8 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
     else:
         raise Fail(f"The {kind} in {pane['workspace'] or pid} did not quit on /exit: switch it there.")
     args, env = agent_command(kind, model, None, mode, resume)
-    env = [*account, *env]
+    # Not the empty mise and direnv state a new pane opens with: here their hooks may be at work in the shell.
+    env = [*(kv for kv in account if kv.split("=")[0] not in SHELL_STATE and not kv.startswith("__MISE_")), *env]
     import shlex
     for kv in env:  # the workspace's environment was set when it opened: these replace it in its shell
         k, _, v = kv.partition("=")
@@ -4728,6 +4744,8 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
                    f"Once that is put right, start it there: {kind} {shlex.join(args)}")
     taken = {a.get("name") for a in herdr("agent", "list")["agents"]}
     name = pane.get("name") if pane.get("name") and pane.get("name") not in taken else agent_name(path.name, taken)
+    if acct:
+        record_account(path, kind, acct["name"])
     try:
         herdr("agent", "start", name, "--kind", kind, "--pane", pid, "--", *args, timeout=60)
     except HerdrError as e:
@@ -4761,6 +4779,63 @@ def recorded_agent(path: Path) -> str | None:
     except OSError:
         return None
     return kind if kind in agent_specs() and kind in offered_agents() else None
+
+
+def account_record(path: Path) -> Path | None:
+    """grove-account in the worktree's own git folder, beside grove-agent: the account its agent was last started on."""
+    f = mode_record(path)
+    return f.with_name("grove-account") if f else None
+
+
+def record_account(path: Path, kind: str, name: str | None) -> None:
+    """name: the account grove starts a kind agent on in the worktree; None (no "accounts") drops an old record."""
+    f = account_record(path)
+    try:
+        if f and name:
+            f.write_text(json.dumps({"account": name, "agent": kind}) + "\n", encoding="utf-8")
+        elif f:
+            f.unlink(missing_ok=True)
+    except OSError as e:
+        warn(f"could not record {path}'s account ({name}): {e}")
+
+
+def recorded_account(path: Path, kind: str) -> str | None:
+    """The account recorded for the worktree's kind agent, None without a record (an agent of another kind, started
+    by hand say, is not the one recorded)."""
+    f = account_record(path)
+    try:
+        data = json.loads(f.read_text(encoding="utf-8")) if f and f.is_file() else {}
+    except (OSError, ValueError):
+        return None
+    return data.get("account") if isinstance(data, dict) and data.get("agent") == kind else None
+
+
+def restart_account(path: Path, pane: dict, mode: str, own: dict) -> tuple[dict | None, Path | None]:
+    """Which account an agent restarted in pane is on, never guessed: (the account, None), or (the account, its
+    start script's folder) when the pane's PATH is what says. (None, None): the repo is on no account of its
+    own, and the pane is left as it is. own: the repo's account. Raises Fail when it cannot be told."""
+    kind, repo = pane["agent"], path.parent.name
+    if own.get("command"):   # its work goes through nothing else: switch and failover refuse to move it
+        return own, None
+    cfg = accounts_config()
+    scripts = {account_dir({"name": n, **a}) / "bin": {"name": n, "from": "pane", **a} for n, a in cfg["accounts"].items()}
+    held = Path((pane_env(pane["pane_id"], "PATH") or "").split(os.pathsep)[0])   # Linux only: unreadable elsewhere
+    held = held if held in scripts and (held / kind).exists() else None
+    if name := recorded_account(path, kind):
+        if name != "default" and name not in cfg["accounts"]:
+            raise Fail(f"it was started on account {name}, which {CONFIG_PATH} no longer has.")
+        if held and held != account_dir({"name": name, **cfg["accounts"].get(name, {})}) / "bin":
+            raise Fail(f"grove recorded account {name} for it, but its pane's PATH holds account {scripts[held]['name']}'s "
+                       "start script.")
+        return {"name": name, "from": "record", **cfg["accounts"].get(name, {})}, None
+    if held:
+        return scripts[held], held
+    if own["name"] == "default" and account_isolation(own) is None:
+        return None, None
+    raise Fail(f"grove has no record of the account it was started on (an older grove started it, or it was started by "
+               f"hand), and its pane does not show one, so a restart could move it to another account. Set {mode} in the "
+               f"session itself; or end that session, grove close {repo} {path.name}, then grove open {repo} {path.name} "
+               f"--mode {mode}, which starts it on the repo's account, {own['name']}.")
 
 
 def worktree_agent(path: Path, asked: str | None = None) -> str:
@@ -4963,6 +5038,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         name = agent_name(path.name, taken)
         record_agent(path, agent_kind)
         record_mode(path, mode)
+        record_account(path, agent_kind, account_for(entry)["name"] if entry else None)
         spec = agent_specs()[agent_kind]
         if "custom" in spec:
             command = spec["custom"]["command"]
@@ -6024,6 +6100,7 @@ def cmd_switch_agent(a) -> None:
         taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
         name = agent_name(path.name, taken)
         record_agent(path, to_kind)
+        record_account(path, to_kind, account_for(entry)["name"] if entry else None)
         since = time.time()
         try:
             herdr("agent", "start", name, "--kind", to_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
@@ -6657,6 +6734,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
                 record_agent(path, to_kind)
+                record_account(path, to_kind, acct["name"] if acct else None)
             _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
         else:
             anchor = old or next((p for p in panes if p["workspace_id"] in own_ws), None)
@@ -6688,6 +6766,7 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
                 record_agent(path, to_kind)
+                record_account(path, to_kind, acct["name"] if acct else None)
             _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
     except HerdrError as e:
         raise Fail(f"herdr: {e}. Handoff written to {handoff_path}: start {agent_name_of(to_kind)} in {path} with \"{prompt}\".")
