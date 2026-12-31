@@ -8,7 +8,7 @@
 import { createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Fetch } from "../grove-actions";
-import type { Delivery, DeliveryResult, Payload } from "./notify";
+import { isQuiet, type Delivery, type DeliveryResult, type Payload, type PushOptions } from "./notify";
 
 export interface ServiceAccount {
   project_id: string;
@@ -36,8 +36,9 @@ export function signAssertion(key: ServiceAccount, nowSec: number): string {
 }
 
 /** What Google gets: counts and where a tap goes, never words. FCM's data values are all strings. */
-export function dataOf(p: Payload): Record<string, string> {
+export function dataOf(p: Payload, options: PushOptions = {}): Record<string, string> {
   const out: Record<string, string> = { count: String(p.count), tag: p.tag.startsWith("pr:") ? "pr" : p.tag.split(":")[0] };
+  if (options.sub) out.sub = options.sub;
   if (p.open.startsWith("/")) out.open = p.open; // a pane in the app; a PR's web page stays here
   // Which channel the app shows it in, and how loudly: a kind's name and a priority, no words.
   if (p.kind) out.kind = p.kind;
@@ -70,11 +71,11 @@ export class FcmSender {
     return doc.access_token;
   }
 
-  async send(token: string, payload: Payload): Promise<"ok" | "invalid"> {
+  async send(token: string, payload: Payload, options?: PushOptions): Promise<"ok" | "invalid"> {
     const res = await this.http(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(this.key.project_id)}/messages:send`, {
       method: "POST",
       headers: { authorization: `Bearer ${await this.accessToken()}`, "content-type": "application/json" },
-      body: JSON.stringify({ message: { token, data: dataOf(payload), android: { priority: "HIGH", ttl: "3600s" } } }),
+      body: JSON.stringify({ message: { token, data: dataOf(payload, options), android: { priority: isQuiet(payload) ? "NORMAL" : "HIGH", ttl: "3600s" } } }),
     });
     if (res.ok) return "ok";
     if (res.status === 401) this.access = null; // an expired token: the next push asks again
@@ -92,9 +93,9 @@ export function fcmDelivery(sender: Pick<FcmSender, "send">, projectId: string, 
     target: (t: unknown) => (validToken((t as any)?.token) ? { token: (t as any).token } : null),
     key: (t: { token: string }) => t.token,
     info: async () => ({ project: projectId, ...extra }),
-    async send(target: { token: string }, payload: Payload): Promise<DeliveryResult> {
+    async send(target: { token: string }, payload: Payload, options?: PushOptions): Promise<DeliveryResult> {
       try {
-        return (await sender.send(target.token, payload)) === "ok" ? { ok: true } : { ok: false, gone: true, error: "Firebase no longer knows this token" };
+        return (await sender.send(target.token, payload, options)) === "ok" ? { ok: true } : { ok: false, gone: true, error: "Firebase no longer knows this token" };
       } catch (e: any) {
         return { ok: false, error: String(e?.message ?? e) };
       }
@@ -125,13 +126,27 @@ export function relayUrlFromEnv(env: Record<string, string | undefined>): string
  * never a word of the notice. The relay applies per-token rate limits (and overrides) on its side.
  */
 export class FcmRelaySender {
+  /** A relay that refused `sub` isn't sent it again until then. */
+  private noSubUntil = 0;
+
   constructor(
     private url: string,
     private http: Fetch = fetch,
+    private now: () => number = Date.now,
   ) {}
 
-  async send(token: string, payload: Payload): Promise<"ok" | "invalid"> {
-    const res = await this.http(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, data: dataOf(payload) }), signal: AbortSignal.timeout(10_000) });
+  private post(token: string, data: Record<string, string>) {
+    return this.http(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, data }), signal: AbortSignal.timeout(10_000) });
+  }
+
+  async send(token: string, payload: Payload, options?: PushOptions): Promise<"ok" | "invalid"> {
+    const sub = this.now() >= this.noSubUntil ? options?.sub : undefined;
+    let res = await this.post(token, dataOf(payload, { sub }));
+    // A relay older than `sub` refuses a field it doesn't know: the push goes without it, as before.
+    if (sub && res.status === 400 && /unknown data field.{0,4}sub\b/.test(await res.clone().text().catch(() => ""))) {
+      this.noSubUntil = this.now() + 3600_000;
+      res = await this.post(token, dataOf(payload));
+    }
     if (res.ok) return "ok";
     if (res.status === 404 || res.status === 410) return "invalid";
     if (res.status === 429) {

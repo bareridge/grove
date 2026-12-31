@@ -39,6 +39,8 @@ export interface MobileConfig {
   notifyLocalMs?: number;
   /** Notices this close together go out as one (default 1.5 s). */
   notifyBatchMs?: number;
+  /** How long a live connection has to answer a ping after a notice (LIVE_PROBE_MS). */
+  liveProbeMs?: number;
   /** The contact address Web Push services are given (GM_PUSH_CONTACT). */
   pushContact?: string;
   /** GitHub repository (`owner/repo`) whose Android releases `/app-release` proxies (GM_RELEASE_REPO). */
@@ -107,6 +109,8 @@ export interface MobileExtension extends BridgeExtension {
 }
 
 const NOTICES = "mobile.noticesStop";
+/** How long a live connection has to answer a ping after a notice, before it is taken for dead. */
+const LIVE_PROBE_MS = 30000;
 
 /** The mobile extension, for startBridge's `extensions`. */
 export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
@@ -222,12 +226,21 @@ export function mobile(cfg: MobileConfig = {}): ExtensionFactory {
           conn.send(r.ok ? { t: "ok", id: m.id } : { t: "error", id: m.id, message: r.gone ? `The device's subscription has ended (${r.error}). Turn notifications off and on again.` : r.error });
         },
         "notices.watch": (conn, m) => {
-          stopNotices(conn);
+          const subId = typeof m.sub === "string" && ownSub(conn, m.sub) ? m.sub : undefined;
+          const live = m.live === true && !!subId;
+          const before = conn.data[NOTICES] as (() => void) | undefined;
           conn.data[NOTICES] = notifier.listen(
-            (notices) => conn.send({ t: "notices", notices }),
+            (notices) => {
+              conn.send({ t: "notices", notices });
+              // A dead connection is found out well within LIVE_MS, so its notices are pushed.
+              if (live) conn.checkAlive?.(cfg.liveProbeMs ?? LIVE_PROBE_MS);
+            },
             typeof m.since === "number" && Number.isFinite(m.since) ? m.since : undefined,
-            typeof m.sub === "string" && ownSub(conn, m.sub) ? m.sub : undefined,
+            subId,
+            live,
           );
+          // Stopped after the new one listens: watching again on one connection isn't the app leaving.
+          before?.();
         },
         "notices.unwatch": (conn) => stopNotices(conn),
         "notices.history": (conn, m) => conn.send({ t: "ok", id: m.id, notices: notifier.history({ kind: m.kind, before: m.before, limit: m.limit }) }),

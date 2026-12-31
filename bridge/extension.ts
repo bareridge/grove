@@ -34,6 +34,8 @@ export interface Conn {
   /** The address it came in on, as a page would name it ("https://box.example.ts.net"; "" when unknown). */
   readonly origin: string;
   send(msg: unknown): void;
+  /** Pings the other side and drops the connection when nothing comes back within `withinMs`. */
+  checkAlive?(withinMs: number): void;
   /** Per-connection state an extension keeps, by its own key. */
   readonly data: Record<string, unknown>;
 }

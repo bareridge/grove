@@ -1721,6 +1721,9 @@
         },
         "quiet": {
           "type": "boolean"
+        },
+        "group": {
+          "type": "boolean"
         }
       }
     },
@@ -2358,6 +2361,9 @@
         },
         "sub": {
           "type": "string"
+        },
+        "live": {
+          "type": "boolean"
         }
       },
       "required": [
