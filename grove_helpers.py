@@ -796,7 +796,7 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
         g.trust_for_account(path, kind, g.account_for(entry) if entry else None)
         pane = new_tab(g, rec, wid, account, kind, model, g.brief_prompt(brief), mode)
         start_agent(g, rec, pane, kind, mode)
-    except (g.Fail, g.HerdrError, OSError) as e:
+    except (g.Fail, Later, g.HerdrError, OSError) as e:
         discard(g, rec, pane and pane["pane_id"])
         data["helpers"] = [r for r in data["helpers"] if r["id"] != rec["id"]]
         write(g, data)
@@ -817,17 +817,21 @@ def new_tab(g, rec: dict, wid: str, account: list[str], kind: str, model: str | 
     made = g.herdr("tab", "create", "--workspace", wid, "--cwd", str(helper_path(g, rec)), "--label", rec["folder"], "--no-focus",
                    *[x for kv in env for x in ("--env", kv)])
     rec["term"] = made["root_pane"].get("terminal_id")
-    return {"pane_id": made["root_pane"]["pane_id"], "args": args}
+    return {"pane_id": made["root_pane"]["pane_id"], "args": args, "account": account}
 
 
 def start_agent(g, rec: dict, pane: dict, kind: str, mode: str | None) -> None:
     """Cap the pane's shell and start the helper's agent there."""
-    path, pane, args = helper_path(g, rec), pane["pane_id"], pane["args"]
+    path, pane, args, account = helper_path(g, rec), pane["pane_id"], pane["args"], pane["account"]
     why = cap_pane(g, pane, rec["folder"], helper_limits(g))
     if why:
         g.note(f"  No cap on its processes or processor share: {why}.")
+    if why := g.pane_refusal(pane, account, g.herdr_start_kind(kind)):   # after the cap: that is the shell the agent gets
+        raise Later(why) if isinstance(why, g.PaneSlow) else g.Fail(why)
     g.record_agent(path, kind)
     g.record_mode(path, mode)
+    entry = g.find_repo(rec["repo"]) if g.accounts_config() else None
+    g.record_account(path, kind, g.account_for(entry)["name"] if entry else None)
     spec = g.agent_specs()[kind]
     if "custom" in spec:
         args = [*spec["custom"]["command"][1:], *args]
