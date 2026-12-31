@@ -203,6 +203,11 @@ describe("grouping", () => {
     await r.say(note({ title: "held" }));
     await r.notifier.setPrefs(sub.id, { group: false });
     await until(() => r.sent.length === 2);
+    // Subscribing again with it off does the same.
+    await r.notifier.setPrefs(sub.id, { group: true });
+    await r.say(note({ title: "held again" }));
+    await r.subscribe(1, { group: false });
+    await until(() => r.sent.length === 3);
     r.notifier.stop();
   });
 });
@@ -268,6 +273,20 @@ describe("a live connection", () => {
     stop();
     await Bun.sleep(150);
     expect(r.titles()).toEqual(["one"]);
+    r.notifier.stop();
+  });
+
+  test("what was held comes over the live connection even when the app asks from later on", async () => {
+    const r = rig(tmp(), { groupMs: 60000, liveMs: 5000 });
+    await r.notifier.start();
+    const a = await r.subscribe(1);
+    await r.say(note({ title: "one" }));
+    await r.say(note({ title: "held" }));
+    const got: string[] = [];
+    const stop = r.notifier.listen((ns) => got.push(...ns.map((n) => n.title)), Date.now() + 1000, a.id, true);
+    expect(got).toEqual(["held"]);
+    stop(); // gone at once: it is pushed after all, grouped as any routine notice
+    expect(JSON.parse(readFileSync(join(r.dir, "held.json"), "utf8")).subs[a.id].held.map((n: Notice) => n.title)).toEqual(["held"]);
     r.notifier.stop();
   });
 
@@ -430,10 +449,19 @@ describe("the board", () => {
 
     doc = { ...doc, load: { ...doc.load, room: false, why: "full" } };
     await until(() => got.at(-1).board.load.room === false, 200);
+    // A full machine's "why" counts its free memory: that alone is no news either.
+    let free = 400;
+    clearInterval(jitter);
+    doc = { ...doc, load: { ...doc.load, why: `${free} MB available, below 500` } };
+    await until(() => got.at(-1).board.load.why.startsWith("400"), 1000);
+    const full = got.length;
+    doc = { ...doc, load: { ...doc.load, at: 9999, why: `${--free} MB available, below 500` } };
+    await Bun.sleep(100);
+    expect(got.length).toBe(full);
+
     const before = got.length;
     groves.refresh(); // asked for: sent even though only the load moved
     await until(() => got.length > before, 200);
-    clearInterval(jitter);
     stop();
   });
 });

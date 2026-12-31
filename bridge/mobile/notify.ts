@@ -782,6 +782,11 @@ export class Notifier {
     );
   }
 
+  /** Grouping turned off: what was held goes now, not in up to GROUP_MS. */
+  private releaseUngrouped(s: Subscription) {
+    if (!s.prefs.group && this.groups.get(s.id)?.held.length) void this.sendNow(s, []);
+  }
+
   private forget(id: string) {
     clearTimeout(this.groupTimers.get(id));
     this.groupTimers.delete(id);
@@ -948,16 +953,12 @@ export class Notifier {
     }
     // An app woken by a push comes for the words the push left out: what it hasn't seen yet
     // (the last hour's notices, and the agent messages kept longer).
-    if (since !== undefined) {
-      const after = this.known().filter((n) => n.at > since);
-      const messages = after.filter((n) => n.kind === "agent");
-      const replay = [...after.filter((n) => n.kind !== "agent").slice(-REPLAY_MAX), ...messages].sort((a, b) => a.at - b.at);
-      out(replay);
-      this.sentLive(sub!, waiting.filter((n) => replay.some((r) => r.id === n.id)));
-    } else if (waiting.length) {
-      out(waiting);
-      this.sentLive(sub!, waiting);
-    }
+    // Everything held goes, however far back the app asks: it is pushed by no one later.
+    const after = since === undefined ? [] : this.known().filter((n) => n.at > since);
+    const found = [...new Map([...after, ...waiting].map((n) => [n.id, n])).values()];
+    const messages = found.filter((n) => n.kind === "agent");
+    out([...found.filter((n) => n.kind !== "agent").slice(-REPLAY_MAX), ...messages].sort((a, b) => a.at - b.at));
+    if (stream.live) this.sentLive(sub!, forPrefs(waiting, this.subs.get(sub!)?.prefs ?? defaultPrefs()));
     return () => {
       if (!this.streams.delete(stream)) return;
       this.reconsider();
@@ -1002,6 +1003,7 @@ export class Notifier {
       d.key,
     );
     this.reconsider();
+    this.releaseUngrouped(sub);
     return sub;
   }
 
@@ -1009,8 +1011,7 @@ export class Notifier {
     const s = this.subs.get(id);
     if (!s) return null;
     await this.subs.update(id, { prefs: cleanPrefs(prefs, s.prefs) });
-    // Grouping turned off: what was held goes now, not in up to GROUP_MS.
-    if (!s.prefs.group && this.groups.get(id)?.held.length) void this.sendNow(s, []);
+    this.releaseUngrouped(s);
     this.reconsider();
     return s;
   }

@@ -204,8 +204,8 @@ export interface BoardWorktree {
 /** How often a board whose only news is the load's measurements is sent again. */
 const LOAD_REFRESH_MS = 60000;
 
-/** A load without what changes by itself: whether there is room, how many agents and why stay. */
-const steadyLoad = ({ at: _at, cpuPercent: _cpu, freeMemoryMB: _free, ...rest }: MachineLoad) => rest;
+/** A load without what changes by itself: whether there is room, how many agents and why stay (a full machine's "why" counts its free memory). */
+const steadyLoad = ({ at: _at, cpuPercent: _cpu, freeMemoryMB: _free, why, ...rest }: MachineLoad) => ({ ...rest, why: typeof why === "string" ? why.replace(/\d+/g, "#") : why });
 
 const firstLine = (e: any) => String(e?.stderr || e?.message || e).trim().split("\n")[0];
 
