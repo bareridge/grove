@@ -17,7 +17,7 @@ from test_accounts import configure, fake_program
 from test_board import fakes, grove_mod  # noqa: F401 (fixtures)
 from test_limits import fixture
 from test_switch import worktree_env  # noqa: F401 (fixture)
-from test_switch_agent import kind, started
+from test_switch_agent import kind, started, switch
 
 pytestmark = pytest.mark.skipif(os.name == "nt" or not shutil.which("bash"), reason="the shim and the wrappers are POSIX shell scripts")
 
@@ -779,6 +779,7 @@ def test_a_helper_whose_pane_would_run_the_plain_agent_is_not_started(grove_mod,
 
 def env_repo(sb, grove_mod, monkeypatch) -> None:
     """demo on an account whose start script asks for its variables (env isolation): no command, no sign-in."""
+    fake_program(sb, "claude", "echo claude\n")   # the start script is written around a real one: CI has none
     configure(sb, accounts={"client": {"agent": "claude", "env": {"API_KEY": {"secret": "op://v/i/f"}}}, "default": {}},
               accountFor={"repos": {"demo": "client"}})
     monkeypatch.setenv("SHELL", shutil.which("bash"))
@@ -862,3 +863,29 @@ def test_a_helper_whose_pane_is_slow_is_tried_again_later(grove_mod, sb, monkeyp
     monkeypatch.setattr(grove_mod, "pane_refusal", lambda pane, env, kind: grove_mod.PaneSlow("slow"))
     with pytest.raises(helpers.Later, match="slow"):
         helpers.start_agent(grove_mod, {"folder": "f"}, {"pane_id": "w1:p2", "args": [], "account": []}, "agy", None)
+
+
+@pytest.mark.parametrize("how", ["switch", "switch-agent"])
+@pytest.mark.parametrize("runs,left", [(False, "before"), (True, "after"), (None, None)])
+def test_a_switch_whose_new_agent_fails_to_start_puts_the_old_record_back(sb, grove_mod, fakes, worktree_env, monkeypatch, how, runs, left):
+    """Run from the old agent's own pane, which stays open: a later restart must not take it for the new account's."""
+    env_repo(sb, grove_mod, monkeypatch)
+    claude_pane(fakes, worktree_env)
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    before, after = ("client", "default") if how == "switch" else ("default", "client")
+    grove_mod.record_account(worktree_env, "claude", before)
+
+    def herdr(*args, **kw):
+        if args[:2] == ("agent", "start"):
+            raise grove_mod.HerdrError("cli", "no start")
+        return fakes.herdr(*args, **kw)
+
+    monkeypatch.setattr(grove_mod, "herdr", herdr)
+    monkeypatch.setattr(grove_mod, "herdr_pane_runs_agent", lambda pane: runs)
+    with pytest.raises(grove_mod.Fail, match="no start"):
+        if how == "switch":
+            grove_mod.switch_one("worktree", "demo", worktree_env, "claude", asked_account="default", yes=True)
+        else:
+            switch(grove_mod, "claude", "demo", "PROJ-5-Thing", force=True)
+    want = {"before": before, "after": after, None: None}[left]
+    assert grove_mod.recorded_account(worktree_env, "claude") == want

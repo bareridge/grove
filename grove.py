@@ -227,6 +227,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime as _dt
 import difflib
 import hashlib
@@ -4810,6 +4811,29 @@ def recorded_account(path: Path, kind: str) -> str | None:
     return data.get("account") if isinstance(data, dict) and data.get("agent") == kind else None
 
 
+@contextlib.contextmanager
+def account_recorded(path: Path, kind: str, name: str | None, pane_id: str):
+    """record_account around a switch's start in pane_id. A start that fails puts the old record back, so an old
+    agent still running is not taken for one on the new account. An agent that runs all the same keeps the new
+    one; when herdr cannot say, no record is left, and a restart refuses rather than guess."""
+    f = account_record(path)
+    old = f.read_text(encoding="utf-8") if f and f.is_file() else None
+    record_account(path, kind, name)
+    try:
+        yield
+    except BaseException:
+        running = herdr_pane_runs_agent(pane_id)
+        if f and running is not True:
+            try:
+                if running is False and old is not None:
+                    f.write_text(old, encoding="utf-8")
+                else:
+                    f.unlink(missing_ok=True)
+            except OSError as e:
+                warn(f"could not put {path}'s account record back: {e}")
+        raise
+
+
 def restart_account(path: Path, pane: dict, mode: str, own: dict) -> tuple[dict | None, Path | None]:
     """Which account an agent restarted in pane is on, never guessed: (the account, None), or (the account, its
     start script's folder) when the pane's PATH is what says. (None, None): the repo is on no account of its
@@ -6100,17 +6124,17 @@ def cmd_switch_agent(a) -> None:
         taken = {x.get("name") for x in herdr("agent", "list")["agents"]}
         name = agent_name(path.name, taken)
         record_agent(path, to_kind)
-        record_account(path, to_kind, account_for(entry)["name"] if entry else None)
         since = time.time()
-        try:
-            herdr("agent", "start", name, "--kind", to_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
-            print(f"  {to_kind} started in pane {pane} (agent {name}" + (f", on {model}" if model else "") + ")")
-            if to_kind == "agy":
-                agy_begin(pane, agent_args, since)
-        except HerdrError as e:
-            if e.code != "agent_not_ready":
-                raise
-            note(f"  {to_kind} started (agent {name}) and is waiting at a prompt: answer it in pane {pane}.")
+        with account_recorded(path, to_kind, account_for(entry)["name"] if entry else None, pane):
+            try:
+                herdr("agent", "start", name, "--kind", to_kind, "--pane", pane, *(["--", *agent_args] if agent_args else []), timeout=60)
+                print(f"  {to_kind} started in pane {pane} (agent {name}" + (f", on {model}" if model else "") + ")")
+                if to_kind == "agy":
+                    agy_begin(pane, agent_args, since)
+            except HerdrError as e:
+                if e.code != "agent_not_ready":
+                    raise
+                note(f"  {to_kind} started (agent {name}) and is waiting at a prompt: answer it in pane {pane}.")
     except HerdrError as e:
         raise Fail(f"herdr: {e}. The switch note is {brief}: start {agent_name_of(to_kind)} in {path} with \"{prompt}\".")
     step("3/3 done")
@@ -6734,8 +6758,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
                 record_agent(path, to_kind)
-                record_account(path, to_kind, acct["name"] if acct else None)
-            _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
+            with account_recorded(path, to_kind, acct["name"] if acct else None, new_pane) if kind == "worktree" else contextlib.nullcontext():
+                _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
         else:
             anchor = old or next((p for p in panes if p["workspace_id"] in own_ws), None)
             wid = spaces[0]["workspace_id"]
@@ -6766,8 +6790,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
             name = agent_name(path.name if kind == "worktree" else "desk", taken)
             if kind == "worktree":
                 record_agent(path, to_kind)
-                record_account(path, to_kind, acct["name"] if acct else None)
-            _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
+            with account_recorded(path, to_kind, acct["name"] if acct else None, new_pane) if kind == "worktree" else contextlib.nullcontext():
+                _start_switched_agent(new_pane, name, to_kind, agent_args, wid, target_model)
     except HerdrError as e:
         raise Fail(f"herdr: {e}. Handoff written to {handoff_path}: start {agent_name_of(to_kind)} in {path} with \"{prompt}\".")
 
