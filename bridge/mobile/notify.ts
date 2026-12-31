@@ -268,6 +268,8 @@ export interface Prefs {
   worktrees: Record<string, boolean>;
   quietHours: QuietHours | null;
   quiet: boolean;
+  /** Routine notices within GROUP_MS of the last push are held and sent together. Absent: off. */
+  group?: boolean;
 }
 
 export const defaultPrefs = (): Prefs => ({ kinds: { waiting: true, finished: true, pr: true, review: true, agent: true }, groves: {}, worktrees: {}, quietHours: null, quiet: false });
@@ -309,7 +311,9 @@ export function cleanPrefs(p: any, base: Prefs = defaultPrefs()): Prefs {
   const groves = cleanSwitches(p?.groves, base.groves, /^[A-Za-z0-9_-]{1,64}$/);
   const worktrees = cleanSwitches(p?.worktrees, base.worktrees, WORKTREE_RE);
   const q = cleanQuietHours(p?.quietHours);
-  return { kinds, groves, worktrees, quietHours: q === undefined ? base.quietHours ?? null : q, quiet: typeof p?.quiet === "boolean" ? p.quiet : base.quiet };
+  const group = typeof p?.group === "boolean" ? p.group : base.group;
+  // Kept out until a client sets it, so an older one sees the Prefs it always did.
+  return { kinds, groves, worktrees, quietHours: q === undefined ? base.quietHours ?? null : q, quiet: typeof p?.quiet === "boolean" ? p.quiet : base.quiet, ...(typeof group === "boolean" ? { group } : {}) };
 }
 
 /** Whether `at` (ms) falls in the quiet hours, read on the device's own clock face. */
@@ -338,6 +342,12 @@ const rank = (p: Priority) => PRIORITIES.indexOf(p);
 /** The highest priority of the notices that have one. */
 const topPriority = (notices: Notice[]): Priority | undefined =>
   notices.reduce<Priority | undefined>((top, n) => (n.priority && (!top || rank(n.priority) > rank(top)) ? n.priority : top), undefined);
+
+/** A notice that is never held: something waiting on you, or an agent message sent as high or urgent. */
+export const isUrgent = (n: Notice) => n.kind === "waiting" || n.priority === "high" || n.priority === "urgent";
+
+/** Whether a push is only agent messages of low priority, which may arrive at normal priority. */
+export const isQuiet = (p: Payload) => p.kind === "agent" && p.priority === "low";
 
 /** What a tap on one notice opens: its pane, else its web page, else the app. */
 const openOf = (n: Notice) => (n.pane ? `/?pane=${encodeURIComponent(n.pane)}` : n.url || "/");
@@ -473,13 +483,19 @@ export interface DeliveryResult {
   error?: string;
 }
 
+/** What a push may say besides the payload. */
+export interface PushOptions {
+  /** The subscription's id, so an app paired with several bridges wakes only the one that sent it. */
+  sub?: string;
+}
+
 /** One way of reaching a device. Web Push is one; a native app's channel would be another. */
 export interface Delivery {
   /** Checks a target a client sent: what to store, or null when it isn't one. */
   target(t: unknown): any | null;
   /** The target's identity, so a device subscribing again updates its subscription. */
   key(target: any): string;
-  send(target: any, payload: Payload): Promise<DeliveryResult>;
+  send(target: any, payload: Payload, options?: PushOptions): Promise<DeliveryResult>;
   /** What clients need to subscribe (for Web Push, the bridge's public key). */
   info(): Promise<Record<string, unknown>>;
 }
@@ -500,7 +516,28 @@ export interface NotifierOptions {
   localMs?: number;
   /** Notices seen within this long of each other go out as one batch. */
   batchMs?: number;
+  /** How long after a push a `group` subscription's routine notices are held (GROUP_MS). */
+  groupMs?: number;
+  /** A notice sent to a `live` connection that ends within this long is pushed (LIVE_MS). */
+  liveMs?: number;
   log?: (line: string) => void;
+}
+
+export const GROUP_MS = 5 * 60000;
+export const LIVE_MS = 45000;
+const HELD_FILE = "held.json";
+
+/** A connection listening for notices. `live` with a `sub`: the app is on screen, so that subscription isn't pushed to. */
+interface Stream {
+  send(ns: Notice[]): void;
+  sub?: string;
+  live: boolean;
+}
+
+/** What is kept of one subscription's pushes: when the last went, and what waits for the next. */
+interface Group {
+  last: number;
+  held: Notice[];
 }
 
 /** Remembered state older than this is not trusted: the first read after it is silent again. */
@@ -518,7 +555,12 @@ const KEPT_FILE = "messages.json";
 export class Notifier {
   readonly subs: Subscriptions;
   readonly detector = new ChangeDetector();
-  private streams = new Set<(notices: Notice[]) => void>();
+  private streams = new Set<Stream>();
+  private groups = new Map<string, Group>();
+  private groupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Per subscription, what went to a live connection lately and when: pushed if that connection ends soon. */
+  private liveSent = new Map<string, { n: Notice; at: number }[]>();
+  private heldOnDisk = false;
   private stopReads: (() => void) | null = null;
   private pending: Notice[] = [];
   /** The last notices sent, so an app woken by a push (which has no words) can ask what it was about. */
@@ -542,6 +584,7 @@ export class Notifier {
     const kept = await readJson(join(this.o.dir, KEPT_FILE));
     if (Array.isArray(kept)) this.kept = this.trimKept(kept.filter((n) => n && n.kind === "agent" && typeof n.id === "string" && typeof n.at === "number"));
     this.stopped = false;
+    await this.loadHeld();
     this.loaded = true;
     this.reconsider(false);
   }
@@ -551,6 +594,12 @@ export class Notifier {
     this.stopReads = null;
     if (this.batchTimer) clearTimeout(this.batchTimer);
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    for (const t of this.groupTimers.values()) clearTimeout(t);
+    this.groupTimers.clear();
+    // Stopping ends the live connections: what went to one just now is pushed after the restart.
+    for (const [id, sent] of this.liveSent) this.hold(id, this.lately(sent));
+    this.liveSent.clear();
+    this.saveHeld();
     this.stopped = true;
     this.flushKeptSync();
   }
@@ -643,9 +692,140 @@ export class Notifier {
       this.keptRev++;
       void this.saveKept();
     }
-    for (const fn of this.streams) fn(batch);
-    const multi = this.o.groves.multi;
-    await Promise.all(this.subs.list.map((s) => this.deliver(s, payloadFor(forPrefs(batch, s.prefs), multi))));
+    for (const st of this.streams) st.send(batch);
+    await Promise.all(
+      this.subs.list.map((s) => {
+        const wanted = forPrefs(batch, s.prefs);
+        if (!this.isLive(s.id)) return this.push(s, wanted);
+        this.sentLive(s.id, wanted);
+      }),
+    );
+  }
+
+  // ---- grouping and live connections ---------------------------------------------
+
+  private isLive(id: string) {
+    for (const st of this.streams) if (st.live && st.sub === id) return true;
+    return false;
+  }
+
+  private lately(sent: { n: Notice; at: number }[]) {
+    const since = Date.now() - (this.o.liveMs ?? LIVE_MS);
+    return sent.filter((x) => x.at >= since).map((x) => x.n);
+  }
+
+  private sentLive(id: string, notices: Notice[]) {
+    if (!notices.length) return;
+    const since = Date.now() - (this.o.liveMs ?? LIVE_MS);
+    this.liveSent.set(id, [...(this.liveSent.get(id) ?? []).filter((x) => x.at >= since), ...notices.map((n) => ({ n, at: Date.now() }))]);
+  }
+
+  private group(id: string): Group {
+    let g = this.groups.get(id);
+    if (!g) this.groups.set(id, (g = { last: 0, held: [] }));
+    return g;
+  }
+
+  /** Adds to what waits for a subscription's next push; a newer notice of the same thing replaces the older. */
+  private hold(id: string, notices: Notice[]) {
+    if (!notices.length) return;
+    const g = this.group(id);
+    const tags = new Set(notices.map((n) => n.tag));
+    g.held = [...g.held.filter((n) => !tags.has(n.tag)), ...notices].slice(-REPLAY_MAX);
+  }
+
+  /** Pushes notices to one subscription, or holds them when it groups and was pushed to lately. */
+  private push(s: Subscription, notices: Notice[]): Promise<DeliveryResult> | void {
+    if (!notices.length) return;
+    const g = this.group(s.id);
+    if (s.prefs.group && !notices.some(isUrgent) && Date.now() - g.last < (this.o.groupMs ?? GROUP_MS)) {
+      this.hold(s.id, notices);
+      this.schedule(s.id);
+      this.saveHeld();
+      return;
+    }
+    return this.sendNow(s, notices);
+  }
+
+  /** One push with `notices` and everything held for this subscription, the urgent ones first. */
+  private sendNow(s: Subscription, notices: Notice[]): Promise<DeliveryResult> {
+    const g = this.group(s.id);
+    // What was held is judged again: a switch turned off since, or quiet hours begun.
+    let all = notices;
+    if (g.held.length) {
+      const quietNow = !!s.prefs.quietHours && inQuietHours(s.prefs.quietHours, Date.now());
+      const fresh = new Set(notices);
+      this.hold(s.id, notices);
+      all = forPrefs(g.held, s.prefs).filter((n) => fresh.has(n) || !quietNow);
+      all.sort((a, b) => Number(isUrgent(b)) - Number(isUrgent(a)));
+      g.held = [];
+    }
+    clearTimeout(this.groupTimers.get(s.id));
+    this.groupTimers.delete(s.id);
+    if (all.length) g.last = Date.now();
+    this.saveHeld();
+    return this.deliver(s, payloadFor(all, this.o.groves.multi));
+  }
+
+  private schedule(id: string) {
+    if (this.groupTimers.has(id)) return;
+    const s = this.subs.get(id);
+    const wait = s?.prefs.group ? Math.max(0, this.group(id).last + (this.o.groupMs ?? GROUP_MS) - Date.now()) : 0;
+    this.groupTimers.set(
+      id,
+      setTimeout(() => {
+        this.groupTimers.delete(id);
+        const sub = this.subs.get(id);
+        // With the app on screen it has had these already, or gets them as it starts listening.
+        if (sub && !this.isLive(id)) void this.sendNow(sub, []);
+      }, wait),
+    );
+  }
+
+  /** Grouping turned off: what was held goes now, not in up to GROUP_MS. */
+  private releaseUngrouped(s: Subscription) {
+    if (!s.prefs.group && this.groups.get(s.id)?.held.length) void this.sendNow(s, []);
+  }
+
+  private forget(id: string) {
+    clearTimeout(this.groupTimers.get(id));
+    this.groupTimers.delete(id);
+    this.liveSent.delete(id);
+    if (this.groups.delete(id)) this.saveHeld();
+  }
+
+  private async loadHeld() {
+    const saved = await readJson(join(this.o.dir, HELD_FILE));
+    if (saved?.v !== 1) return;
+    this.heldOnDisk = true;
+    const now = Date.now();
+    for (const [id, g] of Object.entries<any>(saved.subs ?? {})) {
+      if (!this.subs.get(id)) continue;
+      const held: Notice[] = Array.isArray(g?.held) ? g.held.filter((n: any) => n && typeof n.id === "string" && typeof n.at === "number" && now - n.at < REPLAY_MS) : [];
+      this.groups.set(id, { last: Number(g?.last) || 0, held });
+      if (!held.length) continue;
+      // The app a push wakes asks for them by time, so they are known again.
+      this.recent = [...this.recent.filter((n) => !held.some((h) => h.id === n.id)), ...held];
+      this.schedule(id);
+    }
+  }
+
+  /** Written at once, so a killed bridge keeps what it held. Nothing is written for subscriptions that never group or hold. */
+  private saveHeld() {
+    if (this.stopped || !this.loaded) return;
+    const since = Date.now() - (this.o.groupMs ?? GROUP_MS);
+    const subs = Object.fromEntries([...this.groups].filter(([id, g]) => g.held.length || (g.last > since && this.subs.get(id)?.prefs.group)));
+    if (!this.heldOnDisk && !Object.keys(subs).length) return;
+    const path = join(this.o.dir, HELD_FILE);
+    const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`;
+    try {
+      mkdirSync(this.o.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify({ v: 1, subs }), { mode: 0o600 });
+      renameSync(tmp, path);
+      this.heldOnDisk = true;
+    } catch (e: any) {
+      this.o.log?.(`notify: couldn't save the held notices: ${e?.message ?? e}`);
+    }
   }
 
   private trimKept(ns: Notice[]) {
@@ -734,8 +914,9 @@ export class Notifier {
       }
       return { ok: false, error: `this bridge can't deliver by ${s.delivery}` };
     }
-    const r = await d.send(s.target, payload);
+    const r = await d.send(s.target, payload, { sub: s.id });
     if (r.gone) {
+      this.forget(s.id);
       await this.subs.remove(s.id);
       this.o.log?.(`notify: ${s.label || s.id} unsubscribed itself (${r.error}); removed`);
       this.reconsider();
@@ -749,7 +930,7 @@ export class Notifier {
    * batch comes: an app woken by a push asks this way, so it shows what the push was for
    * and nothing its switches keep out. A subscription that is gone filters nothing.
    */
-  listen(fn: (notices: Notice[]) => void, since?: number, sub?: string): () => void {
+  listen(fn: (notices: Notice[]) => void, since?: number, sub?: string, live = false): () => void {
     const pass = (ns: Notice[]) => {
       const s = sub ? this.subs.get(sub) : undefined;
       return s ? forPrefs(ns, s.prefs) : ns;
@@ -758,18 +939,35 @@ export class Notifier {
       const kept = pass(ns);
       if (kept.length) fn(kept);
     };
-    this.streams.add(out);
+    const stream: Stream = { send: out, sub, live: live && !!sub };
+    this.streams.add(stream);
     this.reconsider();
+    // What waits for this subscription's next push reaches the app now, on screen.
+    const g = stream.live ? this.groups.get(sub!) : undefined;
+    const waiting = g?.held ?? [];
+    if (g && waiting.length) {
+      g.held = [];
+      clearTimeout(this.groupTimers.get(sub!));
+      this.groupTimers.delete(sub!);
+      this.saveHeld();
+    }
     // An app woken by a push comes for the words the push left out: what it hasn't seen yet
     // (the last hour's notices, and the agent messages kept longer).
-    if (since !== undefined) {
-      const after = this.known().filter((n) => n.at > since);
-      const messages = after.filter((n) => n.kind === "agent");
-      out([...after.filter((n) => n.kind !== "agent").slice(-REPLAY_MAX), ...messages].sort((a, b) => a.at - b.at));
-    }
+    // Everything held goes, however far back the app asks: it is pushed by no one later.
+    const after = since === undefined ? [] : this.known().filter((n) => n.at > since);
+    const found = [...new Map([...after, ...waiting].map((n) => [n.id, n])).values()];
+    const messages = found.filter((n) => n.kind === "agent");
+    out([...found.filter((n) => n.kind !== "agent").slice(-REPLAY_MAX), ...messages].sort((a, b) => a.at - b.at));
+    if (stream.live) this.sentLive(sub!, forPrefs(waiting, this.subs.get(sub!)?.prefs ?? defaultPrefs()));
     return () => {
-      this.streams.delete(out);
+      if (!this.streams.delete(stream)) return;
       this.reconsider();
+      if (!stream.live || this.isLive(sub!)) return;
+      // The app left the screen, or its connection died: what went to it just now may not have arrived.
+      const lost = this.lately(this.liveSent.get(sub!) ?? []);
+      this.liveSent.delete(sub!);
+      const s = this.subs.get(sub!);
+      if (s && !this.stopped) void this.push(s, forPrefs(lost, s.prefs));
     };
   }
 
@@ -805,6 +1003,7 @@ export class Notifier {
       d.key,
     );
     this.reconsider();
+    this.releaseUngrouped(sub);
     return sub;
   }
 
@@ -812,11 +1011,13 @@ export class Notifier {
     const s = this.subs.get(id);
     if (!s) return null;
     await this.subs.update(id, { prefs: cleanPrefs(prefs, s.prefs) });
+    this.releaseUngrouped(s);
     this.reconsider();
     return s;
   }
 
   async unsubscribe(id: string) {
+    this.forget(id);
     const ok = await this.subs.remove(id);
     this.reconsider();
     return ok;

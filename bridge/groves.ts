@@ -6,7 +6,7 @@
 // that grove's own GroveActions against that grove's own board, so a folder that only
 // grove A has is refused for grove B.
 import { MAX_RUNNING, planTask, spawnGrove, streamTask, type StreamGrove } from "./remote-task";
-import { ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveBotSkipped, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
+import { type MachineLoad, ASSUMED, execGrove, GroveBoard, type BoardUpdate, type GroveFeatures, type GroveSelf, type GroveBoardDoc, type GroveBotSkipped, type GroveMine, type GroveReview, type GroveRow, type RunGrove } from "./grove";
 import { execGh, GroveActions, type ActionResult, type Fetch, type JiraAuth, type RepoRow, type RunGh, type TicketRow } from "./grove-actions";
 import type { EpicPlan } from "./epic";
 import type { SwitchThread } from "./switch";
@@ -160,6 +160,8 @@ interface Entry {
 }
 
 export interface GrovesOptions {
+  /** A board whose only news is the load's measurements is sent at most this often (default 60 s). */
+  refreshMs?: number;
   /** How to run each grove (tests give their own); default its command. */
   run?: (spec: GroveSpec) => RunGrove;
   gh?: RunGh;
@@ -199,6 +201,12 @@ export interface BoardWorktree {
   path: string;
 }
 
+/** How often a board whose only news is the load's measurements is sent again. */
+const LOAD_REFRESH_MS = 60000;
+
+/** A load without what changes by itself: whether there is room, how many agents and why stay (a full machine's "why" counts its free memory). */
+const steadyLoad = ({ at: _at, cpuPercent: _cpu, freeMemoryMB: _free, why, ...rest }: MachineLoad) => ({ ...rest, why: typeof why === "string" ? why.replace(/\d+/g, "#") : why });
+
 const firstLine = (e: any) => String(e?.stderr || e?.message || e).trim().split("\n")[0];
 
 export class Groves {
@@ -206,11 +214,15 @@ export class Groves {
   private listeners = new Set<(u: GroveUpdate) => void>();
   private stops: (() => void)[] = [];
   private lastJson = "";
+  private lastShown = "";
+  private sentAt = 0;
+  private refreshMs: number;
   private herdrError: (id: string) => string;
   latest: GroveUpdate | null = null;
 
   constructor(specs: GroveSpec[], o: GrovesOptions = {}) {
     this.herdrError = o.herdrError ?? (() => "");
+    this.refreshMs = o.refreshMs ?? LOAD_REFRESH_MS;
     this.entries = specs.map((spec) => {
       const run = o.run ? o.run(spec) : execGrove(spec.command);
       const board = new GroveBoard({ run, localMs: o.localMs, fullMs: o.fullMs });
@@ -322,6 +334,9 @@ export class Groves {
   }
 
   refresh() {
+    // Someone asked: the next read is sent even if only the load moved.
+    this.lastJson = "";
+    this.sentAt = 0;
     for (const e of this.entries) {
       e.board.refresh();
       e.plugins.poll(true);
@@ -437,9 +452,19 @@ export class Groves {
     const u = this.merge();
     const json = JSON.stringify(u.board ? { ...u, board: { ...u.board, at: 0 } } : u);
     if (json === this.lastJson) return;
-    this.lastJson = json;
-    if (!u.board && !u.error) return; // nothing to show yet
+    if (!u.board && !u.error) {
+      this.lastJson = json;
+      return; // nothing to show yet
+    }
     this.latest = u;
+    // The load's measurements differ on every read and no screen shows them: on their own
+    // they are sent only now and then, for another machine's grove deciding where to start.
+    const shown = u.board?.load ? JSON.stringify({ ...u, board: { ...u.board, at: 0, load: steadyLoad(u.board.load) } }) : json;
+    const now = Date.now();
+    if (shown === this.lastShown && now - this.sentAt < this.refreshMs) return;
+    this.lastJson = json;
+    this.lastShown = shown;
+    this.sentAt = now;
     for (const fn of this.listeners) fn(u);
   }
 

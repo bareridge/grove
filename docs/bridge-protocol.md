@@ -49,7 +49,7 @@ A refused WebSocket upgrade is a plain HTTP response, so a client sees the upgra
 
 ## Messages
 
-Every WebSocket message is one JSON object in a text frame, with its type in `t`. Below, each message's heading says which way it goes: **(to the bridge)** from the app, **(from the bridge)** to it. Fields are required unless marked optional (`?`). Types are TypeScript's: `string`, `number`, `boolean`, `T[]`, `A | B`, `null`.
+Every WebSocket message is one JSON object in a text frame, with its type in `t`. The bridge accepts `permessage-deflate`: with a client that offers it, messages of 1 KB and more are sent compressed (a client that doesn't is sent them as they are). Below, each message's heading says which way it goes: **(to the bridge)** from the app, **(from the bridge)** to it. Fields are required unless marked optional (`?`). Types are TypeScript's: `string`, `number`, `boolean`, `T[]`, `A | B`, `null`.
 
 The first message on every connection is [`bridge`](#bridge-from-the-bridge), then `session`.
 
@@ -412,6 +412,8 @@ Unsubscribes. No fields, no answer. The board isn't read while nobody watches.
 Reads every grove's full board now (pull to refresh). No fields; the change, if any, comes as `grove`.
 
 ### `grove` (from the bridge)
+
+Sent when what it shows changes. The board's `load` measurements (`at`, `cpuPercent`, `freeMemoryMB`) differ on every read, so a change in them alone is sent at most once a minute; `grove.refresh` sends the next read whatever changed.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -1074,6 +1076,7 @@ A device has one subscription, identified by its delivery and target (for Web Pu
 | `worktrees` | `{[repo/folder]: boolean}` | Worktrees whose agent messages it doesn't get are `false`; one not listed is on, and so is a message from no worktree. Given in `notify.prefs`, it replaces the whole list. Default `{}` |
 | `quietHours` | `{from: number, to: number, tz: string} \| null` | A stretch of each day with nothing sent: minutes since midnight (`to` before `from` runs past midnight) on the clock of `tz`, an IANA zone, the device's own (the bridge's clock may be in another). Judged by when each notice was seen, so what came during them isn't sent when they end. `from` = `to` is off; an invalid one is ignored. Default `null` |
 | `quiet` | `boolean` | Nothing for now. A device on Quiet costs no reads |
+| `group` | `boolean?` | Group routine notices. The first goes at once; further ones within 5 minutes of the device's last push are held and go together when the 5 minutes end. Never held: `waiting`, and agent messages of priority `high` or `urgent`, whose push takes everything held along. What is held survives a bridge restart, and is judged again (switches, quiet hours) as it goes. Absent (until a client sets it): off, every batch at once |
 
 A bridge older than these fields ignores them and sends `kinds` and `quiet` only (and one older than agent messages has no `kinds.agent` or `worktrees`); a client reads what is there.
 
@@ -1110,7 +1113,7 @@ Answered by `ok` with `kinds: string[]` (`["waiting", "finished", "pr", "review"
 | `label` | `string?` | What to call the device (up to 60 characters) |
 | `prefs` | `Prefs?` | Its switches; only the fields given are set, the rest are defaults |
 
-A `unifiedpush` wake-up is one `POST` to the endpoint with the same data as an `fcm` push, as a JSON object of strings (no words); a `404` or `410` from the distributor removes the subscription. An `fcm` push is a high-priority data message with only `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers (and a relay, which only forwards it with the token) can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`). A bridge that doesn't list `unifiedpush` answers a `unifiedpush` subscribe with the first error; a `unifiedpush` subscription made earlier is kept, not sent to, and logged once.
+A `unifiedpush` wake-up is one `POST` to the endpoint with the same data as an `fcm` push, as a JSON object of strings (no words); a `404` or `410` from the distributor removes the subscription. An `fcm` push is a data message (high priority; normal when it holds only agent messages of priority `low`) with only `sub` (the subscription's `id`, so an app paired with several bridges asks only the one that sent it; a custom relay that refuses the field is sent the push without it, so ask every bridge when it is missing or unknown), `count` (how many notices), `tag` (what kind of thing: `agent` or `pr` for the reads' notices, `msg` for agent messages), `open` (a path in the app, for a pane), `kind` (the notices' kind, when they are all one) and `priority` (the highest of the agent messages in it, when there are any), as strings: Firebase's servers (and a relay, which only forwards it with the token) can read it, so it has no titles or words, and the app asks the bridge for the rest. The same target again updates its subscription instead of adding one. Answered by `ok` with `subscription: Subscription`, or `error` (`This bridge can't deliver by <delivery>.`, `That isn't a subscription this bridge can send to.`). A bridge that doesn't list `unifiedpush` answers a `unifiedpush` subscribe with the first error; a `unifiedpush` subscription made earlier is kept, not sent to, and logged once.
 
 ### `notify.prefs` (to the bridge)
 
@@ -1126,9 +1129,11 @@ A `unifiedpush` wake-up is one `POST` to the endpoint with the same data as an `
 
 ### `notices.watch` (to the bridge)
 
-`since?: number` (ms), `sub?: string`. Every batch of notices goes to this connection as `notices` until `notices.unwatch` or the connection closes, whatever any subscription's switches say. While any connection listens, the bridge reads in the background as for a subscription.
+`since?: number` (ms), `sub?: string`, `live?: boolean`. Every batch of notices goes to this connection as `notices` until `notices.unwatch` or the connection closes, whatever any subscription's switches say. While any connection listens, the bridge reads in the background as for a subscription.
 
 With `sub` (a subscription of this login), only what that subscription's switches let through, as they are when each batch comes; a batch with nothing left isn't sent. This is how an app woken by a push asks, so it shows what the push was for and nothing its switches keep out. An unknown or another login's `sub` is ignored: everything, as without it.
+
+With `live: true` and `sub`, the connection says the app is on screen: while it is open the bridge doesn't also push to that subscription, and what was held for it (see `group`) comes over this connection. If the connection ends (or is unwatched) within 45 s of a notice sent that way, the bridge pushes that notice after all. So that a dead connection is found in time, the bridge sends a WebSocket ping after each notice and drops the connection if nothing comes back within 30 s. A client sends `live` only from its on-screen connection, never from the short one a push opens. A bridge older than this ignores it and keeps pushing.
 
 With `since`, the notices the bridge sent after that time come first, in one `notices` event (the last 50 of the last hour, and the agent messages it keeps: see [`notices.history`](#noticeshistory-to-the-bridge); none if there are none). This is for an app woken by a push: the push has no words, so the app connects, asks with the time it last saw (or a minute ago), and shows what comes back.
 

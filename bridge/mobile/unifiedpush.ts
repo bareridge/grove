@@ -1,12 +1,12 @@
 // Sends pushes through UnifiedPush: the phone's distributor app (ntfy, Sunup, ...) gives the
 // grove app an endpoint URL, and a wake-up is one POST to it. No Google or Firebase, and no
 // secret on the bridge: the endpoint is the capability. The body is only what an FCM data
-// message holds (dataOf: how many updates, their tag, where a tap goes, kind and priority),
+// message holds (dataOf: how many updates, their tag, where a tap goes, kind, priority and which subscription),
 // never a title or any words; the app wakes and asks the bridge for the rest over the tailnet.
 import { isIP } from "node:net";
 import type { Fetch } from "../grove-actions";
 import { dataOf } from "./fcm";
-import type { Delivery, DeliveryResult, Payload } from "./notify";
+import type { Delivery, DeliveryResult, Payload, PushOptions } from "./notify";
 
 export interface UnifiedPushTarget {
   endpoint: string;
@@ -54,12 +54,12 @@ export function unifiedPushDelivery(o: { http?: Fetch; allowPrivate?: boolean; t
     target: (t: unknown) => (validEndpoint((t as any)?.endpoint, o) ? { endpoint: (t as any).endpoint } : null),
     key: (t: UnifiedPushTarget) => t.endpoint,
     info: async () => ({}),
-    async send(target: UnifiedPushTarget, payload: Payload): Promise<DeliveryResult> {
+    async send(target: UnifiedPushTarget, payload: Payload, options?: PushOptions): Promise<DeliveryResult> {
       try {
         const res = await http(target.endpoint, {
           method: "POST",
           headers: { "content-type": "application/json", ttl: String(o.ttl ?? 3600), urgency: "high" },
-          body: JSON.stringify(dataOf(payload)),
+          body: JSON.stringify(dataOf(payload, options)),
           redirect: "error", // a redirect could aim the POST somewhere the endpoint check never saw
         });
         if (res.ok) return { ok: true };

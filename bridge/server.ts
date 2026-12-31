@@ -159,6 +159,8 @@ export function validKey(k: unknown): k is string {
 }
 
 const MAX_TEXT = 64 * 1024;
+/** Messages shorter than this go uncompressed. */
+const COMPRESS_FROM = 1024;
 
 interface ChatState {
   pane: string;
@@ -171,7 +173,7 @@ interface ChatState {
   status?: string;
 }
 
-type WsData = { user: string; origin: string; stopWatch: (() => void) | null; watching: string | null; chat: ChatState | null; groveStop: (() => void) | null; tasks?: Set<() => void>; typing?: Promise<void>; conn?: Conn; ext?: Record<string, unknown> };
+type WsData = { user: string; origin: string; stopWatch: (() => void) | null; watching: string | null; chat: ChatState | null; groveStop: (() => void) | null; tasks?: Set<() => void>; typing?: Promise<void>; heard?: number; conn?: Conn; ext?: Record<string, unknown> };
 
 /** Messages that type into a pane. One connection's are run one after another, in the order they came. */
 const TYPING = new Set(["send", "keys", "choose"]);
@@ -221,7 +223,18 @@ export function startBridge(cfg: BridgeConfig) {
     http: cfg.http,
   });
 
-  const send = (ws: ServerWebSocket<WsData>, obj: unknown) => ws.send(JSON.stringify(obj));
+  // Compressed when the client offered permessage-deflate; small messages aren't worth it.
+  const sendText = (ws: ServerWebSocket<WsData>, text: string) => ws.send(text, text.length >= COMPRESS_FROM);
+  const send = (ws: ServerWebSocket<WsData>, obj: unknown) => sendText(ws, JSON.stringify(obj));
+  /** A ping now; no pong or message within `withinMs` means the connection is gone. */
+  const checkAlive = (ws: ServerWebSocket<WsData>, withinMs: number) => {
+    const asked = Date.now();
+    ws.ping();
+    const timer = setTimeout(() => {
+      if ((ws.data.heard ?? 0) < asked && sockets.has(ws)) ws.terminate();
+    }, withinMs);
+    timer.unref?.();
+  };
   const trusted = cfg.trustedOrigins ?? [];
   const name = cfg.name || hostname();
   const info = (): BridgeInfo => ({
@@ -288,7 +301,7 @@ export function startBridge(cfg: BridgeConfig) {
   const extPublic = new Map(extensions.flatMap((x) => Object.entries(x.publicHttp ?? {})));
   const CORE_PATHS = new Set(["/ws", "/upload", "/healthz", "/info"]);
   const connOf = (ws: ServerWebSocket<WsData>): Conn =>
-    (ws.data.conn ??= { user: ws.data.user, origin: ws.data.origin, send: (msg) => send(ws, msg), data: (ws.data.ext ??= {}) });
+    (ws.data.conn ??= { user: ws.data.user, origin: ws.data.origin, send: (msg) => send(ws, msg), checkAlive: (ms) => checkAlive(ws, ms), data: (ws.data.ext ??= {}) });
 
   let lastSession = "";
   herdrs.onChange((view) => {
@@ -298,7 +311,7 @@ export function startBridge(cfg: BridgeConfig) {
     const same = msg === lastSession;
     lastSession = msg;
     for (const ws of sockets) {
-      if (!same) ws.send(msg);
+      if (!same) sendText(ws, msg);
       const c = ws.data.chat;
       if (!c) continue;
       const p = herdrs.pane(c.pane)?.pane;
@@ -757,12 +770,18 @@ export function startBridge(cfg: BridgeConfig) {
     websocket: {
       // A files.upload carries up to 10 MB as base64 (attachments.ts): it fits in Bun's default, said here.
       maxPayloadLength: 16 * 1024 * 1024,
+      // One shared compressor, not one per client: little memory, on a small machine too.
+      perMessageDeflate: true,
+      pong(ws) {
+        ws.data.heard = Date.now();
+      },
       open(ws) {
         sockets.add(ws);
         send(ws, { t: "bridge", bridge: info() });
         send(ws, { t: "session", view: herdrs.view, version });
       },
       message(ws, msg) {
+        ws.data.heard = Date.now();
         handle(ws, typeof msg === "string" ? msg : msg.toString());
       },
       close(ws) {
