@@ -17,7 +17,9 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -58,6 +60,23 @@ class Fakes:
         self.me = "me"
         self.issues: dict[str, dict] = {}
         self.jira: dict[str, tuple[str, str]] = {}
+        self.server_env: dict[str, str] | None = None   # the herdr server's environment; None: the test's own
+        self.pane_env: dict[str, dict] = {}             # what a pane was opened with, and exported since
+
+    def _opened(self, pane_id: str, args: tuple) -> None:
+        self.pane_env[pane_id] = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--env")
+
+    def _type(self, pane_id: str, text: str) -> None:
+        """What grove types into a pane's shell that matters here: an export, and the question which agent it
+        would run (the file it sources), answered by a real interactive shell with the pane's environment."""
+        env = self.pane_env.setdefault(pane_id, {})
+        if text.startswith("export "):
+            k, _, v = text[len("export "):].partition("=")
+            env[k] = "".join(shlex.split(v))
+        elif "GROVE-ASK-" in text:
+            base = dict(os.environ) if self.server_env is None else dict(self.server_env)
+            subprocess.run([os.environ.get("SHELL") or "/bin/sh", "-i", "-c", text], env={**base, **env},
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
 
     def herdr(self, *args, timeout=15):
         self.calls.append(("herdr", *args))
@@ -69,6 +88,8 @@ class Fakes:
             return {"snapshot": {"workspaces": self.workspaces, "tabs": [{"tab_id": p["tab_id"], "label": p.get("tab", "1")} for p in self.panes],
                                  "agents": [], "panes": self.panes}}
         # The writes grove open and grove tui make: a workspace, claude in it, switching to it, typing into it.
+        if args[:2] in (("pane", "send-text"), ("pane", "run")):
+            self._type(args[2], args[3])
         if args[:2] in (("pane", "send-text"), ("pane", "send-keys"), ("pane", "run"), ("workspace", "focus")):
             return {}
         if args[:2] == ("workspace", "create"):
@@ -77,6 +98,7 @@ class Fakes:
             pane = {"pane_id": f"{wid}:p1", "workspace_id": wid, "tab_id": f"{wid}:t1", "agent": None, "agent_status": "unknown",
                     "cwd": args[args.index("--cwd") + 1]}
             self.panes.append(pane)
+            self._opened(pane["pane_id"], args)
             return {"workspace": {"workspace_id": wid}, "root_pane": {"pane_id": pane["pane_id"]}}
         if args[:2] == ("workspace", "close"):  # grove close / remove: the workspace and its panes go
             self.workspaces = [w for w in self.workspaces if w["workspace_id"] != args[2]]
@@ -88,6 +110,7 @@ class Fakes:
             pane = {"pane_id": f"{near['workspace_id']}:p{n}", "workspace_id": near["workspace_id"], "tab_id": near["tab_id"],
                     "agent": None, "agent_status": "unknown", "cwd": args[args.index("--cwd") + 1]}
             self.panes.append(pane)
+            self._opened(pane["pane_id"], args)
             return {"pane": {"pane_id": pane["pane_id"]}}
         if args[:2] == ("pane", "close"):
             self.panes = [p for p in self.panes if p["pane_id"] != args[2]]

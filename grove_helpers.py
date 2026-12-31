@@ -817,15 +817,17 @@ def new_tab(g, rec: dict, wid: str, account: list[str], kind: str, model: str | 
     made = g.herdr("tab", "create", "--workspace", wid, "--cwd", str(helper_path(g, rec)), "--label", rec["folder"], "--no-focus",
                    *[x for kv in env for x in ("--env", kv)])
     rec["term"] = made["root_pane"].get("terminal_id")
-    return {"pane_id": made["root_pane"]["pane_id"], "args": args}
+    return {"pane_id": made["root_pane"]["pane_id"], "args": args, "account": account}
 
 
 def start_agent(g, rec: dict, pane: dict, kind: str, mode: str | None) -> None:
     """Cap the pane's shell and start the helper's agent there."""
-    path, pane, args = helper_path(g, rec), pane["pane_id"], pane["args"]
+    path, pane, args, account = helper_path(g, rec), pane["pane_id"], pane["args"], pane["account"]
     why = cap_pane(g, pane, rec["folder"], helper_limits(g))
     if why:
         g.note(f"  No cap on its processes or processor share: {why}.")
+    if why := g.pane_refusal(pane, account, g.herdr_start_kind(kind)):   # after the cap: that is the shell the agent gets
+        raise g.Fail(why)
     g.record_agent(path, kind)
     g.record_mode(path, mode)
     spec = g.agent_specs()[kind]

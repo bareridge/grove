@@ -640,18 +640,134 @@ def test_a_shell_the_check_does_not_cover_is_refused(sb, repo, grove_mod, fakes,
     assert nothing_started(fakes)
 
 
-def test_the_callers_mise_state_is_not_given_to_the_shell_that_is_asked(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
-    """grove open run from a shell where mise is active: its __MISE_* variables would make the asked shell rebuild PATH
-    from the caller's (the real agy first). The pane does not have them, so neither does the check."""
+# --- the pane gets what the check tested (the herdr server's own mise and direnv state) --------
+
+def restores_path(sb, var: str) -> None:
+    """A startup file that rebuilds PATH from what a variable saved, as mise's hook does."""
+    rc(sb, f'if [ -n "${var}" ]; then PATH="${var}:{bindir(sb)}"; fi\n')
+
+
+def server(sb, fakes, **extra) -> None:
+    """A herdr server started from a shell of its own: every pane inherits its environment."""
+    fakes.server_env = {**os.environ, **extra}
+
+
+def created(fakes) -> tuple:
+    return [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+
+
+def test_a_herdr_server_holding_mise_state_still_gives_a_pane_that_runs_the_start_script(sb, repo, grove_mod, fakes, bash_shell):
     fake_agy(sb)
     wrapper(sb)
     client(sb)
-    rc(sb, f'if [ -n "$__MISE_ORIG_PATH" ]; then PATH="$__MISE_ORIG_PATH:{bindir(sb)}"; fi\n')   # imitates mise's hook
-    monkeypatch.setenv("__MISE_ORIG_PATH", str(sb.bin))
-    monkeypatch.setenv("DIRENV_DIFF", "x")
+    restores_path(sb, "__MISE_ORIG_PATH")
+    server(sb, fakes, __MISE_ORIG_PATH=str(sb.bin), __MISE_DIFF="x", DIRENV_DIFF="x")
     assert open_demo(sb, grove_mod)
-    # what the asked shell is left with: everything else is kept
-    env = {**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}", "__MISE_ORIG_PATH": str(sb.bin), "KEEP_ME": "1"}
-    assert grove_mod.shim_wins(bindir(sb), "agy", env) is None
-    rc(sb, f'if [ -n "$__MISE_ORIG_PATH" ]; then PATH="$__MISE_ORIG_PATH:{bindir(sb)}"; fi\n[ "$KEEP_ME" = 1 ] || alias agy=x\n')
-    assert grove_mod.shim_wins(bindir(sb), "agy", env) is None   # KEEP_ME reached the shell
+    env = created(fakes)
+    for name in ("__MISE_ORIG_PATH", "__MISE_DIFF", "__MISE_SESSION", "__MISE_EXE", "DIRENV_DIFF", "DIRENV_DIR"):
+        assert f"{name}=" in env
+    assert starts(fakes)
+
+
+def test_the_check_asks_with_the_environment_it_is_given(sb, repo, grove_mod, fakes, bash_shell, monkeypatch):
+    """Nothing is taken out before the shell is asked: with mise's variable set it rebuilds PATH and the answer says
+    so; empty, as the workspace gets it, it does not. A person's own direnv settings are not touched."""
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    assert open_demo(sb, grove_mod)
+    restores_path(sb, "__MISE_ORIG_PATH")
+    env = {**sb.env, "PATH": f"{bindir(sb)}{os.pathsep}{sb.env['PATH']}"}
+    assert grove_mod.shim_wins(bindir(sb), "agy", {**env, "__MISE_ORIG_PATH": str(sb.bin)})
+    assert grove_mod.shim_wins(bindir(sb), "agy", {**env, "__MISE_ORIG_PATH": ""}) is None
+    monkeypatch.setenv("__MISE_SOMETHING_NEW", "1")
+    monkeypatch.setenv("DIRENV_CONFIG", "/x")
+    got = grove_mod.script_env(bindir(sb))
+    assert "__MISE_SOMETHING_NEW=" in got and not [kv for kv in got if kv.startswith("DIRENV_CONFIG")]
+
+
+def test_a_pane_that_would_run_the_plain_agent_gets_no_agent_and_says_why(sb, repo, grove_mod, fakes, bash_shell, capsys):
+    """Any other cause: the pane's own shell is asked before anything is started there."""
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    restores_path(sb, "SAVED_PATH")
+    server(sb, fakes, SAVED_PATH=str(sb.bin))
+    with pytest.raises(grove_mod.Fail, match="in the pane itself, bash runs .*/agy when agy is typed") as e:
+        open_demo(sb, grove_mod)
+    assert "No agent was started" in str(e.value) and not starts(fakes)
+    assert ("herdr", "workspace", "close", "w10") in fakes.calls and not fakes.workspaces
+    assert not list((sb.home / ".grove" / "pane-checks").iterdir())
+
+
+def test_the_pane_check_leaves_the_persons_alias_in_the_pane(sb, repo, grove_mod, fakes, bash_shell):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    rc(sb, "alias agy='agy --mine'\n")
+    assert open_demo(sb, grove_mod)
+    typed = [c[4] for c in fakes.calls if c[:3] == ("herdr", "pane", "run")]
+    assert len(typed) == 1 and typed[0].startswith("(. ")   # in a subshell: unalias stays there
+
+
+def test_a_switch_the_new_pane_would_get_wrong_keeps_the_old_agent(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    client(sb)
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "idle\n")
+    monkeypatch.setattr(grove_mod, "SWITCH_POLL_INTERVAL", 0)
+    fakes.workspaces = [{"workspace_id": "w1", "label": "PROJ-5-Thing (demo)"}]
+    fakes.panes = [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "agy", "agent_status": "idle",
+                    "cwd": str(worktree_env)}]
+    restores_path(sb, "SAVED_PATH")
+    server(sb, fakes, SAVED_PATH=str(sb.bin))
+    with pytest.raises(grove_mod.Fail, match="No agent was started"):
+        grove_mod.switch_one("worktree", "demo", worktree_env, "agy")
+    assert [p["pane_id"] for p in fakes.panes] == ["w1:p1"] and not starts(fakes)
+
+
+def test_a_restart_in_a_pane_that_would_run_the_plain_agent_starts_nothing(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    fake_agy(sb)
+    wrapper(sb)
+    restart_setup(sb, grove_mod, monkeypatch)
+    restores_path(sb, "SAVED_PATH")
+    server(sb, fakes, SAVED_PATH=str(sb.bin))
+    with pytest.raises(grove_mod.Fail, match="quit and was not started again: in the pane itself"):
+        grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
+    assert not starts(fakes)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Antigravity's isolation (bwrap) is Linux only")
+def test_a_restart_in_a_restored_pane_puts_an_isolated_accounts_script_back(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    """herdr brings a pane back without the workspace's environment: no command, but a start script all the same."""
+    fake_agy(sb)
+    fake_program(sb, "bwrap", "true\n")
+    configure(sb, accounts={"client": {"agent": "agy"}, "default": {}}, accountFor={"repos": {"demo": "client"}})
+    signed = grove_mod.account_dir({"name": "client"})
+    monkeypatch.setenv("SHELL", shutil.which("bash"))
+    monkeypatch.setattr(grove_mod, "account_signed_in", lambda acct: (True, ""))
+    monkeypatch.setattr(grove_mod, "pane_runs_agent", lambda pid, kind: False)
+    monkeypatch.setattr(grove_mod.time, "sleep", lambda s: None)
+    grove_mod.restart_agent(worktree_env, {"agent": "agy", "pane_id": "w1:p1", "workspace": "w", "session": None}, "ask")
+    typed = [c[4] for c in fakes.calls if c[:3] == ("herdr", "pane", "send-text")]
+    assert any(t.startswith(f"export PATH={signed / 'bin'}:") for t in typed), typed
+    assert "export __MISE_ORIG_PATH=''" in typed and starts(fakes)
+
+
+def test_a_fish_alias_that_only_adds_options_is_told_from_a_function(grove_mod):
+    alias = "# Defined via `source`\nfunction agy --wraps='agy --x' --description 'alias agy=agy --x'\n  agy --x $argv\n        \nend"
+    assert grove_mod.fish_adds_options(alias, "agy")
+    for body in ("other $argv", "agy --x $argv; echo hi", "agy sub $argv", "agy (id) $argv"):
+        assert not grove_mod.fish_adds_options(f"function agy\n  {body}\nend", "agy"), body
+
+
+def test_a_helper_whose_pane_would_run_the_plain_agent_is_not_started(grove_mod, sb, monkeypatch):
+    helpers = grove_mod.sibling_module("grove_helpers")
+    monkeypatch.setattr(helpers, "cap_pane", lambda *a: "")
+    monkeypatch.setattr(helpers, "helper_limits", lambda g: {})
+    monkeypatch.setattr(helpers, "helper_path", lambda g, rec: sb.root)
+    monkeypatch.setattr(grove_mod, "pane_refusal", lambda pane, env, kind: f"refused {pane} {kind} {env[0]}")
+    monkeypatch.setattr(grove_mod, "herdr", lambda *a, **k: pytest.fail("no agent may be started"))
+    with pytest.raises(grove_mod.Fail, match="refused w1:p2 agy PATH=/x"):
+        helpers.start_agent(grove_mod, {"folder": "f"}, {"pane_id": "w1:p2", "args": [], "account": ["PATH=/x"]}, "agy", None)
