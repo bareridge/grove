@@ -229,7 +229,7 @@ def test_tui_pins_names_and_sorts_by_use_without_rows_moving(sb, grove_mod, fake
         seen["sort"], seen["before"] = app.sort, folders(app)
         # An open elsewhere (the phone) moves nothing until r or the sort is chosen again.
         for _ in range(1):
-            app.g.sibling_module("grove_pins").change(app.g, "open", repo="demo", folder="quick-Integration")
+            app.g.sibling_module("grove_pins").change(app.g, "open", repo="demo", folder="review-PR7")
         app.show()
         await pilot.pause(0.1)
         seen["after"] = folders(app)

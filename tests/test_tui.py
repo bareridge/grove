@@ -129,7 +129,7 @@ def test_tui_shows_every_worktree_and_only_reads(sb, repo, grove_mod, fakes):
     assert plain[1] == "active" and plain[2] == "▲ blocked" and plain[4] == "scratch/2" and plain[6] == "quick"
     assert plain[7] == "#11 open ✗ 1/2 changes"
     assert rows["review-PR7"][1] == "in review" and rows["review-PR7"][6] == "review" and rows["review-PR7"][7] == "#7 open, approved"
-    assert rows["GH-3-Thing"][1] == "active" and rows["GH-3-Thing"][6] == "open"
+    assert rows["GH-3-Thing"][1] == "parked" and rows["GH-3-Thing"][6] == "open"
     assert "5 worktrees" in seen["info"] and "1 working" in seen["info"] and "1 need you" in seen["info"]
 
     # Reads only: herdr's and gh's read verbs, and no ref, HEAD or index moved.

@@ -123,7 +123,7 @@ def test_c_parks_a_row_in_review_and_changes_requested_reopens_it(sb, grove_mod,
     assert ran.argv[0] == ["close", "demo", "PROJ-9-Feature"]
     assert seen["after"]["PROJ-9-Feature"].startswith("parked")
     assert seen["order"].index("PROJ-9-Feature") > seen["order"].index("review-PR7")  # below the rows in review
-    assert "1 parked" in seen["info"]
+    assert "3 parked" in seen["info"]  # and the two with no PR and no window: quick-Integration, GH-3-Thing
     assert ["open", "demo", "PROJ-9-Feature", "--no-focus"] in ran.argv
     (repo_, folder, brief, name), = delivered
     assert (repo_, folder, name) == ("demo", "PROJ-9-Feature", "demo-PROJ-9-Feature-PR10-review")
