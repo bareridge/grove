@@ -62,6 +62,19 @@ def test_each_state_from_a_rows_data():
     assert state(row(git={"dirty": 1}), read=False) == "active"
     assert state({**row(), "git": {}}) == ""  # git not read yet
 
+    shut = {"where": "-", "herdr_read": True}  # herdr read, and no window open in it
+    assert state(row(**shut)) == "parked"  # finished or put down, no PR: not active
+    assert state(row(**shut, git={"unpushed": 3})) == "parked"
+    assert state(row(**shut, git={"dirty": 1, "touched": NOW - 60})) == "parked"
+    assert state(row(**shut, pr=MERGED, git={"dirty": 2, "touched": NOW - 60})) == "parked"
+    assert state(row(**shut, pr=CLOSED, git={"unpushed": 1})) == "parked"
+    assert state(row(**shut, pr=CLOSED)) == "stale"
+    assert state(row(**shut, git={"committed": NOW - 9 * DAY})) == "stale"
+    assert state(row(**shut, agent_top="working")) == "active"
+    assert state(row(**shut, epic_branch=True)) == "active"  # its steps are listed under it
+    assert state(row(where="w1", herdr_read=True)) == "active"  # its window is open
+    assert state(row(where="-", herdr_read=False)) == "active"  # no herdr to ask: as before
+
     review = row(kind="review", git={"dirty": 0})
     assert state({**review, "pr": {"number": 7, "review": "PR merged"}}) == "reviewed"
     assert state({**review, "pr": {"number": 7, "review": "PR closed"}}) == "reviewed"

@@ -924,11 +924,14 @@ def row_state(row: dict, remote_read: bool, days: float, now: float) -> str:
     reviewed   a review checkout whose PR merged or closed;
     done       a change finished (PR merged, nothing uncommitted);
     in review  its PR is open (or a draft), nothing uncommitted or unpushed;
-    parked     in review, and no herdr workspace or pane is open in it (c
-               closes one; Enter opens it again): only once herdr is read;
+    parked     no herdr workspace or pane is open in it (c closes one; Enter
+               opens it again), only once herdr is read: in review, or with no
+               open PR and changed too lately to be stale (an epic's branch stays
+               active: its steps are listed under it);
     stale      no open PR and nothing changed (commit or uncommitted file) for
                `days`; or its PR closed unmerged and nothing is in hand;
     active     anything else: uncommitted or unpushed work, started lately.
+    Commits or edits its open PR lacks keep it active, window or not: that PR waits on them.
     "" while what decides it is not read yet."""
     if row["pending"]:
         return "removing"
@@ -946,6 +949,7 @@ def row_state(row: dict, remote_read: bool, days: float, now: float) -> str:
     if not gs:
         return ""
     working = bool(gs.get("dirty") or gs.get("unpushed"))
+    shut = bool(row.get("herdr_read")) and row["where"] == "-"
     if not remote_read:
         return "active" if working else ""
     if not finished(row, True):
@@ -953,13 +957,13 @@ def row_state(row: dict, remote_read: bool, days: float, now: float) -> str:
     if pr.get("state") == "OPEN":
         if working:
             return "active"
-        return "parked" if row.get("herdr_read") and row["where"] == "-" else "in review"
+        return "parked" if shut else "in review"
     last = touched(row)
     if last and now - last > days * 86400:
         return "stale"  # forgotten edits too: nothing changed, commit or file, in `days`
-    if working:
-        return "active"
-    return "stale" if pr.get("state") == "CLOSED" else "active"
+    if pr.get("state") == "CLOSED" and not working:
+        return "stale"
+    return "parked" if shut and not row.get("epic_branch") else "active"
 
 
 def state_cell(row: dict, read: bool, now: float) -> Text:
@@ -2070,7 +2074,10 @@ class BoardScreen(Screen):
             elif row["state"] == "in review" and row["kind"] in ("ticket", "quick"):
                 text.append(": c parks it (closes its workspace) while it waits", style=GRAY)
             elif row["state"] == "parked":
-                text.append(": its workspace is closed while its PR waits; Enter opens it again", style=GRAY)
+                gs, waits = row["git"], (row["pr"] or {}).get("state") == "OPEN"
+                left = [f"{gs[k]} {what}" for k, what in (("dirty", "uncommitted file(s)"), ("unpushed", "unpushed commit(s)")) if gs.get(k)]
+                text.append(": its workspace is closed" + (" while its PR waits" if waits else "") + (f", {' and '.join(left)} left" if left else "")
+                            + "; Enter opens it again", style=GRAY)
             elif row["state"] == "stale":
                 pr_state, dirty = (row["pr"] or {}).get("state"), row["git"].get("dirty")
                 why = {"CLOSED": "its PR closed unmerged", "MERGED": "its PR merged"}.get(pr_state, "no PR")
@@ -4221,7 +4228,7 @@ class GroveTui(App, inherit_bindings=False):
                 tree = b.tree_of(change["pr"], here)
                 row = rows.get(tree) if tree else None
                 does = "addresses them" if change["what"] == "changes requested" else "looks at them"
-                if row and row["state"] == "parked":
+                if row and row["state"] == "parked" and (row["pr"] or {}).get("state") == "OPEN":
                     body += f" · its workspace reopens and its claude {does}"
                     self.reopen_for_review(row, change, mode)
                 elif row and row["workspace"]:

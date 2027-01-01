@@ -266,10 +266,10 @@ def test_board_without_herdr_or_jira_is_unchanged(sb, repo, grove_mod, fakes, ca
 # must agree on it, so a TUI test on the fake world shows what the real one would.
 ROWS = [
     ("demo", "PROJ-9-Feature", "PROJ-9-Feature", "ticket", "w1", "working", "PROJ-9", "jira", "In Progress", "quick-Integration", None, "active"),
-    ("demo", "quick-Integration", "quick-Integration", "quick", "-", "-", "", "", "", "main", None, "active"),
+    ("demo", "quick-Integration", "quick-Integration", "quick", "-", "-", "", "", "", "main", None, "parked"),
     ("demo", "quick-Plain", "quick-Plain", "quick", "scratch/2", "blocked", "", "", "", "main", None, "active"),
     ("demo", "review-PR7", "(detached)", "review", "-", "-", "", "pr", "PR open, approved", "main", 7, "in review"),
-    ("tool", "GH-3-Thing", "GH-3-Thing", "ticket", "-", "-", "GH-3", "github", "open", "main", None, "active"),
+    ("tool", "GH-3-Thing", "GH-3-Thing", "ticket", "-", "-", "GH-3", "github", "open", "main", None, "parked"),
 ]
 GIT_KEYS = {"base", "ahead", "behind", "dirty", "sha", "age", "subject", "committed", "fetched", "unpushed", "touched"}
 
