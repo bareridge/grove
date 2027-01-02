@@ -13,7 +13,7 @@ typically; GROVE_DEV_ROOT overrides it):
 
   grove new-ticket    <repo> <PROJ-XXXX|GH-12> [<ShortName>] [--base <branch>] [--no-jira] [--no-code [--note <text>]]
                       start a ticket; --no-code: work that is not code (its notes in <ticketsFolder>/<folder>/)
-  grove new-quick     <repo> <ShortName> [--base <branch>] [--prompt <text>]   start a quick change
+  grove new-quick     <repo> <ShortName> [--base <branch>] [--prompt <text>] [--ephemeral]   start a quick change
   grove schedule      [list|add|run|pause|resume|remove|runs|approve|deny|tick] [<name>]   work on a timer or an event
                       new-ticket / new-quick --from-branch [--note <text>]: continue the branch pushed from another machine
   grove handoff       [[<repo>] <folder>] [--note <text>] [--json]
@@ -31,6 +31,9 @@ typically; GROVE_DEV_ROOT overrides it):
                       worktree, no arguments: that one, checked now and removed once its tab closes.
                       (remove-ticket <repo> <key|quick-Name>, remove-quick <repo> <Name> and
                       remove-review <repo> <PR#> are the same, by their older names.)
+  grove gc            [<repo>] [--dry-run] [--yes] [--ephemeral-only]
+                      find and remove clean, closed worktrees that are merged into their base or ephemeral
+                      with no unmerged commits (dry-run preview by default; --yes removes them)
   grove add-repo      <repo> [<url>] [--scope work|personal] [--tracker <tracker>|--no-tracker]
                       [--default-change ticket|quick] [--direct-push] [--share]
   grove tickets       [<repo>]                list worktrees
@@ -1801,6 +1804,28 @@ def forget_bases() -> None:
     _BASES.clear()
 
 
+EPHEMERAL_KEY = "grove-ephemeral"  # git config branch.<name>.grove-ephemeral: true for --ephemeral quick worktrees
+
+
+def ephemeral_branches(base: Path) -> set[str]:
+    """Every branch marked --ephemeral in a repo's config
+    (branch.<name>.grove-ephemeral = true; git branch -D removes it with the branch)."""
+    out = set()
+    for line in git_out("config", "--get-regexp", rf"^branch\..*\.{EPHEMERAL_KEY}$", cwd=base).splitlines():
+        name, _, value = line.partition(" ")
+        if value.strip().lower() in ("true", "1", "yes", "on"):
+            out.add(name[len("branch."):].rsplit(".", 1)[0])
+    return out
+
+
+def is_ephemeral(base: Path, branch: str) -> bool:
+    """Whether branch was started with --ephemeral (branch.<name>.grove-ephemeral = true)."""
+    if not branch or branch == "(detached)":
+        return False
+    val = git_out("config", "--get", f"branch.{branch}.{EPHEMERAL_KEY}", cwd=base)
+    return val.strip().lower() in ("true", "1", "yes", "on")
+
+
 EPIC_KEY = "grove-epic"  # git config branch.<name>.grove-epic: the Jira epic whose integration branch <name> is
 
 
@@ -2326,7 +2351,7 @@ def build_venv(base: Path, path: Path, frozen: bool = False, mode: str = "auto")
 
 
 def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | None = None, epic: str = "",
-                        from_branch: bool = False, cut_from: str = "") -> Path:
+                        from_branch: bool = False, cut_from: str = "", ephemeral: bool = False) -> Path:
     """The steps new-ticket and new-quick share: pull the base clone, add the
     worktree and branch from main, or from --base's branch (or the integration
     branch of the epic it is a step of: epic names it), or attach an existing
@@ -2373,6 +2398,9 @@ def add_change_worktree(repo: str, branch: str, steps: int, base_name: str | Non
         git("config", f"branch.{branch}.{BASE_KEY}", base_name, cwd=base, check=True)
         forget_bases()
         print(f"  base {base_name} recorded (branch.{branch}.{BASE_KEY}): /finish-ticket rebases on it and opens the PR against it.")
+    if ephemeral:
+        git("config", f"branch.{branch}.{EPHEMERAL_KEY}", "true", cwd=base, check=True)
+        print(f"  ephemeral recorded (branch.{branch}.{EPHEMERAL_KEY} = true): grove close removes it automatically when clean with no commits ahead of {base_name or 'main'}.")
 
     step(f"3/{steps} dependencies")
     install_dependencies(repo, base, path, setup)
@@ -5685,13 +5713,14 @@ def cmd_new_quick(a) -> None:
         return
     branch = quick_branch(valid_shortname(a.shortname))
     from_branch = bool(getattr(a, "from_branch", False))
+    ephemeral = bool(getattr(a, "ephemeral", False))
     if getattr(a, "note", None) and not from_branch:
         raise Fail("--note is the hand-over note of --from-branch: give it with --from-branch.")
     prof_name, pre_prof = _precheck_brief_profile(a.repo, asked_profile, bool(a.base or from_branch))
     herdr_on = bool(herdr_bin())
     writes_brief_step = from_branch or bool(pre_prof and pre_prof["body"]) or bool(prof_name and pre_prof is None)
     steps = 4 + herdr_on + writes_brief_step
-    path = add_change_worktree(a.repo, branch, steps, a.base, from_branch=from_branch)
+    path = add_change_worktree(a.repo, branch, steps, a.base, from_branch=from_branch, ephemeral=ephemeral)
     gp = profiles_module()
     profile = gp.resolve_profile(grove_module(), prof_name, a.repo, path) if prof_name else None
     if profile:
@@ -5721,7 +5750,10 @@ def cmd_new_quick(a) -> None:
     if (from_branch or profile_brief) and not opened:
         who = "Continued from another machine" if from_branch else f"Profile {profile['name']}"
         print(f"  {who}: tell the claude there \"{prompt}\"")
-    print(f"  No ticket. Finish with /finish-ticket (PR title without a key); clean up with grove remove (in it) or grove remove {a.repo} {branch}.")
+    if ephemeral:
+        print(f"  Ephemeral worktree: grove close {a.repo} {branch} removes it automatically when clean with no commits ahead of {a.base or 'main'} (or grove gc --yes).")
+    else:
+        print(f"  No ticket. Finish with /finish-ticket (PR title without a key); clean up with grove remove (in it) or grove remove {a.repo} {branch}.")
 
 
 # --- commands: handoff --------------------------------------------------------
@@ -7862,8 +7894,11 @@ def open_prompt_to_running(repo: str, path: Path, prompt: str, wait: int = 0, fo
 def cmd_close(a) -> None:
     """grove close [[<repo>] <folder>]: close the worktree's herdr workspace and
     leave the worktree as it is (parking a change whose PR waits on review;
-    grove open brings it back). Inside herdr only. Never while an agent there
-    is working or waiting at a prompt, nor from a pane inside it."""
+    grove open brings it back). When the worktree was started with --ephemeral
+    and is clean with no commits ahead of its base, automatically remove the
+    worktree and its local branch after closing the workspace. Inside herdr
+    only. Never while an agent there is working or waiting at a prompt, nor
+    from a pane inside it."""
     if not herdr_bin():
         raise Fail("grove close works inside herdr only (HERDR_ENV=1): run it in a herdr pane.")
     repo, target = worktree_args(a.repo, a.target, "close")
@@ -7883,12 +7918,46 @@ def cmd_close(a) -> None:
         p = busy[0]
         raise Fail(f"The {p['agent']} in \"{label}\" is {'working' if p['status'] == 'working' else 'waiting at a prompt'}: "
                    "let it finish its turn, then close it.")
-    step(f"1/1 close herdr workspace \"{label}\" (the worktree stays)")
+    base = ticket_base(repo)
+    branch = git_out("branch", "--show-current", cwd=path)
+    ephemeral = bool(branch and branch == path.name and is_ephemeral(base, branch))
+    if not ephemeral:
+        step(f"1/1 close herdr workspace \"{label}\" (the worktree stays)")
+        for w in spaces:
+            herdr("workspace", "close", w["workspace_id"])
+            print(f"  closed herdr workspace {w['workspace_id']}")
+        dim(f"  {path} is left as it is: grove open {repo} {path.name} (Enter in grove tui) opens it again; "
+            f"{resume_hint()} there.")
+        return
+
+    step(f"1/2 close herdr workspace \"{label}\" (ephemeral)")
     for w in spaces:
         herdr("workspace", "close", w["workspace_id"])
         print(f"  closed herdr workspace {w['workspace_id']}")
-    dim(f"  {path} is left as it is: grove open {repo} {path.name} (Enter in grove tui) opens it again; "
-        f"{resume_hint()} there.")
+    # Give closed workspace processes a moment to exit before checking holders.
+    if psutil is not None and not _inside(os.path.realpath(os.getcwd()), os.path.realpath(path)):
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            held = holders(path)
+            if not held or any(h["yours"] for h in held):
+                break
+            time.sleep(0.3)
+
+    why_keep, head_sha, may_go = ephemeral_close_check(repo, base, path, branch)
+    if why_keep:
+        step(f"2/2 ephemeral worktree kept ({why_keep})")
+        dim(f"  {path} and branch {branch} are left as they are: grove open {repo} {path.name} opens it again; "
+            f"grove remove {repo} {path.name} removes it when ready.")
+        return
+
+    cancel_pending(repo, path)
+    step(f"2/2 remove ephemeral worktree {path} and local branch {branch}")
+    remove_worktree(base, path, force=False)
+    git("worktree", "prune", cwd=base)
+    helpers_leave(repo, path.name, may_go)
+    if head_sha and git_out("rev-parse", "--verify", f"refs/heads/{branch}", cwd=base) == head_sha:
+        git("branch", "-D", branch, cwd=base)
+    ok(f"Removed ephemeral worktree {path} and local branch {branch}.")
 
 
 def cmd_done(a) -> None:
@@ -8793,6 +8862,417 @@ def cmd_remove_quick(a) -> None:
     a.ticket = quick_branch(a.shortname)
     a.no_jira = True
     cmd_remove_ticket(a)
+
+
+# --- ephemeral worktree checks and grove gc -----------------------------------
+
+def worktree_dirty_reason(path: Path) -> str:
+    """Why a worktree is not clean ("" when clean). Fail-closed if git status cannot run."""
+    ok_s, out = git_lines("--no-optional-locks", "status", "--porcelain", cwd=path)
+    if not ok_s:
+        return "git status could not be read"
+    if out.strip():
+        return "uncommitted changes"
+    if subs := submodule_changes(path):
+        return f"submodule changes ({'; '.join(subs)})"
+    return ""
+
+
+def base_refs_for(base: Path, repo: str, target: str) -> list[str]:
+    """Existing git refs representing target (and main when target != main),
+    remote refs first so a fetched origin/<target> wins over a stale local one."""
+    remote = pr_home(repo)[1] if repo else "origin"
+    candidates = []
+    for b in dict.fromkeys((target, "main")):
+        for rem in dict.fromkeys((remote, "origin")):
+            candidates.append(f"refs/remotes/{rem}/{b}")
+        candidates.append(f"refs/heads/{b}")
+    out = []
+    for ref in dict.fromkeys(candidates):
+        if git_ok("rev-parse", "--verify", "--quiet", ref, cwd=base):
+            out.append(ref)
+    return out
+
+
+def commits_ahead_of_base(base: Path, repo: str, branch: str) -> tuple[int | None, str]:
+    """(commits ahead of branch's base, reason when non-zero or unknown).
+    Returns (0, "") only when branch is confirmed to be an ancestor of an existing
+    ref for its recorded base (or main). Fail-closed (None, why) if refs cannot be read."""
+    target = base_branch(base, branch)
+    head_ref = f"refs/heads/{branch}"
+    if not git_ok("rev-parse", "--verify", "--quiet", head_ref, cwd=base):
+        return None, f"branch {branch} not found"
+    refs = base_refs_for(base, repo, target)
+    if not refs:
+        return None, f"base branch {target} not found"
+    if any(git_ok("merge-base", "--is-ancestor", head_ref, ref, cwd=base) for ref in refs):
+        return 0, ""
+    ok_c, out = git_lines("rev-list", "--count", f"{refs[0]}..{head_ref}", cwd=base)
+    if ok_c and out.strip().isdigit():
+        n = int(out.strip())
+        return n, f"{n} commit{'s' if n != 1 else ''} ahead of {target}"
+    return None, f"could not compare with {target}"
+
+
+def branch_had_work(base: Path, branch: str) -> bool:
+    """Whether a non-ephemeral branch had commits of its own (so being an ancestor
+    of its base means its work was merged, rather than a freshly cut branch with
+    no commits yet)."""
+    ok_r, log = git_lines("reflog", "show", "--format=%gs", f"refs/heads/{branch}", cwd=base)
+    if not ok_r:
+        return False
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+    if any(ln.startswith(("commit", "cherry-pick", "revert", "merge")) for ln in lines):
+        return True
+    return any(ln == f"branch: Created from origin/{branch}" for ln in lines)
+
+
+def merged_pr_covers_head(base: Path, head_sha: str, target: str, pr: dict | None) -> bool:
+    """Whether a merged PR on this branch covers the worktree's current HEAD
+    (handles squash and rebase merges without losing commits added after merge)."""
+    if not pr or pr.get("state") != "MERGED":
+        return False
+    pr_base = pr.get("baseRefName") or ""
+    if pr_base and pr_base not in (target, "main"):
+        return False
+    pr_sha = pr.get("headRefOid") or ""
+    if not pr_sha:
+        return False
+    return head_sha == pr_sha or git_ok("merge-base", "--is-ancestor", head_sha, pr_sha, cwd=base)
+
+
+def herdr_open_reason(repo: str, path: Path, spaces: list[dict] | None, panes: list[dict] | None) -> str:
+    """Why a worktree is open in herdr ("" when no workspace or pane is open in it)."""
+    if panes is None:
+        return ""
+    label = herdr_label(repo, path.name)
+    own = [w for w in (spaces or []) if w.get("label") == label]
+    ps = panes_in(panes, path, own)
+    if own:
+        ids = ", ".join(w["workspace_id"] for w in own)
+        return f"open herdr workspace ({ids})"
+    if ps:
+        places = sorted({f"{q['workspace']}/{q['tab']}" for q in ps})
+        return f"open herdr pane ({', '.join(places)})"
+    return ""
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def ephemeral_close_check(repo: str, base: Path, path: Path, branch: str) -> tuple[str, str, list[int]]:
+    """Safety checks before grove close auto-removes an ephemeral worktree.
+    Returns (why_keep, head_sha, may_go_helpers); why_keep is "" only when safe."""
+    if not path.is_dir():
+        return "worktree folder is gone", "", []
+    if not any(_same_path(p, path) for p, _ in open_worktrees(repo)):
+        return "not a registered worktree", "", []
+    cur = git_out("branch", "--show-current", cwd=path)
+    if cur != branch:
+        return f"checked out on {cur or 'detached HEAD'}, not {branch}", "", []
+    head_sha = git_out("rev-parse", "--verify", "HEAD", cwd=path)
+    if not head_sha:
+        return "HEAD could not be read", "", []
+    if dirty_why := worktree_dirty_reason(path):
+        return dirty_why, head_sha, []
+    ahead, ahead_why = commits_ahead_of_base(base, repo, branch)
+    if ahead != 0:
+        return ahead_why or "commits ahead of base", head_sha, []
+    try:
+        fresh_spaces = herdr_workspaces(herdr_label(repo, path.name))
+        fresh_panes = herdr_panes()
+    except HerdrError as e:
+        return f"herdr could not be read ({e})", head_sha, []
+    if why_h := herdr_open_reason(repo, path, fresh_spaces, fresh_panes):
+        return why_h, head_sha, []
+    if _inside(os.path.realpath(os.getcwd()), os.path.realpath(path)):
+        return "current working directory", head_sha, []
+    if psutil is None:
+        return "psutil is missing (cannot check processes holding it)", head_sha, []
+    if held := holders(path):
+        names = ", ".join(sorted({h["name"] for h in held}))
+        return f"held by {names}", head_sha, []
+    deps = [p.name for p, b in open_worktrees(repo)
+            if not _same_path(p, path) and b != "(detached)" and base_branch(base, b) == branch]
+    if deps:
+        return f"base branch of {', '.join(sorted(deps))}", head_sha, []
+    may_go: list[int] = []
+    if (STATE_DIR / "helpers.json").exists():
+        try:
+            may_go = sibling_module("grove_helpers").leader_check(grove_module(), repo, path.name, False)
+        except Fail as e:
+            return str(e), head_sha, []
+    return "", head_sha, may_go
+
+
+def _gc_recheck(c: dict, here: str, herdr_active: bool) -> str:
+    """Final safety check right before grove gc removes a worktree."""
+    path, branch = c["path"], c["branch"]
+    if not path.is_dir():
+        return "folder no longer exists"
+    if (job := pending_job(c["repo"], path)) and reaper_proc(job):
+        return "removal pending"
+    if git_out("branch", "--show-current", cwd=path) != branch:
+        return "checked-out branch changed"
+    if git_out("rev-parse", "--verify", "HEAD", cwd=path) != c["head"]:
+        return "HEAD moved"
+    if dirty_why := worktree_dirty_reason(path):
+        return dirty_why
+    if herdr_active:
+        spaces, panes, no_herdr = herdr_state()
+        if panes is None:
+            return f"herdr unreadable ({no_herdr})"
+        if why_h := herdr_open_reason(c["repo"], path, spaces, panes):
+            return why_h
+    if _inside(here, os.path.realpath(path)):
+        return "current working directory"
+    if held := holders(path):
+        names = ", ".join(sorted({h["name"] for h in held}))
+        return f"held by {names}"
+    deps = [p.name for p, b in open_worktrees(c["repo"])
+            if not _same_path(p, path) and b != "(detached)" and base_branch(c["base"], b) == branch]
+    if deps:
+        return f"base branch of {', '.join(sorted(deps))}"
+    return ""
+
+
+def cmd_gc(a) -> None:
+    """grove gc [<repo>] [--dry-run] [--yes] [--ephemeral-only]: find and
+    remove clean worktrees with no open herdr workspace/agent that are either
+    merged into their base or ephemeral with no unmerged commits. Defaults to
+    a dry-run preview unless --yes is passed (--dry-run always previews)."""
+    dry_run = bool(getattr(a, "dry_run", False)) or not bool(getattr(a, "yes", False))
+    ephemeral_only = bool(getattr(a, "ephemeral_only", False))
+    if not dry_run:
+        _need_psutil()
+    if a.repo:
+        ticket_base(a.repo)
+        repos = [a.repo]
+    else:
+        repos = board_repos()
+    if not repos:
+        print("No open worktrees.")
+        return
+    spaces, panes, no_herdr = herdr_state()
+    if panes is None:
+        if os.environ.get("HERDR_ENV") or no_herdr not in ("herdr not found", "no herdr server running"):
+            raise Fail(f"Cannot read herdr ({no_herdr}): refusing to run grove gc without knowing which workspaces are open.")
+    here = os.path.realpath(os.getcwd())
+    if dry_run and psutil is None:
+        warn("psutil is missing: cannot check non-herdr processes holding worktrees.")
+
+    eligible: list[dict] = []
+    skipped: list[tuple[str, Path, str, str]] = []
+    for repo in repos:
+        base = repo_root(repo) / "main"
+        trees = open_worktrees(repo)
+        if not trees:
+            continue
+        if not git_ok("fetch", "origin", "--quiet", cwd=base):
+            warn(f"{repo}: git fetch origin failed; checking local refs only.")
+        remote = pr_home(repo)[1]
+        if remote != "origin":
+            git_ok("fetch", remote, "--quiet", cwd=base)
+
+        ephemerals = ephemeral_branches(base)
+        dependents: dict[str, list[str]] = {}
+        for p, b in trees:
+            if b != "(detached)":
+                t = base_branch(base, b)
+                if t != "main" and t != b:
+                    dependents.setdefault(t, []).append(p.name)
+
+        repo_eligible: list[dict] = []
+        repo_skipped: list[tuple[str, Path, str, str]] = []
+        need_pr_check: list[dict] = []
+        for path, branch in trees:
+            if HELPER_RE.match(path.name):
+                repo_skipped.append((repo, path, branch, "helper worktree"))
+                continue
+            if REVIEW_RE.match(path.name):
+                repo_skipped.append((repo, path, branch, "review checkout"))
+                continue
+            if branch == "(detached)":
+                repo_skipped.append((repo, path, branch, "detached HEAD"))
+                continue
+            if branch == "main":
+                repo_skipped.append((repo, path, branch, "on main branch"))
+                continue
+            if branch != path.name:
+                repo_skipped.append((repo, path, branch, f"checked out on {branch}, not {path.name}"))
+                continue
+            if not path.is_dir():
+                repo_skipped.append((repo, path, branch, "folder missing"))
+                continue
+            is_eph = branch in ephemerals
+            if ephemeral_only and not is_eph:
+                repo_skipped.append((repo, path, branch, "not ephemeral"))
+                continue
+            if (job := pending_job(repo, path)) and reaper_proc(job):
+                repo_skipped.append((repo, path, branch, "removal pending"))
+                continue
+            if why_h := herdr_open_reason(repo, path, spaces, panes):
+                repo_skipped.append((repo, path, branch, why_h))
+                continue
+            if _inside(here, os.path.realpath(path)):
+                repo_skipped.append((repo, path, branch, "current working directory"))
+                continue
+            if psutil is not None and (held := holders(path)):
+                names = ", ".join(sorted({h["name"] for h in held}))
+                repo_skipped.append((repo, path, branch, f"held by {names}"))
+                continue
+            if dirty_why := worktree_dirty_reason(path):
+                repo_skipped.append((repo, path, branch, dirty_why))
+                continue
+            may_go: list[int] = []
+            if (STATE_DIR / "helpers.json").exists():
+                try:
+                    may_go = sibling_module("grove_helpers").leader_check(grove_module(), repo, path.name, False)
+                except Fail as e:
+                    repo_skipped.append((repo, path, branch, str(e)))
+                    continue
+            head_sha = git_out("rev-parse", "--verify", "HEAD", cwd=path)
+            if not head_sha:
+                repo_skipped.append((repo, path, branch, "HEAD could not be read"))
+                continue
+            target = base_branch(base, branch)
+            ahead, ahead_why = commits_ahead_of_base(base, repo, branch)
+            item = {"repo": repo, "base": base, "path": path, "branch": branch, "target": target,
+                    "head": head_sha, "is_eph": is_eph, "ahead": ahead, "ahead_why": ahead_why, "may_go": may_go}
+            if ahead == 0:
+                if is_eph:
+                    reason = "ephemeral, merged" if branch_had_work(base, branch) else "ephemeral"
+                    repo_eligible.append({**item, "reason": reason})
+                elif branch_had_work(base, branch):
+                    reason = f"merged into {target}" if target != "main" else "merged"
+                    repo_eligible.append({**item, "reason": reason})
+                else:
+                    need_pr_check.append(item)
+            else:
+                need_pr_check.append(item)
+
+        if need_pr_check:
+            prs, pr_why = repo_prs(repo, [c["branch"] for c in need_pr_check])
+            if pr_why:
+                dim(f"  {repo}: PRs not checked ({pr_why}); using git ancestry only.")
+            for c in need_pr_check:
+                pr = prs.get(c["branch"])
+                if merged_pr_covers_head(base, c["head"], c["target"], pr):
+                    num = pr.get("number")
+                    tag = f" (PR #{num})" if num else ""
+                    reason = f"ephemeral, merged{tag}" if c["is_eph"] else f"merged{tag}"
+                    repo_eligible.append({**c, "reason": reason})
+                elif c["ahead"] == 0:
+                    repo_skipped.append((repo, c["path"], c["branch"], "no commits yet"))
+                elif pr and pr.get("state") == "MERGED":
+                    num = pr.get("number")
+                    pr_base = pr.get("baseRefName") or ""
+                    if pr_base and pr_base not in (c["target"], "main"):
+                        repo_skipped.append((repo, c["path"], c["branch"], f"PR #{num} merged into {pr_base}, not {c['target']}"))
+                    elif not pr.get("headRefOid"):
+                        repo_skipped.append((repo, c["path"], c["branch"], f"PR #{num} head commit unknown"))
+                    else:
+                        repo_skipped.append((repo, c["path"], c["branch"], f"unmerged commits after PR #{num} merged"))
+                else:
+                    repo_skipped.append((repo, c["path"], c["branch"], c["ahead_why"] or "unmerged"))
+
+        # Never delete a branch while another kept worktree uses it as its recorded base.
+        while True:
+            elig_names = {c["path"].name for c in repo_eligible}
+            moved = []
+            for c in list(repo_eligible):
+                kept_deps = [d for d in dependents.get(c["branch"], []) if d not in elig_names]
+                if kept_deps:
+                    moved.append((c, f"base branch of {', '.join(sorted(kept_deps))}"))
+            if not moved:
+                break
+            for c, why in moved:
+                repo_eligible.remove(c)
+                repo_skipped.append((repo, c["path"], c["branch"], why))
+
+        elig_target = {c["branch"]: c["target"] for c in repo_eligible}
+
+        def _base_depth(branch_name: str) -> int:
+            depth, cur, seen = 0, branch_name, set()
+            while cur in elig_target and cur not in seen:
+                seen.add(cur)
+                nxt = elig_target[cur]
+                if nxt not in elig_target:
+                    break
+                depth += 1
+                cur = nxt
+            return depth
+
+        repo_eligible.sort(key=lambda c: (-_base_depth(c["branch"]), c["path"].name))
+        eligible.extend(repo_eligible)
+        skipped.extend(repo_skipped)
+
+    if not eligible and not skipped:
+        print("No open worktrees.")
+        return
+
+    if dry_run:
+        if eligible:
+            note(f"Would remove {len(eligible)} worktree{'s' if len(eligible) != 1 else ''} (dry run):")
+            table(["REPO", "WORKTREE", "BASE", "REASON"],
+                  [[c["repo"], c["path"].name, c["target"], c["reason"]] for c in eligible], "  ")
+        else:
+            print("No worktrees eligible for cleanup.")
+        if skipped:
+            dim(f"Kept {len(skipped)} worktree{'s' if len(skipped) != 1 else ''}:")
+            table(["REPO", "WORKTREE", "WHY"], [[r, p.name, w] for r, p, _, w in skipped], "  ")
+        if eligible:
+            dim(f"Dry run: nothing was removed. Re-run with --yes to remove the {len(eligible)} worktree{'s' if len(eligible) != 1 else ''} above.")
+        return
+
+    if not eligible:
+        print("No worktrees eligible for cleanup.")
+        if skipped:
+            dim(f"Kept {len(skipped)} worktree{'s' if len(skipped) != 1 else ''}:")
+            table(["REPO", "WORKTREE", "WHY"], [[r, p.name, w] for r, p, _, w in skipped], "  ")
+        return
+
+    herdr_active = panes is not None
+    removed: list[dict] = []
+    failed: list[tuple[dict, str]] = []
+    touched_repos: set[str] = set()
+    for i, c in enumerate(eligible, 1):
+        if recheck_why := _gc_recheck(c, here, herdr_active):
+            warn(f"  skipped {c['repo']}/{c['path'].name}: changed since scan ({recheck_why})")
+            skipped.append((c["repo"], c["path"], c["branch"], recheck_why))
+            continue
+        step(f"{i}/{len(eligible)} remove {c['repo']}/{c['path'].name} ({c['reason']})")
+        try:
+            cancel_pending(c["repo"], c["path"])
+            remove_worktree(c["base"], c["path"], force=False)
+            git("worktree", "prune", cwd=c["base"])
+            helpers_leave(c["repo"], c["path"].name, c["may_go"])
+            if git_out("rev-parse", "--verify", f"refs/heads/{c['branch']}", cwd=c["base"]) == c["head"]:
+                git("branch", "-D", c["branch"], cwd=c["base"])
+            print(f"  removed {c['path']} and local branch {c['branch']}")
+            removed.append(c)
+            touched_repos.add(c["repo"])
+        except Fail as e:
+            warn(f"  could not remove {c['repo']}/{c['path'].name}: {e}")
+            failed.append((c, str(e)))
+
+    for repo in sorted(touched_repos):
+        base = repo_root(repo) / "main"
+        try:
+            assert_base_on_clean_main(base)
+            git("pull", "--ff-only", cwd=base, quiet=True)
+        except Fail:
+            pass
+
+    if removed:
+        ok(f"Removed {len(removed)} worktree{'s' if len(removed) != 1 else ''}.")
+    if skipped:
+        dim(f"Kept {len(skipped)} worktree{'s' if len(skipped) != 1 else ''}:")
+        table(["REPO", "WORKTREE", "WHY"], [[r, p.name, w] for r, p, _, w in skipped], "  ")
+    if failed:
+        raise Fail(f"Could not remove {len(failed)} worktree{'s' if len(failed) != 1 else ''}: "
+                   + "; ".join(f"{c['repo']}/{c['path'].name} ({e})" for c, e in failed))
 
 
 # --- remove on close ----------------------------------------------------------
@@ -10603,6 +11083,8 @@ def cmd_tickets(a) -> None:
                 print(f"  {p.name}: {pending_text(job)}")
             if b != "(detached)" and (target := base_branch(base, b)) != "main":
                 print(f"  {p.name}: base {target} (cut from it; its PR goes there)")
+            if b != "(detached)" and is_ephemeral(base, b):
+                print(f"  {p.name}: ephemeral (removed on close when clean with no commits ahead of {base_branch(base, b)})")
             m = REVIEW_RE.match(p.name)
             if m:
                 pr, why = gh_pr(base, m.group(1), r)
@@ -11895,7 +12377,7 @@ def route_machine(a, kind: str) -> bool:
     want = (getattr(a, "machine", None) or "").strip()
     if not want or getattr(a, "now", False):
         return False
-    plain = not any(getattr(a, k, None) for k in ("base", "model", "agent", "from_branch", "no_code", "note", "epic", "no_jira", "prompt", "profile"))
+    plain = not any(getattr(a, k, None) for k in ("base", "model", "agent", "from_branch", "no_code", "note", "epic", "no_jira", "prompt", "profile", "ephemeral"))
     here = machine_name()
     if want.lower() in (here.lower(), "here", "local"):
         return False
@@ -11908,7 +12390,7 @@ def route_machine(a, kind: str) -> bool:
             raise Fail(f"A start on {peer.name} goes through its bridge, which takes no --mode: leave it out, or run it there.")
         if not plain:
             raise Fail(f"A start on {peer.name} goes through its bridge, which takes the repo and the name only: "
-                       "leave out --base, --model, --agent, --prompt, --profile, --from-branch, --no-code, --note, --epic and --no-jira, or run it there.")
+                       "leave out --base, --model, --agent, --prompt, --profile, --from-branch, --no-code, --note, --epic, --no-jira and --ephemeral, or run it there.")
         return remote_start(gp, [peer], a, kind, only=True)
     try:
         mine = machine_load(lenient=True)
@@ -16356,6 +16838,8 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--from-branch", action="store_true", help=from_branch_help)
     sp.add_argument("--note", metavar="<text>", help="with --from-branch: the hand-over note (what is left), in its claude's brief")
+    sp.add_argument("--ephemeral", action="store_true",
+                    help="mark this quick worktree ephemeral (branch.<name>.grove-ephemeral = true): grove close removes it automatically when clean with no commits ahead of its base, and grove gc cleans it up")
     machine_args(sp)
     sp = add("pins", cmd_pins, "pins and names of the agents here, shared by grove tui and the phone app, and the order by use")
     sp.add_argument("action", nargs="?", default="list", choices=("list", "pin", "unpin", "name", "open", "import"),
@@ -16449,6 +16933,11 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--force", action="store_true", help=force_help); sp.add_argument("--close-holders", action="store_true", help=holders_help)
         if name == "remove-ticket":
             sp.add_argument("--no-jira", action="store_true", help=jira_help)
+    sp = add("gc", cmd_gc, "find and remove clean, closed worktrees that are merged or ephemeral (dry-run by default; pass --yes to remove)")
+    sp.add_argument("repo", nargs="?", help="only this repo (default: every repo under <dev>)")
+    sp.add_argument("--dry-run", action="store_true", help="preview what would be removed without changing anything (the default unless --yes is passed)")
+    sp.add_argument("--yes", "-y", action="store_true", help="remove the eligible worktrees and their local branches")
+    sp.add_argument("--ephemeral-only", action="store_true", help="only consider worktrees marked --ephemeral (branch.<name>.grove-ephemeral = true)")
     skip_pre_help = "do not run the repo's preFinish check (only when the user says so); it is recorded in the PR body"
     anyway_help = "push although a commit is not by the repo's identity (only when the user says so)"
     sp = add("publish", cmd_publish, "push a quick change or a no-code ticket straight to main (or its recorded base), no PR: directPush repos only")
