@@ -712,7 +712,7 @@ def msg(g):
 
 # --- start --------------------------------------------------------------------
 
-def brief_text(g, rec: dict, branch: str, sha: str) -> str:
+def brief_text(g, rec: dict, branch: str, sha: str, profile: dict | None = None) -> str:
     kind = rec.get("agent")
     ask = 'ask your leader: grove helper ask "<question>", then end your turn'
     report = ('send a short report: grove helper report "<what you changed, what you tested, what is left>". '
@@ -728,7 +728,7 @@ def brief_text(g, rec: dict, branch: str, sha: str) -> str:
         refused += "your leader gets it."
     else:
         refused += "your leader is told that you finished, and looks in your tab."
-    return f"""# Helper {rec['name']} of {rec['leader']} ({rec['repo']})
+    text = f"""# Helper {rec['name']} of {rec['leader']} ({rec['repo']})
 
 You are a helper. Your leader is the agent working on {rec['leader']} (branch {branch}); you do one part of its work and report to it, not to the user.
 
@@ -745,6 +745,7 @@ You are a helper. Your leader is the agent working on {rec['leader']} (branch {b
 - When you are done, leave nothing uncommitted and {report}
 - {refused}
 """
+    return g.profiles_module().compose_brief(profile, text) if profile else text
 
 
 def discard(g, rec: dict, pane: str | None) -> None:
@@ -790,11 +791,19 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     rec.pop("queue", None)
     write(g, data)
     pane = None
+    profile = None
     try:
         g.add_change_worktree(repo, rec["folder"], 3, branch, cut_from=branch)
-        brief = g.write_grove_brief(f"{repo}-{rec['folder']}", brief_text(g, rec, branch, g.git_out("rev-parse", "--short", "HEAD", cwd=path)))
+        if rec.get("profile"):
+            gp = g.profiles_module()
+            profile = gp.resolve_profile(g, rec["profile"], repo, path)
+            gp.record_profile(g, path, profile["name"])
+        brief = g.write_grove_brief(
+            f"{repo}-{rec['folder']}",
+            brief_text(g, rec, branch, g.git_out("rev-parse", "--short", "HEAD", cwd=path), profile=profile),
+        )
         g.trust_for_account(path, kind, g.account_for(entry) if entry else None)
-        pane = new_tab(g, rec, wid, account, kind, model, g.brief_prompt(brief), mode)
+        pane = new_tab(g, rec, wid, account, kind, model, g.brief_prompt(brief), mode, profile=profile)
         start_agent(g, rec, pane, kind, mode)
     except (g.Fail, Later, g.HerdrError, OSError) as e:
         discard(g, rec, pane and pane["pane_id"])
@@ -804,16 +813,19 @@ def launch(g, data: dict, rec: dict, spaces: list[dict], panes: list[dict]) -> N
     rec.update(state="running", turn={"at": time.time()})
     write(g, data)
     g.ok(f"Helper {rec['name']} started: {g.agent_name_of(kind)}" + (f", mode {mode}" if mode else "")
+         + (f", profile {profile['name']}" if profile else "")
          + f", in tab {rec['folder']}. grove helper list shows it; grove helper merge {rec['name']} takes its work.")
 
 
 def new_tab(g, rec: dict, wid: str, account: list[str], kind: str, model: str | None, prompt: str | None,
-            mode: str | None, resume: list[str] | None = None) -> dict:
+            mode: str | None, resume: list[str] | None = None, profile: dict | None = None) -> dict:
     """The helper's tab in its leader's workspace, its pane marked as the
     helper's: {"pane_id", "args": the agent's}. Its terminal's id goes in the
     record, so that a restart of herdr shows."""
     args, env = g.agent_command(kind, model, prompt, mode, resume)
-    env = [*account, *env, f"{ENV}={rec['folder']}"]
+    reserved = [*account, *env, f"{ENV}={rec['folder']}"]
+    prof_env = g.profiles_module().profile_env_list(profile, reserved) if profile else []
+    env = [*prof_env, *reserved]
     made = g.herdr("tab", "create", "--workspace", wid, "--cwd", str(helper_path(g, rec)), "--label", rec["folder"], "--no-focus",
                    *[x for kv in env for x in ("--env", kv)])
     rec["term"] = made["root_pane"].get("terminal_id")
@@ -964,8 +976,14 @@ def relaunch(g, data: dict, msgs: dict, rec: dict, old: list[dict], panes: list[
         if session:
             rec["session"] = session  # kept for another try, once the bare pane is closed
         model = rec.get("model") or (g.default_model() if kind == g.default_agent() else None)
+        profile = None
+        if rec.get("profile"):
+            try:
+                profile = g.profiles_module().resolve_profile(g, rec["profile"], repo, helper_path(g, rec))
+            except g.Fail as e:
+                g.warn(f"Helper {rec['name']}: brief profile \"{rec['profile']}\" could not be loaded on resume ({e}).")
         # The new tab first: closing the old one first could close the workspace.
-        pane = new_tab(g, rec, wid, account, kind, model, None, mode, resume)
+        pane = new_tab(g, rec, wid, account, kind, model, None, mode, resume, profile=profile)
         leftover = close_panes(g, leftover)
         if leftover:
             raise Later("its old pane could not be closed")  # two agents must not share a session
@@ -1026,6 +1044,11 @@ def start(g, a) -> None:
         raise g.Fail(f"--task-file {a.task_file}: {e}") from None
     if not task.strip():
         raise g.Fail("Give the helper its part of the work: --task \"...\" or --task-file <file>.")
+    gp = g.profiles_module()
+    asked_profile = getattr(a, "profile", None)
+    prof_name = gp.effective_profile_name(g, repo, asked_profile, path, use_recorded=True, strict=True)
+    if prof_name:
+        gp.resolve_profile(g, prof_name, repo, path)
     with locked(g):
         data = read(g)
         prune(g, data)
@@ -1048,7 +1071,7 @@ def start(g, a) -> None:
         _, kind, ceiling = leader_agent(g, repo, path, spaces, panes)
         rec = {"id": data["next"], "repo": repo, "leader": leader, "name": name, "folder": folder, "task": task.strip(),
                "model": a.model, "mode": helper_mode(g, a.mode, ceiling, kind), "agent": kind, "state": "queued",
-               "at": int(time.time())}
+               "at": int(time.time()), **({"profile": prof_name} if prof_name else {})}
         data["next"] += 1
         data["helpers"].append(rec)
         why = no_room(g, data, rec, branch, panes)
