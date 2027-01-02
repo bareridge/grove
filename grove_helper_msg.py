@@ -660,7 +660,7 @@ def ensure(g, asked: bool = True) -> None:
 
 
 def leader_text(rec: dict) -> str:
-    agy = ("- Antigravity's sandbox cannot run grove, nor git commit (in a worktree, no git at all): those ask the user to "
+    agy = ("- Antigravity's sandbox cannot run grove, and a helper's sandbox stays fenced from git in its worktree: those ask the user to "
            "approve running outside it.\n"
            "- A helper ends its turn to report or to ask. If its last message asks you something, grove helper answer <name> \"<answer>\" "
            "(before you merge its work: grove keeps a helper only while it can tell that it asked).\n") if rec.get("agent") == "agy" else ""

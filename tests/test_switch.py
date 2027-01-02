@@ -136,11 +136,28 @@ def test_switch_from_own_pane_closes_own_pane_last(sb, grove_mod, fakes, worktre
 
 
 def test_switch_without_open_workspace_creates_one(sb, grove_mod, fakes, worktree_env):
+    import os
     fakes.workspaces, fakes.panes = [], []
     run_switch(grove_mod, "PROJ-5-Thing", "--to", "agy")
     assert [w["label"] for w in fakes.workspaces] == ["PROJ-5-Thing (demo)"]
-    assert kind(started(fakes)) == "agy"
+    call = started(fakes)
+    assert kind(call) == "agy"
+    common = os.path.realpath(sb.dev / "demo" / "main" / ".git")
+    assert "--add-dir" in call and call[call.index("--add-dir") + 1] == common
+    assert call[-2] == "-i" and str(git_dir_of(sb, worktree_env) / "handoff.md") in call[-1]
     assert (git_dir_of(sb, worktree_env) / "handoff.md").is_file()
+
+
+def test_switch_to_agy_in_open_workspace_passes_git_common_dir(sb, grove_mod, fakes, worktree_env, monkeypatch):
+    import os
+    monkeypatch.setattr(grove_mod, "herdr_screen", lambda pane, lines=300: "idle\n")
+    run_switch(grove_mod, "demo/PROJ-5-Thing", "--to", "agy")
+    call = started(fakes)
+    common = os.path.realpath(sb.dev / "demo" / "main" / ".git")
+    assert kind(call) == "agy"
+    assert "--add-dir" in call and call[call.index("--add-dir") + 1] == common
+    assert call.count("--add-dir") == 1
+    assert call[-2] == "-i" and str(git_dir_of(sb, worktree_env) / "handoff.md") in call[-1]
 
 
 def test_desk_switch_writes_state_and_handoff_and_carries_session(sb, repo, grove_mod, fakes, monkeypatch):
@@ -170,6 +187,7 @@ def test_desk_switch_writes_state_and_handoff_and_carries_session(sb, repo, grov
     assert ("herdr", "pane", "close", "wd:p1") in fakes.calls
     call = started(fakes)
     assert kind(call) == "agy"
+    assert "--add-dir" not in call
     assert str(handoff_md) in call[-1] and str(state_md) in call[-1] and "\n" not in call[-1]
 
 

@@ -822,6 +822,7 @@ def new_tab(g, rec: dict, wid: str, account: list[str], kind: str, model: str | 
     """The helper's tab in its leader's workspace, its pane marked as the
     helper's: {"pane_id", "args": the agent's}. Its terminal's id goes in the
     record, so that a restart of herdr shows."""
+    # Helpers stay fenced (GH-266 / PR #267): never pass path / --add-dir for shared .git data.
     args, env = g.agent_command(kind, model, prompt, mode, resume)
     reserved = [*account, *env, f"{ENV}={rec['folder']}"]
     prof_env = g.profiles_module().profile_env_list(profile, reserved) if profile else []
