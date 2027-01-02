@@ -3620,11 +3620,67 @@ def resume_hint(kind: str | None = None) -> str:
     return f"a{'n' if spec['name'][0] in 'AEIOU' else ''} {spec['name']} session resumes with '{spec['resume']}'"
 
 
+def agy_worktree_git_dir(path: Path | None) -> str | None:
+    """The shared git common directory of an ordinary git worktree when it
+    resolves outside path, else None. Passed to agy as --add-dir so its
+    sandbox can reach worktree git metadata without prompting on launch.
+    Helper worktrees (GH-266 / PR #267) and review checkouts (review-PR<N>)
+    stay fenced: write access to shared git data exposes hooks/config and
+    nested-repo fsmonitor escapes."""
+    if path is None:
+        return None
+    p = Path(path)
+
+    def fenced(name: str) -> bool:
+        return helper_folder(name) or bool(REVIEW_RE.match(name))
+
+    if any(fenced(part) for part in p.parts) or not p.is_dir():
+        return None
+    root = os.path.realpath(p)
+    if any(fenced(part) for part in Path(root).parts):
+        return None
+    raw = git_out("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=p)
+    if not raw:
+        return None
+    common = os.path.realpath(p / raw)
+    if not os.path.isdir(common) or _inside(common, root):
+        return None
+    return common
+
+
+def _has_add_dir(args: list[str], directory: str, cwd: Path | None = None) -> bool:
+    """Whether args already pass --add-dir for directory (two tokens or --add-dir=...)."""
+    want = os.path.normcase(os.path.realpath(directory))
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        val = None
+        if arg == "--add-dir" and i + 1 < len(args):
+            val = args[i + 1]
+            i += 2
+        elif arg.startswith("--add-dir="):
+            val = arg[len("--add-dir="):]
+            i += 1
+        else:
+            i += 1
+            continue
+        if val:
+            resolved = os.path.realpath((cwd / val) if cwd is not None else val)
+            if os.path.normcase(resolved) == want:
+                return True
+    return False
+
+
 def agent_command(kind: str, model: str | None, prompt: str | None, mode: str | None = None,
-                  resume: list[str] | None = None) -> tuple[list[str], list[str]]:
+                  resume: list[str] | None = None, path: Path | None = None) -> tuple[list[str], list[str]]:
     """(the agent's arguments after herdr agent start's --, the workspace's
     KEY=VALUE environment) that start kind on model in permission mode (MODES)
-    with prompt, resuming its last session with resume's arguments when given."""
+    with prompt, resuming its last session with resume's arguments when given.
+    When path is an ordinary git worktree (not a helper or review checkout)
+    whose git common dir resolves outside path, Antigravity (agy) gets
+    --add-dir <git-common-dir>."""
     spec = agent_specs()[kind]
     args, env, config = list(resume or []), [], {}
     how = spec["model"]
@@ -3645,6 +3701,11 @@ def agent_command(kind: str, model: str | None, prompt: str | None, mode: str | 
     if config:  # only OpenCode takes its settings as JSON in the environment
         env.insert(0, f"{how[1]}={json.dumps(config)}")
         args += [f for f in how[2] if f not in args]
+    if path is not None and herdr_start_kind(kind) == "agy":
+        if git_dir := agy_worktree_git_dir(path):
+            existing = [*spec["custom"]["command"][1:], *args] if "custom" in spec else args
+            if not _has_add_dir(existing, git_dir, cwd=Path(path)):
+                args += ["--add-dir", git_dir]
     if prompt:
         if spec["prompt"] is None:
             note(f"  {spec['name']} takes no start message on its command line: give it the brief yourself.")
@@ -4764,7 +4825,7 @@ def restart_agent(path: Path, pane: dict, mode: str) -> None:
             herdr("pane", "send-keys", pid, "Enter")
     else:
         raise Fail(f"The {kind} in {pane['workspace'] or pid} did not quit on /exit: switch it there.")
-    args, env = agent_command(kind, model, None, mode, resume)
+    args, env = agent_command(kind, model, None, mode, resume, path=path)
     # Not the empty mise and direnv state a new pane opens with: here their hooks may be at work in the shell.
     env = [*(kv for kv in account if kv.split("=")[0] not in SHELL_STATE and not kv.startswith("__MISE_")), *env]
     import shlex
@@ -5086,7 +5147,7 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
                     pass
             write_private(brief, prompt.rstrip() + "\n")
             prompt = f"Read your prompt at {brief} and follow it."
-        agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
+        agent_args, agent_env = agent_command(agent_kind, model, prompt, mode, path=path)
         prof_env = profiles_module().profile_env_list(profile, [*account, *agent_env]) if profile else []
         agent_env = [*prof_env, *account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
@@ -6217,7 +6278,7 @@ def cmd_switch_agent(a) -> None:
                    f"then grove switch-agent {repo} {path.name} {to_kind} opens one.")
     entry = find_repo(repo) if accounts_config() else None
     account = account_env(entry, to_kind) if entry else []  # refuses an account that is not signed in
-    agent_args, agent_env = agent_command(to_kind, model, prompt)
+    agent_args, agent_env = agent_command(to_kind, model, prompt, path=path)
     agent_env = [*account, *agent_env]
     trust_for_account(path, to_kind, account_for(entry) if entry else None)
     try:
@@ -6858,7 +6919,8 @@ def switch_one(kind: str, repo: str | None, path: Path, to_kind: str, *,
                   "and check git before you go on." + state_prompt())
     if kind == "worktree" and (STATE_DIR / "helpers.json").exists():
         prompt += sibling_module("grove_helpers").lead_note(grove_module(), repo, path.name)
-    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode, ["--resume", resume_session] if resumed else None)
+    agent_args, agent_env = agent_command(to_kind, target_model, prompt, mode,
+                                          ["--resume", resume_session] if resumed else None, path=where)
     full_env = [*acct_env, *agent_env]
 
     try:

@@ -124,6 +124,51 @@ def test_the_sandbox_is_given_nothing_and_the_brief_says_what_prompts(team):
     assert "cannot run git or grove" in brief
 
 
+def test_helper_worktrees_stay_fenced_from_add_dir_on_every_launch_path(team, grove_mod):
+    """Per PR #267 / GH-266, helper worktrees never receive --add-dir for shared .git data,
+    even if passed directly to agy_worktree_git_dir or agent_command (including subdirs/symlinks)
+    or when relaunched with --continue."""
+    led_by(team, "agy")
+    team.start("one")
+    helper_wt = team.tree("one")
+    sub = helper_wt / "nested"
+    sub.mkdir()
+    assert grove_mod.agy_worktree_git_dir(helper_wt) is None
+    assert grove_mod.agy_worktree_git_dir(sub) is None
+    assert "--add-dir" not in grove_mod.agent_command("agy", None, "go", path=helper_wt)[0]
+    assert "--add-dir" not in grove_mod.agent_command("agy", None, None, "auto", ["--continue"], path=helper_wt)[0]
+    if hasattr(Path, "symlink_to"):
+        link = team.sb.root / "alias-to-helper"
+        try:
+            link.symlink_to(helper_wt)
+        except OSError:
+            pass
+        else:
+            assert grove_mod.agy_worktree_git_dir(link) is None
+
+
+def test_review_checkouts_stay_fenced_from_add_dir_on_every_launch_path(sb, repo, grove_mod):
+    """Review checkouts (review-PR<N>) are read-only and untrusted, so they never receive
+    --add-dir for shared .git data (including subdirectories, symlinks, or --continue)."""
+    review_wt = sb.dev / "demo" / "review-PR42"
+    sb.git("worktree", "add", "--detach", str(review_wt), "HEAD", cwd=sb.dev / "demo" / "main")
+    sub = review_wt / "nested"
+    sub.mkdir()
+    assert grove_mod.agy_worktree_git_dir(review_wt) is None
+    assert grove_mod.agy_worktree_git_dir(sub) is None
+    assert "--add-dir" not in grove_mod.agent_command("agy", None, "go", path=review_wt)[0]
+    assert "--add-dir" not in grove_mod.agent_command("agy", None, "go", path=sub)[0]
+    assert "--add-dir" not in grove_mod.agent_command("agy", None, None, "auto", ["--continue"], path=review_wt)[0]
+    if hasattr(Path, "symlink_to"):
+        link = sb.root / "alias-to-review"
+        try:
+            link.symlink_to(review_wt)
+        except OSError:
+            pass
+        else:
+            assert grove_mod.agy_worktree_git_dir(link) is None
+
+
 @linux
 @pytest.mark.parametrize("program,why", [("bash", "did not move into the scope"), ("sleep", "not one grove moves")])
 def test_the_cap_reads_a_shell_whose_exe_link_is_hidden(grove_mod, monkeypatch, program, why):
