@@ -675,11 +675,11 @@ def git_count(rng: str, cwd: Path) -> int:
 # is from before repos.local.json held them: still read, and moved there by
 # grove policy --init-local.
 
-POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers")
+POLICY_KEYS = ("scope", "tracker", "defaultChange", "directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers", "briefProfile")
 BOOL_KEYS = ("directPush", "protected", "autoReview", "autoReviewPost", "autoReviewTiers")
 # Keys added after repos.json was emptied: repos.example.json's value is what a
 # new environment starts with, never a gap in an existing entry to warn about.
-OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers")
+OPT_IN_KEYS = ("protected", "autoReview", "autoReviewPost", "autoReviewTiers", "autoReviewLightLines", "ticketsFolder", "agentMode", "commitRules", "preFinish", "release", "maxHelpers", "briefProfile")
 # Where an entry's policy comes from, as grove policy's FROM column shows it.
 FROM_SHARED, FROM_OVERRIDDEN, FROM_OWN, FROM_LEGACY = "repos.json", "repos.json+local", "repos.local.json", "config.json"
 
@@ -1432,6 +1432,11 @@ def policy(entry: dict) -> dict:
         "release": entry["release"] if isinstance(entry.get("release"), dict) and entry["release"] else None,
         # The most helpers one of its tasks may have open (grove helper); None: config.json's, else 3.
         "maxHelpers": entry["maxHelpers"] if isinstance(entry.get("maxHelpers"), int) and not isinstance(entry.get("maxHelpers"), bool) and entry["maxHelpers"] >= 0 else None,
+        # Default brief profile name (--profile) for this repo; None: config.json's or none.
+        "briefProfile": (entry["briefProfile"].strip()
+                         if isinstance(entry.get("briefProfile"), str)
+                         and profiles_module().valid_name(entry["briefProfile"].strip())
+                         and entry["briefProfile"].strip().lower() not in ("none", "null") else None),
     }
 
 
@@ -5010,13 +5015,15 @@ def codex_trust(path: Path) -> None:
 
 
 def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, model: str | None = None,
-               prompt: str | None = None, agent: str | None = None, mode: str | None = None) -> bool:
+               prompt: str | None = None, agent: str | None = None, mode: str | None = None,
+               profile: dict | None = None) -> bool:
     """Open a herdr workspace in the worktree and start its agent in it (focus:
     and switch to it): agent (--agent), else the kind grove started there
     before, else the default (worktree_agent); on model, else config.json's
     default model when the agent is the default one, else the agent's own; in
     permission mode (--mode), else the one set there last, else the repo's
-    policy (worktree_mode); with prompt as its first message when given. False (with a warning) when herdr
+    policy (worktree_mode); with prompt as its first message when given; with
+    profile's safe workspace env defaults when given. False (with a warning) when herdr
     would not; the worktree itself is ready either way. A refused --agent
     raises Fail before anything opens."""
     label = herdr_label(repo, path.name)
@@ -5024,12 +5031,14 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
     model = model or (default_model() if agent_kind == default_agent() else None)
     mode = worktree_mode(repo, path, mode)
     step(f"{step_label} herdr workspace \"{label}\", {agent_kind}" + (f" on {model}" if model else "")
-         + (f", mode {mode}" if mode else ""))
+         + (f", mode {mode}" if mode else "") + (f", profile {profile['name']}" if profile else ""))
     brief = wid = None
     launched = False  # the agent's command has been given to herdr: from then on it may be running
     try:
         existing = herdr_workspaces(label)
         if existing:
+            if profile and profile.get("env"):
+                dim(f"  profile {profile['name']} env defaults apply when opening a new workspace.")
             if focus:
                 herdr("workspace", "focus", existing[0]["workspace_id"])
                 print(f"  switched to workspace {existing[0]['workspace_id']}")
@@ -5050,7 +5059,8 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
             write_private(brief, prompt.rstrip() + "\n")
             prompt = f"Read your prompt at {brief} and follow it."
         agent_args, agent_env = agent_command(agent_kind, model, prompt, mode)
-        agent_env = [*account, *agent_env]
+        prof_env = profiles_module().profile_env_list(profile, [*account, *agent_env]) if profile else []
+        agent_env = [*prof_env, *account, *agent_env]
         made = herdr("workspace", "create", "--cwd", str(path), "--label", label, *([] if focus else ["--no-focus"]),
                      *[x for kv in agent_env for x in ("--env", kv)])
         wid, pane = made["workspace"]["workspace_id"], made["root_pane"]["pane_id"]
@@ -5062,6 +5072,8 @@ def herdr_open(repo: str, path: Path, step_label: str, focus: bool = False, mode
         name = agent_name(path.name, taken)
         record_agent(path, agent_kind)
         record_mode(path, mode)
+        if profile:
+            profiles_module().record_profile(grove_module(), path, profile["name"])
         record_account(path, agent_kind, account_for(entry)["name"] if entry else None)
         spec = agent_specs()[agent_kind]
         if "custom" in spec:
@@ -5385,8 +5397,7 @@ def scaffold_ticket_notes(path: Path, folder_rel: str, folder: str, key: str, tr
 def write_grove_brief(name: str, text: str) -> Path:
     """A brief in ~/.grove/briefs, as grove tui writes them: a claude is told to read it."""
     path = STATE_DIR / "briefs" / f"{name}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    write_private(path, text.rstrip() + "\n")
     return path
 
 
@@ -5508,8 +5519,32 @@ def asked_agent(a) -> str | None:
     return check_agent(asked, "--agent") if asked else None
 
 
+def _precheck_brief_profile(repo: str, asked: str | None, allow_branch_only: bool) -> tuple[str | None, dict | None]:
+    """Validate and resolve the brief profile before creating a worktree.
+    When allow_branch_only is True (--base / --from-branch), a profile not yet
+    found in main/pack/user may still exist on the target branch and is resolved
+    after checkout; an invalid/unsafe profile already found fails at once."""
+    gp = profiles_module()
+    g = grove_module()
+    name = gp.effective_profile_name(g, repo, asked, strict=True)
+    if not name:
+        return None, None
+    if not allow_branch_only:
+        return name, gp.resolve_profile(g, name, repo)
+    for label, d in gp.search_dirs(g, repo):
+        if not d.is_dir():
+            continue
+        prof, _ = gp._load_from_dir(g, d, label, name)
+        if prof is not None:
+            return name, prof
+    return name, None
+
+
 def cmd_new_ticket(a) -> None:
     asked_agent(a)
+    asked_profile = getattr(a, "profile", None)
+    if asked_profile is not None:
+        profiles_module().check_name(grove_module(), asked_profile, "--profile", allow_none=True)
     if gate_start(a, "ticket"):
         return
     tracker = entry_tracker(find_repo(a.repo))
@@ -5546,9 +5581,11 @@ def cmd_new_ticket(a) -> None:
     folder_rel = tickets_folder(a.repo) if no_code else None
     if getattr(a, "note", None) and not (no_code or from_branch):
         raise Fail("--note adds to a no-code ticket's brief, or is the hand-over note of --from-branch: give it with one of them.")
+    prof_name, pre_prof = _precheck_brief_profile(a.repo, asked_profile, bool(a.base or from_branch))
     herdr_on = bool(herdr_bin())
     make_brief = getattr(a, "step_brief", None)  # grove epic --start: the step's brief, from (folder, moved)
-    steps = 5 + herdr_on + (no_code or bool(make_brief) or from_branch)
+    writes_brief_step = no_code or bool(make_brief) or from_branch or bool(pre_prof and pre_prof["body"]) or bool(prof_name and pre_prof is None)
+    steps = 5 + herdr_on + writes_brief_step
     folder = f"{key}-{a.shortname}"
     epic, from_epic = getattr(a, "epic", None), getattr(a, "from_epic", "")
     if epic:
@@ -5559,6 +5596,10 @@ def cmd_new_ticket(a) -> None:
     elif a.base is None and tracker["type"] in ("jira", "github"):
         a.base, from_epic = epic_base(base, key, tracker)
     path = add_change_worktree(a.repo, folder, steps, a.base, from_epic, from_branch=from_branch)
+    gp = profiles_module()
+    profile = gp.resolve_profile(grove_module(), prof_name, a.repo, path) if prof_name else None
+    if profile:
+        gp.record_profile(grove_module(), path, profile["name"])
     if epic:
         link_epic(base, folder, epic)
     moved, summary = True, issue["title"] if issue else ""
@@ -5578,66 +5619,108 @@ def cmd_new_ticket(a) -> None:
             summary = jira_status(key, hdr)[1]
     n = 5
     prompt = None
+    profile_brief = False
     if no_code:
         step(f"{n}/{steps} notes: {folder_rel}/{folder}/README.md, and its claude's brief")
         notes = scaffold_ticket_notes(path, folder_rel, folder, key, tracker, summary)
-        brief = write_grove_brief(f"{a.repo}-{folder}", no_code_brief(a.repo, key, folder, f"{folder_rel}/{folder}", tracker,
-                                                                       moved, policy(find_repo(a.repo))["directPush"], a.note))
+        body = gp.compose_brief(profile, no_code_brief(a.repo, key, folder, f"{folder_rel}/{folder}", tracker,
+                                                       moved, policy(find_repo(a.repo))["directPush"], a.note))
+        brief = write_grove_brief(f"{a.repo}-{folder}", body)
         print(f"  {notes}")
+        if profile:
+            print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
         print(f"  brief {brief}")
         prompt = brief_prompt(brief)
         n += 1
     elif make_brief:
         step(f"{n}/{steps} its claude's brief: step {key} of {from_epic}")
-        brief = write_grove_brief(f"{a.repo}-{folder}", make_brief(folder, moved))
+        brief = write_grove_brief(f"{a.repo}-{folder}", gp.compose_brief(profile, make_brief(folder, moved)))
+        if profile:
+            print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
         print(f"  brief {brief}")
         prompt = brief_prompt(brief)
         n += 1
     elif from_branch:
         step(f"{n}/{steps} its claude's brief: the hand-over")
         what = "issue" if tracker["type"] == "github" else "ticket"
-        brief = write_grove_brief(f"{a.repo}-{folder}", handover_brief(
+        body = gp.compose_brief(profile, handover_brief(
             a.repo, folder, path, a.base, a.note, f"Read the {what}, {key}, and its comments: the work is still what it says."))
+        brief = write_grove_brief(f"{a.repo}-{folder}", body)
+        if profile:
+            print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
         print(f"  brief {brief}")
         prompt = brief_prompt(brief)
         n += 1
     else:
-        prompt = (f"Start work on {key} ({folder}): read the {'issue' if tracker['type'] == 'github' else 'ticket'} "
-                  "and its comments first, and follow a plan in a comment if there is one."
-                  + (f" Also: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "")
-                  + secrets_hint() + notify_hint())
+        task_prompt = (f"Start work on {key} ({folder}): read the {'issue' if tracker['type'] == 'github' else 'ticket'} "
+                       "and its comments first, and follow a plan in a comment if there is one."
+                       + (f" Also: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "")
+                       + secrets_hint() + notify_hint())
+        if profile and profile["body"]:
+            step(f"{n}/{steps} its agent's brief: profile {profile['name']}")
+            brief = write_grove_brief(f"{a.repo}-{folder}", gp.compose_brief(profile, task_prompt))
+            print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
+            print(f"  brief {brief}")
+            prompt = brief_prompt(brief)
+            profile_brief = True
+            n += 1
+        else:
+            prompt = task_prompt
     opened = herdr_on and herdr_open(a.repo, path, f"{n}/{steps}", model=getattr(a, "model", None), prompt=prompt,
                                      mode=getattr(a, "mode", None),
-                                     agent=asked_agent(a))
+                                     agent=asked_agent(a), **({"profile": profile} if profile else {}))
     worktree_ready(path, f"{steps}/{steps}", opened)
     if prompt and not opened:
-        print(f"  {'A no-code ticket' if no_code else 'Continued from another machine' if from_branch else 'A step'}: "
-              f"tell the claude there \"{prompt}\"")
+        who = ("A no-code ticket" if no_code else "Continued from another machine" if from_branch
+               else f"Profile {profile['name']}" if profile_brief else "A step")
+        print(f"  {who}: tell the claude there \"{prompt}\"")
 
 
 def cmd_new_quick(a) -> None:
     asked_agent(a)
+    asked_profile = getattr(a, "profile", None)
+    if asked_profile is not None:
+        profiles_module().check_name(grove_module(), asked_profile, "--profile", allow_none=True)
     if gate_start(a, "quick"):
         return
     branch = quick_branch(valid_shortname(a.shortname))
     from_branch = bool(getattr(a, "from_branch", False))
     if getattr(a, "note", None) and not from_branch:
         raise Fail("--note is the hand-over note of --from-branch: give it with --from-branch.")
+    prof_name, pre_prof = _precheck_brief_profile(a.repo, asked_profile, bool(a.base or from_branch))
     herdr_on = bool(herdr_bin())
-    steps = 4 + herdr_on + from_branch
+    writes_brief_step = from_branch or bool(pre_prof and pre_prof["body"]) or bool(prof_name and pre_prof is None)
+    steps = 4 + herdr_on + writes_brief_step
     path = add_change_worktree(a.repo, branch, steps, a.base, from_branch=from_branch)
-    prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user." + (f" Its task: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "") + secrets_hint() + notify_hint()
+    gp = profiles_module()
+    profile = gp.resolve_profile(grove_module(), prof_name, a.repo, path) if prof_name else None
+    if profile:
+        gp.record_profile(grove_module(), path, profile["name"])
+    task_prompt = f"Start work on this quick change ({branch}). If its task is not clear from the launcher's plan or the branch name, ask the user." + (f" Its task: {a.prompt.strip()}" if (getattr(a, "prompt", None) or "").strip() else "") + secrets_hint() + notify_hint()
+    profile_brief = False
     if from_branch:
         step(f"4/{steps} its claude's brief: the hand-over")
-        brief = write_grove_brief(f"{a.repo}-{branch}", handover_brief(a.repo, branch, path, a.base, a.note))
+        brief = write_grove_brief(f"{a.repo}-{branch}", gp.compose_brief(profile, handover_brief(a.repo, branch, path, a.base, a.note)))
+        if profile:
+            print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
         print(f"  brief {brief}")
         prompt = brief_prompt(brief)
+    elif profile and profile["body"]:
+        step(f"4/{steps} its agent's brief: profile {profile['name']}")
+        brief = write_grove_brief(f"{a.repo}-{branch}", gp.compose_brief(profile, task_prompt))
+        print(f"  profile {profile['name']} ({profile['source']}: {profile['path']})")
+        print(f"  brief {brief}")
+        prompt = brief_prompt(brief)
+        profile_brief = True
+    else:
+        prompt = task_prompt
     opened = herdr_on and herdr_open(a.repo, path, f"{steps - 1}/{steps}", model=getattr(a, "model", None), prompt=prompt,
                                      mode=getattr(a, "mode", None),
-                                     agent=asked_agent(a))
+                                     agent=asked_agent(a), **({"profile": profile} if profile else {}))
     worktree_ready(path, f"{steps}/{steps}", opened)
-    if from_branch and not opened:
-        print(f"  Continued from another machine: tell the claude there \"{prompt}\"")
+    if (from_branch or profile_brief) and not opened:
+        who = "Continued from another machine" if from_branch else f"Profile {profile['name']}"
+        print(f"  {who}: tell the claude there \"{prompt}\"")
     print(f"  No ticket. Finish with /finish-ticket (PR title without a key); clean up with grove remove (in it) or grove remove {a.repo} {branch}.")
 
 
@@ -7615,6 +7698,20 @@ def find_worktree(repo: str, target: str) -> Path:
     raise Fail(f"No worktree '{target}' in {repo}" + (" is ambiguous" if keyed else "") + f" (open: {names}).")
 
 
+def _write_open_brief(repo: str, folder: str, text: str) -> Path:
+    """Write a private brief for grove open under ~/.grove/briefs/open-*.md, pruning stale ones."""
+    brief = STATE_DIR / "briefs" / f"open-{repo}-{folder}.md"
+    if brief.parent.is_dir():
+        for old in brief.parent.glob("open-*.md"):
+            try:
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    write_private(brief, text.rstrip() + "\n")
+    return brief
+
+
 def cmd_open(a) -> None:
     """grove open [[<repo>] <folder>]: switch to the worktree's herdr workspace,
     or open one there with claude in it. Inside herdr only. --no-focus: open
@@ -7624,6 +7721,8 @@ def cmd_open(a) -> None:
     if getattr(a, "machine", None):
         if getattr(a, "prompt", None) is not None or getattr(a, "prompt_file", None) is not None:
             raise Fail("grove open --prompt works on this machine only: run grove open there to deliver it.")
+        if getattr(a, "profile", None) is not None:
+            raise Fail("grove open --profile works on this machine only: run grove open there to use it.")
         if not a.repo or not a.target:
             raise Fail("grove open --machine <name> <repo> <folder>: name the worktree on that machine.")
         label = herdr_machine_of(a.machine)
@@ -7648,10 +7747,53 @@ def cmd_open(a) -> None:
     if (m := HELPER_RE.match(path.name)) and (path.parent / m.group(1)).is_dir():
         raise Fail(f"{path.name} is a helper of {m.group(1)}: it runs in a tab of that workspace (grove helper list).")
     prompt = open_prompt(a)
-    if prompt and open_prompt_to_running(repo, path, prompt, max(0, getattr(a, "wait", 0) or 0), focus=not getattr(a, "no_focus", False)):
-        return
-    if not herdr_open(repo, path, "1/1", focus=not getattr(a, "no_focus", False), model=getattr(a, "model", None),
-                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt):
+    gp = profiles_module()
+    g = grove_module()
+    asked_profile = getattr(a, "profile", None)
+    focus = not getattr(a, "no_focus", False)
+    wait = max(0, getattr(a, "wait", 0) or 0)
+    profile = None
+    profile_wt = None if REVIEW_RE.match(path.name) else path
+
+    if asked_profile is not None:
+        explicit = gp.check_name(g, asked_profile, "--profile", allow_none=True)
+        if explicit:
+            profile = gp.resolve_profile(g, explicit, repo, profile_wt)
+            if profile["body"]:
+                brief = _write_open_brief(repo, path.name, gp.compose_brief(profile, prompt))
+                running_prompt = f"Read your brief at {brief} and follow it."
+                if open_prompt_to_running(repo, path, running_prompt, wait, focus=focus):
+                    if profile["env"]:
+                        dim(f"  profile {profile['name']} env defaults apply when opening a new workspace.")
+                    return
+                prompt = brief_prompt(brief)
+            elif prompt:
+                if open_prompt_to_running(repo, path, prompt, wait, focus=focus):
+                    if profile["env"]:
+                        dim(f"  profile {profile['name']} env defaults apply when opening a new workspace.")
+                    return
+        elif prompt and open_prompt_to_running(repo, path, prompt, wait, focus=focus):
+            return
+    else:
+        if prompt and open_prompt_to_running(repo, path, prompt, wait, focus=focus):
+            return
+        prof_name = gp.effective_profile_name(g, repo, None, path, use_recorded=True, strict=True)
+        if prof_name:
+            already = False
+            if not prompt:
+                try:
+                    already = bool(herdr_workspaces(herdr_label(repo, path.name)))
+                except HerdrError:
+                    already = False
+            if not already:
+                profile = gp.resolve_profile(g, prof_name, repo, profile_wt)
+                if prompt and profile["body"]:
+                    brief = _write_open_brief(repo, path.name, gp.compose_brief(profile, prompt))
+                    prompt = brief_prompt(brief)
+
+    if not herdr_open(repo, path, "1/1", focus=focus, model=getattr(a, "model", None),
+                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt,
+                      **({"profile": profile} if profile else {})):
         raise Fail(f"herdr would not open a workspace for {path}.")
 
 
@@ -11753,7 +11895,7 @@ def route_machine(a, kind: str) -> bool:
     want = (getattr(a, "machine", None) or "").strip()
     if not want or getattr(a, "now", False):
         return False
-    plain = not any(getattr(a, k, None) for k in ("base", "model", "agent", "from_branch", "no_code", "note", "epic", "no_jira", "prompt"))
+    plain = not any(getattr(a, k, None) for k in ("base", "model", "agent", "from_branch", "no_code", "note", "epic", "no_jira", "prompt", "profile"))
     here = machine_name()
     if want.lower() in (here.lower(), "here", "local"):
         return False
@@ -11766,7 +11908,7 @@ def route_machine(a, kind: str) -> bool:
             raise Fail(f"A start on {peer.name} goes through its bridge, which takes no --mode: leave it out, or run it there.")
         if not plain:
             raise Fail(f"A start on {peer.name} goes through its bridge, which takes the repo and the name only: "
-                       "leave out --base, --model, --agent, --prompt, --from-branch, --no-code, --note, --epic and --no-jira, or run it there.")
+                       "leave out --base, --model, --agent, --prompt, --profile, --from-branch, --no-code, --note, --epic and --no-jira, or run it there.")
         return remote_start(gp, [peer], a, kind, only=True)
     try:
         mine = machine_load(lenient=True)
@@ -12334,6 +12476,10 @@ def policy_problems() -> list[str]:
             out.append(f'{at}: "ticketsFolder" is a folder name or null, not {json.dumps(e["ticketsFolder"])}.')
         if "preFinish" in e and e["preFinish"] is not None and not isinstance(e["preFinish"], str):
             out.append(f'{at}: "preFinish" is a command (a string) or null, not {json.dumps(e["preFinish"])}: grove reads it as no check.')
+        if "briefProfile" in e and e["briefProfile"] is not None:
+            bp = e["briefProfile"]
+            if not isinstance(bp, str) or not profiles_module().valid_name(bp.strip()) or bp.strip().lower() in ("none", "null"):
+                out.append(f'{at}: "briefProfile" is a brief profile name or null, not {json.dumps(bp)}: grove reads it as none.')
 
     for path in (REPOS_PATH, REPOS_LOCAL_PATH):
         items = entries(path)
@@ -14050,6 +14196,8 @@ def policy_fields(sets: list[str]) -> dict:
                 raise Fail(f"--set {s}: maxHelpers is a whole number of helpers, 0 or more, or none.")
         elif k == "preFinish":
             out[k] = None if v.strip().lower() in ("", "none", "null") else v.strip()
+        elif k == "briefProfile":
+            out[k] = profiles_module().check_name(grove_module(), v, f"--set {s}", allow_none=True)
         elif k == "release":
             try:
                 out[k] = sibling_module("grove_release").parse_policy_value(v)
@@ -14172,7 +14320,7 @@ def change_policy(a) -> None:
             save_own_policy(entry, fields)
         return
     if a.share:
-        what = ", ".join(f"{k} {tracker_label(v) if k == 'tracker' else commit_rules_label(v) if k == 'commitRules' else str(v).lower()}" for k, v in fields.items())
+        what = ", ".join(f"{k} {tracker_label(v) if k == 'tracker' else commit_rules_label(v) if k == 'commitRules' else (v or 'none') if k == 'briefProfile' else str(v).lower()}" for k, v in fields.items())
 
         def change(items: list[dict]) -> bool:
             e = find_repo(name, items)
@@ -14213,18 +14361,22 @@ def cmd_policy(a) -> None:
     modes = any(p["agentMode"] for p in rows)  # the column only once a repo sets one: the table as before otherwise
     pres = any(p["preFinish"] for p in rows)
     helps = any(p["maxHelpers"] is not None for p in rows)
+    gp = profiles_module()
+    bp_defaults = {r["name"]: gp.default_profile_for_repo(grove_module(), r["name"], strict=True)[0] for r in repos}
+    bprofs = any(bp_defaults.values())
     cfg = identities_config()
     idents = {r["name"]: identity_for(r, cfg) for r in repos}
     rules = any(p["commitRules"] for p in rows)  # likewise
     posts = any(p["autoReviewPost"] for p in rows)  # likewise
     tiers = any(p["autoReviewTiers"] for p in rows)  # likewise
     head = ["REPO", "FROM", "SCOPE", "TRACKER", "DEFAULT", "DIRECTPUSH", "PROTECTED", "AUTOREVIEW", *(["AUTOREVIEWPOST"] if posts else []), *(["TIERS"] if tiers else []), "TICKETSFOLDER",
-            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else []), *(["MAXHELPERS"] if helps else [])]
+            *(["AGENTMODE"] if modes else []), *(["COMMITRULES"] if rules else []), *(["PREFINISH"] if pres else []), *(["MAXHELPERS"] if helps else []), *(["BRIEFPROFILE"] if bprofs else [])]
     body = [[p["repo"], p["from"], p["scope"], p["tracker"], p["defaultChange"], str(p["directPush"]).lower(),
              str(p["protected"]).lower(), str(p["autoReview"]).lower(), *([str(p["autoReviewPost"]).lower()] if posts else []),
              *([f"{str(p['autoReviewTiers']).lower()}/{p['autoReviewLightLines']}"] if tiers else []), p["ticketsFolder"] or "-",
              *([p["agentMode"] or "-"] if modes else []), *([commit_rules_label(p["commitRules"])] if rules else []), *([p["preFinish"] or "-"] if pres else []),
-             *(["-" if p["maxHelpers"] is None else str(p["maxHelpers"])] if helps else [])] for p in rows]
+             *(["-" if p["maxHelpers"] is None else str(p["maxHelpers"])] if helps else []),
+             *([bp_defaults[p["repo"]] or "-"] if bprofs else [])] for p in rows]
     if cfg:  # identities configured: the email each repo's commits carry, and where it comes from
         head.append("IDENTITY")
         for p, row in zip(rows, body):
@@ -14253,6 +14405,7 @@ def cmd_policy(a) -> None:
     if any((entry_tracker(r) or {}).get("type") == "jira" for r in repos):
         print()
         show_jira()
+    gp.show_policy_brief_profiles(grove_module(), repos)
     print()
     show_worktree_setup(repos)
 
@@ -15772,6 +15925,10 @@ def secret_module():
     return sibling_module("grove_secret")
 
 
+def profiles_module():
+    return sibling_module("grove_profiles")
+
+
 def secrets_hint() -> str:
     """The start prompt's line about grove secret, only where the bridge's secret broker is set up here and grove can
     reach it (its socket exists, or on Windows its loopback file): elsewhere the prompt is as it was."""
@@ -16166,6 +16323,9 @@ def parser() -> argparse.ArgumentParser:
                   "(pack.json's \"agents\"); default: the one started there before, else config.json's \"agent\", "
                   "else the pack's first")
     mode_help = f"the permission mode its agent starts in: {MODE_HELP}; default: the one set there last, else the repo's policy \"agentMode\", else the agent's own"
+    profile_help = ("named brief profile from repo .grove/profiles/, pack profiles/ or ~/.config/grove/profiles/: "
+                    "prepended ahead of --prompt in ~/.grove/briefs/ with optional safe workspace env defaults; "
+                    "default: repo policy \"briefProfile\" or config.json; 'none' disables the default")
     sp = add("new-ticket", cmd_new_ticket, "start a ticket")
     sp.add_argument("repo", help=repo_help)
     sp.add_argument("ticket", help="PROJ-XXXX for a Jira-tracked repo; GH-12, #12 or 12 for a GitHub-tracked one")
@@ -16174,6 +16334,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-jira", action="store_true", help=jira_help)
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--prompt", metavar="<text>", help="the task, added to what its agent is told when it starts (grove schedule uses it)")
+    sp.add_argument("--profile", metavar="<name>", help=profile_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--no-code", action="store_true",
@@ -16190,6 +16351,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--base", metavar="<branch>", help=base_help)
     sp.add_argument("--model", metavar="<model>", help=model_help)
     sp.add_argument("--prompt", metavar="<text>", help="the task, added to what its agent is told when it starts (grove schedule uses it)")
+    sp.add_argument("--profile", metavar="<name>", help=profile_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help=mode_help)
     sp.add_argument("--agent", metavar="<agent>", help=agent_help)
     sp.add_argument("--from-branch", action="store_true", help=from_branch_help)
@@ -16214,6 +16376,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--task-file", metavar="<file>", help="with start: --task from a file (- for stdin)")
     sp.add_argument("--model", metavar="<model>", help="with start: " + model_help)
     sp.add_argument("--mode", metavar="<mode>", choices=MODES, help="with start: a permission mode no higher than the leader's; default: the leader's")
+    sp.add_argument("--profile", metavar="<name>", help="with start: " + profile_help)
     sp.add_argument("--leader", metavar="<repo>/<folder>", help="the task whose helpers; default: the worktree this runs in")
     sp.add_argument("--json", action="store_true", help="with list, messages: as one JSON document")
     sp.add_argument("--force", action="store_true", help="with remove: remove it even with unmerged commits or uncommitted changes, discarding them")
@@ -16408,6 +16571,7 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-focus", action="store_true", help="open it without switching to it; one already open is left as it is")
     sp.add_argument("--prompt", metavar="<text>", help="a message for its agent: its first one when it starts, else typed into the idle agent already there")
     sp.add_argument("--prompt-file", metavar="<file>", help="--prompt from a file (- for stdin), for a plugin delivering a resume prompt")
+    sp.add_argument("--profile", metavar="<name>", help=profile_help)
     sp.add_argument("--wait", type=int, metavar="<seconds>", default=0, help="with a prompt: wait up to this long for a busy agent to be idle, instead of refusing")
     sp.add_argument("--machine", metavar="<name>", help="the worktree is on a linked machine saved in herdr's sidebar: focus its workspace there (grove machine add offers the link)")
     sp = add("nudge", cmd_nudge, "post a review reminder on one of your PRs (gh pr comment) and record it; grove tui drafts it")
@@ -16458,7 +16622,7 @@ def parser() -> argparse.ArgumentParser:
                     help="write repos.local.json from repos.example.json if there is none, fill in keys repos.json used to give, "
                          "and move config.json's old repo entries into it")
     sp.add_argument("--set", action="append", metavar="key=value",
-                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules, preFinish (a command, or none) or release (a JSON section, or none) in repos.local.json: its entry, or "
+                    help="change the repo's scope, tracker, defaultChange, directPush, protected, autoReview, ticketsFolder, agentMode, commitRules, preFinish (a command, or none), briefProfile (a brief profile name, or none) or release (a JSON section, or none) in repos.local.json: its entry, or "
                          "for a repos.json repo an override (this environment only); repeatable")
     sp.add_argument("--reset", action="store_true", help="drop the repo's repos.local.json override: repos.json applies as committed")
     sp.add_argument("--share", action="store_true", help="propose --set's values for everyone instead: a repos.json PR (quick-Policy-<repo>)")

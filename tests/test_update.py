@@ -59,7 +59,7 @@ def _load_mod(sb, monkeypatch, path: Path, name: str):
 
 def _copy_engine(dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
-    for f in ("grove.py", "grove_update.py", "grove_winswap.py", "grove_fs.py", "pyproject.toml", "constraints.txt", "uv.lock", ".gitignore"):
+    for f in ("grove.py", "grove_update.py", "grove_winswap.py", "grove_fs.py", "grove_profiles.py", "pyproject.toml", "constraints.txt", "uv.lock", ".gitignore"):
         shutil.copy2(CHECKOUT / f, dst / f)
     for d in ("dev", "desk", "claude"):
         if (dst / d).exists():
