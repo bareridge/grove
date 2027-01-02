@@ -43,12 +43,21 @@ def test_agy_worktree_add_dir_rules_and_deduplication(sb, repo, grove_mod, fakes
     args, _ = grove_mod.agent_command("agy", None, "go", path=wt)
     assert args == ["--add-dir", common, "-i", "go"]
 
-    # Base main clone and non-git directories: no --add-dir.
+    # Base main clone, review checkouts, and non-git directories: no --add-dir.
     assert grove_mod.agy_worktree_git_dir(main) is None
     assert grove_mod.agent_command("agy", None, "go", path=main)[0] == ["-i", "go"]
     assert grove_mod.herdr_open("demo", main, "1/1", agent="agy", prompt="go")
     main_start = [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")][-1]
     assert "--add-dir" not in main_start
+    review = sb.dev / "demo" / "review-PR17"
+    sb.git("worktree", "add", "--detach", str(review), "HEAD", cwd=main)
+    review_sub = review / "sub"
+    review_sub.mkdir()
+    assert grove_mod.agy_worktree_git_dir(review) is None
+    assert grove_mod.agy_worktree_git_dir(review_sub) is None
+    assert grove_mod.herdr_open("demo", review, "1/1", agent="agy", prompt="go")
+    review_start = [c for c in fakes.calls if c[:3] == ("herdr", "agent", "start")][-1]
+    assert "--add-dir" not in review_start
     assert grove_mod.agy_worktree_git_dir(tmp_path) is None
     assert grove_mod.agy_worktree_git_dir(tmp_path / "missing") is None
 

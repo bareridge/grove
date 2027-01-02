@@ -3593,18 +3593,23 @@ def resume_hint(kind: str | None = None) -> str:
 
 
 def agy_worktree_git_dir(path: Path | None) -> str | None:
-    """The shared git common directory of a non-helper git worktree when it
+    """The shared git common directory of an ordinary git worktree when it
     resolves outside path, else None. Passed to agy as --add-dir so its
     sandbox can reach worktree git metadata without prompting on launch.
-    Helper worktrees stay fenced (GH-266 / PR #267): write access to shared
-    git data exposes hooks/config and nested-repo fsmonitor escapes."""
+    Helper worktrees (GH-266 / PR #267) and review checkouts (review-PR<N>)
+    stay fenced: write access to shared git data exposes hooks/config and
+    nested-repo fsmonitor escapes."""
     if path is None:
         return None
     p = Path(path)
-    if helper_folder(p.name) or not p.is_dir():
+
+    def fenced(name: str) -> bool:
+        return helper_folder(name) or bool(REVIEW_RE.match(name))
+
+    if any(fenced(part) for part in p.parts) or not p.is_dir():
         return None
     root = os.path.realpath(p)
-    if any(helper_folder(part) for part in Path(root).parts):
+    if any(fenced(part) for part in Path(root).parts):
         return None
     raw = git_out("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=p)
     if not raw:
@@ -3645,8 +3650,9 @@ def agent_command(kind: str, model: str | None, prompt: str | None, mode: str | 
     """(the agent's arguments after herdr agent start's --, the workspace's
     KEY=VALUE environment) that start kind on model in permission mode (MODES)
     with prompt, resuming its last session with resume's arguments when given.
-    When path is a non-helper git worktree whose git common dir resolves
-    outside path, Antigravity (agy) gets --add-dir <git-common-dir>."""
+    When path is an ordinary git worktree (not a helper or review checkout)
+    whose git common dir resolves outside path, Antigravity (agy) gets
+    --add-dir <git-common-dir>."""
     spec = agent_specs()[kind]
     args, env, config = list(resume or []), [], {}
     how = spec["model"]
@@ -3667,8 +3673,7 @@ def agent_command(kind: str, model: str | None, prompt: str | None, mode: str | 
     if config:  # only OpenCode takes its settings as JSON in the environment
         env.insert(0, f"{how[1]}={json.dumps(config)}")
         args += [f for f in how[2] if f not in args]
-    herdr_kind = spec["custom"]["herdrKind"] if "custom" in spec else kind
-    if path is not None and herdr_kind == "agy":
+    if path is not None and herdr_start_kind(kind) == "agy":
         if git_dir := agy_worktree_git_dir(path):
             existing = [*spec["custom"]["command"][1:], *args] if "custom" in spec else args
             if not _has_add_dir(existing, git_dir, cwd=Path(path)):
