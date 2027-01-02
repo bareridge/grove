@@ -337,7 +337,7 @@ Reusable agent guardrails and safe workspace environment defaults can be stored 
 
 Brief profiles are resolved in order, first match wins:
 
-1. **Repo-local**: `<worktree>/.grove/profiles/` (falling back to `<repo>/main/.grove/profiles/`)
+1. **Repo-local**: `<worktree>/.grove/profiles/` (falling back to `<repo>/main/.grove/profiles/`; read-only `review-PR<N>` checkouts skip the review checkout and resolve from `main`, pack and user only)
 2. **Pack**: `<pack>/profiles/` (beside worktree setup `profiles/<name>.json`)
 3. **User config**: `~/.config/grove/profiles/` (or `$XDG_CONFIG_HOME/grove/profiles/`)
 

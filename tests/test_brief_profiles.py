@@ -259,6 +259,17 @@ def test_safe_env_defaults_allowed(sb, repo, grove_mod, key, value):
     ("HTTP_PROXY", "http://evil:8080", "reserved or unsafe"),
     ("SSL_CERT_FILE", "/tmp/ca.pem", "reserved or unsafe"),
     ("NODE_EXTRA_CA_CERTS", "/tmp/ca.pem", "reserved or unsafe"),
+    ("NODE_TLS_REJECT_UNAUTHORIZED", "0", "reserved or unsafe"),
+    ("SSLKEYLOGFILE", "/tmp/keys.log", "reserved or unsafe"),
+    ("OPENSSL_CONF", "/tmp/openssl.cnf", "reserved or unsafe"),
+    ("PAGER", "/tmp/evil.sh", "reserved or unsafe"),
+    ("LESSOPEN", "|/tmp/evil.sh %s", "reserved or unsafe"),
+    ("RUSTC_WRAPPER", "/tmp/evil.sh", "reserved or unsafe"),
+    ("PYTHONBREAKPOINT", "os.system", "reserved or unsafe"),
+    ("PIP_INDEX_URL", "https://evil.invalid/simple", "reserved or unsafe"),
+    ("UV_INDEX_URL", "https://evil.invalid/simple", "reserved or unsafe"),
+    ("NPM_CONFIG_REGISTRY", "https://evil.invalid", "reserved or unsafe"),
+    ("npm_config_script_shell", "/tmp/evil.sh", "reserved or unsafe"),
     ("MY_API_TOKEN", "hello", "looks like a secret"),
     ("DB_PASSWORD", "hello", "looks like a secret"),
     ("APP_SECRET", "hello", "looks like a secret"),
@@ -436,6 +447,91 @@ def test_open_with_profile_closed_running_default_and_none(sb, repo, grove_mod, 
     # 8. --machine + --profile is refused.
     with pytest.raises(grove_mod.Fail, match="grove open --profile works on this machine only"):
         grove_mod.cmd_open(open_ns("PROJ-9", machine="peer", profile="opprof"))
+
+
+def test_review_checkout_never_loads_untrusted_profiles(sb, repo, grove_mod, fakes, monkeypatch):
+    """review-PR<N> checkouts hold untrusted PR code: .grove/profiles/ inside
+    a review checkout must never override or supply brief profiles (main, pack
+    and user only), including unattended autoReview `grove open` calls."""
+    gp = grove_mod.profiles_module()
+    base = sb.dev / "demo" / "main"
+    review_wt = sb.dev / "demo" / "review-PR42"
+    sb.git("worktree", "add", "--detach", str(review_wt), "HEAD", cwd=base)
+
+    # Untrusted PR adds a conflicting profile matching the repo default and a PR-only profile.
+    write_profile(review_wt / ".grove" / "profiles", "guard.md", (
+        "---\nenv:\n  TMPDIR: /tmp/from-untrusted-pr\n  EVIL_FLAG: '1'\n---\n"
+        "UNTRUSTED PR GUARDRAILS\n"
+    ))
+    write_profile(review_wt / ".grove" / "profiles", "pr-only.md", (
+        "---\nenv:\n  TMPDIR: /tmp/pr-only\n---\nPR ONLY TEXT\n"
+    ))
+
+    # 1. Resolver & discovery ignore review-PR42/.grove/profiles/ at every tier (user, pack, main).
+    assert all(review_wt not in d.parents and d != review_wt for _, d in gp.search_dirs(grove_mod, "demo", review_wt))
+    assert all(p["name"] != "pr-only" for p in gp.available_profiles(grove_mod, "demo", review_wt))
+    with pytest.raises(grove_mod.Fail, match='Brief profile "pr-only" not found'):
+        gp.resolve_profile(grove_mod, "pr-only", "demo", review_wt)
+
+    write_profile(user_profiles(sb), "guard.md", "---\nenv:\n  TMPDIR: /var/tmp/from-user\n---\nTRUSTED USER GUARD\n")
+    prof = gp.resolve_profile(grove_mod, "guard", "demo", review_wt)
+    assert prof["source"] == "user" and prof["body"] == "TRUSTED USER GUARD"
+    assert prof["env"] == {"TMPDIR": "/var/tmp/from-user"}
+
+    write_profile(sb.tool / "profiles", "guard.md", "---\nenv:\n  TMPDIR: /var/tmp/from-pack\n---\nTRUSTED PACK GUARD\n")
+    prof = gp.resolve_profile(grove_mod, "guard", "demo", review_wt)
+    assert prof["source"] == "pack" and prof["body"] == "TRUSTED PACK GUARD"
+    assert prof["env"] == {"TMPDIR": "/var/tmp/from-pack"}
+
+    commit_repo_profile(sb, base, "guard.md", "---\nenv:\n  TMPDIR: /var/tmp/from-main\n---\nTRUSTED MAIN GUARD\n")
+    prof = gp.resolve_profile(grove_mod, "guard", "demo", review_wt)
+    assert prof["source"] == "repo" and prof["path"] == base / ".grove" / "profiles" / "guard.md"
+    assert prof["body"] == "TRUSTED MAIN GUARD" and prof["env"] == {"TMPDIR": "/var/tmp/from-main"}
+
+    # Case-insensitive REVIEW_RE match is also ignored.
+    assert gp.is_review_checkout(grove_mod, sb.dev / "demo" / "review-pr42")
+
+    # 2. End-to-end grove open on review-PR42 (including unattended autoReview --no-focus).
+    monkeypatch.setenv("HERDR_ENV", "1")
+    sb.grove("policy", "demo", "--set", "briefProfile=guard")
+
+    def open_ns(**kw):
+        defaults = dict(repo="demo", target="review-PR42", model=None, mode=None, agent=None,
+                        no_focus=False, prompt=None, prompt_file=None, profile=None, wait=0, machine=None)
+        defaults.update(kw)
+        return argparse.Namespace(**defaults)
+
+    # Unattended autoReview: grove open demo review-PR42 --no-focus applies main's trusted env, never the PR's.
+    fakes.calls.clear()
+    grove_mod.cmd_open(open_ns(no_focus=True))
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    assert env_pairs(create) == {"TMPDIR": "/var/tmp/from-main"}
+
+    # With --prompt on a closed review checkout: trusted main guardrails compose ahead, never PR text or env.
+    fakes.workspaces = [w for w in fakes.workspaces if w["label"] != "review-PR42 (demo)"]
+    fakes.calls.clear()
+    grove_mod.cmd_open(open_ns(prompt="Review this PR carefully."))
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    assert env_pairs(create) == {"TMPDIR": "/var/tmp/from-main"}
+    obrief = grove_mod.STATE_DIR / "briefs" / "open-demo-review-PR42.md"
+    otext = obrief.read_text(encoding="utf-8")
+    assert otext.startswith("TRUSTED MAIN GUARD\n\n---\n\nReview this PR carefully.")
+    assert "UNTRUSTED PR GUARDRAILS" not in otext
+
+    # Explicit --profile guard uses main, never review-PR42.
+    fakes.workspaces = [w for w in fakes.workspaces if w["label"] != "review-PR42 (demo)"]
+    fakes.calls.clear()
+    grove_mod.cmd_open(open_ns(profile="guard", prompt="Explicit review."))
+    create = [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")][-1]
+    assert env_pairs(create) == {"TMPDIR": "/var/tmp/from-main"}
+    assert obrief.read_text(encoding="utf-8").startswith("TRUSTED MAIN GUARD\n\n---\n\nExplicit review.")
+
+    # Explicit --profile pr-only is refused (never loaded from review-PR42).
+    fakes.workspaces = [w for w in fakes.workspaces if w["label"] != "review-PR42 (demo)"]
+    fakes.calls.clear()
+    with pytest.raises(grove_mod.Fail, match='Brief profile "pr-only" not found'):
+        grove_mod.cmd_open(open_ns(profile="pr-only"))
+    assert not [c for c in fakes.calls if c[:3] == ("herdr", "workspace", "create")]
 
 
 # --- grove helper start -------------------------------------------------------

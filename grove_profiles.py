@@ -2,7 +2,8 @@
 workspace env defaults.
 
 A brief profile is a named file in one of three places, searched in order:
-  1. Repo-local: <worktree>/.grove/profiles/ (falling back to <base>/.grove/profiles/)
+  1. Repo-local: <worktree>/.grove/profiles/ (falling back to <base>/.grove/profiles/;
+     skipped for untrusted review-PR<N> checkouts, which resolve from main/pack/user only)
   2. Pack:       <pack>/profiles/ (beside worktree setup profiles/<name>.json)
   3. User:       ~/.config/grove/profiles/ (or $XDG_CONFIG_HOME/grove/profiles/)
 
@@ -34,9 +35,10 @@ MAX_ENV_VALUE = 4096
 FRONTMATTER_KEYS = ("description", "env")
 JSON_KEYS = ("description", "prompt", "brief", "env", "worktree")
 
-# Environment variables a brief profile may never set: dynamic linkers, shell
-# and interpreter hooks, grove/herdr/agent/account isolation, git/ssh/cloud
-# auth, proxy/TLS interception, and anything named like a secret.
+# Environment variables a brief profile may never set: dynamic linkers, shell,
+# pager, compiler and interpreter hooks, package indexes, grove/herdr/agent/
+# account isolation, git/ssh/cloud auth, proxy/TLS overrides, and anything
+# named like a secret.
 UNSAFE_ENV_PREFIXES = (
     "LD_", "DYLD_", "BASH_FUNC_",
     "GROVE_", "HERDR_",
@@ -44,25 +46,28 @@ UNSAFE_ENV_PREFIXES = (
     "GIT_", "GH_", "GITHUB_", "JIRA_", "ATLASSIAN_", "OP_",
     "AWS_", "AZURE_", "GCP_", "KUBE_", "DOCKER_",
     "SSH_", "SUDO_", "GPG_",
+    "NPM_CONFIG_",
 )
 UNSAFE_ENV_EXACT = {
     "PATH", "HOME", "USERPROFILE", "USER", "LOGNAME", "SHELL", "IFS",
     "ENV", "BASH_ENV", "PROMPT_COMMAND", "ZDOTDIR", "FPATH", "CDPATH",
-    "SHELLOPTS", "BASHOPTS", "PS4", "EDITOR", "VISUAL",
+    "SHELLOPTS", "BASHOPTS", "PS4", "EDITOR", "VISUAL", "PAGER", "LESSOPEN",
     "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RES_OPTIONS", "TMPPREFIX",
-    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE",
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONBREAKPOINT",
     "NODE_OPTIONS", "NODE_PATH",
     "PERL5OPT", "PERL5LIB", "PERLOPT",
     "RUBYOPT", "RUBYLIB",
     "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH",
     "LUA_PATH", "LUA_CPATH", "LUA_INIT",
     "R_PROFILE", "R_ENVIRON",
+    "RUSTC_WRAPPER", "PIP_INDEX_URL", "UV_INDEX_URL",
     "KUBECONFIG", "ASKPASS", "VIRTUAL_ENV",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "CURL_CA_BUNDLE",
+    "SSLKEYLOGFILE", "OPENSSL_CONF",
 }
 UNSAFE_ENV_NAME_RE = re.compile(
     r"TOKEN|SECRET|PASSW|API_?KEY|PRIVATE|CREDENTIAL|(?:^|_)AUTH(?:_|$)|COOKIE|SESSION",
@@ -371,6 +376,23 @@ def _load_from_dir(g, directory: Path, source_label: str, name: str) -> tuple[di
 
 # --- search directories & discovery -------------------------------------------
 
+_FALLBACK_REVIEW_RE = re.compile(r"^review-PR([1-9][0-9]*)$", re.I)
+
+
+def is_review_checkout(g, worktree: Path | None) -> bool:
+    """True when worktree is a read-only PR review checkout (review-PR<N>),
+    whose files come from an untrusted PR and must never supply brief profiles."""
+    if worktree is None:
+        return False
+    rx = getattr(g, "REVIEW_RE", None) or _FALLBACK_REVIEW_RE
+    if rx.match(worktree.name):
+        return True
+    try:
+        return bool(rx.match(Path(os.path.realpath(worktree)).name))
+    except OSError:
+        return False
+
+
 def user_profiles_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
@@ -388,7 +410,7 @@ def search_dirs(g, repo: str | None = None, worktree: Path | None = None) -> lis
             seen.add(key)
             dirs.append((label, d))
 
-    if worktree is not None:
+    if worktree is not None and not is_review_checkout(g, worktree):
         add("repo", worktree / ".grove" / "profiles")
     if repo:
         base = g.repo_root(repo) / "main"

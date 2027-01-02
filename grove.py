@@ -5668,7 +5668,7 @@ def cmd_new_ticket(a) -> None:
             prompt = task_prompt
     opened = herdr_on and herdr_open(a.repo, path, f"{n}/{steps}", model=getattr(a, "model", None), prompt=prompt,
                                      mode=getattr(a, "mode", None),
-                                     agent=asked_agent(a), profile=profile)
+                                     agent=asked_agent(a), **({"profile": profile} if profile else {}))
     worktree_ready(path, f"{steps}/{steps}", opened)
     if prompt and not opened:
         who = ("A no-code ticket" if no_code else "Continued from another machine" if from_branch
@@ -5716,7 +5716,7 @@ def cmd_new_quick(a) -> None:
         prompt = task_prompt
     opened = herdr_on and herdr_open(a.repo, path, f"{steps - 1}/{steps}", model=getattr(a, "model", None), prompt=prompt,
                                      mode=getattr(a, "mode", None),
-                                     agent=asked_agent(a), profile=profile)
+                                     agent=asked_agent(a), **({"profile": profile} if profile else {}))
     worktree_ready(path, f"{steps}/{steps}", opened)
     if (from_branch or profile_brief) and not opened:
         who = "Continued from another machine" if from_branch else f"Profile {profile['name']}"
@@ -7753,11 +7753,12 @@ def cmd_open(a) -> None:
     focus = not getattr(a, "no_focus", False)
     wait = max(0, getattr(a, "wait", 0) or 0)
     profile = None
+    profile_wt = None if REVIEW_RE.match(path.name) else path
 
     if asked_profile is not None:
         explicit = gp.check_name(g, asked_profile, "--profile", allow_none=True)
         if explicit:
-            profile = gp.resolve_profile(g, explicit, repo, path)
+            profile = gp.resolve_profile(g, explicit, repo, profile_wt)
             if profile["body"]:
                 brief = _write_open_brief(repo, path.name, gp.compose_brief(profile, prompt))
                 running_prompt = f"Read your brief at {brief} and follow it."
@@ -7785,13 +7786,14 @@ def cmd_open(a) -> None:
                 except HerdrError:
                     already = False
             if not already:
-                profile = gp.resolve_profile(g, prof_name, repo, path)
+                profile = gp.resolve_profile(g, prof_name, repo, profile_wt)
                 if prompt and profile["body"]:
                     brief = _write_open_brief(repo, path.name, gp.compose_brief(profile, prompt))
                     prompt = brief_prompt(brief)
 
     if not herdr_open(repo, path, "1/1", focus=focus, model=getattr(a, "model", None),
-                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt, profile=profile):
+                      agent=asked_agent(a), mode=getattr(a, "mode", None), prompt=prompt,
+                      **({"profile": profile} if profile else {})):
         raise Fail(f"herdr would not open a workspace for {path}.")
 
 
