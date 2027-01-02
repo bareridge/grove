@@ -84,7 +84,7 @@ def install_herdr(sb, *, inside: bool = True, default_status: str = "idle",
                   error: dict | None = None) -> Path:
     state_file = sb.bin / "herdr-state.json"
     st = {"workspaces": list(workspaces or []), "panes": list(panes or []),
-          "next_id": 1, "default_status": default_status}
+          "next_id": len(workspaces or []) + 1, "default_status": default_status}
     if error is not None:
         st["error"] = error
     state_file.write_text(json.dumps(st), encoding="utf-8")
@@ -100,12 +100,23 @@ def install_herdr(sb, *, inside: bool = True, default_status: str = "idle",
     return state_file
 
 
+def seed_herdr(sb, repo_name: str, *wts: Path, status: str = "idle",
+               extra_workspaces: list[dict] | None = None,
+               extra_panes: list[dict] | None = None) -> Path:
+    """Install the herdr stub pre-populated with open workspaces for wts."""
+    workspaces, panes = [], []
+    for i, wt in enumerate(wts, 1):
+        wid = f"w{i}"
+        workspaces.append({"workspace_id": wid, "label": f"{wt.name} ({repo_name})"})
+        panes.append({"pane_id": f"{wid}:p1", "workspace_id": wid, "tab_id": f"{wid}:t1",
+                      "agent": "claude", "agent_status": status, "cwd": str(wt)})
+    workspaces.extend(extra_workspaces or [])
+    panes.extend(extra_panes or [])
+    return install_herdr(sb, inside=True, default_status=status, workspaces=workspaces, panes=panes)
+
+
 def read_herdr(sb) -> dict:
     return json.loads((sb.bin / "herdr-state.json").read_text(encoding="utf-8"))
-
-
-def write_herdr(sb, st: dict) -> None:
-    (sb.bin / "herdr-state.json").write_text(json.dumps(st), encoding="utf-8")
 
 
 @pytest.fixture
@@ -135,22 +146,37 @@ def holder():
         p.wait()
 
 
+def make_worktree(sb, base: Path, branch: str, *, from_base: str | None = None, ephemeral: bool = False) -> Path:
+    """Create a worktree directly with git (same branch, reflog and config state as
+    grove new-quick/new-ticket, without spawning a grove subprocess for fixture setup)."""
+    wt = base.parent / branch
+    if from_base and from_base != "main":
+        start = from_base if from_base in sb.branches(base) else f"origin/{from_base}"
+    else:
+        start = "origin/main"
+    track = ["--no-track"] if start.startswith("origin/") else []
+    sb.git("worktree", "add", "-q", *track, "-b", branch, str(wt), start, cwd=base)
+    if from_base and from_base != "main":
+        sb.git("config", f"branch.{branch}.grove-base", from_base, cwd=base)
+    if ephemeral:
+        sb.git("config", f"branch.{branch}.grove-ephemeral", "true", cwd=base)
+    return wt
+
+
 def make_origin_branch(sb, base: Path, name: str, files: dict[str, str]) -> str:
     """Create a branch ahead of main on origin without leaving a worktree behind."""
-    author = sb.root / f"author-{name}"
-    if not author.exists():
-        sb.git("clone", "-q", str(sb.origin / f"{base.parent.name}.git"), str(author), cwd=sb.root)
-    sb.git("checkout", "-q", "-B", name, "origin/main", cwd=author)
-    sha = sb.commit(author, files, f"commit on {name}")
-    sb.git("push", "-q", "origin", f"HEAD:refs/heads/{name}", cwd=author)
-    sb.git("fetch", "-q", "origin", cwd=base)
+    tmp = sb.root / f"tmp-{name}"
+    sb.git("worktree", "add", "-q", "--detach", str(tmp), "origin/main", cwd=base)
+    try:
+        sha = sb.commit(tmp, files, f"commit on {name}")
+        sb.git("push", "-q", "origin", f"HEAD:refs/heads/{name}", cwd=tmp)
+    finally:
+        sb.git("worktree", "remove", "--force", str(tmp), cwd=base)
     return sha
 
 
-def merged_quick(sb, name: str, repo_name: str = "demo", *, ephemeral: bool = False) -> tuple[Path, str]:
-    args = ["new-quick", repo_name, name] + (["--ephemeral"] if ephemeral else [])
-    sb.grove(*args)
-    wt = sb.dev / repo_name / f"quick-{name}"
+def merged_quick(sb, base: Path, name: str, *, ephemeral: bool = False) -> tuple[Path, str]:
+    wt = make_worktree(sb, base, f"quick-{name}", ephemeral=ephemeral)
     sha = sb.commit(wt, {f"{name}.txt": f"{name}\n"}, f"add {name}")
     sb.git("push", "-q", "origin", "HEAD:main", cwd=wt)
     return wt, sha
@@ -207,9 +233,8 @@ def test_close_ephemeral_with_custom_base_removes_when_no_commits_ahead(sb, repo
 
 @pytest.mark.parametrize("kind", ["untracked", "modified", "staged"])
 def test_close_ephemeral_dirty_keeps_worktree_and_branch(sb, repo, kind):
-    install_herdr(sb, inside=True)
-    sb.grove("new-quick", "demo", "Dirty", "--ephemeral")
-    wt = sb.dev / "demo" / "quick-Dirty"
+    wt = make_worktree(sb, repo, "quick-Dirty", ephemeral=True)
+    seed_herdr(sb, "demo", wt)
     if kind == "untracked":
         (wt / "notes.txt").write_text("keep me\n", encoding="utf-8")
     elif kind == "modified":
@@ -228,19 +253,16 @@ def test_close_ephemeral_dirty_keeps_worktree_and_branch(sb, repo, kind):
 
 def test_close_ephemeral_with_unmerged_commits_keeps_worktree_and_branch(sb, repo):
     make_origin_branch(sb, repo, "edge", {"edge.txt": "edge\n"})
-    install_herdr(sb, inside=True)
-    sb.grove("new-quick", "demo", "WorkMain", "--ephemeral")
-    wt_main = sb.dev / "demo" / "quick-WorkMain"
+    wt_main = make_worktree(sb, repo, "quick-WorkMain", ephemeral=True)
     sb.commit(wt_main, {"work.txt": "important\n"}, "keep work")
+    wt_edge = make_worktree(sb, repo, "quick-WorkEdge", from_base="edge", ephemeral=True)
+    sb.commit(wt_edge, {"edgework.txt": "keep\n"}, "edge commit")
+    seed_herdr(sb, "demo", wt_main, wt_edge)
 
     r = sb.grove("close", "demo", "quick-WorkMain")
     assert "ephemeral worktree kept (1 commit ahead of main)" in r.out
     assert wt_main.is_dir() and "quick-WorkMain" in sb.branches(repo)
     assert (wt_main / "work.txt").read_text(encoding="utf-8") == "important\n"
-
-    sb.grove("new-quick", "demo", "WorkEdge", "--base", "edge", "--ephemeral")
-    wt_edge = sb.dev / "demo" / "quick-WorkEdge"
-    sb.commit(wt_edge, {"edgework.txt": "keep\n"}, "edge commit")
 
     r2 = sb.grove("close", "demo", "quick-WorkEdge")
     assert "ephemeral worktree kept (1 commit ahead of edge)" in r2.out
@@ -248,14 +270,11 @@ def test_close_ephemeral_with_unmerged_commits_keeps_worktree_and_branch(sb, rep
 
 
 def test_close_ephemeral_with_other_herdr_pane_keeps_worktree(sb, repo):
-    install_herdr(sb, inside=True)
-    sb.grove("new-quick", "demo", "Shared", "--ephemeral")
-    wt = sb.dev / "demo" / "quick-Shared"
-    st = read_herdr(sb)
-    st["workspaces"].append({"workspace_id": "w99", "label": "scratch"})
-    st["panes"].append({"pane_id": "w99:p1", "workspace_id": "w99", "tab_id": "w99:t1",
-                        "agent": None, "agent_status": "idle", "cwd": str(wt)})
-    write_herdr(sb, st)
+    wt = make_worktree(sb, repo, "quick-Shared", ephemeral=True)
+    seed_herdr(sb, "demo", wt,
+               extra_workspaces=[{"workspace_id": "w99", "label": "scratch"}],
+               extra_panes=[{"pane_id": "w99:p1", "workspace_id": "w99", "tab_id": "w99:t1",
+                             "agent": None, "agent_status": "idle", "cwd": str(wt)}])
 
     r = sb.grove("close", "demo", "quick-Shared")
     assert "ephemeral worktree kept (open herdr pane" in r.out
@@ -264,9 +283,8 @@ def test_close_ephemeral_with_other_herdr_pane_keeps_worktree(sb, repo):
 
 
 def test_close_ephemeral_with_holder_process_keeps_worktree(sb, repo, holder):
-    install_herdr(sb, inside=True)
-    sb.grove("new-quick", "demo", "Held", "--ephemeral")
-    wt = sb.dev / "demo" / "quick-Held"
+    wt = make_worktree(sb, repo, "quick-Held", ephemeral=True)
+    seed_herdr(sb, "demo", wt)
     p = holder(wt)
     try:
         r = sb.grove("close", "demo", "quick-Held")
@@ -278,9 +296,8 @@ def test_close_ephemeral_with_holder_process_keeps_worktree(sb, repo, holder):
 
 
 def test_close_non_ephemeral_clean_keeps_worktree(sb, repo):
-    install_herdr(sb, inside=True)
-    sb.grove("new-quick", "demo", "Normal")
-    wt = sb.dev / "demo" / "quick-Normal"
+    wt = make_worktree(sb, repo, "quick-Normal", ephemeral=False)
+    seed_herdr(sb, "demo", wt)
     r = sb.grove("close", "demo", "quick-Normal")
     assert "the worktree stays" in r.out
     assert read_herdr(sb)["workspaces"] == []
@@ -288,9 +305,8 @@ def test_close_non_ephemeral_clean_keeps_worktree(sb, repo):
 
 
 def test_close_ephemeral_refuses_while_agent_working(sb, repo):
-    install_herdr(sb, inside=True, default_status="working")
-    sb.grove("new-quick", "demo", "Busy", "--ephemeral")
-    wt = sb.dev / "demo" / "quick-Busy"
+    wt = make_worktree(sb, repo, "quick-Busy", ephemeral=True)
+    seed_herdr(sb, "demo", wt, status="working")
     r = sb.grove("close", "demo", "quick-Busy", ok=False)
     assert "is working" in r.err
     assert wt.is_dir() and "quick-Busy" in sb.branches(repo)
@@ -300,13 +316,13 @@ def test_close_ephemeral_refuses_while_agent_working(sb, repo):
 # --- grove gc -----------------------------------------------------------------
 
 def test_gc_dry_run_is_default_and_touches_nothing(sb, repo):
-    sb.grove("new-quick", "demo", "Eph", "--ephemeral")
-    merged_quick(sb, "Merged")
-    sb.grove("new-quick", "demo", "Dirty", "--ephemeral")
-    (sb.dev / "demo" / "quick-Dirty" / "unsaved.txt").write_text("x\n", encoding="utf-8")
-    sb.grove("new-quick", "demo", "Unmerged")
-    sb.commit(sb.dev / "demo" / "quick-Unmerged", {"u.txt": "u\n"}, "wip")
-    sb.grove("new-quick", "demo", "Fresh")  # non-ephemeral, 0 commits
+    make_worktree(sb, repo, "quick-Eph", ephemeral=True)
+    merged_quick(sb, repo, "Merged")
+    wt_dirty = make_worktree(sb, repo, "quick-Dirty", ephemeral=True)
+    (wt_dirty / "unsaved.txt").write_text("x\n", encoding="utf-8")
+    wt_unmerged = make_worktree(sb, repo, "quick-Unmerged")
+    sb.commit(wt_unmerged, {"u.txt": "u\n"}, "wip")
+    make_worktree(sb, repo, "quick-Fresh")  # non-ephemeral, 0 commits
 
     for args in (["gc"], ["gc", "--dry-run"], ["gc", "--dry-run", "--yes"]):
         r = sb.grove(*args)
@@ -323,33 +339,43 @@ def test_gc_dry_run_is_default_and_touches_nothing(sb, repo):
         assert name in sb.branches(repo)
 
 
-def test_gc_yes_removes_eligible_and_protects_unsafe_worktrees(sb, repo):
-    sb.grove("new-quick", "demo", "Eph", "--ephemeral")
-    _, merged_sha = merged_quick(sb, "Merged")
+def test_gc_keeps_fresh_worktree_fast_forwarded_with_git_merge(sb, repo):
+    sb.grove("new-quick", "demo", "FastFwd")
+    wt = sb.dev / "demo" / "quick-FastFwd"
+    # Advance origin/main and fast-forward the empty branch with git merge origin/main.
+    sb.commit(repo, {"upstream.txt": "new on main\n"}, "advance main")
+    sb.git("push", "-q", "origin", "main", cwd=repo)
+    sb.git("fetch", "-q", "origin", cwd=wt)
+    sb.git("merge", "-q", "origin/main", cwd=wt)
+    reflog = sb.git("reflog", "show", "--format=%gs", "refs/heads/quick-FastFwd", cwd=repo)
+    assert "merge origin/main: Fast-forward" in reflog
 
-    # Merged ticket worktree
-    sb.grove("new-ticket", "demo", "PROJ-5", "Done", "--no-jira")
-    wt_ticket = sb.dev / "demo" / "PROJ-5-Done"
+    r = sb.grove("gc", "demo", "--yes")
+    assert "No worktrees eligible for cleanup." in r.out
+    assert "quick-FastFwd" in r.out and "no commits yet" in r.out
+    assert wt.is_dir() and "quick-FastFwd" in sb.branches(repo)
+
+
+def test_gc_yes_removes_eligible_and_protects_unsafe_worktrees(sb, repo):
+    make_worktree(sb, repo, "quick-Eph", ephemeral=True)
+    _, merged_sha = merged_quick(sb, repo, "Merged")
+
+    # Merged ticket worktree cut from origin/main after quick-Merged landed.
+    wt_ticket = make_worktree(sb, repo, "PROJ-5-Done")
     ticket_sha = sb.commit(wt_ticket, {"t.txt": "done\n"}, "ticket work")
     sb.git("push", "-q", "origin", "HEAD:main", cwd=wt_ticket)
-    # Wait: origin/main had merged_sha before, so rebase/push via author or let's make sure fast-forward works!
-    # Actually PROJ-5-Done was cut AFTER merged_quick pushed to origin/main, so add_change_worktree pulled merged_sha!
     assert ticket_sha != merged_sha
 
     # Protected worktrees
-    sb.grove("new-quick", "demo", "DirtyEph", "--ephemeral")
-    (sb.dev / "demo" / "quick-DirtyEph" / "draft.txt").write_text("keep\n", encoding="utf-8")
-    sb.grove("new-quick", "demo", "UnmergedEph", "--ephemeral")
-    sb.commit(sb.dev / "demo" / "quick-UnmergedEph", {"e.txt": "unmerged\n"}, "unmerged")
-    sb.grove("new-quick", "demo", "Fresh")
+    wt_dirty = make_worktree(sb, repo, "quick-DirtyEph", ephemeral=True)
+    (wt_dirty / "draft.txt").write_text("keep\n", encoding="utf-8")
+    wt_unmerged = make_worktree(sb, repo, "quick-UnmergedEph", ephemeral=True)
+    sb.commit(wt_unmerged, {"e.txt": "unmerged\n"}, "unmerged")
+    make_worktree(sb, repo, "quick-Fresh")
 
     # Review checkout (detached, read-only): must not be removed by gc
-    author = sb.root / "author-pr"
-    sb.git("clone", "-q", str(sb.origin / "demo.git"), str(author), cwd=sb.root)
-    pr_sha = sb.commit(author, {"rev.txt": "pr\n"}, "pr commit")
-    sb.git("push", "-q", "origin", "HEAD:refs/pull/7/head", cwd=author)
-    sb.set_pr(7, title="Review me", headRefOid=pr_sha)
-    sb.grove("new-review", "demo", "7")
+    wt_review = sb.dev / "demo" / "review-PR7"
+    sb.git("worktree", "add", "-q", "--detach", str(wt_review), "origin/main", cwd=repo)
 
     r = sb.grove("gc", "--yes")
     assert "Removed 3 worktrees." in r.out
@@ -362,20 +388,20 @@ def test_gc_yes_removes_eligible_and_protects_unsafe_worktrees(sb, repo):
     assert sb.git("rev-parse", "HEAD", cwd=repo) == ticket_sha
 
     # Protected worktrees are untouched.
-    assert (sb.dev / "demo" / "quick-DirtyEph" / "draft.txt").read_text(encoding="utf-8") == "keep\n"
-    assert (sb.dev / "demo" / "quick-UnmergedEph" / "e.txt").read_text(encoding="utf-8") == "unmerged\n"
+    assert (wt_dirty / "draft.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (wt_unmerged / "e.txt").read_text(encoding="utf-8") == "unmerged\n"
     assert (sb.dev / "demo" / "quick-Fresh").is_dir()
-    assert (sb.dev / "demo" / "review-PR7").is_dir()
+    assert wt_review.is_dir()
     for kept in ("quick-DirtyEph", "quick-UnmergedEph", "quick-Fresh"):
         assert kept in sb.branches(repo)
 
 
 def test_gc_ephemeral_only_removes_only_ephemeral(sb, repo):
-    sb.grove("new-quick", "demo", "EphClean", "--ephemeral")
-    merged_quick(sb, "EphMerged", ephemeral=True)
-    sb.grove("new-quick", "demo", "EphUnmerged", "--ephemeral")
-    sb.commit(sb.dev / "demo" / "quick-EphUnmerged", {"x.txt": "x\n"}, "keep")
-    merged_quick(sb, "NonEphMerged", ephemeral=False)
+    make_worktree(sb, repo, "quick-EphClean", ephemeral=True)
+    merged_quick(sb, repo, "EphMerged", ephemeral=True)
+    wt_unmerged = make_worktree(sb, repo, "quick-EphUnmerged", ephemeral=True)
+    sb.commit(wt_unmerged, {"x.txt": "x\n"}, "keep")
+    merged_quick(sb, repo, "NonEphMerged", ephemeral=False)
 
     r = sb.grove("gc", "--ephemeral-only", "--yes")
     assert "Removed 2 worktrees." in r.out
@@ -388,15 +414,15 @@ def test_gc_ephemeral_only_removes_only_ephemeral(sb, repo):
     assert (sb.dev / "demo" / "quick-NonEphMerged").is_dir()
     assert "quick-NonEphMerged" in sb.branches(repo)
     assert "not ephemeral" in r.out
-    assert (sb.dev / "demo" / "quick-EphUnmerged").is_dir()
+    assert wt_unmerged.is_dir()
     assert "quick-EphUnmerged" in sb.branches(repo)
 
 
 def test_gc_protects_open_herdr_workspaces_and_panes(sb, repo):
-    sb.grove("new-quick", "demo", "EphOpen", "--ephemeral")
-    sb.grove("new-quick", "demo", "EphClosed", "--ephemeral")
-    wt_merged_pane, _ = merged_quick(sb, "MergedPane")
-    merged_quick(sb, "MergedClosed")
+    wt_open = make_worktree(sb, repo, "quick-EphOpen", ephemeral=True)
+    make_worktree(sb, repo, "quick-EphClosed", ephemeral=True)
+    wt_merged_pane, _ = merged_quick(sb, repo, "MergedPane")
+    merged_quick(sb, repo, "MergedClosed")
 
     # Running herdr server read from outside herdr (HERDR_ENV unset).
     install_herdr(sb, inside=False, workspaces=[
@@ -404,7 +430,7 @@ def test_gc_protects_open_herdr_workspaces_and_panes(sb, repo):
         {"workspace_id": "w2", "label": "scratch"},
     ], panes=[
         {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
-         "agent": "claude", "agent_status": "idle", "cwd": str(sb.dev / "demo" / "quick-EphOpen")},
+         "agent": "claude", "agent_status": "idle", "cwd": str(wt_open)},
         {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1",
          "agent": None, "agent_status": "idle", "cwd": str(wt_merged_pane)},
     ])
@@ -413,38 +439,36 @@ def test_gc_protects_open_herdr_workspaces_and_panes(sb, repo):
     assert "Removed 2 worktrees." in r.out
     assert not (sb.dev / "demo" / "quick-EphClosed").exists()
     assert not (sb.dev / "demo" / "quick-MergedClosed").exists()
-    assert (sb.dev / "demo" / "quick-EphOpen").is_dir() and "open herdr workspace (w1)" in r.out
+    assert wt_open.is_dir() and "open herdr workspace (w1)" in r.out
     assert wt_merged_pane.is_dir() and "open herdr pane" in r.out
 
 
 def test_gc_refuses_when_herdr_is_unreadable(sb, repo):
-    sb.grove("new-quick", "demo", "Eph", "--ephemeral")
+    wt = make_worktree(sb, repo, "quick-Eph", ephemeral=True)
 
     # Error from herdr server (outside HERDR_ENV): fail closed.
     install_herdr(sb, inside=False, error={"code": "timeout", "message": "socket timed out"})
     r = sb.grove("gc", "--yes", ok=False)
     assert "Cannot read herdr" in r.err
-    assert (sb.dev / "demo" / "quick-Eph").is_dir()
+    assert wt.is_dir()
 
     # Inside HERDR_ENV=1 with server not running: fail closed too.
     install_herdr(sb, inside=True, error={"code": "server_not_running", "message": "no server"})
     r2 = sb.grove("gc", "--yes", ok=False)
     assert "Cannot read herdr" in r2.err
-    assert (sb.dev / "demo" / "quick-Eph").is_dir()
+    assert wt.is_dir()
 
 
 def test_gc_protects_held_process_and_current_working_directory(sb, repo, holder):
-    sb.grove("new-quick", "demo", "Held", "--ephemeral")
-    sb.grove("new-quick", "demo", "Here", "--ephemeral")
-    sb.grove("new-quick", "demo", "Free", "--ephemeral")
-    wt_held = sb.dev / "demo" / "quick-Held"
-    wt_here = sb.dev / "demo" / "quick-Here"
+    wt_held = make_worktree(sb, repo, "quick-Held", ephemeral=True)
+    wt_here = make_worktree(sb, repo, "quick-Here", ephemeral=True)
+    wt_free = make_worktree(sb, repo, "quick-Free", ephemeral=True)
 
     p = holder(wt_held)
     try:
         r = sb.grove("gc", "--yes", cwd=wt_here)
         assert "Removed 1 worktree." in r.out
-        assert not (sb.dev / "demo" / "quick-Free").exists()
+        assert not wt_free.exists()
         assert wt_held.is_dir() and "held by" in r.out
         assert wt_here.is_dir() and "current working directory" in r.out
     finally:
@@ -454,28 +478,23 @@ def test_gc_protects_held_process_and_current_working_directory(sb, repo, holder
 
 def test_gc_handles_squash_merged_pr_and_protects_post_merge_commits(sb, repo):
     # Squash-merged PR: commit is not a git ancestor of origin/main, but PR is MERGED at HEAD.
-    sb.grove("new-quick", "demo", "Squashed")
-    wt_sq = sb.dev / "demo" / "quick-Squashed"
+    wt_sq = make_worktree(sb, repo, "quick-Squashed")
     sq_sha = sb.commit(wt_sq, {"sq.txt": "squashed\n"}, "squashed work")
 
     # PR merged at sha1, then extra local commit added afterwards -> MUST NOT delete!
-    sb.grove("new-quick", "demo", "PostMerge")
-    wt_pm = sb.dev / "demo" / "quick-PostMerge"
+    wt_pm = make_worktree(sb, repo, "quick-PostMerge")
     pm_sha1 = sb.commit(wt_pm, {"pm1.txt": "v1\n"}, "merged part")
     sb.commit(wt_pm, {"pm2.txt": "v2\n"}, "extra local commit after merge")
 
     # Open PR -> MUST NOT delete!
-    sb.grove("new-quick", "demo", "OpenPr")
-    wt_op = sb.dev / "demo" / "quick-OpenPr"
+    wt_op = make_worktree(sb, repo, "quick-OpenPr")
     op_sha = sb.commit(wt_op, {"op.txt": "open\n"}, "open pr")
 
     # Merged PR missing headRefOid (fail-closed) and PR merged into unrelated base -> MUST NOT delete!
-    sb.grove("new-quick", "demo", "NoSha")
-    wt_nosha = sb.dev / "demo" / "quick-NoSha"
+    wt_nosha = make_worktree(sb, repo, "quick-NoSha")
     sb.commit(wt_nosha, {"ns.txt": "ns\n"}, "no sha")
 
-    sb.grove("new-quick", "demo", "OtherBase")
-    wt_ob = sb.dev / "demo" / "quick-OtherBase"
+    wt_ob = make_worktree(sb, repo, "quick-OtherBase")
     ob_sha = sb.commit(wt_ob, {"ob.txt": "ob\n"}, "other base")
 
     (sb.bin / "pr-list.json").write_text(json.dumps([
@@ -508,29 +527,27 @@ def test_gc_handles_squash_merged_pr_and_protects_post_merge_commits(sb, repo):
 
 def test_gc_repo_filter_custom_base_and_dependent_branch_protection(sb, repo):
     tool = sb.add_repo("tool", tracker=None, defaultChange="quick")
-    sb.grove("new-quick", "demo", "DemoEph", "--ephemeral")
-    sb.grove("new-quick", "tool", "ToolEph", "--ephemeral")
+    wt_demo = make_worktree(sb, repo, "quick-DemoEph", ephemeral=True)
+    wt_tool = make_worktree(sb, tool, "quick-ToolEph", ephemeral=True)
 
     # Repo filter only touches demo.
     r = sb.grove("gc", "demo", "--yes")
     assert "Removed 1 worktree." in r.out
-    assert not (sb.dev / "demo" / "quick-DemoEph").exists()
-    assert (sb.dev / "tool" / "quick-ToolEph").is_dir()
+    assert not wt_demo.exists()
+    assert wt_tool.is_dir()
 
     # Unknown repo fails cleanly.
     assert "Base clone not found" in sb.grove("gc", "nope", ok=False).err
 
     # Merged into custom base (--base edge) is removed even though edge is ahead of main.
     make_origin_branch(sb, repo, "edge", {"edge.txt": "base\n"})
-    sb.grove("new-quick", "demo", "EdgeDone", "--base", "edge")
-    wt_edge = sb.dev / "demo" / "quick-EdgeDone"
+    wt_edge = make_worktree(sb, repo, "quick-EdgeDone", from_base="edge")
     sb.commit(wt_edge, {"ed.txt": "done\n"}, "edge fix")
     sb.git("push", "-q", "origin", "HEAD:edge", cwd=wt_edge)
 
     # Merged base branch is protected while a kept child worktree records it as its base.
-    wt_parent, _ = merged_quick(sb, "Parent")
-    sb.grove("new-quick", "demo", "Child", "--base", "quick-Parent")
-    wt_child = sb.dev / "demo" / "quick-Child"
+    wt_parent, _ = merged_quick(sb, repo, "Parent")
+    wt_child = make_worktree(sb, repo, "quick-Child", from_base="quick-Parent")
     sb.commit(wt_child, {"child.txt": "wip\n"}, "child wip")
 
     r2 = sb.grove("gc", "demo", "--yes")
@@ -538,22 +555,45 @@ def test_gc_repo_filter_custom_base_and_dependent_branch_protection(sb, repo):
     assert not wt_edge.exists() and "quick-EdgeDone" not in sb.branches(repo)
     assert wt_parent.is_dir() and "base branch of quick-Child" in r2.out
     assert wt_child.is_dir() and "quick-Child" in sb.branches(repo)
-    assert (sb.dev / "tool" / "quick-ToolEph").is_dir()
+    assert wt_tool.is_dir()
+
+
+def test_gc_prunes_deleted_remote_base_and_warns_when_main_pull_fails(sb, repo):
+    # Worktree merged into a remote base branch that is later deleted on origin (never merged to main).
+    make_origin_branch(sb, repo, "old-base", {"old.txt": "old\n"})
+    wt_old = make_worktree(sb, repo, "quick-OnOld", from_base="old-base")
+    sb.commit(wt_old, {"feat.txt": "feat\n"}, "feat on old-base")
+    sb.git("push", "-q", "origin", "HEAD:old-base", cwd=wt_old)
+    # Delete old-base on origin without pruning local tracking ref; gc --prune must drop the stale ref.
+    sb.git("update-ref", "-d", "refs/heads/old-base", cwd=sb.origin / "demo.git")
+    assert sb.git("rev-parse", "--verify", "refs/remotes/origin/old-base", cwd=repo)
+
+    # Eligible ephemeral worktree + dirty main base clone to verify final pull warns cleanly.
+    wt_eph = make_worktree(sb, repo, "quick-Eph", ephemeral=True)
+    (repo / "README.md").write_text("dirty main\n", encoding="utf-8")
+
+    r = sb.grove("gc", "demo", "--yes")
+    assert "Removed 1 worktree." in r.out
+    assert not wt_eph.exists()
+    assert wt_old.is_dir() and "quick-OnOld" in sb.branches(repo)
+    res = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/old-base"],
+                         capture_output=True, text=True)
+    assert res.returncode != 0
+    assert "main not pulled" in r.err and "uncommitted changes" in r.err
 
 
 def test_gc_protects_dirty_variants_and_switched_branch(sb, repo):
     # Modified tracked file
-    wt_mod, _ = merged_quick(sb, "Mod")
+    wt_mod, _ = merged_quick(sb, repo, "Mod")
     (wt_mod / "README.md").write_text("changed\n", encoding="utf-8")
 
     # Staged change
-    wt_stage, _ = merged_quick(sb, "Staged")
+    wt_stage, _ = merged_quick(sb, repo, "Staged")
     (wt_stage / "new.txt").write_text("staged\n", encoding="utf-8")
     sb.git("add", "new.txt", cwd=wt_stage)
 
     # Worktree checked out on a different branch than its folder name
-    sb.grove("new-quick", "demo", "Switched", "--ephemeral")
-    wt_sw = sb.dev / "demo" / "quick-Switched"
+    wt_sw = make_worktree(sb, repo, "quick-Switched", ephemeral=True)
     sb.git("checkout", "-q", "-b", "other-branch", cwd=wt_sw)
 
     r = sb.grove("gc", "demo", "--yes")
@@ -569,30 +609,23 @@ def test_gc_empty_non_ff_merge_local_base_and_eligible_chain(sb, repo):
     assert "No open worktrees." in sb.grove("gc", "--yes").out
 
     # Non-fast-forward merge commit into origin/main
-    sb.grove("new-quick", "demo", "NonFf")
-    wt_nonff = sb.dev / "demo" / "quick-NonFf"
+    wt_nonff = make_worktree(sb, repo, "quick-NonFf")
     sb.commit(wt_nonff, {"nonff.txt": "feature\n"}, "nonff work")
     sb.git("push", "-q", "origin", "quick-NonFf", cwd=wt_nonff)
-    author = sb.root / "author-merge"
-    sb.git("clone", "-q", str(sb.origin / "demo.git"), str(author), cwd=sb.root)
-    sb.commit(author, {"other.txt": "main moved\n"}, "other main commit")
-    sb.git("merge", "-q", "--no-ff", "origin/quick-NonFf", "-m", "merge quick-NonFf", cwd=author)
-    sb.git("push", "-q", "origin", "main", cwd=author)
+    sb.commit(repo, {"other.txt": "main moved\n"}, "other main commit")
+    sb.git("merge", "-q", "--no-ff", "origin/quick-NonFf", "-m", "merge quick-NonFf", cwd=repo)
+    sb.git("push", "-q", "origin", "main", cwd=repo)
 
     # Local-only base branch (not on origin) with an ephemeral child
     sb.git("branch", "local-base", "main", cwd=repo)
-    sb.grove("new-quick", "demo", "LocalEph", "--base", "local-base", "--ephemeral")
-    wt_local = sb.dev / "demo" / "quick-LocalEph"
+    wt_local = make_worktree(sb, repo, "quick-LocalEph", from_base="local-base", ephemeral=True)
 
     # Multi-level eligible chain: quick-ChainA (ephemeral) -> quick-ChainB (ephemeral, --base quick-ChainA)
-    sb.grove("new-quick", "demo", "ChainA", "--ephemeral")
-    sb.grove("new-quick", "demo", "ChainB", "--base", "quick-ChainA", "--ephemeral")
-    wt_a = sb.dev / "demo" / "quick-ChainA"
-    wt_b = sb.dev / "demo" / "quick-ChainB"
+    wt_a = make_worktree(sb, repo, "quick-ChainA", ephemeral=True)
+    wt_b = make_worktree(sb, repo, "quick-ChainB", from_base="quick-ChainA", ephemeral=True)
 
     r = sb.grove("gc", "demo", "--yes")
     assert "Removed 4 worktrees." in r.out
     assert r.out.index("demo/quick-ChainB") < r.out.index("demo/quick-ChainA")
     for wt, br in ((wt_nonff, "quick-NonFf"), (wt_local, "quick-LocalEph"), (wt_a, "quick-ChainA"), (wt_b, "quick-ChainB")):
         assert not wt.exists() and br not in sb.branches(repo)
-

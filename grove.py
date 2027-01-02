@@ -7934,14 +7934,16 @@ def cmd_close(a) -> None:
     for w in spaces:
         herdr("workspace", "close", w["workspace_id"])
         print(f"  closed herdr workspace {w['workspace_id']}")
-    # Give closed workspace processes a moment to exit before checking holders.
-    if psutil is not None and not _inside(os.path.realpath(os.getcwd()), os.path.realpath(path)):
-        deadline = time.time() + 5
+    # Give closed workspace processes a moment to exit before checking holders
+    # (GROVE_CLOSE_WAIT shortens or skips the wait in tests).
+    close_wait = float(os.environ.get("GROVE_CLOSE_WAIT") or 5.0)
+    if close_wait > 0 and psutil is not None and not _inside(os.path.realpath(os.getcwd()), os.path.realpath(path)):
+        deadline = time.time() + close_wait
         while time.time() < deadline:
             held = holders(path)
             if not held or any(h["yours"] for h in held):
                 break
-            time.sleep(0.3)
+            time.sleep(min(0.3, max(0.0, deadline - time.time())))
 
     why_keep, head_sha, may_go = ephemeral_close_check(repo, base, path, branch)
     if why_keep:
@@ -8922,7 +8924,7 @@ def branch_had_work(base: Path, branch: str) -> bool:
     if not ok_r:
         return False
     lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
-    if any(ln.startswith(("commit", "cherry-pick", "revert", "merge")) for ln in lines):
+    if any(ln.startswith(("commit", "cherry-pick", "revert")) for ln in lines):
         return True
     return any(ln == f"branch: Created from origin/{branch}" for ln in lines)
 
@@ -9069,11 +9071,12 @@ def cmd_gc(a) -> None:
         trees = open_worktrees(repo)
         if not trees:
             continue
-        if not git_ok("fetch", "origin", "--quiet", cwd=base):
+        if not git_ok("fetch", "origin", "--prune", "--quiet", cwd=base):
             warn(f"{repo}: git fetch origin failed; checking local refs only.")
         remote = pr_home(repo)[1]
         if remote != "origin":
-            git_ok("fetch", remote, "--quiet", cwd=base)
+            if not git_ok("fetch", remote, "--prune", "--quiet", cwd=base):
+                warn(f"{repo}: git fetch {remote} failed; checking local refs only.")
 
         ephemerals = ephemeral_branches(base)
         dependents: dict[str, list[str]] = {}
@@ -9261,9 +9264,9 @@ def cmd_gc(a) -> None:
         base = repo_root(repo) / "main"
         try:
             assert_base_on_clean_main(base)
-            git("pull", "--ff-only", cwd=base, quiet=True)
-        except Fail:
-            pass
+            git("pull", "--ff-only", cwd=base, check=True, quiet=True)
+        except Fail as e:
+            warn(f"{repo}: main not pulled ({e})")
 
     if removed:
         ok(f"Removed {len(removed)} worktree{'s' if len(removed) != 1 else ''}.")

@@ -190,6 +190,8 @@ class Sandbox:
             "GROVE_USER_ENV": "0",
             # An agy that shows no sign of its prompt is typed it at once, not after 15 s.
             "GROVE_AGY_BEGIN_WAIT": "0",
+            # Ephemeral grove close does not wait 5 s for stubbed herdr processes to exit.
+            "GROVE_CLOSE_WAIT": "0",
         })
         if not WINDOWS:
             # The bridge's sockets default to $XDG_RUNTIME_DIR/grove-bridge/: this machine's own would reach
